@@ -639,11 +639,18 @@ test "unvalidated skips trailing validation when possible" {
   expect(r3_u) == Err(GlobErr.BadPattern)
 }
 
+fn test_from_slash(p: Str) -> Str {
+  if os_path_separator() == '\\' {
+    return p.replace("/", "\\")
+  }
+  p
+}
+
 test "path_match and windows separator mode" {
   for tc in match_cases() {
     if tc.test_on_disk {
-      let pat = path.from_slash(tc.pattern)
-      let target_str = path.from_slash(tc.test_path)
+      let pat = test_from_slash(tc.pattern)
+      let target_str = test_from_slash(tc.test_path)
       let res = path_match(pat, target_str)
       match res {
         Ok(m) => {

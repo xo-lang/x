@@ -112,7 +112,7 @@ pub struct IpNetValue {
 /// Displays `"<nil>"` when `None` or invalid, otherwise `"network/bits"`.
 pub fn (v: IpNetValue) string() -> Str {
   let p = v.val.get() ?? return "<nil>"
-  if !p.is_valid() {
+  if p.bits() < 0 {
     return "<nil>"
   }
   p.display()
