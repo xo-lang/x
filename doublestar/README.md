@@ -10,14 +10,14 @@ Xo 0.58 port of [`bmatcuk/doublestar`](https://github.com/bmatcuk/doublestar).
 - **Upstream Tag:** `v4.10.7`
 - **Upstream Commit:** `1c5863465fed03a9ecc2af548eadb40cea93c90e` (`2026-11-22`)
 - **License:** MIT ([LICENSE](LICENSE))
-- **Xo Module:** `github.com/xo-lang/x/doublestar` (`doublestar/v0.1.0`)
+- **Xo Module:** `github.com/xo-lang/x/doublestar` (`doublestar/v0.1.1`)
 
 ## Usage
 
 In `xo.mod`:
 
 ```text
-require github.com/xo-lang/x/doublestar v0.1.0
+require github.com/xo-lang/x/doublestar v0.1.1
 ```
 
 ## Implemented APIs

@@ -9,14 +9,14 @@ Xo 0.58 port of [`spf13/pflag`](https://github.com/spf13/pflag).
 - **Upstream Repo:** https://github.com/spf13/pflag
 - **Upstream Commit:** `45c23e5380f6004325d018c001c548012bec00aa` (`2026-12-01`, untagged)
 - **License:** BSD-3-Clause ([LICENSE](LICENSE))
-- **Xo Module:** `github.com/xo-lang/x/pflag` (`pflag/v0.1.0`)
+- **Xo Module:** `github.com/xo-lang/x/pflag` (`pflag/v0.1.1`)
 
 ## Usage
 
 In `xo.mod`:
 
 ```text
-require github.com/xo-lang/x/pflag v0.1.0
+require github.com/xo-lang/x/pflag v0.1.1
 ```
 
 ## Implemented APIs

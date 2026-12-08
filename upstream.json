@@ -77,7 +77,7 @@
     {
       "slug": "doublestar",
       "xo_module": "github.com/xo-lang/x/doublestar",
-      "xo_tag": "doublestar/v0.1.0",
+      "xo_tag": "doublestar/v0.1.1",
       "xo_version": "0.58",
       "upstream_repo": "https://github.com/bmatcuk/doublestar",
       "upstream_commit": "1c5863465fed03a9ecc2af548eadb40cea93c90e",
@@ -269,7 +269,7 @@
     {
       "slug": "pflag",
       "xo_module": "github.com/xo-lang/x/pflag",
-      "xo_tag": "pflag/v0.1.0",
+      "xo_tag": "pflag/v0.1.1",
       "xo_version": "0.58",
       "upstream_repo": "https://github.com/spf13/pflag",
       "upstream_commit": "45c23e5380f6004325d018c001c548012bec00aa",
