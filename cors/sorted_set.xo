@@ -1,0 +1,169 @@
+// Lexicographically sorted string set for validating Access-Control-Request-Headers.
+// Faithfully ported from github.com/rs/cors/internal/sortedset.go.
+
+const MAX_OWS_BYTES: Int = 1
+const MAX_EMPTY_ELEMENTS: Int = 16
+
+/// A mathematical set of strings sorted in lexicographical order, with fast
+/// validation of Fetch-ordered `Access-Control-Request-Headers` field values.
+pub struct SortedSet {
+  m: Map[Str, Int]
+  elems: List[Str]
+  max_len: Int
+} derive Eq
+
+/// Creates a `SortedSet` containing all unique elements of `elems` sorted in
+/// lexicographical order.
+pub fn new_sorted_set(elems: List[Str]) -> SortedSet {
+  let sorted = elems.sort()
+  var m: Map[Str, Int] = {}
+  var unique: List[Str] = []
+  var max_len = 0
+  var i = 0
+  for s in sorted {
+    if m.contains(s) {
+      continue
+    }
+    m.put(s, i)
+    unique.push(s)
+    i += 1
+    max_len = max_len.max(s.len())
+  }
+  SortedSet{m: m, elems: unique, max_len: max_len}
+}
+
+/// Returns an empty `SortedSet`.
+pub fn empty_sorted_set() -> SortedSet {
+  SortedSet{m: {}, elems: [], max_len: 0}
+}
+
+/// Returns the cardinality of the set.
+pub fn (set: SortedSet) size() -> Int {
+  set.elems.len()
+}
+
+/// Reports whether the set has no elements.
+pub fn (set: SortedSet) is_empty() -> Bool {
+  set.elems.is_empty()
+}
+
+/// Reports whether `elem` is a member of the set.
+pub fn (set: SortedSet) contains(elem: Str) -> Bool {
+  set.m.contains(elem)
+}
+
+/// Returns the sorted elements of the set as a list.
+pub fn (set: SortedSet) to_list() -> List[Str] {
+  set.elems
+}
+
+/// Returns the sorted sub-slice of elements in `[start, end)`, clamped to the
+/// bounds of the set.
+pub fn (set: SortedSet) sub_slice(start: Int, end: Int) -> List[Str] {
+  let n = set.elems.len()
+  let lo = start.clamp(0, n)
+  let hi = end.clamp(lo, n)
+  set.elems[lo..hi]
+}
+
+/// Joins the sorted elements of the set with `","`.
+pub fn (set: SortedSet) display() -> Str {
+  set.elems.join(",")
+}
+
+/// Reports whether `values` is a sequence of list-based field values whose
+/// non-empty elements are all members of `set`, sorted in lexicographical order,
+/// and unique, within RFC 9110 OWS and empty-element limits.
+pub fn (set: SortedSet) accepts(values: List[Str]) -> Bool {
+  // Defense against maliciously long names: scan only up to one element's length.
+  let max_len = MAX_OWS_BYTES + set.max_len + MAX_OWS_BYTES + 1
+  var pos_of_last_seen = -1
+  var empty_elements = 0
+  for s in values {
+    var rest = s.bytes()
+    while true {
+      let (raw_name, next_rest, comma_found) = cut_at_comma(rest, max_len)
+      rest = next_rest
+      let (name_bytes, ok) = trim_ows(raw_name, MAX_OWS_BYTES)
+      if !ok {
+        return false
+      }
+      if name_bytes.is_empty() {
+        empty_elements += 1
+        if empty_elements > MAX_EMPTY_ELEMENTS {
+          return false
+        }
+        if !comma_found {
+          break
+        }
+        continue
+      }
+      let name = name_bytes.to_str() ?? return false
+      let pos = set.m.get(name) ?? return false
+      if pos <= pos_of_last_seen {
+        return false
+      }
+      pos_of_last_seen = pos
+      if !comma_found {
+        break
+      }
+    }
+  }
+  true
+}
+
+fn cut_at_comma(b: Bytes, n: Int) -> (Bytes, Bytes, Bool) {
+  let end = b.len().min(n)
+  match b[0..end].find(b",") {
+    Some(i) => (b[0..i], b[i + 1..], true)
+    None => (b, b"", false)
+  }
+}
+
+fn trim_ows(b: Bytes, n: Int) -> (Bytes, Bool) {
+  if b.is_empty() {
+    return (b, true)
+  }
+  let (right_trimmed, ok_r) = trim_right_ows(b, n)
+  if !ok_r {
+    return (b, false)
+  }
+  let (trimmed, ok_l) = trim_left_ows(right_trimmed, n)
+  if !ok_l {
+    return (b, false)
+  }
+  (trimmed, true)
+}
+
+fn trim_left_ows(b: Bytes, n: Int) -> (Bytes, Bool) {
+  var i = 0
+  let len = b.len()
+  while i < len {
+    if i > n {
+      return (b, false)
+    }
+    let c = b[i]
+    if c != ' ' && c != '\t' {
+      break
+    }
+    i += 1
+  }
+  (b[i..], true)
+}
+
+fn trim_right_ows(b: Bytes, n: Int) -> (Bytes, Bool) {
+  var count = 0
+  var end = b.len()
+  while end > 0 {
+    if count > n {
+      return (b, false)
+    }
+    let c = b[end - 1]
+    if c != ' ' && c != '\t' {
+      break
+    }
+    end -= 1
+    count += 1
+  }
+  (b[0..end], true)
+}

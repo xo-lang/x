@@ -1,0 +1,171 @@
+// Tests for bigbytes.xo and big.xo ported from bigbytes_test.go.
+use std/big
+
+fn u64_to_big(x: UInt64) -> big.BigInt {
+  big.parse("${x}", base: 10).or_fault("valid decimal uint64")
+}
+
+fn bbyte(x: UInt64) -> Str {
+  big_bytes(u64_to_big(x))
+}
+
+fn bibyte(x: UInt64) -> Str {
+  big_ibytes(u64_to_big(x))
+}
+
+test "parse_big_bytes" {
+  let cases: List[(Str, UInt64)] = [
+    ("42", 42),
+    ("42MB", 42000000),
+    ("42MiB", 44040192),
+    ("42mb", 42000000),
+    ("42mib", 44040192),
+    ("42MIB", 44040192),
+    ("42 MB", 42000000),
+    ("42 MiB", 44040192),
+    ("42 mb", 42000000),
+    ("42 mib", 44040192),
+    ("42 MIB", 44040192),
+    ("42.5MB", 42500000),
+    ("42.5MiB", 44564480),
+    ("42.5 MB", 42500000),
+    ("42.5 MiB", 44564480),
+    ("42M", 42000000),
+    ("42Mi", 44040192),
+    ("42m", 42000000),
+    ("42mi", 44040192),
+    ("42MI", 44040192),
+    ("42 M", 42000000),
+    ("42 Mi", 44040192),
+    ("42 m", 42000000),
+    ("42 mi", 44040192),
+    ("42 MI", 44040192),
+    ("42.5M", 42500000),
+    ("42.5Mi", 44564480),
+    ("42.5 M", 42500000),
+    ("42.5 Mi", 44564480),
+    ("1,005.03 MB", 1005030000),
+    ("12.5 EB", UInt64(12.5 * Float(E_BYTE))),
+    ("12.5 E", UInt64(12.5 * Float(E_BYTE))),
+    ("12.5 EiB", UInt64(12.5 * Float(EI_BYTE))),
+  ]
+  for (input, exp) in cases {
+    let got = parse_big_bytes(input)?
+    expect(got) == u64_to_big(exp)
+  }
+}
+
+test "parse_big_bytes errors" {
+  expect(parse_big_bytes("abc MB").is_err())
+  expect(parse_big_bytes("42 JB").is_err())
+  expect(parse_big_bytes("").is_err())
+}
+
+test "oomm limit" {
+  let n = big.from_int(1000000)
+  let b = big.from_int(1000)
+  let (val, mag) = oomm(n, b, 1)
+  expect(mag) == 1
+  expect(val) == 1000.0
+}
+
+test "big_bytes and big_ibytes formatting" {
+  let cases: List[(Str, Str)] = [
+    (bbyte(0), "0 B"),
+    (bbyte(1), "1 B"),
+    (bbyte(803), "803 B"),
+    (bbyte(999), "999 B"),
+    (bbyte(1024), "1.0 kB"),
+    (bbyte(M_BYTE - BYTE), "1.0 MB"),
+    (bbyte(1024 * 1024), "1.0 MB"),
+    (bbyte(G_BYTE - K_BYTE), "1.0 GB"),
+    (bbyte(G_BYTE), "1.0 GB"),
+    (bbyte(T_BYTE - M_BYTE), "1.0 TB"),
+    (bbyte(T_BYTE), "1.0 TB"),
+    (bbyte(P_BYTE - T_BYTE), "999 TB"),
+    (bbyte(P_BYTE), "1.0 PB"),
+    (bbyte(E_BYTE - P_BYTE), "999 PB"),
+    (bbyte(E_BYTE), "1.0 EB"),
+    (bibyte(0), "0 B"),
+    (bibyte(1), "1 B"),
+    (bibyte(803), "803 B"),
+    (bibyte(1023), "1023 B"),
+    (bibyte(1024), "1.0 KiB"),
+    (bibyte(MI_BYTE - I_BYTE), "1.0 MiB"),
+    (bibyte(1024 * 1024), "1.0 MiB"),
+    (bibyte(GI_BYTE - KI_BYTE), "1.0 GiB"),
+    (bibyte(GI_BYTE), "1.0 GiB"),
+    (bibyte(TI_BYTE - MI_BYTE), "1.0 TiB"),
+    (bibyte(TI_BYTE), "1.0 TiB"),
+    (bibyte(PI_BYTE - TI_BYTE), "1023 TiB"),
+    (bibyte(PI_BYTE), "1.0 PiB"),
+    (bibyte(EI_BYTE - PI_BYTE), "1023 PiB"),
+    (bibyte(EI_BYTE), "1.0 EiB"),
+    (bibyte(UInt64(5.5 * Float(GI_BYTE))), "5.5 GiB"),
+    (bbyte(UInt64(5.5 * Float(G_BYTE))), "5.5 GB"),
+  ]
+  for (got, want) in cases {
+    expect(got) == want
+  }
+}
+
+test "big_bytes promote rounded units" {
+  let cases: List[(Str, big.BigInt, fn(big.BigInt) -> Str, Str, Str)] = [
+    ("SI", BIG_SI_EXP, big_bytes, "MB", "QB"),
+    ("IEC", BIG_IEC_EXP, big_ibytes, "MiB", "QiB"),
+  ]
+  for (name, base, fmt_fn, suffix, last_unit) in cases {
+    let next = base.mul(base)
+    let (half, _) = base.div_mod(big.from_int(2))
+    let threshold = next.sub(half)
+    let below = threshold.sub(big.from_int(1))
+    let want_below = if name == "IEC" { "1023 KiB" } else { "999 kB" }
+    expect(fmt_fn(below)) == want_below
+
+    for input in [threshold, next.sub(big.from_int(1)), next] {
+      expect(fmt_fn(input)) == "1.0 ${suffix}"
+    }
+
+    let limit = base.exp(big.from_int(11)).sub(big.from_int(1))
+    expect(fmt_fn(limit)) == "${base} ${last_unit}"
+  }
+}
+
+test "very big bytes ZB/YB/RB" {
+  let b1 = big.parse("15347691069326346944512")?
+  expect(big_bytes(b1)) == "15 ZB"
+  expect(big_ibytes(b1)) == "13 ZiB"
+
+  let b2 = big.parse("15716035654990179271180288")?
+  expect(big_bytes(b2)) == "16 YB"
+  expect(big_ibytes(b2)) == "13 YiB"
+
+  let b3 = big.parse("16093220510709943573688614912")?
+  expect(big_bytes(b3)) == "16 RB"
+  expect(big_ibytes(b3)) == "13 RiB"
+}
+
+test "parse very big bytes" {
+  let cases: List[(Str, Str)] = [
+    ("16 ZB", "16000000000000000000000"),
+    ("16 ZiB", "18889465931478580854784"),
+    ("16.5 ZB", "16500000000000000000000"),
+    ("16.5 ZiB", "19479761741837286506496"),
+    ("16 Z", "16000000000000000000000"),
+    ("16 Zi", "18889465931478580854784"),
+    ("16.5 Z", "16500000000000000000000"),
+    ("16.5 Zi", "19479761741837286506496"),
+    ("16 YB", "16000000000000000000000000"),
+    ("16 YiB", "19342813113834066795298816"),
+    ("16.5 YB", "16500000000000000000000000"),
+    ("16.5 YiB", "19947276023641381382651904"),
+    ("16 Y", "16000000000000000000000000"),
+    ("16 Yi", "19342813113834066795298816"),
+    ("16.5 Y", "16500000000000000000000000"),
+    ("16.5 Yi", "19947276023641381382651904"),
+  ]
+  for (input, want) in cases {
+    let got = parse_big_bytes(input)?
+    expect("${got}") == want
+  }
+}

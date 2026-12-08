@@ -1,0 +1,275 @@
+// Tests for murmur.xo, ported from murmur_test.go with known MurmurHash3-128
+// reference vectors and streaming consistency checks.
+
+use std/binary
+
+struct HashVector {
+  input: Bytes
+  h1: UInt64
+  h2: UInt64
+  h3: UInt64
+  h4: UInt64
+}
+
+const HASH_VECTORS: List[HashVector] = [
+  HashVector{
+    input: b"",
+    h1: 0x0000000000000000,
+    h2: 0x0000000000000000,
+    h3: 0x7ace5c908374fe16,
+    h4: 0x778867e4430e6785,
+  },
+  HashVector{
+    input: b"\x01",
+    h1: 0x7ace5c908374fe16,
+    h2: 0x778867e4430e6785,
+    h3: 0xca410abc0a9d4c6b,
+    h4: 0xbc835fbeb077afe1,
+  },
+  HashVector{
+    input: b"a",
+    h1: 0x85555565f6597889,
+    h2: 0xe6b53a48510e895a,
+    h3: 0x97681c547e0fe98f,
+    h4: 0x7c180e2fc253d2e0,
+  },
+  HashVector{
+    input: b"Hello, world!",
+    h1: 0xf1512dd1d2d665df,
+    h2: 0x2c326650a8f3c564,
+    h3: 0x2c50f72fb1e979de,
+    h4: 0x3e5e04cbb3d65acd,
+  },
+  HashVector{
+    input: b"01234567",
+    h1: 0x8236039b7387354d,
+    h2: 0xc3369387d8964920,
+    h3: 0x92ca4b9e535dba0d,
+    h4: 0xdda0d65d3a69ac3c,
+  },
+  HashVector{
+    input: b"012345678",
+    h1: 0x4c1e87519fe738ba,
+    h2: 0x72a17af899d597f1,
+    h3: 0x28bcdab1fb23e206,
+    h4: 0xc553d1009cfdf2bd,
+  },
+  HashVector{
+    input: b"0123456789abcde",
+    h1: 0xa62dd5f6c0bf2351,
+    h2: 0x4fccf50c7c544cf0,
+    h3: 0x97287844a8f9327b,
+    h4: 0x68188b127b1950cd,
+  },
+  HashVector{
+    input: b"0123456789abcdef",
+    h1: 0x4be06d94cf4ad1a7,
+    h2: 0x87c35b5c63a708da,
+    h3: 0x2442333c5ce05bc6,
+    h4: 0xeb64b8f4262afd6a,
+  },
+  HashVector{
+    input: b"0123456789abcdefg",
+    h1: 0x8e32612daa45f9de,
+    h2: 0x0800f4c206c372ee,
+    h3: 0x709f8f55b0800fff,
+    h4: 0xbfc304ffe27a7980,
+  },
+  HashVector{
+    input: b"The quick brown fox jumps over the lazy dog",
+    h1: 0xe34bbc7bbc071b6c,
+    h2: 0x7a433ca9c49a9347,
+    h3: 0xe7e132e9739c2bd8,
+    h4: 0xd37e4639b7e6ba2c,
+  },
+]
+
+test "murmur constants match unsigned 64-bit values" {
+  expect(UInt64.from_bits(C1_128)) == C1_128_U
+  expect(UInt64.from_bits(C2_128)) == C2_128_U
+  expect(UInt64.from_bits(FMIX1)) == FMIX1_U
+  expect(UInt64.from_bits(FMIX2)) == FMIX2_U
+}
+
+test "murmur3 128-bit and sum256 reference vectors" {
+  for v in HASH_VECTORS {
+    let (s1, s2) = sum128(v.input)
+    expect(s1) == v.h1
+    expect(s2) == v.h2
+
+    var d = murmur3_128()
+    let (h1, h2, h3, h4) = d.sum256(v.input)
+    expect(h1) == v.h1
+    expect(h2) == v.h2
+    expect(h3) == v.h3
+    expect(h4) == v.h4
+
+    var stream = digest128_new()
+    expect(stream.write(v.input)) == v.input.len()
+    let (v1, v2) = stream.sum128()
+    expect(v1) == v.h1
+    expect(v2) == v.h2
+
+    expect(stream.write(b"\x01")) == 1
+    let (v3, v4) = stream.sum128()
+    expect(v3) == v.h3
+    expect(v4) == v.h4
+  }
+}
+
+test "murmur TestHashBasic" {
+  let max_length = 1000
+  var b = BytesBuilder.with_capacity(max_length)
+  for i in 0..max_length {
+    b.write_byte(UInt8(i & 255))
+  }
+  let bigdata = b.freeze()
+
+  for length in 0..=max_length {
+    let data = bigdata[..length]
+    var d = Digest128{}
+    let (h1, h2, h3, h4) = d.sum256(data)
+
+    var hasher = murmur3_128()
+    expect(hasher.write(data)) == length
+    let (v1, v2) = hasher.sum128()
+    expect(hasher.write(b"\x01")) == 1
+    let (v3, v4) = hasher.sum128()
+    expect(v1) == h1
+    expect(v2) == h2
+    expect(v3) == h3
+    expect(v4) == h4
+  }
+}
+
+test "murmur TestDocumentation" {
+  let filter = new_with_estimates(10000, 0.01)
+  let got = estimate_false_positive_rate(filter.cap(), filter.k(), 10000)
+  expect(got) <= 0.011
+  expect(got) >= 0.009
+}
+
+const SM_GAMMA_U: UInt64 = 0x9e3779b97f4a7c15
+const SM_MUL1_U: UInt64 = 0xbf58476d1ce4e5b9
+const SM_MUL2_U: UInt64 = 0x94d049bb133111eb
+const SM_GAMMA: Int = SM_GAMMA_U.to_bits()
+const SM_MUL1: Int = SM_MUL1_U.to_bits()
+const SM_MUL2: Int = SM_MUL2_U.to_bits()
+
+fn splitmix64_next(var state: Int) -> Int {
+  state = state.wrapping_add(SM_GAMMA)
+  var z = state
+  z = (z ^ z.shr_logical(30)).wrapping_mul(SM_MUL1)
+  z = (z ^ z.shr_logical(27)).wrapping_mul(SM_MUL2)
+  z ^ z.shr_logical(31)
+}
+
+fn pseudo_random_bytes(var state: Int, length: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(length)
+  var rem = length
+  while rem >= 8 {
+    b.write_le(splitmix64_next(state), 8)
+    rem -= 8
+  }
+  if rem > 0 {
+    var w = splitmix64_next(state)
+    for _ in 0..rem {
+      b.write_byte(UInt8(w & 255))
+      w = w.shr_logical(8)
+    }
+  }
+  b.freeze()
+}
+
+test "murmur TestHashRandom" {
+  let max_length = 1000
+  var rng_state = 0x243f6a8885a308d3
+  for length in 0..=max_length {
+    for _ in 1..10 {
+      let data = pseudo_random_bytes(rng_state, length)
+      var d = Digest128{}
+      let (h1, h2, h3, h4) = d.sum256(data)
+
+      var hasher = murmur3_128()
+      expect(hasher.write(data)) == length
+      let (v1, v2) = hasher.sum128()
+      expect(hasher.write(b"\x01")) == 1
+      let (v3, v4) = hasher.sum128()
+      expect(v1) == h1
+      expect(v2) == h2
+      expect(v3) == h3
+      expect(v4) == h4
+    }
+  }
+}
+
+test "murmur chunked streaming and reset" {
+  let msg = "The quick brown fox jumps over the lazy dog and runs 0123456789abcdef"
+  let (want1, want2) = sum128(msg.bytes())
+  let (_, _, want3, want4) = sum256(msg.bytes())
+
+  for step in [1, 3, 7, 15, 16, 17, 31] {
+    var d = digest128_new()
+    var i = 0
+    while i < msg.len() {
+      let end = (i + step).min(msg.len())
+      expect(d.write_str(msg[i..end])) == end - i
+      i = end
+    }
+    let (v1, v2) = d.sum128()
+    expect(v1) == want1
+    expect(v2) == want2
+    expect(d.write(b"\x01")) == 1
+    let (v3, v4) = d.sum128()
+    expect(v3) == want3
+    expect(v4) == want4
+  }
+
+  var d = digest128_with_seed(0x123456789abcdef0, 0xfedcba9876543210)
+  let _ = d.write_str("abc")
+  let (s1, s2) = d.sum128()
+  let (exp1, exp2) = sum128_with_seed(b"abc", 0x123456789abcdef0, 0xfedcba9876543210)
+  expect(s1) == exp1
+  expect(s2) == exp2
+
+  d.reset_with_seed(0, 0)
+  let _ = d.write_str(msg)
+  let (r1, r2) = d.sum128()
+  expect(r1) == want1
+  expect(r2) == want2
+
+  d.reset()
+  let (z1, z2) = d.sum128()
+  expect(z1) == 0
+  expect(z2) == 0
+}
+
+test "murmur fmix64 and sum128_tail" {
+  expect(fmix64(0)) == 0
+  expect(fmix64(1)) == 0xb456bcfc34c2cb2c
+  expect(fmix64(0x123456789abcdef0)) == 0x18b8c062f6f42398
+  expect(fmix64(UInt64.max)) == 0x64b5720b4b825f21
+  var d = Digest128{}
+  let tail_bytes = b"0123456789abcde"
+  let (h1, h2) = d.sum128_tail(false, tail_bytes.len(), tail_bytes)
+  expect((h1, h2)) == sum128(tail_bytes)
+  let b14 = b"0123456789abcd"
+  let (p1, p2) = d.sum128_tail(true, b14.len() + 1, b14)
+  expect((p1, p2)) == sum128(b"0123456789abcd\x01")
+  let b8 = b"01234567"
+  let (q1, q2) = d.sum128_tail(true, b8.len() + 1, b8)
+  expect((q1, q2)) == sum128(b"01234567\x01")
+}
+
+test "murmur high-bit byte at index 7 and 15" {
+  // Regression test for byte with bit 7 set shifted left by 56 bits.
+  let data = b"\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\x80"
+  var d = digest128_new()
+  let _ = d.write(data)
+  let (v1, v2) = d.sum128()
+  let _ = d.write(b"\x01")
+  let (v3, v4) = d.sum128()
+  let (h1, h2, h3, h4) = sum256(data)
+  expect((h1, h2, h3, h4)) == (v1, v2, v3, v4)
+  expect((binary.get_u64_le(data, 0) < 0)) == true
+}

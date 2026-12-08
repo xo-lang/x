@@ -1,0 +1,308 @@
+// Package godotenv loads, parses, marshals, and writes `.env` configuration files.
+// Faithfully ported from github.com/joho/godotenv over explicit Xo capabilities.
+
+/// Read-only environment lookup used during variable expansion (`$VAR` / `${VAR}`).
+pub interface EnvLookup {
+  /// Returns the current value of `name`, or `None` if unset.
+  fn get(self, name: Str) -> Str?
+}
+
+/// Mutable environment store used by `load` and `overload`.
+pub interface EnvStore {
+  /// Returns the current value of `name`, or `None` if unset.
+  fn get(self, name: Str) -> Str?
+  /// Sets `name` to `value`, creating or overwriting the variable.
+  fn set(var self, name: Str, value: Str)
+}
+
+/// Empty read-only environment lookup that returns `None` for every variable.
+pub struct EmptyEnv {}
+
+/// Returns `None` for any variable name.
+pub fn (e: EmptyEnv) get(_name: Str) -> Str? {
+  None
+}
+
+/// Concrete in-memory environment store backed by a `Map[Str, Str]`.
+pub struct MemEnvStore {
+  entries: Map[Str, Str]
+} derive Eq
+
+/// Creates an empty `MemEnvStore`.
+pub fn mem_env_store() -> MemEnvStore {
+  MemEnvStore{entries: {}}
+}
+
+/// Creates a `MemEnvStore` initialized with a copy of `vars`.
+pub fn mem_env_store_from_map(vars: Map[Str, Str]) -> MemEnvStore {
+  MemEnvStore{entries: vars.clone()}
+}
+
+/// Creates a `MemEnvStore` seeded with all variables visible in `env`.
+pub fn mem_env_store_from_env(env: Env) -> MemEnvStore uses env {
+  MemEnvStore{entries: env.vars()}
+}
+
+/// Returns the value of `name`, or `None` if unset.
+pub fn (s: MemEnvStore) get(name: Str) -> Str? {
+  s.entries.get(name)
+}
+
+/// Reports whether `name` is set in `s`.
+pub fn (s: MemEnvStore) has(name: Str) -> Bool {
+  s.entries.contains(name)
+}
+
+/// Sets `name` to `value` in `s`.
+pub fn (var s: MemEnvStore) set(name: Str, value: Str) {
+  s.entries.put(name, value)
+}
+
+/// Removes `name` from `s`, returning its previous value if present.
+pub fn (var s: MemEnvStore) unset(name: Str) -> Str? {
+  s.entries.remove(name)
+}
+
+/// Clears all entries from `s`.
+pub fn (var s: MemEnvStore) clear() {
+  s.entries = {}
+}
+
+/// Returns a copy of all stored `(key, value)` entries.
+pub fn (s: MemEnvStore) vars() -> Map[Str, Str] {
+  s.entries.clone()
+}
+
+/// Returns the number of stored environment variables.
+pub fn (s: MemEnvStore) len() -> Int {
+  s.entries.len()
+}
+
+/// Reports whether `s` contains no variables.
+pub fn (s: MemEnvStore) is_empty() -> Bool {
+  s.entries.is_empty()
+}
+
+/// Reads `.env` file(s) from `fs` and returns the parsed key-value map without
+/// mutating any environment store. Defaults to `[".env"]` when `filenames` is empty.
+pub fn read(fs: Fs, filenames: List[Str] = []) -> Map[Str, Str] ! DotenvErr uses fs.read {
+  read_with(fs, EmptyEnv{}, filenames)
+}
+
+/// Reads `.env` file(s) from `fs` using `existing` as fallback environment lookup
+/// for variable expansion. Defaults to `[".env"]` when `filenames` is empty.
+pub fn read_with[L: EnvLookup](
+  fs: Fs,
+  existing: L,
+  filenames: List[Str] = [],
+) -> Map[Str, Str] ! DotenvErr uses fs.read {
+  let files = filenames_or_default(filenames)
+  var env_map: Map[Str, Str] = {}
+  for filename in files {
+    let individual = read_file_with(fs, existing, filename)?
+    env_map.extend(individual)
+  }
+  env_map
+}
+
+/// Reads `.env` file(s) from `fs` using `env` as fallback environment lookup
+/// for variable expansion. Defaults to `[".env"]` when `filenames` is empty.
+pub fn read_env(
+  fs: Fs,
+  env: Env,
+  filenames: List[Str] = [],
+) -> Map[Str, Str] ! DotenvErr uses (fs.read, env) {
+  let store = mem_env_store_from_env(env)
+  read_with(fs, store, filenames)
+}
+
+/// Reads `.env` file(s) from `fs` and loads them into `store` without overriding
+/// variables that are already present in `store`. Defaults to `[".env"]`.
+pub fn load[S: EnvStore](
+  fs: Fs,
+  var store: S,
+  filenames: List[Str] = [],
+) -> () ! DotenvErr uses fs.read {
+  load_all(fs, store, filenames, false)
+}
+
+/// Reads `.env` file(s) from `fs` and loads them into `store`, overriding any
+/// variables that already exist in `store`. Defaults to `[".env"]`.
+pub fn overload[S: EnvStore](
+  fs: Fs,
+  var store: S,
+  filenames: List[Str] = [],
+) -> () ! DotenvErr uses fs.read {
+  load_all(fs, store, filenames, true)
+}
+
+/// Loads `.env` file(s) on top of `env`, then runs `cmd` with `args` via `proc`
+/// with inherited standard streams and returns its exit status.
+pub fn exec(
+  fs: Fs,
+  env: Env,
+  proc: Proc,
+  filenames: List[Str],
+  cmd: Str,
+  args: List[Str] = [],
+  overload_existing: Bool = false,
+) -> Int ! DotenvErr uses (fs.read, env, proc) {
+  var store = mem_env_store_from_env(env)
+  load_all(fs, store, filenames, overload_existing)?
+  var c = proc.cmd(cmd, args).inherit().env(env)
+  for (k, v) in store.entries {
+    if overload_existing || env.get(k).is_none() {
+      c = c.set_env(k, v)
+    }
+  }
+  c.run()?
+}
+
+/// Serializes `env_map` via `marshal` and writes it to `filename` with a trailing newline.
+pub fn write(fs: Fs, env_map: Map[Str, Str], filename: Str) -> () ! DotenvErr uses fs.write {
+  let content = marshal(env_map)
+  let file = fs.create(filename)?
+  match file.write((content + "\n").bytes()) {
+    Ok(_) => {}
+    Err(e) => {
+      file.close().ignore_err("cleanup after write failure")
+      return Err(DotenvErr.Fs(e))
+    }
+  }
+  match file.sync() {
+    Ok(_) => {}
+    Err(e) => {
+      file.close().ignore_err("cleanup after sync failure")
+      return Err(DotenvErr.Fs(e))
+    }
+  }
+  file.close()?
+  ()
+}
+
+/// Formats `env_map` as a sorted `.env` document, leaving integer values unquoted
+/// and wrapping all other values in escaped double quotes.
+pub fn marshal(env_map: Map[Str, Str]) -> Str {
+  var lines = List[Str].with_capacity(env_map.len())
+  for (k, v) in env_map {
+    if is_int(v) {
+      lines.push("${k}=${v}")
+    } else {
+      lines.push("${k}=\"${escape(v)}\"")
+    }
+  }
+  lines.sort_in_place()
+  lines.join("\n")
+}
+
+/// Escapes special characters (`\`, newline, carriage return, `"`, `!`, `$`, `` ` ``)
+/// for a double-quoted `.env` value.
+pub fn escape(line: Str) -> Str {
+  var b = StrBuilder.new()
+  var last = 0
+  let raw = line.bytes()
+  var i = 0
+  while i < raw.len() {
+    let ch = raw[i]
+    let repl = if ch == '\\' {
+      r"\\"
+    } else if ch == '\n' {
+      r"\n"
+    } else if ch == '\r' {
+      r"\r"
+    } else if ch == '"' {
+      r#"\""#
+    } else if ch == '!' {
+      r"\!"
+    } else if ch == '$' {
+      r"\$"
+    } else if ch == '`' {
+      r"\`"
+    } else {
+      ""
+    }
+    if !repl.is_empty() {
+      if i > last {
+        b.write(line[last..i])
+      }
+      b.write(repl)
+      last = i + 1
+    }
+    i += 1
+  }
+  if last == 0 {
+    return line
+  }
+  if last < raw.len() {
+    b.write(line[last..])
+  }
+  b.freeze()
+}
+
+fn filenames_or_default(filenames: List[Str]) -> List[Str] {
+  if filenames.is_empty() {
+    [".env"]
+  } else {
+    filenames
+  }
+}
+
+fn load_all[S: EnvStore](
+  fs: Fs,
+  var store: S,
+  filenames: List[Str],
+  overload_existing: Bool,
+) -> () ! DotenvErr uses fs.read {
+  let files = filenames_or_default(filenames)
+  for filename in files {
+    load_file(fs, store, filename, overload_existing)?
+  }
+  ()
+}
+
+fn load_file[S: EnvStore](
+  fs: Fs,
+  var store: S,
+  filename: Str,
+  overload_existing: Bool,
+) -> () ! DotenvErr uses fs.read {
+  let env_map = read_file_with(fs, store, filename)?
+  for (key, value) in env_map {
+    if overload_existing || store.get(key).is_none() {
+      store.set(key, value)
+    }
+  }
+  ()
+}
+
+fn read_file_with[L: EnvLookup](
+  fs: Fs,
+  existing: L,
+  filename: Str,
+) -> Map[Str, Str] ! DotenvErr uses fs.read {
+  let file = fs.open(filename)?
+  match parse_with(file, existing) {
+    Ok(m) => {
+      file.close()?
+      Ok(m)
+    }
+    Err(e) => {
+      file.close().ignore_err("cleanup after parse failure")
+      Err(e)
+    }
+  }
+}
+
+// Matches joho/godotenv's isInt: optional leading '-' followed by 1+ ASCII digits.
+fn is_int(s: Str) -> Bool {
+  let digits = s.trim_prefix("-")
+  if digits.is_empty() {
+    return false
+  }
+  for b in digits.bytes() {
+    if b < '0' || b > '9' {
+      return false
+    }
+  }
+  true
+}

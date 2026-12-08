@@ -1,0 +1,125 @@
+// Metadata tracking for parsed TOML keys, types, and decode coverage.
+
+/// Position and TOML type metadata recorded for a key in the document.
+pub struct KeyInfo {
+  pub pos: Position
+  pub toml_type: TomlType
+} derive Debug, Eq
+
+/// Delayed TOML value capturing its parsed value and hierarchical key context.
+pub struct Primitive {
+  pub value: TomlValue
+  pub context: Key
+} derive Debug, Eq
+
+/// Metadata about a decoded TOML document (`keys`, `is_defined`, `table_type`,
+/// `undecoded`, and `primitive_decode`).
+pub struct MetaData {
+  pub context: Key = Key([])
+  pub key_info: Map[Str, KeyInfo] = {}
+  pub mapping: Map[Str, TomlValue] = {}
+  pub keys_list: List[Key] = []
+  pub decoded: Set[Str] = #{}
+  pub input: Str = ""
+} derive Debug
+
+/// Returns every key (including table and array-of-table headers) in document order.
+pub fn (md: MetaData) keys() -> List[Key] {
+  md.keys_list
+}
+
+/// Reports whether the hierarchical `key` exists in the TOML document.
+///
+/// Keys are case-sensitive; an empty key returns `false`.
+pub fn (md: MetaData) is_defined(key: List[Str]) -> Bool {
+  if key.is_empty() {
+    return false
+  }
+  var cur = TomlValue.Table(entries: md.mapping)
+  for k in key {
+    if let TomlValue.Table(entries) = cur {
+      cur = entries.get(k) ?? return false
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns the TOML type name (`"Integer"`, `"Hash"`, `"ArrayHash"`, etc.) for
+/// `key`, or `""` if `key` is empty or undefined.
+pub fn (md: MetaData) table_type(key: List[Str]) -> Str {
+  if key.is_empty() {
+    return ""
+  }
+  let k = Key(key).display()
+  if let Some(ki) = md.key_info.get(k) {
+    return ki.toml_type.type_string()
+  }
+  ""
+}
+
+/// Returns all keys in document order that have not yet been marked decoded.
+pub fn (md: MetaData) undecoded() -> List[Key] {
+  var out: List[Key] = []
+  for k in md.keys_list {
+    if !md.decoded.contains(k.display()) {
+      out.push(k)
+    }
+  }
+  out
+}
+
+/// Marks a hierarchical `key` as decoded.
+pub fn (var md: MetaData) mark_decoded(key: List[Str]) {
+  if key.is_empty() {
+    return ()
+  }
+  md.decoded.add(Key(key).display())
+}
+
+/// Marks `prefix` and all descendant keys under `val` as decoded.
+pub fn (var md: MetaData) mark_decoded_recursive(val: TomlValue, prefix: Key) {
+  if !prefix.is_empty() {
+    md.decoded.add(prefix.display())
+  }
+  match val {
+    Table(entries) => {
+      for (k, child) in entries {
+        md.mark_decoded_recursive(child, prefix.add(k))
+      }
+    }
+    ArrayOfTables(items) => {
+      for tbl in items {
+        for (k, child) in tbl {
+          md.mark_decoded_recursive(child, prefix.add(k))
+        }
+      }
+    }
+    Array(items) => {
+      for item in items {
+        if item is TomlValue.Table(_) || item is TomlValue.ArrayOfTables(_) || item is TomlValue.Array(_) {
+          md.mark_decoded_recursive(item, prefix)
+        }
+      }
+    }
+    Bool(_) | Int(_) | Float(_) | Str(_) | DateTime(_) => ()
+  }
+}
+
+/// Decodes a `Primitive` into a typed Xo `Json` value while updating decoded
+/// key tracking on `md`.
+pub fn (var md: MetaData) primitive_decode[T: Json](prim: Primitive) -> T ! TomlErr {
+  let prev = md.context
+  md.context = prim.context
+  let res = decode_value_as[T](md, prim.value)
+  md.context = prev
+  res
+}
+
+/// Decodes a `Primitive` directly as its underlying `TomlValue` and marks its
+/// keys decoded in `md`.
+pub fn (var md: MetaData) primitive_value(prim: Primitive) -> TomlValue {
+  md.mark_decoded_recursive(prim.value, prim.context)
+  prim.value
+}

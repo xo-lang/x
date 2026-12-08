@@ -1,0 +1,100 @@
+use std/netip
+
+test "IP flag parsing, trimming, empty string no-op, and None default" {
+  let cases: List[(Str, Bool, Str)] = [
+    ("0.0.0.0", true, "0.0.0.0"),
+    (" 0.0.0.0 ", true, "0.0.0.0"),
+    ("1.2.3.4", true, "1.2.3.4"),
+    ("127.0.0.1", true, "127.0.0.1"),
+    ("255.255.255.255", true, "255.255.255.255"),
+    ("", true, "0.0.0.0"),
+    ("0", false, ""),
+    ("localhost", false, ""),
+    ("0.0.0", false, ""),
+    ("0.0.0.", false, ""),
+    ("0.0.0.0.", false, ""),
+    ("0.0.0.256", false, ""),
+    ("0 . 0 . 0 . 0", false, ""),
+  ]
+  let def_ip = netip.parse_addr("0.0.0.0")?
+  for (input, ok, expected) in cases {
+    var f = new_flag_set("test")
+    let _ = f.ip("address", def_ip, "IP Address")
+    let res = f.parse(["--address=${input}"])
+    if ok {
+      res?
+      let got = f.get_ip("address")?.or_fault("ip")
+      expect(got.display()) == expected
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+
+  var f_nil = new_flag_set("test")
+  let ip_nil = f_nil.ip("address", None, "IP Address")
+  expect(f_nil.get_ip("address")?) == None
+  expect(ip_nil.get()) == None
+}
+
+test "ParseIPv4Mask and IPMask rejects IPv6" {
+  let want = ipv4_mask(255, 255, 255, 0)
+  for input in ["255.255.255.0", "ffffff00", "::ffff:255.255.255.0"] {
+    expect(parse_ipv4_mask(input)) == Some(want)
+  }
+  for bad in ["::", "2001:db8::1"] {
+    expect(parse_ipv4_mask(bad)) == None
+  }
+
+  var f = new_flag_set("test")
+  let mask = f.ip_mask("mask", want, "IPv4 mask")
+  expect(f.set("mask", "2001:db8::1").is_err()) == true
+  expect(mask.get()) == Some(want)
+}
+
+test "IPNet CIDR parsing masks host bits" {
+  let def_net = netip.parse_prefix("0.0.0.0/0")?
+  let cases: List[(Str, Bool, Str)] = [
+    ("0.0.0.0/0", true, "0.0.0.0/0"),
+    (" 0.0.0.0/0 ", true, "0.0.0.0/0"),
+    ("1.2.3.4/8", true, "1.0.0.0/8"),
+    ("127.0.0.1/16", true, "127.0.0.0/16"),
+    ("255.255.255.255/19", true, "255.255.224.0/19"),
+    ("255.255.255.255/32", true, "255.255.255.255/32"),
+    ("", false, ""),
+    ("/0", false, ""),
+    ("0", false, ""),
+    ("0/0", false, ""),
+    ("localhost/0", false, ""),
+    ("0.0.0/4", false, ""),
+    ("0.0.0.256/16", false, ""),
+    ("0.0.0.0 /20", false, ""),
+    ("0.0.0.0/33", false, ""),
+  ]
+  for (input, ok, expected) in cases {
+    var f = new_flag_set("test")
+    let _ = f.ip_net("address", def_net, "IP Network")
+    let res = f.parse(["--address=${input}"])
+    if ok {
+      res?
+      let got = f.get_ip_net("address")?.or_fault("prefix")
+      expect(got.display()) == expected
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+}
+
+test "IpSlice and IpNetSlice CSV parsing" {
+  var f = new_flag_set("test")
+  let ips = f.ip_slice("ips", [], "IP slice")
+  let nets = f.ip_net_slice("nets", [], "IPNet slice")
+
+  f.parse(["--ips=\"10.0.0.1,10.0.0.2\"", "--nets=10.1.2.3/8,192.168.1.5/24"])?
+  expect(ips.get().map(fn(a) { a.display() })) == ["10.0.0.1", "10.0.0.2"]
+  expect(f.get_ip_slice("ips")?.map(fn(a) { a.display() })) == ["10.0.0.1", "10.0.0.2"]
+  expect(nets.get().map(fn(p) { p.display() })) == ["10.0.0.0/8", "192.168.1.0/24"]
+  expect(f.get_ip_net_slice("nets")?.map(fn(p) { p.display() })) == ["10.0.0.0/8", "192.168.1.0/24"]
+
+  expect(f.parse(["--ips=not-an-ip"]).is_err()) == true
+  expect(f.parse(["--nets=10.0.0.1"]).is_err()) == true
+}

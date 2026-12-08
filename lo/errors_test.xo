@@ -1,0 +1,198 @@
+// Unit tests for validate, must, try*, attempt*, Transaction, and duration*.
+
+use std/task
+use std/time
+
+test "validate and assert_cond" {
+  expect(validate(true, "should not fail")) == Ok(())
+  expect(validate(false, "invalid input")) == Err(LoErr.Validation("invalid input"))
+
+  assert_cond(true, "ok")
+  expect(task.isolate(fn() { assert_cond(false, "boom") }).is_err()) == true
+}
+
+test "must helpers unwrap or fault" {
+  let ok1: Result[Int, Str] = Ok(42)
+  expect(must(ok1)) == 42
+  expect(must1(ok1)) == 42
+  let ok0: Result[(), Str] = Ok(())
+  must0(ok0)
+  let err1: Result[Int, Str] = Err("fail")
+  expect(task.isolate(fn() { must(err1, "failed must") }).is_err()) == true
+
+  let ok2: Result[(Int, Str), Str] = Ok((1, "a"))
+  expect(must2(ok2)) == (1, "a")
+  let ok3: Result[(Int, Str, Bool), Str] = Ok((1, "a", true))
+  expect(must3(ok3)) == (1, "a", true)
+  let ok4: Result[(Int, Int, Int, Int), Str] = Ok((1, 2, 3, 4))
+  expect(must4(ok4)) == (1, 2, 3, 4)
+  let ok5: Result[(Int, Int, Int, Int, Int), Str] = Ok((1, 2, 3, 4, 5))
+  expect(must5(ok5)) == (1, 2, 3, 4, 5)
+  let ok6: Result[(Int, Int, Int, Int, Int, Int), Str] = Ok((1, 2, 3, 4, 5, 6))
+  expect(must6(ok6)) == (1, 2, 3, 4, 5, 6)
+}
+
+test "try0..try6, try_or*, try_catch* isolate errors and faults" {
+  expect(try0(fn() { () })) == true
+  expect(try0(fn() { assert_cond(false, "fault") })) == false
+
+  expect(try1(fn() -> () ! Str { Ok(()) })) == true
+  expect(try1(fn() -> () ! Str { Err("err") })) == false
+  expect(try2(fn() -> Int ! Str { Ok(1) })) == true
+  expect(try3(fn() -> (Int, Int) ! Str { Err("e") })) == false
+  expect(try4(fn() -> (Int, Int, Int) ! Str { Ok((1, 2, 3)) })) == true
+  expect(try5(fn() -> (Int, Int, Int, Int) ! Str { Ok((1, 2, 3, 4)) })) == true
+  expect(try6(fn() -> (Int, Int, Int, Int, Int) ! Str { Err("e") })) == false
+
+  expect(try_or(fn() -> Int ! Str { Ok(9) }, 0)) == (9, true)
+  expect(try_or1(fn() -> Int ! Str { Err("e") }, 7)) == (7, false)
+  expect(try_or2(fn() -> (Int, Str) ! Str { Err("e") }, 1, "fb")) == (1, "fb", false)
+  expect(try_or3(fn() -> (Int, Int, Int) ! Str { Ok((1, 2, 3)) }, 0, 0, 0)) == (1, 2, 3, true)
+  expect(try_or4(fn() -> (Int, Int, Int, Int) ! Str { Err("e") }, 1, 2, 3, 4)) == (
+    1,
+    2,
+    3,
+    4,
+    false,
+  )
+  expect(try_or5(fn() -> (Int, Int, Int, Int, Int) ! Str { Err("e") }, 1, 2, 3, 4, 5)) == (
+    1,
+    2,
+    3,
+    4,
+    5,
+    false,
+  )
+  expect(try_or6(fn() -> (Int, Int, Int, Int, Int, Int) ! Str { Err("e") }, 1, 2, 3, 4, 5, 6)) == (
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    false,
+  )
+
+  let (err_val, ok) = try_with_error_value(fn() -> () ! Str { Err("boom") })
+  expect(ok) == false
+  expect(err_val) == Some(task.Isolated.Failed("boom"))
+
+  let caught = Atomic.new(false)
+  try_catch(fn() -> () ! Str { Err("e") }, fn() { caught.set(true) })
+  expect(caught.get()) == true
+
+  let captured = Mutex.new("")
+  try_catch_with_error_value(fn() -> () ! Str { Err("captured err") }, fn(e) {
+    captured.with(fn(var s) { s = "${e}" })
+  })
+  expect(captured.with_read(fn(s) { s }).contains("captured err")) == true
+}
+
+test "attempt and attempt_with_delay with virtual clock" {
+  let (n1, e1) = attempt(5, fn(i) -> () ! Str {
+    if i == 2 { Ok(()) } else { Err("try ${i}") }
+  })
+  expect(n1) == 3
+  expect(e1) == None
+
+  let (n2, e2) = attempt(3, fn(i) -> () ! Str { Err("fail ${i}") })
+  expect(n2) == 3
+  expect(e2) == Some("fail 2")
+
+  let vclock = time.virtual(Time.UNIX_EPOCH)
+  let (n3, dur3, e3) = attempt_with_delay(vclock, 4, 50ms, fn(i, _d) -> () ! Str {
+    if i == 2 { Ok(()) } else { Err("wait") }
+  })
+  expect(n3) == 3
+  expect(dur3) == 100ms
+  expect(e3) == None
+
+  let (nw, ew) = attempt_while(10, fn(i) -> (Str?, Bool) {
+    if i == 1 { (Some("abort"), false) } else { (Some("retry"), true) }
+  })
+  expect(nw) == 2
+  expect(ew) == Some("abort")
+
+  let vclock2 = time.virtual(Time.UNIX_EPOCH)
+  let (nwd, dur_wd, ewd) = attempt_while_with_delay(
+    vclock2,
+    5,
+    25ms,
+    fn(i, _d) -> (Str?, Bool) {
+      if i == 2 { (None, true) } else { (Some("again"), true) }
+    },
+  )
+  expect(nwd) == 3
+  expect(dur_wd) == 50ms
+  expect(ewd) == None
+}
+
+test "Transaction executes steps and rolls back in reverse on error" {
+  let tx_ok = new_transaction()
+    .then(fn(x: Int) -> Int ! Str { Ok(x + 10) }, fn(x: Int) -> Int { x - 10 })
+    .then(fn(x: Int) -> Int ! Str { Ok(x * 2) }, fn(x: Int) -> Int { x / 2 })
+  expect(tx_ok.process(5)) == (30, None)
+
+  let log = Mutex.new([])
+  let tx_seed: Transaction[Int, Str, sync] = new_transaction()
+  let tx_fail = tx_seed
+    .then(
+      fn(x: Int) -> Int ! Str uses sync {
+        log.with(fn(var xs) { xs.push("exec1") })
+        Ok(x + 1)
+      },
+      fn(x: Int) -> Int uses sync {
+        log.with(fn(var xs) { xs.push("rb1") })
+        x - 1
+      },
+    )
+    .then(
+      fn(x: Int) -> Int ! Str uses sync {
+        log.with(fn(var xs) { xs.push("exec2") })
+        Ok(x + 2)
+      },
+      fn(x: Int) -> Int uses sync {
+        log.with(fn(var xs) { xs.push("rb2") })
+        x - 2
+      },
+    )
+    .then(
+      fn(_x: Int) -> Int ! Str uses sync {
+        log.with(fn(var xs) { xs.push("exec3-fail") })
+        Err("step3 failed")
+      },
+      fn(x: Int) -> Int uses sync {
+        log.with(fn(var xs) { xs.push("rb3-never") })
+        x
+      },
+    )
+  let (final_state, err_opt) = tx_fail.process(10)
+  expect(final_state) == 10
+  expect(err_opt) == Some("step3 failed")
+  expect(log.with_read(fn(xs) { xs })) == ["exec1", "exec2", "exec3-fail", "rb2", "rb1"]
+}
+
+test "duration0..duration3 with virtual clock and os.clock" {
+  let vc = time.virtual(Time.UNIX_EPOCH)
+  let d0 = duration0(vc, fn() { vc.sleep(30ms) })
+  expect(d0) == 30ms
+
+  let (val1, d1) = duration1(os.clock, fn() {
+    os.clock.sleep(15ms)
+    "done"
+  })
+  expect(val1) == "done"
+  expect(d1 >= 15ms) == true
+
+  let (a2, b2, d2) = duration2(vc, fn() {
+    vc.sleep(10ms)
+    (1, "x")
+  })
+  expect((a2, b2, d2)) == (1, "x", 10ms)
+
+  let (a3, b3, c3, d3) = duration3(vc, fn() {
+    vc.sleep(5ms)
+    (1, 2, 3)
+  })
+  expect((a3, b3, c3, d3)) == (1, 2, 3, 5ms)
+}

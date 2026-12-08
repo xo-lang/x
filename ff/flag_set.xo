@@ -1,0 +1,1150 @@
+/// Standard `FlagSet` implementation of `Flags`, flag storage, and CLI argument parsing.
+
+/// Tagged storage backing built-in `FlagSet` types as well as custom `FlagValue` implementations.
+pub enum FlagStorage {
+  BoolVal(v: BoolValue)
+  StrVal(v: StrValue)
+  IntVal(v: IntValue)
+  FloatVal(v: FloatValue)
+  DurationVal(v: DurationValue)
+  StrListVal(v: ListValue[Str])
+  StrSetVal(v: UniqueListValue[Str])
+  StrEnumVal(v: EnumValue[Str])
+  FuncVal(v: FuncValue)
+  CustomVal(v: FlagValue)
+}
+
+/// Parses `s` into `st`, updating its stored value.
+pub fn (var st: FlagStorage) set(s: Str) -> () ! FfErr {
+  match st {
+    FlagStorage.BoolVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.BoolVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.StrVal(v: next)
+      Ok(())
+    }
+    FlagStorage.IntVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.IntVal(v: next)
+      Ok(())
+    }
+    FlagStorage.FloatVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.FloatVal(v: next)
+      Ok(())
+    }
+    FlagStorage.DurationVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.DurationVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrListVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.StrListVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrSetVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.StrSetVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrEnumVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.StrEnumVal(v: next)
+      Ok(())
+    }
+    FlagStorage.FuncVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.FuncVal(v: next)
+      Ok(())
+    }
+    FlagStorage.CustomVal(v) => {
+      var next = v
+      next.set(s)?
+      st = FlagStorage.CustomVal(v: next)
+      Ok(())
+    }
+  }
+}
+
+/// Returns the string formatting of `st`.
+pub fn (st: FlagStorage) to_str() -> Str {
+  match st {
+    FlagStorage.BoolVal(v) => v.to_str()
+    FlagStorage.StrVal(v) => v.to_str()
+    FlagStorage.IntVal(v) => v.to_str()
+    FlagStorage.FloatVal(v) => v.to_str()
+    FlagStorage.DurationVal(v) => v.to_str()
+    FlagStorage.StrListVal(v) => v.to_str()
+    FlagStorage.StrSetVal(v) => v.to_str()
+    FlagStorage.StrEnumVal(v) => v.to_str()
+    FlagStorage.FuncVal(v) => v.to_str()
+    FlagStorage.CustomVal(v) => v.to_str()
+  }
+}
+
+/// Returns `true` if `st` represents a boolean switch flag.
+pub fn (st: FlagStorage) is_bool_flag() -> Bool {
+  match st {
+    FlagStorage.BoolVal(v) => v.is_bool_flag()
+    FlagStorage.StrVal(v) => v.is_bool_flag()
+    FlagStorage.IntVal(v) => v.is_bool_flag()
+    FlagStorage.FloatVal(v) => v.is_bool_flag()
+    FlagStorage.DurationVal(v) => v.is_bool_flag()
+    FlagStorage.StrListVal(v) => v.is_bool_flag()
+    FlagStorage.StrSetVal(v) => v.is_bool_flag()
+    FlagStorage.StrEnumVal(v) => v.is_bool_flag()
+    FlagStorage.FuncVal(v) => v.is_bool_flag()
+    FlagStorage.CustomVal(v) => v.is_bool_flag()
+  }
+}
+
+/// Returns the default help placeholder for `st`.
+pub fn (st: FlagStorage) get_placeholder() -> Str {
+  match st {
+    FlagStorage.BoolVal(v) => v.get_placeholder()
+    FlagStorage.StrVal(v) => v.get_placeholder()
+    FlagStorage.IntVal(v) => v.get_placeholder()
+    FlagStorage.FloatVal(v) => v.get_placeholder()
+    FlagStorage.DurationVal(v) => v.get_placeholder()
+    FlagStorage.StrListVal(v) => v.get_placeholder()
+    FlagStorage.StrSetVal(v) => v.get_placeholder()
+    FlagStorage.StrEnumVal(v) => v.get_placeholder()
+    FlagStorage.FuncVal(v) => v.get_placeholder()
+    FlagStorage.CustomVal(v) => v.get_placeholder()
+  }
+}
+
+/// Resets `st` back to its initial default state.
+pub fn (var st: FlagStorage) reset() -> () ! FfErr {
+  match st {
+    FlagStorage.BoolVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.BoolVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.StrVal(v: next)
+      Ok(())
+    }
+    FlagStorage.IntVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.IntVal(v: next)
+      Ok(())
+    }
+    FlagStorage.FloatVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.FloatVal(v: next)
+      Ok(())
+    }
+    FlagStorage.DurationVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.DurationVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrListVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.StrListVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrSetVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.StrSetVal(v: next)
+      Ok(())
+    }
+    FlagStorage.StrEnumVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.StrEnumVal(v: next)
+      Ok(())
+    }
+    FlagStorage.FuncVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.FuncVal(v: next)
+      Ok(())
+    }
+    FlagStorage.CustomVal(v) => {
+      var next = v
+      next.reset()?
+      st = FlagStorage.CustomVal(v: next)
+      Ok(())
+    }
+  }
+}
+
+/// Returns individual element strings for list/set storages, or `[to_str()]` otherwise.
+pub fn (st: FlagStorage) get_values() -> List[Str] {
+  match st {
+    FlagStorage.StrListVal(v) => v.get()
+    FlagStorage.StrSetVal(v) => v.get()
+    FlagStorage.BoolVal(_) | FlagStorage.StrVal(_) | FlagStorage.IntVal(_) | FlagStorage.FloatVal(_) | FlagStorage.DurationVal(_) | FlagStorage.StrEnumVal(_) | FlagStorage.FuncVal(_) | FlagStorage.CustomVal(_) => [st.to_str()]
+  }
+}
+
+/// Configuration used by `FlagSet.add_flag` to define a flag.
+pub struct FlagConfig {
+  /// Optional single-rune short name (e.g. `Some('f')` for `-f`).
+  pub short_name: Rune? = None
+  /// Long name (e.g. `"foo"` for `--foo`), or `""` for short-only flags.
+  pub long_name: Str = ""
+  /// Usage help description. Any first `` `backtick` `` substring sets the placeholder unless overridden.
+  pub usage: Str = ""
+  /// Backing storage / `FlagValue` implementation.
+  pub storage: FlagStorage
+  /// Explicit help placeholder overriding inferred placeholder.
+  pub placeholder: Str = ""
+  /// Forces `get_placeholder` to return `""` when `true`.
+  pub no_placeholder: Bool = false
+  /// Forces `get_default` to return `""` when `true`.
+  pub no_default: Bool = false
+}
+
+fn (cfg: FlagConfig) compute_placeholder() -> Str {
+  if cfg.no_placeholder {
+    return ""
+  }
+  if cfg.placeholder != "" {
+    return cfg.placeholder
+  }
+  if let Some(bt) = extract_backtick_placeholder(cfg.usage) {
+    return bt
+  }
+  if cfg.storage.is_bool_flag() {
+    if let Some(false) = Bool.parse(cfg.storage.to_str()) {
+      return ""
+    }
+  }
+  cfg.storage.get_placeholder()
+}
+
+fn (cfg: FlagConfig) compute_help_default() -> Str {
+  if cfg.no_default {
+    return ""
+  }
+  if cfg.storage.is_bool_flag() {
+    if let Some(false) = Bool.parse(cfg.storage.to_str()) {
+      return ""
+    }
+  }
+  cfg.storage.to_str()
+}
+
+/// Concrete flag entry owned by a `FlagSet`.
+pub struct CoreFlag {
+  flags_name: Str
+  short_name: Rune?
+  long_name: Str
+  usage: Str
+  storage: FlagStorage
+  is_bool: Bool
+  flag_is_set: Bool
+  placeholder: Str
+  help_default: Str
+  std_flag: Bool
+}
+
+pub fn (f: CoreFlag) get_flags_name() -> Str {
+  f.flags_name
+}
+
+pub fn (f: CoreFlag) get_short_name() -> Rune? {
+  if let Some(s) = f.short_name {
+    if is_valid_short_name(s) {
+      return Some(s)
+    }
+  }
+  None
+}
+
+pub fn (f: CoreFlag) get_long_name() -> Str? {
+  if is_valid_long_name(f.long_name) {
+    return Some(f.long_name)
+  }
+  None
+}
+
+pub fn (f: CoreFlag) get_placeholder() -> Str {
+  f.placeholder
+}
+
+pub fn (f: CoreFlag) get_usage() -> Str {
+  f.usage
+}
+
+pub fn (f: CoreFlag) get_default() -> Str {
+  f.help_default
+}
+
+pub fn (var f: CoreFlag) set_value(s: Str) -> () ! FfErr {
+  f.storage.set(s)?
+  f.flag_is_set = true
+  Ok(())
+}
+
+pub fn (f: CoreFlag) get_value() -> Str {
+  f.storage.to_str()
+}
+
+pub fn (f: CoreFlag) get_values() -> List[Str] {
+  f.storage.get_values()
+}
+
+pub fn (f: CoreFlag) is_set() -> Bool {
+  f.flag_is_set
+}
+
+pub fn (f: CoreFlag) is_bool_flag() -> Bool {
+  f.is_bool
+}
+
+pub fn (f: CoreFlag) is_std_flag() -> Bool {
+  f.std_flag
+}
+
+/// Resets `f` to its initial default value and clears `is_set`.
+pub fn (var f: CoreFlag) reset() -> () ! FfErr {
+  f.storage.reset()?
+  f.flag_is_set = false
+  Ok(())
+}
+
+fn core_flags_duplicate(incoming: CoreFlag, existing: CoreFlag) -> Bool {
+  let in_short = incoming.get_short_name()
+  let ex_short = existing.get_short_name()
+  let in_long = incoming.get_long_name()
+  let ex_long = existing.get_long_name()
+
+  let same_short = match (in_short, ex_short) {
+    (Some(a), Some(b)) => a == b
+    (None, _) | (_, None) => false
+  }
+  let same_long = match (in_long, ex_long) {
+    (Some(a), Some(b)) => a == b
+    (None, _) | (_, None) => false
+  }
+  let short_is_long = match (in_short, ex_long) {
+    (Some(a), Some(b)) => b.rune_count() == 1 && "${a}" == b
+    (None, _) | (_, None) => false
+  }
+  let long_is_short = match (in_long, ex_short) {
+    (Some(a), Some(b)) => a.rune_count() == 1 && a == "${b}"
+    (None, _) | (_, None) => false
+  }
+  same_short || same_long || short_is_long || long_is_short
+}
+
+/// Standard `Flags` implementation supporting getopt(3)-style short/long flags,
+/// hierarchical parent flag sets, reset semantics, and stdlib single-dash long flag mode.
+pub struct FlagSet {
+  name: Str
+  flags: List[CoreFlag] = []
+  parsed: Bool = false
+  post_parse_args: List[Str] = []
+  std_adapter: Bool = false
+  parent: Flags? = None
+}
+
+/// Creates a new `FlagSet` with the given `name`.
+pub fn new_flag_set(name: Str) -> FlagSet {
+  FlagSet{
+    name: name,
+    flags: [],
+    parsed: false,
+    post_parse_args: [],
+    std_adapter: false,
+    parent: None,
+  }
+}
+
+/// Creates a `FlagSet` configured in Go `flag.FlagSet` adapter mode:
+/// single-dash arguments like `-foo` are parsed identically to `--foo` rather than `-f -o -o`.
+pub fn new_std_flag_set(name: Str) -> FlagSet {
+  FlagSet{
+    name: name,
+    flags: [],
+    parsed: false,
+    post_parse_args: [],
+    std_adapter: true,
+    parent: None,
+  }
+}
+
+/// Locks a std-adapted `FlagSet` (matching Go `NewFlagSetFrom(name, stdFlagSet)`).
+pub fn (var fs: FlagSet) mark_std_adapter() -> FlagSet {
+  fs.std_adapter = true
+  fs
+}
+
+/// Returns a copy of `fs` with `parent` assigned as its parent `Flags`.
+pub fn (fs: FlagSet) set_parent(parent: Flags) -> FlagSet {
+  fs with {parent: Some(parent)}
+}
+
+/// Returns the parent `Flags` attached to `fs`, if any.
+pub fn (fs: FlagSet) get_parent() -> Flags? {
+  fs.parent
+}
+
+/// Replaces the parent `Flags` attached to `fs`.
+pub fn (var fs: FlagSet) replace_parent(parent: Flags?) {
+  fs.parent = parent
+}
+
+/// Returns the name of this flag set.
+pub fn (fs: FlagSet) get_name() -> Str {
+  fs.name
+}
+
+/// Returns `true` if `parse` has completed on `fs`.
+pub fn (fs: FlagSet) is_parsed() -> Bool {
+  fs.parsed
+}
+
+/// Returns leftover positional arguments remaining after `parse`.
+pub fn (fs: FlagSet) get_args() -> List[Str] {
+  fs.post_parse_args
+}
+
+/// Adds a flag configured by `cfg`, returning the created `CoreFlag` or a validation `FfErr`.
+pub fn (var fs: FlagSet) add_flag(cfg: FlagConfig) -> CoreFlag ! FfErr {
+  if fs.std_adapter {
+    return Err(FfErr.Unsupported("cannot add flags to standard flag set adapter"))
+  }
+
+  let long_trimmed = cfg.long_name.trim()
+  let has_short = cfg.short_name is Some(_)
+  let has_long = long_trimmed != ""
+  let valid_short = match cfg.short_name {
+    Some(s) => is_valid_short_name(s)
+    None => false
+  }
+  let valid_long = is_valid_long_name(long_trimmed)
+
+  if has_short && !valid_short {
+    let s = cfg.short_name ?? ' '
+    return Err(FfErr.InvalidFlagConfig("-${s}: invalid short name"))
+  }
+  if has_long && !valid_long {
+    return Err(FfErr.InvalidFlagConfig("--${long_trimmed}: invalid long name"))
+  }
+  if !valid_short && !valid_long {
+    return Err(FfErr.InvalidFlagConfig("at least one valid name is required"))
+  }
+  if valid_short && valid_long {
+    let s = cfg.short_name ?? ' '
+    if "${s}" == long_trimmed {
+      return Err(FfErr.InvalidFlagConfig("-${s}, --${long_trimmed}: same short and long name"))
+    }
+  }
+
+  let is_bool = cfg.storage.is_bool_flag()
+  if is_bool && !valid_long {
+    if let Some(true) = Bool.parse(cfg.storage.to_str()) {
+      let s = cfg.short_name ?? ' '
+      return Err(FfErr.InvalidFlagConfig("-${s}: default true boolean flag requires a long name"))
+    }
+  }
+
+  let normalized = cfg with {long_name: long_trimmed}
+  let incoming = CoreFlag{
+    flags_name: fs.name,
+    short_name: if valid_short { cfg.short_name } else { None },
+    long_name: long_trimmed,
+    usage: cfg.usage,
+    storage: cfg.storage,
+    is_bool: is_bool,
+    flag_is_set: false,
+    placeholder: normalized.compute_placeholder(),
+    help_default: normalized.compute_help_default(),
+    std_flag: false,
+  }
+
+  for existing in fs.flags {
+    if core_flags_duplicate(incoming, existing) {
+      return Err(FfErr.DuplicateFlag(
+        name: get_flag_name_string(incoming),
+        existing: get_flag_name_string(existing),
+        key: "",
+      ))
+    }
+  }
+
+  fs.flags.push(incoming)
+  Ok(incoming)
+}
+
+/// Internal helper for building stdlib-style long flags (short name stripped, `std_flag = true`).
+pub fn (var fs: FlagSet) add_std_flag(long_name: Str, storage: FlagStorage, usage: Str, placeholder: Str = "") -> CoreFlag ! FfErr {
+  let clean = long_name.trim()
+  if !is_valid_long_name(clean) {
+    return Err(FfErr.InvalidFlagConfig("--${clean}: invalid long name"))
+  }
+  let cfg = FlagConfig{
+    long_name: clean,
+    usage: usage,
+    storage: storage,
+    placeholder: placeholder,
+  }
+  let f = CoreFlag{
+    flags_name: fs.name,
+    short_name: None,
+    long_name: clean,
+    usage: usage,
+    storage: storage,
+    is_bool: storage.is_bool_flag(),
+    flag_is_set: false,
+    placeholder: cfg.compute_placeholder(),
+    help_default: cfg.compute_help_default(),
+    std_flag: true,
+  }
+  for existing in fs.flags {
+    if core_flags_duplicate(f, existing) {
+      return Err(FfErr.DuplicateFlag(
+        name: get_flag_name_string(f),
+        existing: get_flag_name_string(existing),
+        key: "",
+      ))
+    }
+  }
+  fs.flags.push(f)
+  Ok(f)
+}
+
+fn (fs: FlagSet) find_local_index(short: Rune?, long: Str) -> Int? {
+  let have_short = match short {
+    Some(s) => is_valid_short_name(s)
+    None => false
+  }
+  let have_long = is_valid_long_name(long)
+
+  var i = 0
+  while i < fs.flags.len() {
+    let candidate = fs.flags[i]
+    if have_short {
+      if let (Some(want), Some(cand)) = (short, candidate.get_short_name()) {
+        if want == cand {
+          return Some(i)
+        }
+      }
+    }
+    if have_long {
+      if let Some(cand) = candidate.get_long_name() {
+        if cand == long {
+          return Some(i)
+        }
+      }
+    }
+    i += 1
+  }
+  None
+}
+
+fn (fs: FlagSet) find_flag(short: Rune?, long: Str) -> Flag? {
+  if let Some(idx) = fs.find_local_index(short, long) {
+    return Some(fs.flags[idx])
+  }
+  if let Some(parent) = fs.parent {
+    if let Some(s) = short {
+      if is_valid_short_name(s) {
+        if let Some(f) = parent.get_flag("${s}") {
+          return Some(f)
+        }
+      }
+    }
+    if is_valid_long_name(long) {
+      if let Some(f) = parent.get_flag(long) {
+        return Some(f)
+      }
+    }
+  }
+  None
+}
+
+/// Looks up the first flag matching `name` (checked against long names and single-rune short names),
+/// searching `fs` first and then recursively through any attached parent `Flags`.
+pub fn (fs: FlagSet) get_flag(name: Str) -> Flag? {
+  if name == "" {
+    return None
+  }
+  var short_opt: Rune? = None
+  if name.rune_count() == 1 {
+    let rs = name.runes()
+    short_opt = Some(rs[0])
+  }
+  fs.find_flag(short_opt, name)
+}
+
+/// Sets the flag identified by `name` (in `fs` or its parent hierarchy) to `value`.
+pub fn (var fs: FlagSet) set_flag_value(name: Str, value: Str) -> () ! FfErr {
+  if name == "" {
+    return Err(FfErr.UnknownFlag(name))
+  }
+  var short_opt: Rune? = None
+  if name.rune_count() == 1 {
+    let rs = name.runes()
+    short_opt = Some(rs[0])
+  }
+  if let Some(idx) = fs.find_local_index(short_opt, name) {
+    fs.flags[idx].set_value(value)?
+    return Ok(())
+  }
+  if let Some(p_raw) = fs.parent {
+    var p = p_raw
+    p.set_flag_value(name, value)?
+    fs.parent = Some(p)
+    return Ok(())
+  }
+  Err(FfErr.UnknownFlag(name))
+}
+
+fn (var fs: FlagSet) set_matched_flag(short: Rune?, long: Str, value: Str) -> () ! FfErr {
+  if let Some(idx) = fs.find_local_index(short, long) {
+    let res = fs.flags[idx].set_value(value)
+    match res {
+      Ok(_) => return Ok(())
+      Err(err) => {
+        let wrapped = FfErr.FlagValueErr(flag_name: "", msg: "set \"${value}\": ${err.display()}")
+        return Err(new_flag_error(fs.flags[idx], wrapped))
+      }
+    }
+  }
+  if let Some(p_raw) = fs.parent {
+    var p = p_raw
+    let lookup = if is_valid_long_name(long) {
+      long
+    } else if let Some(s) = short {
+      "${s}"
+    } else {
+      ""
+    }
+    if let Some(target_flag) = p.get_flag(lookup) {
+      let res = p.set_flag_value(lookup, value)
+      fs.parent = Some(p)
+      match res {
+        Ok(_) => return Ok(())
+        Err(err) => {
+          let wrapped = FfErr.FlagValueErr(flag_name: "", msg: "set \"${value}\": ${err.display()}")
+          return Err(new_flag_error(target_flag, wrapped))
+        }
+      }
+    }
+  }
+  let disp = if is_valid_long_name(long) { "--${long}" } else { "-${short ?? ' '}" }
+  Err(FfErr.UnknownFlag(disp))
+}
+
+/// Returns all flags defined on `fs` followed recursively by any parent flags.
+pub fn (fs: FlagSet) walk_flags_list() -> List[Flag] {
+  var out: List[Flag] = []
+  for f in fs.flags {
+    out.push(f)
+  }
+  if let Some(p) = fs.parent {
+    for f in p.walk_flags_list() {
+      out.push(f)
+    }
+  }
+  out
+}
+
+/// Resets `fs` and all flags defined directly inside `fs` back to initial default state.
+pub fn (var fs: FlagSet) reset() -> () ! FfErr {
+  var i = 0
+  while i < fs.flags.len() {
+    let res = fs.flags[i].reset()
+    match res {
+      Ok(_) => ()
+      Err(err) => return Err(new_flag_error(fs.flags[i], err))
+    }
+    i += 1
+  }
+  fs.post_parse_args = []
+  fs.parsed = false
+  Ok(())
+}
+
+/// Parses CLI `args` (without program name), updating matching flags and saving positional leftovers.
+pub fn (var fs: FlagSet) parse(args: List[Str]) -> () ! FfErr {
+  if fs.parsed {
+    return Err(FfErr.AlreadyParsed(""))
+  }
+  let res = fs.parse_args(args)
+  match res {
+    Ok(leftover) => {
+      fs.post_parse_args = leftover
+      fs.parsed = true
+      Ok(())
+    }
+    Err(err) => {
+      fs.parsed = true
+      Err(err)
+    }
+  }
+}
+
+fn (var fs: FlagSet) parse_args(args: List[Str]) -> List[Str] ! FfErr {
+  var rem = args
+  var leftover = args
+
+  while rem.len() > 0 {
+    let arg = rem[0]
+    let rest = rem[1..rem.len()]
+
+    let is_empty = arg == ""
+    let no_dash = !is_empty && arg[0..1] != "-"
+    if is_empty || no_dash {
+      return Ok(leftover)
+    }
+
+    if arg == "--" {
+      return Ok(rest)
+    }
+
+    var is_long_flag = arg.len() > 2 && arg[0..2] == "--"
+    var is_short_flag = arg.len() > 1 && arg[0..1] == "-" && !is_long_flag
+    var effective_arg = arg
+
+    if is_short_flag && fs.std_adapter {
+      is_short_flag = false
+      is_long_flag = true
+      effective_arg = "-" + arg
+    }
+
+    rem = rest
+    if is_short_flag {
+      rem = fs.parse_short_flag(effective_arg, rem)?
+    } else if is_long_flag {
+      rem = fs.parse_long_flag(effective_arg, rem)?
+    }
+
+    leftover = rem
+  }
+
+  Ok(leftover)
+}
+
+fn (var fs: FlagSet) parse_short_flag(arg: Str, init_args: List[Str]) -> List[Str] ! FfErr {
+  let body = arg.trim_prefix("-")
+  var args = init_args
+  let runes = body.runes()
+  var byte_pos = 0
+  var idx = 0
+
+  while idx < runes.len() {
+    let r = runes[idx]
+    let r_str = "${r}"
+    let step = r_str.len()
+    let f_opt = fs.find_flag(Some(r), "")
+    let f = match f_opt {
+      Some(found) => found
+      None => {
+        if body == "-" {
+          return Ok(args)
+        }
+        if r == 'h' {
+          return Err(FfErr.Help(""))
+        }
+        return Err(FfErr.UnknownFlag("-${r}"))
+      }
+    }
+
+    var val = ""
+    if f.is_bool_flag() {
+      val = "true"
+    } else {
+      val = body[byte_pos + step..body.len()]
+      if val == "" {
+        if args.is_empty() {
+          return Err(new_flag_error(f, FfErr.FlagValueErr(flag_name: "", msg: "set: missing argument")))
+        }
+        val = args[0]
+        args = args[1..args.len()]
+      }
+    }
+
+    fs.set_matched_flag(Some(r), "", val)?
+
+    if !f.is_bool_flag() {
+      return Ok(args)
+    }
+
+    byte_pos += step
+    idx += 1
+  }
+
+  Ok(args)
+}
+
+fn (var fs: FlagSet) parse_long_flag(arg: Str, init_args: List[Str]) -> List[Str] ! FfErr {
+  var flag_part = arg
+  var val = ""
+  var has_eq = false
+
+  if let Some((left, right)) = arg.cut("=") {
+    flag_part = left
+    val = right
+    has_eq = true
+  }
+
+  let name = flag_part.trim_prefix("--")
+  var args = init_args
+
+  let f = match fs.find_flag(None, name) {
+    Some(found) => found
+    None => {
+      if name.equal_fold("help") {
+        return Err(FfErr.Help(""))
+      }
+      if fs.std_adapter && name.equal_fold("h") {
+        return Err(FfErr.Help(""))
+      }
+      return Err(FfErr.UnknownFlag("--${name}"))
+    }
+  }
+
+  if !has_eq {
+    if f.is_bool_flag() {
+      val = "true"
+      if args.len() > 0 {
+        if let Some(_) = Bool.parse(args[0]) {
+          val = args[0]
+          args = args[1..args.len()]
+        }
+      }
+    } else if args.len() > 0 {
+      val = args[0]
+      args = args[1..args.len()]
+    } else {
+      return Err(FfErr.MissingValue(name))
+    }
+  }
+
+  fs.set_matched_flag(None, name, val)?
+  Ok(args)
+}
+
+fn (var fs: FlagSet) must_add_flag(cfg: FlagConfig) -> CoreFlag {
+  fs.add_flag(cfg) ?? err => fault(err.display())
+}
+
+// --- Typed flag definition helpers ---
+
+/// Defines a custom `FlagValue` flag with short and long names, panicking on invalid flag configuration.
+pub fn (var fs: FlagSet) value_flag(short: Rune?, long: Str, val: FlagValue, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.CustomVal(v: val),
+  })
+}
+
+/// Defines a short-only custom `FlagValue` flag.
+pub fn (var fs: FlagSet) value_short(short: Rune, val: FlagValue, usage: Str) -> CoreFlag {
+  fs.value_flag(Some(short), "", val, usage)
+}
+
+/// Defines a long-only custom `FlagValue` flag.
+pub fn (var fs: FlagSet) value_long(long: Str, val: FlagValue, usage: Str) -> CoreFlag {
+  fs.value_flag(None, long, val, usage)
+}
+
+/// Defines a default-`false` boolean flag.
+pub fn (var fs: FlagSet) bool_flag(short: Rune?, long: Str, usage: Str) -> CoreFlag {
+  fs.bool_default(short, long, false, usage)
+}
+
+/// Defines a boolean flag with an explicit default value.
+pub fn (var fs: FlagSet) bool_default(short: Rune?, long: Str, def: Bool, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.BoolVal(v: bool_value(def)),
+  })
+}
+
+/// Defines a short-only default-`false` boolean flag.
+pub fn (var fs: FlagSet) bool_short(short: Rune, usage: Str) -> CoreFlag {
+  fs.bool_default(Some(short), "", false, usage)
+}
+
+/// Defines a long-only default-`false` boolean flag.
+pub fn (var fs: FlagSet) bool_long(long: Str, usage: Str) -> CoreFlag {
+  fs.bool_default(None, long, false, usage)
+}
+
+/// Defines a long-only boolean flag with explicit default `def`.
+pub fn (var fs: FlagSet) bool_long_default(long: Str, def: Bool, usage: Str) -> CoreFlag {
+  fs.bool_default(None, long, def, usage)
+}
+
+/// Defines a string flag with short name, long name, and default value.
+pub fn (var fs: FlagSet) str_flag(short: Rune?, long: Str, def: Str, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.StrVal(v: str_value(def)),
+  })
+}
+
+/// Defines a short-only string flag.
+pub fn (var fs: FlagSet) str_short(short: Rune, def: Str, usage: Str) -> CoreFlag {
+  fs.str_flag(Some(short), "", def, usage)
+}
+
+/// Defines a long-only string flag.
+pub fn (var fs: FlagSet) str_long(long: Str, def: Str, usage: Str) -> CoreFlag {
+  fs.str_flag(None, long, def, usage)
+}
+
+/// Defines an integer flag with short name, long name, and default value.
+pub fn (var fs: FlagSet) int_flag(short: Rune?, long: Str, def: Int, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.IntVal(v: int_value(def)),
+  })
+}
+
+/// Defines a short-only integer flag.
+pub fn (var fs: FlagSet) int_short(short: Rune, def: Int, usage: Str) -> CoreFlag {
+  fs.int_flag(Some(short), "", def, usage)
+}
+
+/// Defines a long-only integer flag.
+pub fn (var fs: FlagSet) int_long(long: Str, def: Int, usage: Str) -> CoreFlag {
+  fs.int_flag(None, long, def, usage)
+}
+
+/// Defines a 64-bit floating-point flag with short name, long name, and default value.
+pub fn (var fs: FlagSet) float_flag(short: Rune?, long: Str, def: Float, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.FloatVal(v: float_value(def)),
+  })
+}
+
+/// Defines a short-only float flag.
+pub fn (var fs: FlagSet) float_short(short: Rune, def: Float, usage: Str) -> CoreFlag {
+  fs.float_flag(Some(short), "", def, usage)
+}
+
+/// Defines a long-only float flag.
+pub fn (var fs: FlagSet) float_long(long: Str, def: Float, usage: Str) -> CoreFlag {
+  fs.float_flag(None, long, def, usage)
+}
+
+/// Defines a `Duration` flag with short name, long name, and default value.
+pub fn (var fs: FlagSet) duration_flag(short: Rune?, long: Str, def: Duration, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.DurationVal(v: duration_value(def)),
+  })
+}
+
+/// Defines a short-only `Duration` flag.
+pub fn (var fs: FlagSet) duration_short(short: Rune, def: Duration, usage: Str) -> CoreFlag {
+  fs.duration_flag(Some(short), "", def, usage)
+}
+
+/// Defines a long-only `Duration` flag.
+pub fn (var fs: FlagSet) duration_long(long: Str, def: Duration, usage: Str) -> CoreFlag {
+  fs.duration_flag(None, long, def, usage)
+}
+
+/// Defines a repeatable string list flag (`ListValue[Str]`).
+pub fn (var fs: FlagSet) str_list(short: Rune?, long: Str, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.StrListVal(v: str_list_value()),
+  })
+}
+
+/// Defines a short-only repeatable string list flag.
+pub fn (var fs: FlagSet) str_list_short(short: Rune, usage: Str) -> CoreFlag {
+  fs.str_list(Some(short), "", usage)
+}
+
+/// Defines a long-only repeatable string list flag.
+pub fn (var fs: FlagSet) str_list_long(long: Str, usage: Str) -> CoreFlag {
+  fs.str_list(None, long, usage)
+}
+
+/// Defines a repeatable unique string set flag (`UniqueListValue[Str]`).
+pub fn (var fs: FlagSet) str_set(short: Rune?, long: Str, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.StrSetVal(v: str_set_value()),
+  })
+}
+
+/// Defines a short-only repeatable unique string set flag.
+pub fn (var fs: FlagSet) str_set_short(short: Rune, usage: Str) -> CoreFlag {
+  fs.str_set(Some(short), "", usage)
+}
+
+/// Defines a long-only repeatable unique string set flag.
+pub fn (var fs: FlagSet) str_set_long(long: Str, usage: Str) -> CoreFlag {
+  fs.str_set(None, long, usage)
+}
+
+/// Defines a string enum flag accepting only values in `valid` (default `valid[0]`).
+pub fn (var fs: FlagSet) str_enum(short: Rune?, long: Str, usage: Str, valid: List[Str]) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.StrEnumVal(v: str_enum_value(valid)),
+  })
+}
+
+/// Defines a short-only string enum flag.
+pub fn (var fs: FlagSet) str_enum_short(short: Rune, usage: Str, valid: List[Str]) -> CoreFlag {
+  fs.str_enum(Some(short), "", usage, valid)
+}
+
+/// Defines a long-only string enum flag.
+pub fn (var fs: FlagSet) str_enum_long(long: Str, usage: Str, valid: List[Str]) -> CoreFlag {
+  fs.str_enum(None, long, usage, valid)
+}
+
+/// Defines a function-callback flag invoking `callback` on each `set`.
+pub fn (var fs: FlagSet) func_flag(short: Rune?, long: Str, callback: fn(Str) -> () ! FfErr, usage: Str) -> CoreFlag {
+  fs.must_add_flag(FlagConfig{
+    short_name: short,
+    long_name: long,
+    usage: usage,
+    storage: FlagStorage.FuncVal(v: func_value(callback)),
+    no_default: true,
+  })
+}
+
+/// Defines a short-only function-callback flag.
+pub fn (var fs: FlagSet) func_short(short: Rune, callback: fn(Str) -> () ! FfErr, usage: Str) -> CoreFlag {
+  fs.func_flag(Some(short), "", callback, usage)
+}
+
+/// Defines a long-only function-callback flag.
+pub fn (var fs: FlagSet) func_long(long: Str, callback: fn(Str) -> () ! FfErr, usage: Str) -> CoreFlag {
+  fs.func_flag(None, long, callback, usage)
+}
+
+/// Defines a function-callback flag using custom `FlagConfig` metadata (placeholder/usage/names).
+pub fn (var fs: FlagSet) func_config(cfg: FlagConfig, callback: fn(Str) -> () ! FfErr) -> CoreFlag {
+  let final_cfg = cfg with {
+    storage: FlagStorage.FuncVal(v: func_value(callback)),
+    no_default: true,
+  }
+  fs.must_add_flag(final_cfg)
+}
+
+// --- Typed value readers (for both `FlagSet` and any `Flags` implementation) ---
+
+/// Reads the boolean value of flag `name` from `flags`.
+pub fn flags_get_bool(flags: Flags, name: Str) -> Bool ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  let s = f.get_value()
+  let b = Bool.parse(s) ?? return Err(FfErr.InvalidValue(s))
+  Ok(b)
+}
+
+/// Reads the string value of flag `name` from `flags`.
+pub fn flags_get_str(flags: Flags, name: Str) -> Str ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  Ok(f.get_value())
+}
+
+/// Reads the integer value of flag `name` from `flags`.
+pub fn flags_get_int(flags: Flags, name: Str) -> Int ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  let s = f.get_value()
+  let n = Int.parse(s) ?? return Err(FfErr.InvalidValue(s))
+  Ok(n)
+}
+
+/// Reads the float value of flag `name` from `flags`.
+pub fn flags_get_float(flags: Flags, name: Str) -> Float ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  let s = f.get_value()
+  let x = Float.parse(s) ?? return Err(FfErr.InvalidValue(s))
+  Ok(x)
+}
+
+/// Reads the `Duration` value of flag `name` from `flags`.
+pub fn flags_get_duration(flags: Flags, name: Str) -> Duration ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  let s = f.get_value()
+  match Duration.parse(s) {
+    Ok(d) => Ok(d)
+    Err(err) => Err(FfErr.FlagValueErr(flag_name: name, msg: err.display()))
+  }
+}
+
+/// Reads the collected string list elements of repeatable flag `name` from `flags`.
+pub fn flags_get_str_list(flags: Flags, name: Str) -> List[Str] ! FfErr {
+  let f = flags.get_flag(name) ?? return Err(FfErr.UnknownFlag(name))
+  Ok(f.get_values())
+}
+
+/// Reads the boolean value of flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_bool(name: Str) -> Bool ! FfErr {
+  flags_get_bool(fs, name)
+}
+
+/// Reads the string value of flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_str(name: Str) -> Str ! FfErr {
+  flags_get_str(fs, name)
+}
+
+/// Reads the integer value of flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_int(name: Str) -> Int ! FfErr {
+  flags_get_int(fs, name)
+}
+
+/// Reads the float value of flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_float(name: Str) -> Float ! FfErr {
+  flags_get_float(fs, name)
+}
+
+/// Reads the `Duration` value of flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_duration(name: Str) -> Duration ! FfErr {
+  flags_get_duration(fs, name)
+}
+
+/// Reads the string list values of repeatable flag `name` from `fs` (including parent flag sets).
+pub fn (fs: FlagSet) get_str_list(name: Str) -> List[Str] ! FfErr {
+  flags_get_str_list(fs, name)
+}

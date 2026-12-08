@@ -1,0 +1,440 @@
+use std/netip
+use std/task
+
+test "FlagSet everything: visit_all, visit, set, and formatted defaults" {
+  var f = new_flag_set("test")
+  let _ = f.bool("test_bool", false, "bool value")
+  let _ = f.int("test_int", 0, "int value")
+  let _ = f.int64("test_int64", 0, "int64 value")
+  let _ = f.uint("test_uint", 0, "uint value")
+  let _ = f.uint64("test_uint64", 0, "uint64 value")
+  let _ = f.string("test_string", "0", "string value")
+  let _ = f.float64("test_float64", 0.0, "float64 value")
+  let _ = f.duration("test_duration", 0s, "time.Duration value")
+  let _ = f.int("test_optional_int", 0, "optional int value")
+
+  let all_seen: Mutex[List[Str]] = Mutex.new([])
+  f.visit_all(fn(fl) {
+    all_seen.with(fn(var xs) { xs.push(fl.name) })
+  })
+  expect(all_seen.with_read(fn(xs) { xs.len() })) == 9
+
+  let act_before: Mutex[List[Str]] = Mutex.new([])
+  f.visit(fn(fl) {
+    act_before.with(fn(var xs) { xs.push(fl.name) })
+  })
+  expect(act_before.with_read(fn(xs) { xs.len() })) == 0
+
+  f.set("test_bool", "true")?
+  f.set("test_int", "1")?
+  f.set("test_int64", "1")?
+  f.set("test_uint", "1")?
+  f.set("test_uint64", "1")?
+  f.set("test_string", "1")?
+  f.set("test_float64", "1")?
+  f.set("test_duration", "1s")?
+  f.set("test_optional_int", "1")?
+
+  let act_after: Mutex[List[Str]] = Mutex.new([])
+  f.visit(fn(fl) {
+    act_after.with(fn(var xs) { xs.push(fl.value.string()) })
+  })
+  expect(act_after.with_read(fn(xs) { xs.len() })) == 9
+}
+
+test "Comprehensive long flag parse and typed getters" {
+  var f = new_flag_set("test")
+  let bool_flag = f.bool("bool", false, "bool value")
+  let bool2_flag = f.bool("bool2", false, "bool2 value")
+  let bool3_flag = f.bool("bool3", false, "bool3 value")
+  let int_flag = f.int("int", 0, "int value")
+  let int8_flag = f.int8("int8", 0, "int value")
+  let int16_flag = f.int16("int16", 0, "int value")
+  let int32_flag = f.int32("int32", 0, "int value")
+  let int64_flag = f.int64("int64", 0, "int64 value")
+  let uint_flag = f.uint("uint", 0, "uint value")
+  let uint8_flag = f.uint8("uint8", 0, "uint value")
+  let uint16_flag = f.uint16("uint16", 0, "uint value")
+  let uint32_flag = f.uint32("uint32", 0, "uint value")
+  let uint64_flag = f.uint64("uint64", 0, "uint64 value")
+  let str_flag = f.str("string", "0", "string value")
+  let f32_flag = f.float32("float32", 0.0, "float32 value")
+  let f64_flag = f.float("float64", 0.0, "float64 value")
+  let ip_flag = f.ip("ip", netip.parse_addr("127.0.0.1")?, "ip value")
+  let mask_flag = f.ip_mask("mask", parse_ipv4_mask("0.0.0.0"), "mask value")
+  let dur_flag = f.duration("duration", 5s, "duration value")
+  let opt_no = f.int("optional-int-no-value", 0, "int value")
+  f.set_no_opt_def_val("optional-int-no-value", "9")?
+  let opt_yes = f.int("optional-int-with-value", 0, "int value")
+  f.set_no_opt_def_val("optional-int-with-value", "9")?
+
+  expect(f.parsed()) == false
+  f.parse([
+    "--bool",
+    "--bool2=true",
+    "--bool3=false",
+    "--int=22",
+    "--int8=-8",
+    "--int16=-16",
+    "--int32=-32",
+    "--int64=0x23",
+    "--uint",
+    "24",
+    "--uint8=8",
+    "--uint16=16",
+    "--uint32=32",
+    "--uint64=25",
+    "--string=hello",
+    "--float32=-172e12",
+    "--float64=2718e28",
+    "--ip=10.11.12.13",
+    "--mask=255.255.255.0",
+    "--duration=2m",
+    "--optional-int-no-value",
+    "--optional-int-with-value=42",
+    "one-extra-argument",
+  ])?
+
+  expect(f.parsed()) == true
+  expect(bool_flag.get()) == true
+  expect(f.get_bool("bool")?) == true
+  expect(bool2_flag.get()) == true
+  expect(bool3_flag.get()) == false
+  expect(int_flag.get()) == 22
+  expect(f.get_int("int")?) == 22
+  expect(int8_flag.get()) == -8
+  expect(f.get_int8("int8")?) == -8
+  expect(int16_flag.get()) == -16
+  expect(f.get_int16("int16")?) == -16
+  expect(int32_flag.get()) == -32
+  expect(f.get_int32("int32")?) == -32
+  expect(int64_flag.get()) == 0x23
+  expect(f.get_int64("int64")?) == 0x23
+  expect(uint_flag.get()) == 24
+  expect(f.get_uint("uint")?) == 24
+  expect(uint8_flag.get()) == 8
+  expect(f.get_uint8("uint8")?) == 8
+  expect(uint16_flag.get()) == 16
+  expect(f.get_uint16("uint16")?) == 16
+  expect(uint32_flag.get()) == 32
+  expect(f.get_uint32("uint32")?) == 32
+  expect(uint64_flag.get()) == 25
+  expect(f.get_uint64("uint64")?) == 25
+  expect(str_flag.get()) == "hello"
+  expect(f.get_str("string")?) == "hello"
+  expect(f32_flag.get()) == Float32(-172e12)
+  expect(f.get_float32("float32")?) == Float32(-172e12)
+  expect(f64_flag.get()) == 2718e28
+  expect(f.get_float("float64")?) == 2718e28
+  expect(ip_flag.get()) == Some(netip.parse_addr("10.11.12.13")?)
+  expect(mask_flag.get().or_fault("mask").display()) == "ffffff00"
+  expect(f.get_ipv4_mask("mask")?.or_fault("mask").display()) == "ffffff00"
+  expect(dur_flag.get()) == 120s
+  expect(f.get_duration("duration")?) == 120s
+  expect(f.get_int("duration").is_err()) == true
+  expect(opt_no.get()) == 9
+  expect(opt_yes.get()) == 42
+  expect(f.args()) == ["one-extra-argument"]
+  expect(f.n_arg()) == 1
+  expect(f.arg(0)) == "one-extra-argument"
+  expect(f.arg(1)) == ""
+
+  expect(f.parse(["--unknown"]).err().or_fault("err").display()) == "unknown flag: --unknown"
+  expect(f.parse(["--bool=abcdefg"]).err().or_fault("err").display()) == "invalid argument \"abcdefg\" for \"--bool\" flag: must be true or false"
+  expect(f.parse(["--int"]).err().or_fault("err").display()) == "flag needs an argument: --int"
+  expect(f.parse(["--="]).err().or_fault("err").display()) == "bad flag syntax: --="
+  expect(f.parse(["---x"]).err().or_fault("err").display()) == "bad flag syntax: ---x"
+}
+
+test "Invalid argument messages match Go pflag diagnostics" {
+  var fb = new_flag_set("test")
+  let _ = fb.bool("bool", false, "")
+  expect(fb.parse(["--bool=x"]).err().or_fault("err").display()) == "invalid argument \"x\" for \"--bool\" flag: must be true or false"
+
+  var fi = new_flag_set("test")
+  let _ = fi.int("int", 0, "")
+  expect(fi.parse(["--int=x"]).err().or_fault("err").display()) == "invalid argument \"x\" for \"--int\" flag: must be an integer"
+
+  var fu = new_flag_set("test")
+  let _ = fu.uint("uint", 0, "")
+  expect(fu.parse(["--uint=-1"]).err().or_fault("err").display()) == "invalid argument \"-1\" for \"--uint\" flag: must be a non-negative integer"
+
+  var ff = new_flag_set("test")
+  let _ = ff.float64("float64", 0.0, "")
+  expect(ff.parse(["--float64=x"]).err().or_fault("err").display()) == "invalid argument \"x\" for \"--float64\" flag: must be a number"
+
+  var fd = new_flag_set("test")
+  let _ = fd.duration("duration", 0s, "")
+  expect(fd.parse(["--duration=soon"]).err().or_fault("err").display()) == "invalid argument \"soon\" for \"--duration\" flag: must be a duration like \"30s\" or \"5m\""
+}
+
+test "Shorthands, combined clusters, dash-dash termination, and shorthand_lookup" {
+  var f = new_flag_set("shorthand")
+  let ba = f.bool_p("boola", "a", false, "bool value")
+  let bb = f.bool_p("boolb", "b", false, "bool2 value")
+  let bc = f.bool_p("boolc", "c", false, "bool3 value")
+  let bd = f.bool_p("boold", "d", false, "bool4 value")
+  let sa = f.string_p("stringa", "s", "0", "string value")
+  let sz = f.string_p("stringz", "z", "0", "string value")
+
+  f.parse([
+    "-ab",
+    "interspersed-argument",
+    "-cs",
+    "hello",
+    "-z=something",
+    "-d=true",
+    "--",
+    "--i-look-like-a-flag",
+  ])?
+
+  expect(ba.get()) == true
+  expect(bb.get()) == true
+  expect(bc.get()) == true
+  expect(bd.get()) == true
+  expect(sa.get()) == "hello"
+  expect(sz.get()) == "something"
+  expect(f.args()) == ["interspersed-argument", "--i-look-like-a-flag"]
+  expect(f.args_len_at_dash()) == 1
+
+  expect(f.parse(["-ukn"]).err().or_fault("err").display()) == "unknown shorthand flag: 'u' in -ukn"
+  expect(f.parse(["-as"]).err().or_fault("err").display()) == "flag needs an argument: 's' in -s"
+
+  expect(f.shorthand_lookup("a").or_fault("a").name) == "boola"
+  expect(f.shorthand_lookup("").is_none()) == true
+
+  let f_copy = f
+  let iso = task.isolate(fn() {
+    let _ = f_copy.shorthand_lookup("ab")
+  })
+  match iso {
+    Err(task.Isolated.Faulted(_)) => ()
+    _ => expect("did not fault on multi-char shorthand_lookup") == "faulted"
+  }
+}
+
+test "Short flag NoOptDefVal, cluster semantics, and dash-prefixed values" {
+  var f = new_flag_set("test")
+  let v = f.string_p("value", "v", "initial", "value")
+  f.set_no_opt_def_val("value", "default")?
+  f.parse(["-v", "explicit"])?
+  expect(v.get()) == "explicit"
+
+  var f2 = new_flag_set("test")
+  let v2 = f2.string_p("value", "v", "initial", "value")
+  f2.set_no_opt_def_val("value", "default")?
+  let b2 = f2.bool_p("bool", "b", false, "bool")
+  f2.parse(["-vb"])?
+  expect(v2.get()) == "default"
+  expect(b2.get()) == true
+
+  var f3 = new_flag_set("test")
+  let num = f3.int_p("number", "n", 0, "number")
+  let pat = f3.string_p("string", "s", "", "string")
+  f3.parse(["-n", "-1", "-s", "-pattern"])?
+  expect(num.get()) == -1
+  expect(pat.get()) == "-pattern"
+}
+
+test "Changed, repeated parses, interspersed=false, and -- termination" {
+  var f = new_flag_set("changedtest")
+  let _ = f.bool("changed", false, "")
+  let _ = f.bool("settrue", true, "")
+  let _ = f.bool("setfalse", false, "")
+  let _ = f.bool("unchanged", false, "")
+  f.parse(["--changed", "--settrue", "--setfalse=false"])?
+  expect(f.changed("changed")) == true
+  expect(f.changed("settrue")) == true
+  expect(f.changed("setfalse")) == true
+  expect(f.changed("unchanged")) == false
+  expect(f.changed("invalid")) == false
+  expect(f.args_len_at_dash()) == -1
+
+  var rep = new_flag_set("repeat")
+  rep.parse(["foo", "bar"])?
+  expect(rep.args()) == ["foo", "bar"]
+  rep.parse(["baz"])?
+  expect(rep.args()) == ["baz"]
+  rep.parse([])?
+  expect(rep.args()) == []
+
+  var no_inter = new_flag_set("test")
+  no_inter.set_interspersed(false)
+  let _ = no_inter.bool("true", true, "")
+  let _ = no_inter.bool("false", false, "")
+  no_inter.parse(["--true", "break", "--false"])?
+  expect(no_inter.args()) == ["break", "--false"]
+
+  var term = new_flag_set("termination")
+  let lf = term.bool_p("bool", "l", false, "")
+  term.parse(["--", "ls", "-l"])?
+  expect(lf.get()) == false
+  expect(term.args()) == ["ls", "-l"]
+  expect(term.args_len_at_dash()) == 0
+}
+
+test "Normalization updates already-registered flags and lookup/set" {
+  var f = new_flag_set("normalized")
+  let calls = Atomic.new(0)
+  let d = f.bool("with-dash-flag", false, "")
+  f.set_normalize_func(fn(name) {
+    let _ = calls.add(1)
+    name.replace("-", ".").replace("_", ".")
+  })
+  let u = f.bool("with_under_flag", false, "")
+  let b = f.bool("with-both_flag", false, "")
+  f.parse(["--with-dash-flag", "--with-under-flag", "--with-both-flag"])?
+  expect(d.get()) == true
+  expect(u.get()) == true
+  expect(b.get()) == true
+  expect(f.lookup("with_dash_flag").or_fault("lookup").name) == "with.dash.flag"
+  expect(calls.get() > 0) == true
+}
+
+test "Unknown flag handling modes and non-interspersed pass-through" {
+  var f_ign = new_flag_set("ign")
+  f_ign.parse_errors_allowlist.unknown_flags = true
+  let ka = f_ign.bool("known", false, "")
+  f_ign.parse(["--unknown", "skipme", "--unknown2=val", "--known", "pos"])?
+  expect(ka.get()) == true
+  expect(f_ign.args()) == ["pos"]
+
+  var f_pass = new_flag_set("pass")
+  f_pass.parse_errors_allowlist.unknown_flags_handling = UnknownFlagsHandling.PassUnknownFlagToArgs
+  let kp = f_pass.bool_p("known", "k", false, "")
+  f_pass.parse(["--unknown=1", "-uk", "pos"])?
+  expect(kp.get()) == true
+  expect(f_pass.args()) == ["--unknown=1", "-u", "pos"]
+
+  var f_non = new_flag_set("wrapper-cluster")
+  f_non.set_interspersed(false)
+  f_non.parse_errors_allowlist.unknown_flags_handling = UnknownFlagsHandling.PassUnknownFlagToArgs
+  let kc = f_non.bool_p("known", "k", false, "")
+  f_non.parse(["-uk", "--known"])?
+  expect(kc.get()) == false
+  expect(f_non.args()) == ["-uk", "--known"]
+
+  var f_kf = new_flag_set("wrapper-known-first")
+  f_kf.set_interspersed(false)
+  f_kf.parse_errors_allowlist.unknown_flags_handling = UnknownFlagsHandling.PassUnknownFlagToArgs
+  let k1 = f_kf.bool_p("known", "k", false, "")
+  let k2 = f_kf.bool("after", false, "")
+  f_kf.parse(["-ku", "--after"])?
+  expect(k1.get()) == true
+  expect(k2.get()) == false
+  expect(f_kf.args()) == ["-u", "--after"]
+
+  var f_pa = new_flag_set("wrapper-parseall")
+  f_pa.set_interspersed(false)
+  f_pa.parse_errors_allowlist.unknown_flags_handling = UnknownFlagsHandling.PassUnknownFlagToArgs
+  let _ = f_pa.bool("known", false, "")
+  let pa_count = Atomic.new(0)
+  f_pa.parse_all(["--unknown", "--known"], fn(_, _) {
+    let _ = pa_count.add(1)
+    Ok(())
+  })?
+  expect(pa_count.get()) == 0
+  expect(f_pa.args()) == ["--unknown", "--known"]
+}
+
+test "Help handling and defined help flag override" {
+  let help_called = Mutex.new(false)
+  var fs = new_flag_set("help test")
+  fs.set_usage(fn() { help_called.with(fn(var b) { b = true }) })
+  let flg = fs.bool("flag", false, "regular flag")
+  fs.parse(["--flag=true"])?
+  expect(flg.get()) == true
+  expect(help_called.with_read(fn(b) { b })) == false
+
+  match fs.parse(["--help"]) {
+    Err(FlagErr.HelpErr) => ()
+    _ => expect("did not return HelpErr") == "HelpErr"
+  }
+  expect(help_called.with_read(fn(b) { b })) == true
+
+  help_called.with(fn(var b) { b = false })
+  let custom_help = fs.bool_p("help", "h", false, "help flag")
+  fs.parse(["--help"])?
+  expect(custom_help.get()) == true
+  expect(help_called.with_read(fn(b) { b })) == false
+}
+
+test "VisitAll, Visit insertion order, AddFlagSet, Annotations, and DefaultUsage" {
+  var fs = new_flag_set("order")
+  fs.sort_flags = false
+  fs.set_normalize_func(fn(n) { n })
+  let names = ["C", "B", "A", "D"]
+  for name in names {
+    let _ = fs.bool(name, false, "")
+    fs.set(name, "true")?
+  }
+  let visited_all: Mutex[List[Str]] = Mutex.new([])
+  fs.visit_all(fn(fl) { visited_all.with(fn(var xs) { xs.push(fl.name) }) })
+  expect(visited_all.with_read(fn(xs) { xs })) == names
+
+  let visited_act: Mutex[List[Str]] = Mutex.new([])
+  fs.visit(fn(fl) { visited_act.with(fn(var xs) { xs.push(fl.name) }) })
+  expect(visited_act.with_read(fn(xs) { xs })) == names
+
+  var extra = new_flag_set("extra")
+  let _ = extra.string("E", "ev", "extra flag")
+  let _ = extra.bool("C", false, "duplicate ignored")
+  fs.add_flag_set(extra)
+  expect(fs.lookup("E").or_fault("E").def_value) == "ev"
+  expect(fs.lookup("C").or_fault("C").value.kind()) == "bool"
+
+  fs.set_annotation("E", "bash", ["__custom"])?
+  expect(fs.lookup("E").or_fault("E").annotations.get("bash")) == Some(["__custom"])
+
+  var def_fs = new_flag_set("test")
+  let _ = def_fs.bool("testflag", false, "a test flag")
+  def_fs.run_usage()
+  expect(def_fs.output_text().contains("Usage of test:\n")) == true
+  expect(def_fs.output_text().contains("--testflag")) == true
+
+  var init_fs = new_flag_set("", ErrorHandling.ContinueOnError)
+  init_fs.init("test-init", ErrorHandling.ContinueOnError)
+  let _ = init_fs.bool("testflag", false, "a test flag")
+  init_fs.run_usage()
+  expect(init_fs.output_text().contains("Usage of test-init:\n")) == true
+}
+
+fn exit_error_main(my_os: Os) -> () ! Error uses stdio, proc {
+  var f_exit = new_flag_set("exit-test", ErrorHandling.ExitOnError)
+  let _ = f_exit.int("num", 0, "number")
+  let _ = f_exit.parse_with_io(["--num=bad"], my_os.stdio, my_os.proc) ?? e => return Err(e)
+  Ok(())
+}
+
+fn exit_help_main(my_os: Os) -> () ! Error uses stdio, proc {
+  var f_help = new_flag_set("help-exit", ErrorHandling.ExitOnError)
+  let _ = f_help.bool("ok", false, "ok")
+  let _ = f_help.parse_with_io(["--help"], my_os.stdio, my_os.proc) ?? e => return Err(e)
+  Ok(())
+}
+
+test "ErrorHandling FaultOnError and ExitOnError with TestOs" {
+  var f_fault = new_flag_set("fault-test", ErrorHandling.FaultOnError)
+  let _ = f_fault.int("num", 0, "number")
+  let r = task.isolate(fn() {
+    var fl = f_fault
+    match fl.parse(["--num=bad"]) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  })
+  match r {
+    Err(task.Isolated.Faulted(info)) => {
+      expect(info.msg) == "invalid argument \"bad\" for \"--num\" flag: must be an integer"
+    }
+    _ => expect("FaultOnError did not fault") == "faulted"
+  }
+
+  let status = testing.run_main(exit_error_main, os)
+  expect(status) == 2
+  expect(os.stdio.errors().contains("Usage of exit-test:")) == true
+  expect(os.stdio.errors().contains("invalid argument \"bad\" for \"--num\" flag: must be an integer")) == true
+
+  let help_status = testing.run_main(exit_help_main, os)
+  expect(help_status) == 0
+}

@@ -1,0 +1,343 @@
+/// Parse options, `ConfigTarget`, and capability-aware configuration context.
+
+/// Storage backend targeted by `ConfigTarget` during config file parsing.
+pub enum ConfigTargetKind {
+  Recorder(validator: (fn(Str, Str) -> () ! FfErr)?)
+  ConcreteSet(fs: FlagSet)
+  InterfaceSet(fl: Flags)
+}
+
+/// Destination passed to `ConfigFileParseFn` implementations so config parsers can
+/// validate and assign flags line-by-line (or record `(name, value)` pairs in standalone tests).
+pub struct ConfigTarget {
+  kind: ConfigTargetKind
+  recorded: List[(Str, Str)] = []
+  env2flags: Map[Str, List[Flag]] = {}
+  provided: Set[Str] = #{}
+  ignore_flag_names: Bool = false
+  ignore_env_vars: Bool = false
+  ignore_undefined_flags: Bool = false
+}
+
+/// Creates a standalone `ConfigTarget` that records every `set(name, value)` call in order.
+/// Optionally accepts a `validator` callback to simulate flag-setting errors during parser unit tests.
+pub fn new_config_recorder(validator: (fn(Str, Str) -> () ! FfErr)? = None) -> ConfigTarget {
+  ConfigTarget{
+    kind: ConfigTargetKind.Recorder(validator: validator),
+    recorded: [],
+  }
+}
+
+/// Creates a `ConfigTarget` wired directly to a concrete `FlagSet`.
+pub fn new_flag_set_target(
+  fs: FlagSet,
+  env2flags: Map[Str, List[Flag]],
+  provided: Set[Str],
+  ignore_flag_names: Bool,
+  ignore_env_vars: Bool,
+  ignore_undefined_flags: Bool,
+) -> ConfigTarget {
+  ConfigTarget{
+    kind: ConfigTargetKind.ConcreteSet(fs: fs),
+    env2flags: env2flags,
+    provided: provided,
+    ignore_flag_names: ignore_flag_names,
+    ignore_env_vars: ignore_env_vars,
+    ignore_undefined_flags: ignore_undefined_flags,
+  }
+}
+
+/// Creates a `ConfigTarget` wired to any `Flags` interface value.
+pub fn new_flags_target(
+  fl: Flags,
+  env2flags: Map[Str, List[Flag]],
+  provided: Set[Str],
+  ignore_flag_names: Bool,
+  ignore_env_vars: Bool,
+  ignore_undefined_flags: Bool,
+) -> ConfigTarget {
+  ConfigTarget{
+    kind: ConfigTargetKind.InterfaceSet(fl: fl),
+    env2flags: env2flags,
+    provided: provided,
+    ignore_flag_names: ignore_flag_names,
+    ignore_env_vars: ignore_env_vars,
+    ignore_undefined_flags: ignore_undefined_flags,
+  }
+}
+
+/// Extracts the updated `FlagSet` back from a `ConcreteSet` target.
+pub fn (t: ConfigTarget) into_flag_set() -> FlagSet? {
+  match t.kind {
+    ConfigTargetKind.ConcreteSet(fs) => Some(fs)
+    ConfigTargetKind.Recorder(_) | ConfigTargetKind.InterfaceSet(_) => None
+  }
+}
+
+/// Extracts the updated `Flags` interface back from an `InterfaceSet` target.
+pub fn (t: ConfigTarget) into_flags() -> Flags? {
+  match t.kind {
+    ConfigTargetKind.InterfaceSet(fl) => Some(fl)
+    ConfigTargetKind.Recorder(_) | ConfigTargetKind.ConcreteSet(_) => None
+  }
+}
+
+/// Returns all `(name, value)` pairs recorded by a recorder `ConfigTarget`.
+pub fn (t: ConfigTarget) entries() -> List[(Str, Str)] {
+  t.recorded
+}
+
+fn (t: ConfigTarget) lookup_flag(name: Str) -> Flag? {
+  match t.kind {
+    ConfigTargetKind.ConcreteSet(fs) => fs.get_flag(name)
+    ConfigTargetKind.InterfaceSet(fl) => fl.get_flag(name)
+    ConfigTargetKind.Recorder(_) => None
+  }
+}
+
+fn (t: ConfigTarget) walk_all_flags() -> List[Flag] {
+  match t.kind {
+    ConfigTargetKind.ConcreteSet(fs) => fs.walk_flags_list()
+    ConfigTargetKind.InterfaceSet(fl) => fl.walk_flags_list()
+    ConfigTargetKind.Recorder(_) => []
+  }
+}
+
+fn (var t: ConfigTarget) parse_cli_args(args: List[Str]) -> () ! FfErr {
+  match t.kind {
+    ConfigTargetKind.ConcreteSet(fs) => {
+      var next_fs = fs
+      let res = next_fs.parse(args)
+      t.kind = ConfigTargetKind.ConcreteSet(fs: next_fs)
+      res
+    }
+    ConfigTargetKind.InterfaceSet(fl) => {
+      var next_fl = fl
+      let res = next_fl.parse(args)
+      t.kind = ConfigTargetKind.InterfaceSet(fl: next_fl)
+      res
+    }
+    ConfigTargetKind.Recorder(_) => Ok(())
+  }
+}
+
+fn (var t: ConfigTarget) apply_value(lookup_key: Str, value: Str) -> () ! FfErr {
+  match t.kind {
+    ConfigTargetKind.ConcreteSet(fs) => {
+      var next_fs = fs
+      let res = next_fs.set_flag_value(lookup_key, value)
+      t.kind = ConfigTargetKind.ConcreteSet(fs: next_fs)
+      res
+    }
+    ConfigTargetKind.InterfaceSet(fl) => {
+      var next_fl = fl
+      let res = next_fl.set_flag_value(lookup_key, value)
+      t.kind = ConfigTargetKind.InterfaceSet(fl: next_fl)
+      res
+    }
+    ConfigTargetKind.Recorder(_) => Ok(())
+  }
+}
+
+/// Assigns `name = value` against the configured flags/environment mappings or recorder.
+pub fn (var t: ConfigTarget) set(name: Str, value: Str) -> () ! FfErr {
+  if let ConfigTargetKind.Recorder(validator) = t.kind {
+    if let Some(check_fn) = validator {
+      check_fn(name, value)?
+    }
+    t.recorded.push((name, value))
+    return Ok(())
+  }
+
+  var target_opt: Flag? = None
+  var lookup_key = name
+
+  if !t.ignore_flag_names {
+    if let Some(f) = t.lookup_flag(name) {
+      target_opt = Some(f)
+      lookup_key = name
+    }
+  }
+
+  if target_opt is None && !t.ignore_env_vars {
+    if let Some(env_flags) = t.env2flags.get(name) {
+      if env_flags.is_empty() {
+        fault("invalid env flag state for ${name}")
+      } else if env_flags.len() == 1 {
+        target_opt = Some(env_flags[0])
+        lookup_key = flag_lookup_key(env_flags[0])
+      } else {
+        return Err(FfErr.AmbiguousFlag(name))
+      }
+    }
+  }
+
+  let target = match target_opt {
+    Some(f) => f
+    None => {
+      if t.ignore_undefined_flags {
+        return Ok(())
+      }
+      return Err(FfErr.UnknownFlag(name))
+    }
+  }
+
+  if t.provided.contains(flag_identity_key(target)) {
+    return Ok(())
+  }
+
+  t.apply_value(lookup_key, value) ?? err => {
+    return Err(FfErr.FlagValueErr(flag_name: name, msg: err.display()))
+  }
+  Ok(())
+}
+
+/// Function type for config file parsers (e.g. `plain_parser`, `env_parser`, `json_parser`, or custom).
+pub type ConfigFileParseFn = fn(Str, var ConfigTarget) -> () ! FfErr
+
+/// Functional option type configuring `parse` and `Command.parse`.
+pub type ParseOpt = fn(var ParseOptions)
+
+/// Configuration state accumulated from `ParseOpt` values before executing `parse`.
+pub struct ParseOptions {
+  pub env_var_enabled: Bool = false
+  pub env_var_prefix: Str = ""
+  pub env_var_split: Str = ""
+  pub env_var_case_sensitive: Bool = false
+  pub env_var_short_names: Bool = false
+  pub env_cap: Env? = None
+
+  pub config_file_name: Str = ""
+  pub config_flag_name: Str = ""
+  pub config_parse_fn: ConfigFileParseFn? = None
+  pub fs_cap: Fs? = None
+  pub config_allow_missing_file: Bool = false
+  pub config_ignore_undefined_flags: Bool = false
+  pub config_key_ignore_flag_names: Bool = false
+  pub config_key_ignore_env_vars: Bool = false
+}
+
+/// Returns a `ParseOptions` with all options disabled by default.
+pub fn new_parse_options() -> ParseOptions {
+  ParseOptions{}
+}
+
+/// Applies all `opts` in order to a fresh `ParseOptions`.
+pub fn apply_parse_opts(opts: List[ParseOpt]) -> ParseOptions {
+  var po = ParseOptions{}
+  for opt in opts {
+    opt(po)
+  }
+  po
+}
+
+// --- Functional `ParseOpt` constructors matching `peterbourgon/ff` ---
+
+/// Tells `parse` to read the provided `filename` as a config file.
+/// Requires `with_config_file_parser`, and overrides `with_config_file_flag`.
+pub fn with_config_file(filename: Str) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_file_name = filename
+  }
+}
+
+/// Tells `parse` to treat the flag named `flagname` as the path to a config file.
+/// Overridden by `with_config_file`.
+pub fn with_config_file_flag(flagname: Str) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_flag_name = flagname
+  }
+}
+
+/// Tells `parse` which parser function interprets the config file contents.
+pub fn with_config_file_parser(pf: ConfigFileParseFn) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_parse_fn = Some(pf)
+  }
+}
+
+/// Supplies the `Fs` capability used to read config files (for production `os.fs` or test `MemFs`).
+pub fn with_filesystem(fs: Fs) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.fs_cap = Some(fs)
+  }
+}
+
+/// Supplies the `Env` capability used to read environment variables (for production `os.env` or test `FakeEnv`).
+pub fn with_env(env: Env) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_cap = Some(env)
+  }
+}
+
+/// Tells `parse` to ignore missing config files when opening returns `FsErr.NotFound`.
+pub fn with_config_allow_missing_file() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_allow_missing_file = true
+  }
+}
+
+/// Tells `parse` to ignore config file keys that are not defined in the flag set.
+pub fn with_config_ignore_undefined_flags() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_ignore_undefined_flags = true
+  }
+}
+
+/// Tells `parse` to ignore flag short and long names when matching config file keys.
+pub fn with_config_ignore_flag_names() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_key_ignore_flag_names = true
+  }
+}
+
+/// Tells `parse` to ignore derived env var names when matching config file keys.
+pub fn with_config_ignore_env_vars() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.config_key_ignore_env_vars = true
+  }
+}
+
+/// Enables reading flags from environment variables (without prefix).
+pub fn with_env_vars() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_enabled = true
+  }
+}
+
+/// Enables reading flags from environment variables without a prefix (`WithEnvVarNoPrefix` compatibility alias).
+pub fn with_env_var_no_prefix() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_enabled = true
+    po.env_var_prefix = ""
+  }
+}
+
+/// Enables reading flags from environment variables matching `<PREFIX>_<FLAG_NAME>`.
+pub fn with_env_var_prefix(prefix: Str) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_enabled = true
+    po.env_var_prefix = prefix
+  }
+}
+
+/// Splits environment variable values on `delimiter` (respecting `\`-escaped delimiters) and sets the flag for each token.
+pub fn with_env_var_split(delimiter: Str) -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_split = delimiter
+  }
+}
+
+/// Matches flags to environment variables preserving exact flag name case instead of uppercasing.
+pub fn with_env_var_case_sensitive() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_case_sensitive = true
+  }
+}
+
+/// Also matches flags to environment variables using single-rune short names.
+pub fn with_env_var_short_names() -> ParseOpt {
+  fn(var po: ParseOptions) {
+    po.env_var_short_names = true
+  }
+}

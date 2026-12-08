@@ -1,0 +1,827 @@
+// Filesystem globbing and walking (`glob`, `glob_walk`, `glob_walk_err`, and
+// `Fs` convenience wrappers).
+
+use std/path
+
+/// Error type for `glob_walk_err` combining glob errors with callback errors.
+pub enum GlobWalkErr[E] {
+  Glob(from GlobErr)
+  Callback(err: E)
+}
+
+/// Returns all paths in `fsys` matching `pattern` under `'/'` separator rules.
+pub fn glob[fx: Effects](
+  fsys: FileSystem[fx],
+  pattern: Str,
+  opts: GlobOptions = GlobOptions{},
+) -> List[Str] ! GlobErr uses fx {
+  if !validate_pattern(pattern) {
+    return Err(GlobErr.BadPattern)
+  }
+  let entries = do_glob_entries(fsys, opts, pattern, [], true, true)?
+  var out: List[Str] = []
+  for item in entries {
+    out.push(item.path)
+  }
+  Ok(out)
+}
+
+/// Walks every entry in `fsys` matching `pattern`, invoking `visit` in
+/// sorted traversal order.
+pub fn glob_walk[fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  pattern: Str,
+  visit: fn(Str, DirEntry) -> WalkAction uses gx,
+  opts: GlobOptions = GlobOptions{},
+) -> () ! GlobErr uses (fx, gx) {
+  let res = glob_walk_err(fsys, pattern, fn(p, d) -> WalkAction ! GlobErr uses gx {
+    Ok(visit(p, d))
+  }, opts)
+  match res {
+    Ok(_) => Ok(())
+    Err(GlobWalkErr.Glob(e)) => Err(e)
+    Err(GlobWalkErr.Callback(e)) => Err(e)
+  }
+}
+
+/// Walks every entry in `fsys` matching `pattern`, propagating user callback
+/// errors wrapped in `GlobWalkErr[E]`.
+pub fn glob_walk_err[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  pattern: Str,
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+  opts: GlobOptions = GlobOptions{},
+) -> () ! GlobWalkErr[E] uses (fx, gx) {
+  if !validate_pattern(pattern) {
+    return Err(GlobWalkErr.Glob(GlobErr.BadPattern))
+  }
+  let _action = do_glob_walk(fsys, opts, pattern, [], true, visit)?
+  Ok(())
+}
+
+/// Convenience wrapper for `glob` using a standard `Fs` capability.
+pub fn fs_glob(
+  fs: Fs,
+  pattern: Str,
+  opts: GlobOptions = GlobOptions{},
+) -> List[Str] ! GlobErr uses fs.read {
+  glob(XoFs{fs: fs}, pattern, opts)
+}
+
+/// Convenience wrapper for `glob_walk` using a standard `Fs` capability.
+pub fn fs_glob_walk[gx: Effects](
+  fs: Fs,
+  pattern: Str,
+  visit: fn(Str, DirEntry) -> WalkAction uses gx,
+  opts: GlobOptions = GlobOptions{},
+) -> () ! GlobErr uses (fs.read, gx) {
+  glob_walk(XoFs{fs: fs}, pattern, visit, opts)
+}
+
+struct DirEntryWithPath {
+  entry: DirEntry
+  path: Str
+}
+
+fn (o: GlobOptions) io_err_or_ok(err: GlobErr) -> () ! GlobErr {
+  if o.fail_on_io_errors {
+    return Err(err)
+  }
+  Ok(())
+}
+
+fn (o: GlobOptions) exists[fx: Effects](
+  fsys: FileSystem[fx],
+  name: Str,
+  before_meta: Bool,
+) -> DirEntry? ! GlobErr uses fx {
+  var lookup = name
+  let namelen = lookup.len()
+  if namelen > 1 && lookup.bytes()[namelen - 1] == 47 {
+    lookup = lookup[..(namelen - 1)]
+  }
+  match fsys.stat(lookup) {
+    Ok(Some(info)) => Ok(Some(info))
+    Ok(None) => {
+      o.handle_pattern_not_exist(before_meta)?
+      Ok(None)
+    }
+    Err(e) => {
+      o.io_err_or_ok(e)?
+      Ok(None)
+    }
+  }
+}
+
+fn (o: GlobOptions) is_path_dir[fx: Effects](
+  fsys: FileSystem[fx],
+  name: Str,
+  before_meta: Bool,
+) -> (DirEntry, Bool)? ! GlobErr uses fx {
+  match fsys.stat(name) {
+    Ok(Some(info)) => Ok(Some((info, info.is_dir)))
+    Ok(None) => {
+      o.handle_pattern_not_exist(before_meta)?
+      Ok(None)
+    }
+    Err(e) => {
+      o.io_err_or_ok(e)?
+      Ok(None)
+    }
+  }
+}
+
+fn (o: GlobOptions) is_dir[fx: Effects](
+  fsys: FileSystem[fx],
+  dir: Str,
+  name: Str,
+  info: DirEntry,
+) -> Bool ! GlobErr uses fx {
+  if !o.no_follow && info.is_symlink {
+    let p = if dir == "" { name } else { path.join(dir, name) }
+    match fsys.stat(p) {
+      Ok(Some(finfo)) => return Ok(finfo.is_dir)
+      Ok(None) => return Ok(false)
+      Err(e) => {
+        o.io_err_or_ok(e)?
+        return Ok(false)
+      }
+    }
+  }
+  Ok(info.is_dir)
+}
+
+fn could_unintentionally_match_hidden(pattern: Str) -> Bool {
+  let bytes = pattern.bytes()
+  let l = bytes.len()
+  if target.os != TargetOs.Windows {
+    return l > 0 && (bytes[0] == 42 || bytes[0] == 63)
+  }
+  var in_class = false
+  var i = 0
+  while i < l {
+    let c = bytes[i]
+    if !in_class && (c == 42 || c == 63) {
+      return true
+    } else if c == 91 {
+      in_class = true
+      i += 1
+    } else if c == 92 {
+      i += 2
+    } else if in_class && c == 93 {
+      in_class = false
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  false
+}
+
+fn is_hidden_path(filename: Str, info: DirEntry) -> Bool {
+  if target.os == TargetOs.Windows {
+    return info.is_hidden
+  }
+  info.is_hidden || (filename.len() > 0 && filename.bytes()[0] == 46)
+}
+
+// ============================================================================
+// Entry-collecting Glob implementation (`do_glob_entries`, `glob_alts`, `glob_dir`)
+// ============================================================================
+
+fn sort_and_remove_dup_entries(
+  var matches: List[DirEntryWithPath],
+  idx1_init: Int,
+  idx2: Int,
+  total: Int,
+) -> List[DirEntryWithPath] {
+  var l = total
+  var idx1 = idx1_init
+  while idx1 < idx2 {
+    if matches[idx1].path < matches[idx2].path {
+      idx1 += 1
+      continue
+    }
+    if matches[idx1].path > matches[idx2].path {
+      let tmp = matches[idx1]
+      matches[idx1] = matches[idx2]
+      var shft = idx2 + 1
+      while shft < l && matches[shft].path < tmp.path {
+        matches[shft - 1] = matches[shft]
+        shft += 1
+      }
+      matches[shft - 1] = tmp
+      idx1 += 1
+    } else {
+      var shft = idx2 + 1
+      while shft < l {
+        matches[shft - 1] = matches[shft]
+        shft += 1
+      }
+      l -= 1
+      if idx2 == l {
+        break
+      }
+    }
+  }
+  matches[..l]
+}
+
+fn do_glob_entries[fx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  pat_in: Str,
+  matches_in: List[DirEntryWithPath],
+  first_segment: Bool,
+  before_meta: Bool,
+) -> List[DirEntryWithPath] ! GlobErr uses fx {
+  var matches = matches_in
+  var pattern = pat_in
+  let pattern_start = index_meta(pattern)
+  if pattern_start == -1 {
+    let exact_path = unescape_meta(pattern)
+    if let Some(info) = opts.exists(fsys, exact_path, before_meta)? {
+      if !first_segment || !opts.files_only || !info.is_dir {
+        matches.push(DirEntryWithPath{
+          entry: DirEntry{
+            name: info.name,
+            path: exact_path,
+            is_dir: info.is_dir,
+            is_symlink: info.is_symlink,
+            is_hidden: info.is_hidden,
+          },
+          path: exact_path,
+        })
+      }
+    }
+    return Ok(matches)
+  }
+
+  var dir = "."
+  var split_idx = last_index_slash_or_alt(pattern)
+  if split_idx != -1 {
+    if pattern.bytes()[split_idx] == 125 {
+      let opening_idx = index_matched_opening_alt(pattern[..split_idx])
+      if opening_idx == -1 {
+        split_idx = last_index_slash(pattern[..split_idx])
+        if split_idx != -1 {
+          dir = pattern[..split_idx]
+          pattern = pattern[(split_idx + 1)..]
+        }
+      } else {
+        return glob_alts_entries(fsys, opts, pattern, opening_idx, split_idx, matches, first_segment, before_meta)
+      }
+    } else {
+      dir = pattern[..split_idx]
+      pattern = pattern[(split_idx + 1)..]
+    }
+  }
+
+  if split_idx <= pattern_start {
+    return glob_dir_entries(fsys, opts, unescape_meta(dir), pattern, matches, first_segment, before_meta)
+  }
+
+  let dirs = do_glob_entries(fsys, opts, dir, [], false, before_meta)?
+  for d in dirs {
+    matches = glob_dir_entries(fsys, opts, d.path, pattern, matches, first_segment, false)?
+  }
+  Ok(matches)
+}
+
+fn glob_alts_entries[fx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  pattern: Str,
+  opening_idx: Int,
+  closing_idx: Int,
+  matches_in: List[DirEntryWithPath],
+  first_segment: Bool,
+  before_meta: Bool,
+) -> List[DirEntryWithPath] ! GlobErr uses fx {
+  var matches = matches_in
+  var dirs: List[Str] = [""]
+  var start_idx = 0
+  let after_idx = closing_idx + 1
+  let split_idx = last_index_slash_or_alt(pattern[..opening_idx])
+  var inner_before_meta = before_meta
+  if split_idx != -1 && pattern.bytes()[split_idx] != 125 {
+    inner_before_meta = before_meta && !has_meta_except_alts(pattern[..split_idx])
+    let dir_entries = do_glob_entries(fsys, opts, pattern[..split_idx], [], false, before_meta)?
+    dirs = []
+    for de in dir_entries {
+      dirs.push(de.path)
+    }
+    start_idx = split_idx + 1
+  }
+
+  for d in dirs {
+    var pat_idx = opening_idx + 1
+    let alt_results_start = matches.len()
+    var this_result_start = alt_results_start
+    while pat_idx <= closing_idx {
+      let rel_next = index_next_alt(pattern[pat_idx..closing_idx], true)
+      let next_idx = if rel_next == -1 { closing_idx } else { pat_idx + rel_next }
+      let alt = build_alt(escape_meta(d), pattern, start_idx, opening_idx, pat_idx, next_idx, after_idx)
+      matches = do_glob_entries(fsys, opts, alt, matches, first_segment, inner_before_meta)?
+      let matches_len = matches.len()
+      if alt_results_start != this_result_start && this_result_start != matches_len {
+        matches = sort_and_remove_dup_entries(matches, alt_results_start, this_result_start, matches_len)
+        this_result_start = matches.len()
+      } else {
+        this_result_start = matches_len
+      }
+      pat_idx = next_idx + 1
+    }
+  }
+  Ok(matches)
+}
+
+fn glob_dir_entries[fx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  dir: Str,
+  pattern: Str,
+  matches_in: List[DirEntryWithPath],
+  can_match_files: Bool,
+  before_meta: Bool,
+) -> List[DirEntryWithPath] ! GlobErr uses fx {
+  var matches = matches_in
+  if pattern == "" {
+    if !can_match_files || !opts.files_only {
+      if let Some((info, is_d)) = opts.is_path_dir(fsys, dir, before_meta)? {
+        if is_d {
+          matches.push(DirEntryWithPath{
+            entry: DirEntry{
+              name: info.name,
+              path: dir,
+              is_dir: info.is_dir,
+              is_symlink: info.is_symlink,
+              is_hidden: info.is_hidden,
+            },
+            path: dir,
+          })
+        }
+      }
+    }
+    return Ok(matches)
+  }
+
+  if pattern == "**" {
+    return glob_double_star_entries(fsys, opts, dir, matches, can_match_files, before_meta)
+  }
+
+  let maybe_dirs = match fsys.read_dir(dir) {
+    Ok(Some(list)) => list
+    Ok(None) => {
+      opts.handle_pattern_not_exist(before_meta)?
+      return Ok(matches)
+    }
+    Err(e) => {
+      opts.io_err_or_ok(e)?
+      return Ok(matches)
+    }
+  }
+
+  let check_for_hidden = opts.no_hidden && could_unintentionally_match_hidden(pattern)
+  for info in maybe_dirs {
+    let name = info.name
+    if check_for_hidden && is_hidden_path(name, info) {
+      continue
+    }
+    if match_with_separator(pattern, name, '/', false, opts.case_insensitive)? {
+      var want = can_match_files
+      if !want || opts.files_only {
+        let dir_flag = opts.is_dir(fsys, dir, name, info)?
+        want = if can_match_files { !dir_flag } else { dir_flag }
+      }
+      if want {
+        let joined = path.join(dir, name)
+        matches.push(DirEntryWithPath{entry: info, path: joined})
+      }
+    }
+  }
+  Ok(matches)
+}
+
+fn glob_double_star_entries[fx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  dir: Str,
+  matches_in: List[DirEntryWithPath],
+  can_match_files: Bool,
+  before_meta: Bool,
+) -> List[DirEntryWithPath] ! GlobErr uses fx {
+  var matches = matches_in
+  let dir_entry = opts.exists(fsys, dir, before_meta)? ?? return Ok(matches)
+
+  let maybe_dirs = match fsys.read_dir(dir) {
+    Ok(Some(list)) => list
+    Ok(None) => {
+      opts.handle_pattern_not_exist(before_meta)?
+      return Ok(matches)
+    }
+    Err(e) => {
+      opts.io_err_or_ok(e)?
+      return Ok(matches)
+    }
+  }
+
+  if !can_match_files || !opts.files_only {
+    matches.push(DirEntryWithPath{entry: dir_entry, path: dir})
+  }
+
+  for info in maybe_dirs {
+    let name = info.name
+    if opts.no_hidden && is_hidden_path(name, info) {
+      continue
+    }
+    let dir_flag = opts.is_dir(fsys, dir, name, info)?
+    if dir_flag {
+      matches = glob_double_star_entries(
+        fsys,
+        opts,
+        path.join(dir, name),
+        matches,
+        can_match_files,
+        false,
+      )?
+    } else if can_match_files {
+      let joined = path.join(dir, name)
+      matches.push(DirEntryWithPath{entry: info, path: joined})
+    }
+  }
+  Ok(matches)
+}
+
+// ============================================================================
+// Streaming GlobWalk implementation using segment tails (`tails`)
+// ============================================================================
+
+fn emit_or_descend[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  matched_path: Str,
+  entry: DirEntry,
+  tails: List[Str],
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+) -> WalkAction ! GlobWalkErr[E] uses (fx, gx) {
+  if tails.is_empty() {
+    let act = visit(matched_path, entry) ?? e => return Err(GlobWalkErr.Callback(e))
+    return Ok(act)
+  }
+  let n = tails.len()
+  let next_seg = tails[n - 1]
+  let rest_tails = tails[..(n - 1)]
+  glob_dir_walk(fsys, opts, matched_path, next_seg, rest_tails, false, visit)
+}
+
+fn do_glob_walk[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  pat_in: Str,
+  tails_in: List[Str],
+  before_meta: Bool,
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+) -> WalkAction ! GlobWalkErr[E] uses (fx, gx) {
+  var pattern = pat_in
+  var tails = tails_in
+  let can_match_files = tails.is_empty()
+
+  while true {
+    let pattern_start = index_meta(pattern)
+    if pattern_start == -1 {
+      let exact_path = unescape_meta(pattern)
+      let info_opt = opts.exists(fsys, exact_path, before_meta) ?? e => return Err(GlobWalkErr.Glob(e))
+      if let Some(info) = info_opt {
+        if !can_match_files || !opts.files_only || !info.is_dir {
+          let act = emit_or_descend(fsys, opts, exact_path, info, tails, visit)?
+          if act == WalkAction.Stop {
+            return Ok(WalkAction.Stop)
+          }
+        }
+      }
+      return Ok(WalkAction.Continue)
+    }
+
+    var dir = "."
+    var split_idx = last_index_slash_or_alt(pattern)
+    if split_idx != -1 {
+      if pattern.bytes()[split_idx] == 125 {
+        let opening_idx = index_matched_opening_alt(pattern[..split_idx])
+        if opening_idx == -1 {
+          split_idx = last_index_slash(pattern[..split_idx])
+          if split_idx != -1 {
+            dir = pattern[..split_idx]
+            pattern = pattern[(split_idx + 1)..]
+          }
+        } else {
+          return glob_alts_walk(
+            fsys,
+            opts,
+            pattern,
+            opening_idx,
+            split_idx,
+            tails,
+            before_meta,
+            visit,
+          )
+        }
+      } else {
+        dir = pattern[..split_idx]
+        pattern = pattern[(split_idx + 1)..]
+      }
+    }
+
+    if split_idx <= pattern_start {
+      let act = glob_dir_walk(
+        fsys,
+        opts,
+        unescape_meta(dir),
+        pattern,
+        tails,
+        before_meta,
+        visit,
+      )?
+      if act == WalkAction.Stop {
+        return Ok(WalkAction.Stop)
+      }
+      return Ok(WalkAction.Continue)
+    }
+
+    tails.push(pattern)
+    pattern = dir
+  }
+  Ok(WalkAction.Continue)
+}
+
+fn glob_alts_walk[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  pattern: Str,
+  opening_idx: Int,
+  closing_idx: Int,
+  tails: List[Str],
+  before_meta: Bool,
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+) -> WalkAction ! GlobWalkErr[E] uses (fx, gx) {
+  var matches: List[DirEntryWithPath] = []
+  var start_idx = 0
+  let after_idx = closing_idx + 1
+  let split_idx = last_index_slash_or_alt(pattern[..opening_idx])
+  let can_match_files = tails.is_empty()
+
+  if split_idx == -1 || pattern.bytes()[split_idx] == 125 {
+    matches = do_glob_alts_collect(
+      fsys,
+      opts,
+      "",
+      pattern,
+      start_idx,
+      opening_idx,
+      closing_idx,
+      after_idx,
+      can_match_files,
+      before_meta,
+      matches,
+    ) ?? e => return Err(GlobWalkErr.Glob(e))
+  } else {
+    start_idx = split_idx + 1
+    let inner_before_meta = before_meta && !has_meta_except_alts(pattern[..split_idx])
+    let prefix_pat = pattern[..split_idx]
+    let prefix_dirs = do_glob_entries(fsys, opts, prefix_pat, [], false, before_meta) ?? e => return Err(GlobWalkErr.Glob(e))
+    for p in prefix_dirs {
+      matches = do_glob_alts_collect(
+        fsys,
+        opts,
+        p.path,
+        pattern,
+        start_idx,
+        opening_idx,
+        closing_idx,
+        after_idx,
+        can_match_files,
+        inner_before_meta,
+        matches,
+      ) ?? e => return Err(GlobWalkErr.Glob(e))
+    }
+  }
+
+  var skip = ""
+  for m in matches {
+    if !tails.is_empty() {
+      let act = emit_or_descend(fsys, opts, m.path, m.entry, tails, visit)?
+      if act == WalkAction.Stop {
+        return Ok(WalkAction.Stop)
+      }
+      continue
+    }
+
+    if skip != "" {
+      if m.path.starts_with(skip) {
+        continue
+      }
+      skip = ""
+    }
+
+    let act = visit(m.path, m.entry) ?? e => return Err(GlobWalkErr.Callback(e))
+    if act == WalkAction.Stop {
+      return Ok(WalkAction.Stop)
+    }
+    if act == WalkAction.SkipDir {
+      let is_d = opts.is_dir(fsys, "", m.path, m.entry) ?? e => return Err(GlobWalkErr.Glob(e))
+      if is_d {
+        skip = m.path + "/"
+      } else {
+        skip = path.dir(m.path) + "/"
+      }
+    }
+  }
+
+  Ok(WalkAction.Continue)
+}
+
+fn do_glob_alts_collect[fx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  d: Str,
+  pattern: Str,
+  start_idx: Int,
+  opening_idx: Int,
+  closing_idx: Int,
+  after_idx: Int,
+  can_match_files: Bool,
+  before_meta: Bool,
+  matches_in: List[DirEntryWithPath],
+) -> List[DirEntryWithPath] ! GlobErr uses fx {
+  var matches = matches_in
+  var matches_len = matches.len()
+  var pat_idx = opening_idx + 1
+  while pat_idx <= closing_idx {
+    let rel_next = index_next_alt(pattern[pat_idx..closing_idx], true)
+    let next_idx = if rel_next == -1 { closing_idx } else { pat_idx + rel_next }
+    let alt = build_alt(escape_meta(d), pattern, start_idx, opening_idx, pat_idx, next_idx, after_idx)
+    let alt_entries = do_glob_entries(fsys, opts, alt, [], can_match_files, before_meta)?
+    for item in alt_entries {
+      var insert_idx = matches_len
+      while insert_idx > 0 && matches[insert_idx - 1].path > item.path {
+        insert_idx -= 1
+      }
+      if insert_idx > 0 && matches[insert_idx - 1].path == item.path {
+        continue
+      }
+      matches.push(item)
+      var i = matches_len
+      while i > insert_idx {
+        matches[i] = matches[i - 1]
+        i -= 1
+      }
+      matches[insert_idx] = item
+      matches_len += 1
+    }
+    pat_idx = next_idx + 1
+  }
+  Ok(matches)
+}
+
+fn glob_dir_walk[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  dir: Str,
+  pattern: Str,
+  tails: List[Str],
+  before_meta: Bool,
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+) -> WalkAction ! GlobWalkErr[E] uses (fx, gx) {
+  let can_match_files = tails.is_empty()
+
+  if pattern == "" {
+    if !can_match_files || !opts.files_only {
+      let res = opts.is_path_dir(fsys, dir, before_meta) ?? e => return Err(GlobWalkErr.Glob(e))
+      if let Some((info, is_d)) = res {
+        if is_d {
+          let act = emit_or_descend(fsys, opts, dir, info, tails, visit)?
+          if act == WalkAction.Stop {
+            return Ok(WalkAction.Stop)
+          }
+        }
+      }
+    }
+    return Ok(WalkAction.Continue)
+  }
+
+  if pattern == "**" {
+    let dir_info_opt = opts.exists(fsys, dir, before_meta) ?? e => return Err(GlobWalkErr.Glob(e))
+    match dir_info_opt {
+      Some(info) => {
+        if !info.is_dir {
+          return Ok(WalkAction.Continue)
+        }
+        if !can_match_files || !opts.files_only {
+          let act = emit_or_descend(fsys, opts, dir, info, tails, visit)?
+          if act == WalkAction.Stop {
+            return Ok(WalkAction.Stop)
+          }
+          if act == WalkAction.SkipDir {
+            return Ok(WalkAction.Continue)
+          }
+        }
+        return glob_double_star_walk(fsys, opts, dir, tails, visit)
+      }
+      None => return Ok(WalkAction.Continue)
+    }
+  }
+
+  let maybe_dirs = match fsys.read_dir(dir) {
+    Ok(Some(list)) => list
+    Ok(None) => {
+      opts.handle_pattern_not_exist(before_meta) ?? e => return Err(GlobWalkErr.Glob(e))
+      return Ok(WalkAction.Continue)
+    }
+    Err(e) => {
+      opts.io_err_or_ok(e) ?? err => return Err(GlobWalkErr.Glob(err))
+      return Ok(WalkAction.Continue)
+    }
+  }
+
+  let check_for_hidden = opts.no_hidden && could_unintentionally_match_hidden(pattern)
+  for info in maybe_dirs {
+    let name = info.name
+    if check_for_hidden && is_hidden_path(name, info) {
+      continue
+    }
+    let m = match_with_separator(pattern, name, '/', false, opts.case_insensitive) ?? e => return Err(GlobWalkErr.Glob(e))
+    if m {
+      var want = can_match_files
+      if !want || opts.files_only {
+        let dir_flag = opts.is_dir(fsys, dir, name, info) ?? e => return Err(GlobWalkErr.Glob(e))
+        want = if can_match_files { !dir_flag } else { dir_flag }
+      }
+      if want {
+        let joined = path.join(dir, name)
+        let act = emit_or_descend(fsys, opts, joined, info, tails, visit)?
+        if act == WalkAction.Stop {
+          return Ok(WalkAction.Stop)
+        }
+        if act == WalkAction.SkipDir {
+          let dir_flag = opts.is_dir(fsys, dir, name, info) ?? e => return Err(GlobWalkErr.Glob(e))
+          if dir_flag {
+            continue
+          }
+          return Ok(WalkAction.Continue)
+        }
+      }
+    }
+  }
+  Ok(WalkAction.Continue)
+}
+
+fn glob_double_star_walk[E, fx: Effects, gx: Effects](
+  fsys: FileSystem[fx],
+  opts: GlobOptions,
+  dir: Str,
+  tails: List[Str],
+  visit: fn(Str, DirEntry) -> WalkAction ! E uses gx,
+) -> WalkAction ! GlobWalkErr[E] uses (fx, gx) {
+  let can_match_files = tails.is_empty()
+  let maybe_dirs = match fsys.read_dir(dir) {
+    Ok(Some(list)) => list
+    Ok(None) => return Ok(WalkAction.Continue)
+    Err(e) => {
+      opts.io_err_or_ok(e) ?? err => return Err(GlobWalkErr.Glob(err))
+      return Ok(WalkAction.Continue)
+    }
+  }
+
+  for info in maybe_dirs {
+    let name = info.name
+    if opts.no_hidden && is_hidden_path(name, info) {
+      continue
+    }
+    let dir_flag = opts.is_dir(fsys, dir, name, info) ?? e => return Err(GlobWalkErr.Glob(e))
+    if dir_flag {
+      let p = path.join(dir, name)
+      if !can_match_files || !opts.files_only {
+        let act = emit_or_descend(fsys, opts, p, info, tails, visit)?
+        if act == WalkAction.Stop {
+          return Ok(WalkAction.Stop)
+        }
+        if act == WalkAction.SkipDir {
+          continue
+        }
+      }
+      let sub_act = glob_double_star_walk(fsys, opts, p, tails, visit)?
+      if sub_act == WalkAction.Stop {
+        return Ok(WalkAction.Stop)
+      }
+    } else if can_match_files {
+      let act = visit(path.join(dir, name), info) ?? e => return Err(GlobWalkErr.Callback(e))
+      if act == WalkAction.Stop {
+        return Ok(WalkAction.Stop)
+      }
+      if act == WalkAction.SkipDir {
+        return Ok(WalkAction.Continue)
+      }
+    }
+  }
+  Ok(WalkAction.Continue)
+}

@@ -1,0 +1,41 @@
+// Tests for max_tries ported from tries_test.go.
+
+test "retry max_tries runs exact attempt count" {
+  for n in [1, 2, 5] {
+    let calls = Atomic[Int].new(0)
+    let res = retry(
+      fn() -> Int ! OpErr[Str] {
+        let _ = calls.add(1)
+        Err(OpErr.Transient("boom"))
+      },
+      new_zero_back_off(),
+      os.clock,
+      max_tries: n,
+      max_elapsed_time: 0s,
+    )
+    expect(calls.get()) == n
+    match res {
+      Ok(_) => expect(false)
+      Err(re) => expect(re.cause) == RetryCause.Exhausted
+    }
+  }
+}
+
+test "retry max_tries 0 imposes no limit" {
+  let success_on = 6
+  let calls = Atomic[Int].new(0)
+  let res = retry(
+    fn() -> Int ! OpErr[Str] {
+      if calls.add(1) == success_on {
+        return Ok(42)
+      }
+      Err(OpErr.Transient("boom"))
+    },
+    new_zero_back_off(),
+    os.clock,
+    max_tries: 0,
+    max_elapsed_time: 0s,
+  )?
+  expect(calls.get()) == success_on
+  expect(res) == 42
+}

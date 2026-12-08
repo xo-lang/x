@@ -1,0 +1,437 @@
+// Source text segments, line slices, and CommonMark tab-aware streaming reader.
+
+/// End-of-file sentinel returned by byte-level peek helpers.
+pub const EOF: Int = -1
+
+/// A half-open byte range `[start, stop)` in the normalized source buffer,
+/// with optional leading virtual spaces (`padding`) left over from partial tab consumption.
+pub struct Segment {
+  pub start: Int
+  pub stop: Int
+  pub padding: Int
+}
+
+/// Constructs a `Segment` without virtual padding.
+pub fn new_segment(start: Int, stop: Int) -> Segment {
+  Segment{start: start, stop: stop, padding: 0}
+}
+
+/// Constructs a `Segment` with `padding` virtual leading space bytes.
+pub fn segment_with_padding(start: Int, stop: Int, padding: Int) -> Segment {
+  Segment{start: start, stop: stop, padding: padding}
+}
+
+/// Returns an empty sentinel `Segment`.
+pub fn empty_segment() -> Segment {
+  Segment{start: -1, stop: -1, padding: 0}
+}
+
+/// Returns true if this segment represents an invalid/empty position sentinel.
+pub fn (s: Segment) is_unset() -> Bool {
+  s.start < 0 || s.stop < s.start
+}
+
+/// Returns the total byte length of the segment including virtual padding.
+pub fn (s: Segment) len() -> Int {
+  if s.start < 0 || s.stop < s.start {
+    return 0
+  }
+  s.padding + (s.stop - s.start)
+}
+
+/// Returns true if the segment has zero bytes and zero padding.
+pub fn (s: Segment) is_empty() -> Bool {
+  s.len() == 0
+}
+
+/// Returns a copy of this segment with `start` replaced by `n`.
+pub fn (s: Segment) with_start(n: Int) -> Segment {
+  Segment{start: n, stop: s.stop, padding: s.padding}
+}
+
+/// Returns a copy of this segment with `stop` replaced by `n`.
+pub fn (s: Segment) with_stop(n: Int) -> Segment {
+  Segment{start: s.start, stop: n, padding: s.padding}
+}
+
+/// Returns a copy of this segment with `padding` replaced by `p`.
+pub fn (s: Segment) with_padding(p: Int) -> Segment {
+  Segment{start: s.start, stop: s.stop, padding: p}
+}
+
+/// Returns the bytes represented by this segment (including any virtual padding spaces).
+pub fn (s: Segment) value(src: Bytes) -> Bytes {
+  if s.start < 0 || s.stop < s.start {
+    return b""
+  }
+  let body = src[s.start..s.stop]
+  if s.padding <= 0 {
+    return body
+  }
+  var bb = BytesBuilder.with_capacity(s.padding + body.len())
+  var i = 0
+  while i < s.padding {
+    bb.write_byte(' ')
+    i += 1
+  }
+  bb.write(body)
+  bb.freeze()
+}
+
+/// Returns the UTF-8 string value of this segment.
+pub fn (s: Segment) str(src: Bytes) -> Str {
+  s.value(src).to_str_lossy()
+}
+
+/// Trims leading ASCII whitespace from the segment (consuming padding first).
+pub fn (s: Segment) trim_left_space(src: Bytes) -> Segment {
+  if s.start < 0 || s.stop <= s.start {
+    if s.padding > 0 {
+      return Segment{start: s.start, stop: s.stop, padding: 0}
+    }
+    return s
+  }
+  var st = s.start
+  while st < s.stop && is_space(src[st]) {
+    st += 1
+  }
+  Segment{start: st, stop: s.stop, padding: 0}
+}
+
+/// Trims trailing ASCII whitespace from the segment.
+pub fn (s: Segment) trim_right_space(src: Bytes) -> Segment {
+  if s.start < 0 || s.stop <= s.start {
+    return s
+  }
+  var sp = s.stop
+  while sp > s.start && is_space(src[sp - 1]) {
+    sp -= 1
+  }
+  if sp == s.start && s.padding > 0 {
+    return Segment{start: s.start, stop: sp, padding: 0}
+  }
+  Segment{start: s.start, stop: sp, padding: s.padding}
+}
+
+/// Trims leading and trailing ASCII whitespace from the segment.
+pub fn (s: Segment) trim_space(src: Bytes) -> Segment {
+  s.trim_left_space(src).trim_right_space(src)
+}
+
+/// Concatenates the byte values of all `segments` against `src`.
+pub fn segments_value(segments: List[Segment], src: Bytes) -> Bytes {
+  if segments.is_empty() {
+    return b""
+  }
+  if segments.len() == 1 {
+    return segments[0].value(src)
+  }
+  var total = 0
+  for seg in segments {
+    total += seg.len()
+  }
+  var bb = BytesBuilder.with_capacity(total)
+  for seg in segments {
+    if seg.padding > 0 {
+      var i = 0
+      while i < seg.padding {
+        bb.write_byte(' ')
+        i += 1
+      }
+    }
+    if seg.start >= 0 && seg.stop > seg.start {
+      bb.write(src[seg.start..seg.stop])
+    }
+  }
+  bb.freeze()
+}
+
+/// Saved position state in a `Reader` for fast backtracking.
+pub struct ReaderPos {
+  pub line_idx: Int
+  pub byte_pos: Int
+  pub pad_rem: Int
+  pub col_offset: Int
+}
+
+/// Splits normalized source bytes into line segments ending at `\n` (if present).
+pub fn split_source_lines(src: Bytes) -> List[Segment] {
+  let n = src.len()
+  var lines: List[Segment] = List.with_capacity(n / 32 + 4)
+  var i = 0
+  var line_start = 0
+  while i < n {
+    if src[i] == '\n' {
+      lines.push(new_segment(line_start, i + 1))
+      line_start = i + 1
+    }
+    i += 1
+  }
+  if line_start < n {
+    lines.push(new_segment(line_start, n))
+  }
+  lines
+}
+
+/// Streaming line-and-byte cursor over either the full document or a slice of block segments.
+pub struct Reader {
+  pub source: Bytes
+  pub lines: List[Segment]
+  pub line_idx: Int
+  pub byte_pos: Int
+  pub pad_rem: Int
+  pub col_offset: Int
+}
+
+/// Creates a `Reader` over normalized Markdown source text.
+pub fn new_reader(raw_src: Bytes) -> Reader {
+  let src = normalize_source(raw_src)
+  let lines = split_source_lines(src)
+  let bp = if lines.is_empty() { 0 } else { lines[0].start }
+  let pad = if lines.is_empty() { 0 } else { lines[0].padding }
+  Reader{
+    source: src,
+    lines: lines,
+    line_idx: 0,
+    byte_pos: bp,
+    pad_rem: pad,
+    col_offset: 0,
+  }
+}
+
+/// Creates a `Reader` directly over already-normalized `src` and line `segments`
+/// (used by inline parsing over a block's collected segments).
+pub fn new_block_reader(src: Bytes, segments: List[Segment]) -> Reader {
+  let bp = if segments.is_empty() { 0 } else { segments[0].start }
+  let pad = if segments.is_empty() { 0 } else { segments[0].padding }
+  Reader{
+    source: src,
+    lines: segments,
+    line_idx: 0,
+    byte_pos: bp,
+    pad_rem: pad,
+    col_offset: 0,
+  }
+}
+
+/// Returns true if the reader has reached end-of-input.
+pub fn (r: Reader) is_eof() -> Bool {
+  r.line_idx >= r.lines.len()
+}
+
+/// Saves the complete reader position for exact backtracking.
+pub fn (r: Reader) save_pos() -> ReaderPos {
+  ReaderPos{
+    line_idx: r.line_idx,
+    byte_pos: r.byte_pos,
+    pad_rem: r.pad_rem,
+    col_offset: r.col_offset,
+  }
+}
+
+/// Restores a previously saved reader position.
+pub fn (var r: Reader) restore_pos(pos: ReaderPos) {
+  r.line_idx = pos.line_idx
+  r.byte_pos = pos.byte_pos
+  r.pad_rem = pos.pad_rem
+  r.col_offset = pos.col_offset
+}
+
+/// Returns the current 0-based line number and byte/padding `Segment` from the current cursor to line end.
+pub fn (r: Reader) position() -> (Int, Segment) {
+  if r.line_idx >= r.lines.len() {
+    return (r.lines.len(), empty_segment())
+  }
+  let cur = r.lines[r.line_idx]
+  (r.line_idx, segment_with_padding(r.byte_pos, cur.stop, r.pad_rem))
+}
+
+/// Moves the cursor to `(line_idx, seg)`.
+pub fn (var r: Reader) set_position(line_idx: Int, seg: Segment) {
+  r.line_idx = line_idx
+  if line_idx >= r.lines.len() {
+    r.byte_pos = 0
+    r.pad_rem = 0
+    r.col_offset = 0
+    return
+  }
+  let base = r.lines[line_idx]
+  r.byte_pos = seg.start
+  r.pad_rem = seg.padding
+  var col = base.padding
+  var i = base.start
+  while i < seg.start {
+    let c = r.source[i]
+    if c == '\t' {
+      col += tab_space(col)
+    } else {
+      col += 1
+    }
+    i += 1
+  }
+  r.col_offset = col - seg.padding
+}
+
+/// Returns the current column offset within the line (accounting for expanded tabs).
+pub fn (r: Reader) line_offset() -> Int {
+  r.col_offset
+}
+
+/// Peeks the byte at the current cursor as `0..255`, or `EOF` (`-1`) if at end-of-input.
+pub fn (r: Reader) peek() -> Int {
+  if r.line_idx >= r.lines.len() {
+    return EOF
+  }
+  if r.pad_rem > 0 {
+    return Int(' ')
+  }
+  let cur = r.lines[r.line_idx]
+  if r.byte_pos >= cur.stop {
+    return EOF
+  }
+  Int(r.source[r.byte_pos])
+}
+
+/// Peeks the remainder of the current line and its corresponding `Segment`.
+/// Returns `(b"", Segment.empty())` when at EOF.
+pub fn (r: Reader) peek_line() -> (Bytes, Segment) {
+  if r.line_idx >= r.lines.len() {
+    return (b"", empty_segment())
+  }
+  let cur = r.lines[r.line_idx]
+  let seg = segment_with_padding(r.byte_pos, cur.stop, r.pad_rem)
+  (seg.value(r.source), seg)
+}
+
+/// Advances to the beginning of the next line.
+pub fn (var r: Reader) advance_line() {
+  if r.line_idx >= r.lines.len() {
+    return
+  }
+  r.line_idx += 1
+  r.col_offset = 0
+  if r.line_idx < r.lines.len() {
+    let nxt = r.lines[r.line_idx]
+    r.byte_pos = nxt.start
+    r.pad_rem = nxt.padding
+  } else {
+    r.byte_pos = 0
+    r.pad_rem = 0
+  }
+}
+
+/// Advances to the end of the current line (and onto the next line).
+pub fn (var r: Reader) advance_to_eol() {
+  r.advance_line()
+}
+
+/// Advances the cursor by `n` bytes along the current line, moving to the next line if the current line ends.
+pub fn (var r: Reader) advance(n: Int) {
+  if n <= 0 || r.line_idx >= r.lines.len() {
+    return
+  }
+  var rem = n
+  if r.pad_rem > 0 {
+    if rem <= r.pad_rem {
+      r.pad_rem -= rem
+      r.col_offset += rem
+      return
+    }
+    rem -= r.pad_rem
+    r.col_offset += r.pad_rem
+    r.pad_rem = 0
+  }
+  let cur = r.lines[r.line_idx]
+  let avail = cur.stop - r.byte_pos
+  let step = if rem < avail { rem } else { avail }
+  var i = 0
+  while i < step {
+    let c = r.source[r.byte_pos]
+    if c == '\t' {
+      r.col_offset += tab_space(r.col_offset)
+    } else {
+      r.col_offset += 1
+    }
+    r.byte_pos += 1
+    i += 1
+  }
+  if r.byte_pos >= cur.stop {
+    r.advance_line()
+  }
+}
+
+/// Advances by `n` bytes and replaces any remaining virtual padding on the current line with `padding`.
+pub fn (var r: Reader) advance_and_set_padding(n: Int, padding: Int) {
+  let prev_line = r.line_idx
+  r.advance(n)
+  if padding > 0 && r.line_idx == prev_line && r.line_idx < r.lines.len() {
+    r.pad_rem = padding
+    r.col_offset -= padding
+  }
+}
+
+/// Skips `' '` and `'\t'` bytes on the current line and returns `(bytes_skipped, virtual_padding_skipped)`.
+pub fn (var r: Reader) skip_spaces() -> (Int, Int) {
+  if r.line_idx >= r.lines.len() {
+    return (0, 0)
+  }
+  let pad_skipped = r.pad_rem
+  r.col_offset += pad_skipped
+  r.pad_rem = 0
+  let cur = r.lines[r.line_idx]
+  var count = pad_skipped
+  while r.byte_pos < cur.stop {
+    let c = r.source[r.byte_pos]
+    if c == ' ' {
+      r.col_offset += 1
+      r.byte_pos += 1
+      count += 1
+    } else if c == '\t' {
+      r.col_offset += tab_space(r.col_offset)
+      r.byte_pos += 1
+      count += 1
+    } else {
+      break
+    }
+  }
+  if r.byte_pos >= cur.stop {
+    r.advance_line()
+  }
+  (count, pad_skipped)
+}
+
+/// Peeks the UTF-8 rune immediately BEFORE the current cursor position in `source`, if any.
+pub fn (r: Reader) preceding_character() -> Rune? {
+  if r.line_idx >= r.lines.len() {
+    if r.source.is_empty() {
+      return None
+    }
+    let (ru, _) = decode_last_rune(r.source, r.source.len())
+    return Some(ru)
+  }
+  if r.pad_rem > 0 {
+    return Some(' ')
+  }
+  let cur = r.lines[r.line_idx]
+  if r.byte_pos <= cur.start {
+    if cur.padding > 0 {
+      return Some(' ')
+    }
+    if r.line_idx == 0 {
+      return None
+    }
+    let prev = r.lines[r.line_idx - 1]
+    if prev.stop <= prev.start {
+      return None
+    }
+    let (ru, _) = decode_last_rune(r.source, prev.stop)
+    return Some(ru)
+  }
+  let (ru, _) = decode_last_rune(r.source, r.byte_pos)
+  Some(ru)
+}
+
+/// Finds the first line at or after `r.line_idx` whose remaining text starts with `needle` (or contains if `anywhere`).
+pub fn (r: Reader) match_bytes_in_line(line: Bytes, needle: Bytes) -> Int {
+  line.find(needle) ?? -1
+}

@@ -1,0 +1,140 @@
+/// Core interfaces (`FlagValue`, `Flag`, `Flags`) and flag naming validation helpers.
+
+/// Parses and stores a single runtime configuration parameter value.
+/// Equivalent to Go `flag.Value` plus optional `ffval` metadata (`is_bool_flag`, `get_placeholder`, `reset`).
+pub interface FlagValue {
+  /// Parses `s` and updates the stored value.
+  fn set(var self, s: Str) -> () ! FfErr
+  /// Formats the current value as a string.
+  fn to_str(self) -> Str
+  /// Returns `true` when this flag behaves as a boolean switch (`--flag` defaults to `true`).
+  fn is_bool_flag(self) -> Bool
+  /// Returns the default help placeholder string for this value type (e.g. `"STRING"`, `"INT"`).
+  fn get_placeholder(self) -> Str
+  /// Resets the stored value back to its initial default state.
+  fn reset(var self) -> () ! FfErr
+}
+
+/// Describes a single runtime configuration parameter defined inside a `Flags` set.
+pub interface Flag {
+  /// Returns the name of the owning flag set, used by help rendering to group sections.
+  fn get_flags_name(self) -> Str
+  /// Returns the single-rune short name for this flag (e.g. `'f'`), if defined.
+  fn get_short_name(self) -> Rune?
+  /// Returns the long name for this flag (e.g. `"foo"`), if defined.
+  fn get_long_name(self) -> Str?
+  /// Returns the placeholder text rendered after flag names in usage output.
+  fn get_placeholder(self) -> Str
+  /// Returns the short usage description for this flag.
+  fn get_usage(self) -> Str
+  /// Returns the help-text default representation (`""` if omitted or suppressed).
+  fn get_default(self) -> Str
+  /// Parses `s` and sets the flag value, marking the flag as set.
+  fn set_value(var self, s: Str) -> () ! FfErr
+  /// Returns the current value of the flag as a string.
+  fn get_value(self) -> Str
+  /// Returns the individual values for list-like flags (or `[get_value()]` for scalar flags).
+  fn get_values(self) -> List[Str]
+  /// Returns `true` if `set_value` has succeeded on this flag.
+  fn is_set(self) -> Bool
+  /// Returns `true` if this is a boolean flag.
+  fn is_bool_flag(self) -> Bool
+  /// Returns `true` if this flag belongs to a std-style single-dash long-flag adapter.
+  fn is_std_flag(self) -> Bool
+}
+
+/// Describes a collection of flags, such as `FlagSet`, associated with a program or `Command`.
+pub interface Flags {
+  /// Returns the name of this flag set.
+  fn get_name(self) -> Str
+  /// Parses CLI arguments (excluding program name) and saves leftover positional args.
+  fn parse(var self, args: List[Str]) -> () ! FfErr
+  /// Returns `true` if the flag set has completed a parse pass.
+  fn is_parsed(self) -> Bool
+  /// Returns all flags visible to this flag set, including parent flag sets in child-first order.
+  fn walk_flags_list(self) -> List[Flag]
+  /// Finds and returns the first flag matching `name` by long name or single-rune short name.
+  fn get_flag(self, name: Str) -> Flag?
+  /// Finds the flag matching `name` and sets its value to `value`.
+  fn set_flag_value(var self, name: Str, value: Str) -> () ! FfErr
+  /// Returns positional arguments left over after `parse`.
+  fn get_args(self) -> List[Str]
+  /// Resets this flag set and all flags defined directly in it back to initial defaults.
+  fn reset(var self) -> () ! FfErr
+  /// Returns this flag set's parent `Flags`, if one is attached.
+  fn get_parent(self) -> Flags?
+  /// Replaces this flag set's attached parent `Flags` with `parent`.
+  fn replace_parent(var self, parent: Flags?)
+}
+
+/// Calls `visit` for every flag visible in `fs`, stopping early if `visit` returns `Err`.
+pub fn walk_flags[E, fx: Effects](fs: Flags, visit: fn(Flag) -> () ! E uses fx) -> () ! E uses fx {
+  for f in fs.walk_flags_list() {
+    visit(f)?
+  }
+}
+
+/// Validates that `short` is neither NUL nor Unicode replacement U+FFFD.
+pub fn is_valid_short_name(short: Rune) -> Bool {
+  let code = Int(short)
+  code != 0 && code != 0xFFFD
+}
+
+/// Validates that `long` is non-empty and contains no whitespace, NUL, quotes, backticks, or backslashes.
+pub fn is_valid_long_name(long: Str) -> Bool {
+  if long.is_empty() {
+    return false
+  }
+  for r in long.runes() {
+    let c = Int(r)
+    if c == 0 || c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x85 || c == 0xA0 || c == 0x22 || c == 0x27 || c == 0x60 || c == 0x5C {
+      return false
+    }
+  }
+  true
+}
+
+/// Formats a flag's `-s, --long` display string for error messages.
+pub fn get_flag_name_string(f: Flag) -> Str {
+  var names: List[Str] = []
+  if let Some(short) = f.get_short_name() {
+    names.push("-${short}")
+  }
+  if let Some(long) = f.get_long_name() {
+    names.push("--${long}")
+  }
+  names.join(", ")
+}
+
+/// Canonical identifier of a flag for deduplication across CLI, env, and config file stages.
+pub fn flag_identity_key(f: Flag) -> Str {
+  "${f.get_flags_name()}::${get_flag_name_string(f)}"
+}
+
+/// Returns the preferred lookup key (`long` name if defined, else single-rune `short` name) for `f`.
+pub fn flag_lookup_key(f: Flag) -> Str {
+  if let Some(long) = f.get_long_name() {
+    return long
+  }
+  if let Some(short) = f.get_short_name() {
+    return "${short}"
+  }
+  ""
+}
+
+/// Extracts the first `` `placeholder` `` backtick-delimited substring from `usage`, if present.
+pub fn extract_backtick_placeholder(usage: Str) -> Str? {
+  if let Some(start) = usage.find("`") {
+    let rest = usage[start + 1..usage.len()]
+    if let Some(end) = rest.find("`") {
+      return Some(rest[0..end])
+    }
+  }
+  None
+}
+
+/// Wraps an error returned during flag parsing/setting with the flag's name prefix.
+pub fn new_flag_error(f: Flag, err: FfErr) -> FfErr {
+  let prefix = get_flag_name_string(f)
+  FfErr.FlagValueErr(flag_name: prefix, msg: err.display())
+}

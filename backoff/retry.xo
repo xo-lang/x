@@ -1,0 +1,229 @@
+// Retry functions ported from cenkalti/backoff.
+use std/task
+
+/// Internal classification of an operation failure for the shared retry loop.
+enum ClassifiedErr[E] {
+  StopPermanent(last_err: E)
+  TryAgain(last_err: E, retry_after: Duration?)
+}
+
+/// Shared retry engine used by `retry`, `retry_notify`, `retry_with_data`,
+/// `retry_notify_with_data`, `retry_plain`, and `retry_notify_plain`.
+fn retry_loop[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects, rfx: Effects, nfx: Effects](
+  op: fn() -> T ! E uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  classify: fn(E) -> ClassifiedErr[E] uses rfx,
+  notify: fn(E, Duration) -> () uses nfx,
+  max_tries: Int,
+  max_elapsed_time: Duration,
+) -> T ! RetryError[E] uses (fx, cfx, ofx, rfx, nfx) {
+  var bo = b
+  let started_at = clock.now()
+  bo.reset()
+  var num_tries = 1
+  while true {
+    match op() {
+      Ok(v) => return Ok(v)
+      Err(err) => {
+        var last_err = err
+        var retry_after_dur: Duration? = None
+        match classify(err) {
+          StopPermanent(pe) => {
+            return Err(RetryError{last_err: pe, cause: RetryCause.Permanent})
+          }
+          TryAgain(le, ra) => {
+            last_err = le
+            retry_after_dur = ra
+          }
+        }
+        if max_tries > 0 && num_tries >= max_tries {
+          return Err(RetryError{last_err: last_err, cause: RetryCause.Exhausted})
+        }
+        if task.is_canceled() {
+          return Err(RetryError{last_err: last_err, cause: RetryCause.Canceled})
+        }
+        var next = bo.next_back_off()
+        if next == STOP {
+          return Err(RetryError{last_err: last_err, cause: RetryCause.Exhausted})
+        }
+        if let Some(d) = retry_after_dur {
+          next = d
+          bo.reset()
+        }
+        if next < 0s {
+          next = 0s
+        }
+        if max_elapsed_time > 0s {
+          let elapsed = clock.since(started_at)
+          if elapsed >= max_elapsed_time || next > max_elapsed_time - elapsed {
+            return Err(RetryError{last_err: last_err, cause: RetryCause.MaxElapsedTime})
+          }
+        }
+        notify(err, next)
+        if task.is_canceled() {
+          return Err(RetryError{last_err: last_err, cause: RetryCause.Canceled})
+        }
+        match clock.sleep_or_cancel(next) {
+          Ok(_) => {
+            if task.is_canceled() {
+              return Err(RetryError{last_err: last_err, cause: RetryCause.Canceled})
+            }
+          }
+          Err(Canceled) => {
+            return Err(RetryError{last_err: last_err, cause: RetryCause.Canceled})
+          }
+        }
+        num_tries += 1
+      }
+    }
+  }
+  fault("unreachable")
+}
+
+fn classify_op_err[E: Display](err: OpErr[E]) -> ClassifiedErr[OpErr[E]] {
+  match err {
+    Permanent(perm) => ClassifiedErr.StopPermanent(last_err: OpErr.Transient(perm.err))
+    RetryAfter(ra) => {
+      let le = match ra.err {
+        Some(cause) => OpErr.Transient(cause)
+        None => err
+      }
+      ClassifiedErr.TryAgain(last_err: le, retry_after: Some(ra.duration))
+    }
+    Transient(_) => ClassifiedErr.TryAgain(last_err: err, retry_after: None)
+  }
+}
+
+/// Executes `op` until it succeeds, returns a permanent error, exceeds `max_tries`
+/// or `max_elapsed_time`, `b.next_back_off` returns `STOP`, or the task is canceled.
+///
+/// Always calls `op` at least once and resets `b` before the first attempt.
+pub fn retry[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects](
+  op: fn() -> T ! OpErr[E] uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[OpErr[E]] uses (fx, cfx, ofx) {
+  retry_notify(
+    op,
+    b,
+    clock,
+    fn(_e: OpErr[E], _d: Duration) {},
+    max_tries: max_tries,
+    max_elapsed_time: max_elapsed_time,
+  )
+}
+
+/// Like `retry`, calling `notify(err, delay)` before each backoff sleep.
+/// `notify` is not called for the terminal failure.
+pub fn retry_notify[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects, nfx: Effects](
+  op: fn() -> T ! OpErr[E] uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  notify: fn(OpErr[E], Duration) -> () uses nfx,
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[OpErr[E]] uses (fx, cfx, ofx, nfx) {
+  retry_loop(
+    op,
+    b,
+    clock,
+    fn(e: OpErr[E]) { classify_op_err(e) },
+    notify,
+    max_tries,
+    max_elapsed_time,
+  )
+}
+
+/// Alias for `retry` matching `cenkalti/backoff`'s `RetryWithData` naming.
+pub fn retry_with_data[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects](
+  op: fn() -> T ! OpErr[E] uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[OpErr[E]] uses (fx, cfx, ofx) {
+  retry(op, b, clock, max_tries: max_tries, max_elapsed_time: max_elapsed_time)
+}
+
+/// Alias for `retry_notify` matching `cenkalti/backoff`'s `RetryNotifyWithData` naming.
+pub fn retry_notify_with_data[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects, nfx: Effects](
+  op: fn() -> T ! OpErr[E] uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  notify: fn(OpErr[E], Duration) -> () uses nfx,
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[OpErr[E]] uses (fx, cfx, ofx, nfx) {
+  retry_notify(op, b, clock, notify, max_tries: max_tries, max_elapsed_time: max_elapsed_time)
+}
+
+/// Retries a plain failing operation `op: fn() -> T ! E` directly without `OpErr` wrapping,
+/// treating every `E` as retryable.
+pub fn retry_plain[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects](
+  op: fn() -> T ! E uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[E] uses (fx, cfx, ofx) {
+  retry_notify_with(
+    op,
+    b,
+    clock,
+    fn(_e: E, _d: Duration) {},
+    fn(_e: E) { true },
+    max_tries: max_tries,
+    max_elapsed_time: max_elapsed_time,
+  )
+}
+
+/// Retries a plain failing operation `op: fn() -> T ! E`, filtering retryability
+/// via `retryable(err)`.
+pub fn retry_with[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects, rfx: Effects](
+  op: fn() -> T ! E uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  retryable: fn(E) -> Bool uses rfx,
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[E] uses (fx, cfx, ofx, rfx) {
+  retry_notify_with(
+    op,
+    b,
+    clock,
+    fn(_e: E, _d: Duration) {},
+    retryable,
+    max_tries: max_tries,
+    max_elapsed_time: max_elapsed_time,
+  )
+}
+
+/// Like `retry_with`, calling `notify(err, delay)` before each backoff sleep.
+pub fn retry_notify_with[T, E: Display, fx: Effects, cfx: Effects, ofx: Effects, rfx: Effects, nfx: Effects](
+  op: fn() -> T ! E uses ofx,
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  notify: fn(E, Duration) -> () uses nfx,
+  retryable: fn(E) -> Bool uses rfx,
+  max_tries: Int = 0,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> T ! RetryError[E] uses (fx, cfx, ofx, rfx, nfx) {
+  retry_loop(
+    op,
+    b,
+    clock,
+    fn(e: E) {
+      if retryable(e) {
+        ClassifiedErr.TryAgain(last_err: e, retry_after: None)
+      } else {
+        ClassifiedErr.StopPermanent(last_err: e)
+      }
+    },
+    notify,
+    max_tries,
+    max_elapsed_time,
+  )
+}

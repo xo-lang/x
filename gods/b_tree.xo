@@ -1,0 +1,846 @@
+// Arena-indexed B-Tree (`BTree[K, V]`) of arbitrary order `m >= 3` with
+// zero RC cycles, node splitting/merging/borrowing, bidirectional iterator, and JSON codecs.
+
+use std/json
+
+struct BNode[K, V] {
+  parent: Int
+  entries: List[(K, V)]
+  children: List[Int]
+  alive: Bool
+}
+
+/// Balanced multi-way search tree (B-tree) of order `m >= 3`, stored in an
+/// integer-indexed flat arena so parent links create zero RC cycles.
+pub struct BTree[K, V] {
+  nodes: List[BNode[K, V]]
+  free: List[Int]
+  root: Int
+  len: Int
+  m: Int
+  cmp: fn(K, K) -> Ordering
+}
+
+enum BIterPos {
+  Begin
+  Between
+  End
+}
+
+/// Stateful bidirectional in-order iterator over `BTree[K, V]`.
+pub struct BTreeIterator[K, V] {
+  tree: BTree[K, V]
+  node_idx: Int
+  entry_key: K?
+  pos: BIterPos
+}
+
+/// Creates a new B-tree of order `order >= 3` using the natural `Ord` comparator on `K`.
+pub fn b_tree[K: Ord, V](order: Int) -> BTree[K, V] ! GodsErr {
+  b_tree_with[K, V](order, fn(a: K, b: K) -> Ordering { a.cmp(b) })
+}
+
+/// Creates a new B-tree of order `order >= 3` using custom comparator `cmp`.
+pub fn b_tree_with[K, V](order: Int, cmp: fn(K, K) -> Ordering) -> BTree[K, V] ! GodsErr {
+  if order < 3 {
+    return Err(GodsErr.InvalidOrder(order: order))
+  }
+  BTree[K, V]{nodes: [], free: [], root: -1, len: 0, m: order, cmp: cmp}
+}
+
+fn (var self: BTree[K, V]) alloc_node(parent: Int, entries: List[(K, V)], children: List[Int]) -> Int {
+  let node = BNode[K, V]{
+    parent: parent,
+    entries: entries,
+    children: children,
+    alive: true,
+  }
+  if !self.free.is_empty() {
+    let idx = self.free.pop().or_fault("empty free list")
+    self.nodes[idx] = node
+    return idx
+  }
+  let idx = self.nodes.len()
+  self.nodes.push(node)
+  idx
+}
+
+fn (var self: BTree[K, V]) free_node(idx: Int) {
+  self.nodes[idx] = BNode[K, V]{parent: -1, entries: [], children: [], alive: false}
+  self.free.push(idx)
+}
+
+fn (var self: BTree[K, V]) set_parent(children: List[Int], parent: Int) {
+  for ch in children {
+    self.nodes[ch].parent = parent
+  }
+}
+
+fn (self: BTree[K, V]) is_leaf(idx: Int) -> Bool {
+  self.nodes[idx].children.is_empty()
+}
+
+fn (self: BTree[K, V]) max_entries() -> Int { self.m - 1 }
+
+fn (self: BTree[K, V]) min_children() -> Int { (self.m + 1) / 2 }
+
+fn (self: BTree[K, V]) min_entries() -> Int { self.min_children() - 1 }
+
+fn (self: BTree[K, V]) middle() -> Int { (self.m - 1) / 2 }
+
+fn (self: BTree[K, V]) should_split(idx: Int) -> Bool {
+  self.nodes[idx].entries.len() > self.max_entries()
+}
+
+/// Binary searches `node.entries` for `key`, returning `(index, found)`.
+fn (self: BTree[K, V]) search_in_node(idx: Int, key: K) -> (Int, Bool) {
+  let entries = self.nodes[idx].entries
+  var low = 0
+  var high = entries.len() - 1
+  while low <= high {
+    let mid = (high + low) / 2
+    let (mk, _) = entries[mid]
+    match self.cmp(key, mk) {
+      Greater => low = mid + 1
+      Less => high = mid - 1
+      Equal => return (mid, true)
+    }
+  }
+  (low, false)
+}
+
+/// Searches down the tree for `key`, returning `(node_idx, entry_idx, found)`.
+fn (self: BTree[K, V]) search_tree(key: K) -> (Int, Int, Bool) {
+  if self.root < 0 {
+    return (-1, -1, false)
+  }
+  var cur = self.root
+  while true {
+    let (pos, found) = self.search_in_node(cur, key)
+    if found {
+      return (cur, pos, true)
+    }
+    if self.is_leaf(cur) {
+      return (-1, -1, false)
+    }
+    cur = self.nodes[cur].children[pos]
+  }
+  (-1, -1, false)
+}
+
+fn (self: BTree[K, V]) find_child_pos(parent: Int, child_idx: Int) -> Int {
+  let chs = self.nodes[parent].children
+  var i = 0
+  while i < chs.len() {
+    if chs[i] == child_idx {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+/// Inserts `(key, value)` into the B-tree, updating existing keys in-place.
+pub fn (var self: BTree[K, V]) put(key: K, value: V) {
+  let entry = (key, value)
+  if self.root < 0 {
+    self.root = self.alloc_node(-1, [entry], [])
+    self.len = 1
+    return ()
+  }
+  if self.insert_at(self.root, entry) {
+    self.len += 1
+  }
+}
+
+fn (var self: BTree[K, V]) insert_at(idx: Int, entry: (K, V)) -> Bool {
+  if self.is_leaf(idx) {
+    return self.insert_into_leaf(idx, entry)
+  }
+  let (key, _) = entry
+  let (pos, found) = self.search_in_node(idx, key)
+  if found {
+    self.nodes[idx].entries[pos] = entry
+    return false
+  }
+  self.insert_at(self.nodes[idx].children[pos], entry)
+}
+
+fn (var self: BTree[K, V]) insert_into_leaf(idx: Int, entry: (K, V)) -> Bool {
+  let (key, _) = entry
+  let (pos, found) = self.search_in_node(idx, key)
+  if found {
+    self.nodes[idx].entries[pos] = entry
+    return false
+  }
+  self.nodes[idx].entries.insert(pos, entry)
+  self.split(idx)
+  true
+}
+
+fn (var self: BTree[K, V]) split(idx: Int) {
+  if !self.should_split(idx) {
+    return ()
+  }
+  if idx == self.root {
+    self.split_root()
+  } else {
+    self.split_non_root(idx)
+  }
+}
+
+fn (var self: BTree[K, V]) split_root() {
+  let mid = self.middle()
+  let old_root = self.root
+  let old_entries = self.nodes[old_root].entries
+  let old_children = self.nodes[old_root].children
+
+  let left_entries = old_entries[0..mid]
+  let right_entries = old_entries[(mid + 1)..old_entries.len()]
+  var left_children: List[Int] = []
+  var right_children: List[Int] = []
+  if !old_children.is_empty() {
+    left_children = old_children[0..(mid + 1)]
+    right_children = old_children[(mid + 1)..old_children.len()]
+  }
+
+  let left = self.alloc_node(-1, left_entries, left_children)
+  let right = self.alloc_node(-1, right_entries, right_children)
+  if !left_children.is_empty() {
+    self.set_parent(left_children, left)
+    self.set_parent(right_children, right)
+  }
+
+  let new_root = self.alloc_node(-1, [old_entries[mid]], [left, right])
+  self.nodes[left].parent = new_root
+  self.nodes[right].parent = new_root
+  self.root = new_root
+  self.free_node(old_root)
+}
+
+fn (var self: BTree[K, V]) split_non_root(idx: Int) {
+  let mid = self.middle()
+  let parent = self.nodes[idx].parent
+  let child_pos = self.find_child_pos(parent, idx)
+  let old_entries = self.nodes[idx].entries
+  let old_children = self.nodes[idx].children
+  let mid_entry = old_entries[mid]
+
+  let left_entries = old_entries[0..mid]
+  let right_entries = old_entries[(mid + 1)..old_entries.len()]
+  var left_children: List[Int] = []
+  var right_children: List[Int] = []
+  if !old_children.is_empty() {
+    left_children = old_children[0..(mid + 1)]
+    right_children = old_children[(mid + 1)..old_children.len()]
+  }
+
+  let left = self.alloc_node(parent, left_entries, left_children)
+  let right = self.alloc_node(parent, right_entries, right_children)
+  if !left_children.is_empty() {
+    self.set_parent(left_children, left)
+    self.set_parent(right_children, right)
+  }
+
+  self.free_node(idx)
+  self.nodes[parent].entries.insert(child_pos, mid_entry)
+  self.nodes[parent].children[child_pos] = left
+  self.nodes[parent].children.insert(child_pos + 1, right)
+  self.split(parent)
+}
+
+/// Returns the value associated with `key`, or `None` if absent.
+pub fn (self: BTree[K, V]) get(key: K) -> V? {
+  let (node_idx, entry_idx, found) = self.search_tree(key)
+  if !found {
+    return None
+  }
+  let (_, v) = self.nodes[node_idx].entries[entry_idx]
+  Some(v)
+}
+
+/// Removes `key` from the tree if present.
+pub fn (var self: BTree[K, V]) remove(key: K) {
+  let (node_idx, entry_idx, found) = self.search_tree(key)
+  if found {
+    self.delete_entry_at(node_idx, entry_idx)
+    self.len -= 1
+  }
+}
+
+fn (var self: BTree[K, V]) delete_entry_at(idx: Int, entry_idx: Int) {
+  if self.is_leaf(idx) {
+    let _ = self.nodes[idx].entries.remove_at(entry_idx)
+    self.rebalance(idx)
+    if self.root >= 0 && self.nodes[self.root].entries.is_empty() {
+      self.free_node(self.root)
+      self.root = -1
+    }
+    return ()
+  }
+  let left_largest = self.right_idx_from(self.nodes[idx].children[entry_idx])
+  let last_pos = self.nodes[left_largest].entries.len() - 1
+  self.nodes[idx].entries[entry_idx] = self.nodes[left_largest].entries[last_pos]
+  let _ = self.nodes[left_largest].entries.remove_at(last_pos)
+  self.rebalance(left_largest)
+}
+
+fn (var self: BTree[K, V]) rebalance(idx: Int) {
+  if idx < 0 || self.nodes[idx].entries.len() >= self.min_entries() {
+    return ()
+  }
+  let parent = self.nodes[idx].parent
+  if parent < 0 {
+    return ()
+  }
+  let child_pos = self.find_child_pos(parent, idx)
+
+  // Try borrowing from left sibling.
+  if child_pos > 0 {
+    let left_sib = self.nodes[parent].children[child_pos - 1]
+    if self.nodes[left_sib].entries.len() > self.min_entries() {
+      let sep = self.nodes[parent].entries[child_pos - 1]
+      self.nodes[idx].entries.insert(0, sep)
+      let donor = self.nodes[left_sib].entries.pop().or_fault("empty left sibling")
+      self.nodes[parent].entries[child_pos - 1] = donor
+      if !self.is_leaf(left_sib) {
+        let moved_child = self.nodes[left_sib].children.pop().or_fault("empty sibling children")
+        self.nodes[moved_child].parent = idx
+        self.nodes[idx].children.insert(0, moved_child)
+      }
+      return ()
+    }
+  }
+
+  // Try borrowing from right sibling.
+  if child_pos + 1 < self.nodes[parent].children.len() {
+    let right_sib = self.nodes[parent].children[child_pos + 1]
+    if self.nodes[right_sib].entries.len() > self.min_entries() {
+      let sep = self.nodes[parent].entries[child_pos]
+      self.nodes[idx].entries.push(sep)
+      let donor = self.nodes[right_sib].entries.remove_at(0)
+      self.nodes[parent].entries[child_pos] = donor
+      if !self.is_leaf(right_sib) {
+        let moved_child = self.nodes[right_sib].children.remove_at(0)
+        self.nodes[moved_child].parent = idx
+        self.nodes[idx].children.push(moved_child)
+      }
+      return ()
+    }
+  }
+
+  // Merge with right sibling if available, otherwise left sibling.
+  if child_pos + 1 < self.nodes[parent].children.len() {
+    let right_sib = self.nodes[parent].children[child_pos + 1]
+    let sep = self.nodes[parent].entries.remove_at(child_pos)
+    self.nodes[idx].entries.push(sep)
+    for e in self.nodes[right_sib].entries {
+      self.nodes[idx].entries.push(e)
+    }
+    let r_children = self.nodes[right_sib].children
+    for ch in r_children {
+      self.nodes[idx].children.push(ch)
+      self.nodes[ch].parent = idx
+    }
+    let _ = self.nodes[parent].children.remove_at(child_pos + 1)
+    self.free_node(right_sib)
+  } else if child_pos > 0 {
+    let left_sib = self.nodes[parent].children[child_pos - 1]
+    let sep = self.nodes[parent].entries.remove_at(child_pos - 1)
+    var merged_entries = self.nodes[left_sib].entries
+    merged_entries.push(sep)
+    for e in self.nodes[idx].entries {
+      merged_entries.push(e)
+    }
+    self.nodes[idx].entries = merged_entries
+
+    let l_children = self.nodes[left_sib].children
+    var merged_children = l_children[0..l_children.len()]
+    self.set_parent(l_children, idx)
+    for ch in self.nodes[idx].children {
+      merged_children.push(ch)
+    }
+    self.nodes[idx].children = merged_children
+    let _ = self.nodes[parent].children.remove_at(child_pos - 1)
+    self.free_node(left_sib)
+  }
+
+  // Collapse root when parent was root and became empty.
+  if parent == self.root && self.nodes[self.root].entries.is_empty() {
+    let old_root = self.root
+    self.root = idx
+    self.nodes[idx].parent = -1
+    self.free_node(old_root)
+    return ()
+  }
+
+  self.rebalance(parent)
+}
+
+fn (self: BTree[K, V]) left_idx_from(start: Int) -> Int {
+  if start < 0 {
+    return -1
+  }
+  var cur = start
+  while !self.is_leaf(cur) {
+    cur = self.nodes[cur].children[0]
+  }
+  cur
+}
+
+fn (self: BTree[K, V]) right_idx_from(start: Int) -> Int {
+  if start < 0 {
+    return -1
+  }
+  var cur = start
+  while !self.is_leaf(cur) {
+    let chs = self.nodes[cur].children
+    cur = chs[chs.len() - 1]
+  }
+  cur
+}
+
+/// Returns `true` if empty.
+pub fn (self: BTree[K, V]) empty() -> Bool { self.len == 0 }
+
+/// Returns total number of key/value entries.
+pub fn (self: BTree[K, V]) size() -> Int { self.len }
+
+/// Returns height (number of levels; `0` if empty).
+pub fn (self: BTree[K, V]) height() -> Int {
+  var h = 0
+  var cur = self.root
+  while cur >= 0 {
+    h += 1
+    if self.is_leaf(cur) {
+      break
+    }
+    cur = self.nodes[cur].children[0]
+  }
+  h
+}
+
+/// Returns the minimum `(key, value)` entry, or `None` if empty.
+pub fn (self: BTree[K, V]) left() -> (K, V)? {
+  let idx = self.left_idx_from(self.root)
+  if idx < 0 { None } else { Some(self.nodes[idx].entries[0]) }
+}
+
+/// Returns the minimum key, or `None` if empty.
+pub fn (self: BTree[K, V]) left_key() -> K? {
+  match self.left() {
+    Some((k, _)) => Some(k)
+    None => None
+  }
+}
+
+/// Returns the value of the minimum key, or `None` if empty.
+pub fn (self: BTree[K, V]) left_value() -> V? {
+  match self.left() {
+    Some((_, v)) => Some(v)
+    None => None
+  }
+}
+
+/// Returns the maximum `(key, value)` entry, or `None` if empty.
+pub fn (self: BTree[K, V]) right() -> (K, V)? {
+  let idx = self.right_idx_from(self.root)
+  if idx < 0 {
+    return None
+  }
+  let es = self.nodes[idx].entries
+  Some(es[es.len() - 1])
+}
+
+/// Returns the maximum key, or `None` if empty.
+pub fn (self: BTree[K, V]) right_key() -> K? {
+  match self.right() {
+    Some((k, _)) => Some(k)
+    None => None
+  }
+}
+
+/// Returns the value of the maximum key, or `None` if empty.
+pub fn (self: BTree[K, V]) right_value() -> V? {
+  match self.right() {
+    Some((_, v)) => Some(v)
+    None => None
+  }
+}
+
+/// Removes all entries from the tree.
+pub fn (var self: BTree[K, V]) clear() {
+  self.nodes = []
+  self.free = []
+  self.root = -1
+  self.len = 0
+}
+
+/// Returns all keys in ascending order.
+pub fn (self: BTree[K, V]) keys() -> List[K] {
+  var out = List[K].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.key())
+  }
+  out
+}
+
+/// Returns all values in ascending key order.
+pub fn (self: BTree[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.value())
+  }
+  out
+}
+
+fn (self: BTree[K, V]) render_node(idx: Int, level: Int, var sb: StrBuilder) {
+  let entries = self.nodes[idx].entries
+  let children = self.nodes[idx].children
+  var e = 0
+  while e < entries.len() + 1 {
+    if e < children.len() {
+      self.render_node(children[e], level + 1, sb)
+    }
+    if e < entries.len() {
+      sb.write("    ".repeat(level))
+      let (k, _) = entries[e]
+      sb.write(k.debug())
+      sb.write("\n")
+    }
+    e += 1
+  }
+}
+
+/// Returns string representation matching `gods` BTree output.
+pub fn (self: BTree[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("BTree\n")
+  if self.root >= 0 {
+    self.render_node(self.root, 0, sb)
+  }
+  sb.freeze()
+}
+
+/// Verifies all Knuth B-tree invariants: entry counts, child counts, parent links,
+/// uniform leaf depth, and strictly ascending sorted keys.
+pub fn (self: BTree[K, V]) verify_invariants() -> Bool {
+  if self.root < 0 {
+    return self.len == 0
+  }
+  if self.nodes[self.root].parent != -1 {
+    return false
+  }
+  let ks = self.keys()
+  if ks.len() != self.len {
+    return false
+  }
+  var i = 1
+  while i < ks.len() {
+    if self.cmp(ks[i - 1], ks[i]) != Ordering.Less {
+      return false
+    }
+    i += 1
+  }
+  let (ok, _depth) = self.check_subtree(self.root, -1, true)
+  ok
+}
+
+fn (self: BTree[K, V]) check_subtree(idx: Int, expected_parent: Int, is_root: Bool) -> (Bool, Int) {
+  let n = self.nodes[idx]
+  if !n.alive || n.parent != expected_parent {
+    return (false, 0)
+  }
+  let ne = n.entries.len()
+  let nc = n.children.len()
+  if ne > self.max_entries() {
+    return (false, 0)
+  }
+  if is_root {
+    if ne < 1 {
+      return (false, 0)
+    }
+  } else {
+    if ne < self.min_entries() {
+      return (false, 0)
+    }
+  }
+  if nc == 0 {
+    return (true, 1)
+  }
+  if nc != ne + 1 {
+    return (false, 0)
+  }
+  var expected_depth = -1
+  for ch in n.children {
+    let (ok, d) = self.check_subtree(ch, idx, false)
+    if !ok {
+      return (false, 0)
+    }
+    if expected_depth < 0 {
+      expected_depth = d
+    } else if d != expected_depth {
+      return (false, 0)
+    }
+  }
+  (true, expected_depth + 1)
+}
+
+/// Encodes `BTree[Str, V]` as a JSON object sorted by keys.
+pub fn b_tree_to_json[V: Json](tree: BTree[Str, V]) -> Bytes {
+  var bb = BytesBuilder.new()
+  bb.write_byte(UInt8('{'))
+  var it = tree.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      bb.write_byte(UInt8(','))
+    }
+    first = false
+    bb.write(json.encode(it.key()))
+    bb.write_byte(UInt8(':'))
+    bb.write(json.encode(it.value()))
+  }
+  bb.write_byte(UInt8('}'))
+  bb.freeze()
+}
+
+/// Decodes a JSON object into a `BTree[Str, V]` of `order >= 3`.
+pub fn b_tree_from_json[V: Json](data: Bytes, order: Int) -> BTree[Str, V] ! GodsErr {
+  var tree = b_tree[Str, V](order)?
+  let items = json.decode[Map[Str, V]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  for (k, v) in items.entries() {
+    tree.put(k, v)
+  }
+  tree
+}
+
+// --- EnumerableWithKey ---
+
+/// Calls `f(key, value)` in ascending key order.
+pub fn (self: BTree[K, V]) each[fx: Effects](f: fn(K, V) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.key(), it.value())
+  }
+}
+
+/// Returns `true` if `f(key, value)` is `true` for at least one entry.
+pub fn (self: BTree[K, V]) any[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(key, value)` is `true` for all entries.
+pub fn (self: BTree[K, V]) all[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.key(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns the first `(key, value)` matching `f`, or `None`.
+pub fn (self: BTree[K, V]) find[fx: Effects](f: fn(K, V) -> Bool uses fx) -> (K, V)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let k = it.key()
+    let v = it.value()
+    if f(k, v) {
+      return Some((k, v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional in-order iterator starting before the first element.
+pub fn (self: BTree[K, V]) iterator() -> BTreeIterator[K, V] {
+  BTreeIterator[K, V]{tree: self, node_idx: -1, entry_key: None, pos: BIterPos.Begin}
+}
+
+/// Advances to the next key in ascending order.
+pub fn (var it: BTreeIterator[K, V]) next() -> Bool {
+  match it.pos {
+    End => return false
+    Begin => {
+      let left = it.tree.left_idx_from(it.tree.root)
+      if left < 0 {
+        it.end()
+        return false
+      }
+      it.node_idx = left
+      let (k, _) = it.tree.nodes[left].entries[0]
+      it.entry_key = Some(k)
+      it.pos = BIterPos.Between
+      return true
+    }
+    Between => ()
+  }
+
+  let cur_key = it.entry_key.or_fault("BTreeIterator invalid state")
+  let (e, _) = it.tree.search_in_node(it.node_idx, cur_key)
+  let children = it.tree.nodes[it.node_idx].children
+  if e + 1 < children.len() {
+    var cur = children[e + 1]
+    while !it.tree.nodes[cur].children.is_empty() {
+      cur = it.tree.nodes[cur].children[0]
+    }
+    it.node_idx = cur
+    let (k, _) = it.tree.nodes[cur].entries[0]
+    it.entry_key = Some(k)
+    it.pos = BIterPos.Between
+    return true
+  }
+  let entries = it.tree.nodes[it.node_idx].entries
+  if e + 1 < entries.len() {
+    let (k, _) = entries[e + 1]
+    it.entry_key = Some(k)
+    it.pos = BIterPos.Between
+    return true
+  }
+  var cur_node = it.node_idx
+  while it.tree.nodes[cur_node].parent >= 0 {
+    let p = it.tree.nodes[cur_node].parent
+    let (pe, _) = it.tree.search_in_node(p, cur_key)
+    let p_entries = it.tree.nodes[p].entries
+    if pe < p_entries.len() {
+      it.node_idx = p
+      let (k, _) = p_entries[pe]
+      it.entry_key = Some(k)
+      it.pos = BIterPos.Between
+      return true
+    }
+    cur_node = p
+  }
+  it.end()
+  false
+}
+
+/// Moves backward to the previous key in descending order.
+pub fn (var it: BTreeIterator[K, V]) prev() -> Bool {
+  match it.pos {
+    Begin => return false
+    End => {
+      let right = it.tree.right_idx_from(it.tree.root)
+      if right < 0 {
+        it.begin()
+        return false
+      }
+      it.node_idx = right
+      let es = it.tree.nodes[right].entries
+      let (k, _) = es[es.len() - 1]
+      it.entry_key = Some(k)
+      it.pos = BIterPos.Between
+      return true
+    }
+    Between => ()
+  }
+
+  let cur_key = it.entry_key.or_fault("BTreeIterator invalid state")
+  let (e, _) = it.tree.search_in_node(it.node_idx, cur_key)
+  let children = it.tree.nodes[it.node_idx].children
+  if e < children.len() {
+    var cur = children[e]
+    while !it.tree.nodes[cur].children.is_empty() {
+      let chs = it.tree.nodes[cur].children
+      cur = chs[chs.len() - 1]
+    }
+    it.node_idx = cur
+    let es = it.tree.nodes[cur].entries
+    let (k, _) = es[es.len() - 1]
+    it.entry_key = Some(k)
+    it.pos = BIterPos.Between
+    return true
+  }
+  if e - 1 >= 0 {
+    let (k, _) = it.tree.nodes[it.node_idx].entries[e - 1]
+    it.entry_key = Some(k)
+    it.pos = BIterPos.Between
+    return true
+  }
+  var cur_node = it.node_idx
+  while it.tree.nodes[cur_node].parent >= 0 {
+    let p = it.tree.nodes[cur_node].parent
+    let (pe, _) = it.tree.search_in_node(p, cur_key)
+    if pe - 1 >= 0 {
+      it.node_idx = p
+      let (k, _) = it.tree.nodes[p].entries[pe - 1]
+      it.entry_key = Some(k)
+      it.pos = BIterPos.Between
+      return true
+    }
+    cur_node = p
+  }
+  it.begin()
+  false
+}
+
+/// Returns current key.
+pub fn (it: BTreeIterator[K, V]) key() -> K {
+  it.entry_key.or_fault("BTreeIterator out of bounds")
+}
+
+/// Returns current value.
+pub fn (it: BTreeIterator[K, V]) value() -> V {
+  let k = it.entry_key.or_fault("BTreeIterator out of bounds")
+  let (pos, _) = it.tree.search_in_node(it.node_idx, k)
+  let (_, v) = it.tree.nodes[it.node_idx].entries[pos]
+  v
+}
+
+/// Resets iterator to one-before-first.
+pub fn (var it: BTreeIterator[K, V]) begin() {
+  it.node_idx = -1
+  it.entry_key = None
+  it.pos = BIterPos.Begin
+}
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: BTreeIterator[K, V]) end() {
+  it.node_idx = -1
+  it.entry_key = None
+  it.pos = BIterPos.End
+}
+
+/// Moves to first element.
+pub fn (var it: BTreeIterator[K, V]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element.
+pub fn (var it: BTreeIterator[K, V]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(key, value)` returns `true`.
+pub fn (var it: BTreeIterator[K, V]) next_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(key, value)` returns `true`.
+pub fn (var it: BTreeIterator[K, V]) prev_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}

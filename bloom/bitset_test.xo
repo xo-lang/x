@@ -1,0 +1,160 @@
+// Tests for bitset.xo verifying bit operations, union, complement, binary
+// wire format, and URL-base64 JSON encoding compatible with bits-and-blooms/bitset.
+
+use std/binary
+use std/json
+
+test "bitset new, set, clear, test_bit, count" {
+  var b = bitset_new(100)
+  expect(b.len()) == 100
+  expect(b.word_count()) == 2
+  expect(b.count()) == 0
+  expect(b.contains(0)) == false
+  expect(b.contains(63)) == false
+  expect(b.contains(-1)) == false
+  expect(b.contains(200)) == false
+
+  b.set(0)
+  b.set(63)
+  b.set(64)
+  b.set(99)
+  expect(b.test_bit(0)) == true
+  expect(b.test_bit(63)) == true
+  expect(b.test_bit(64)) == true
+  expect(b.test_bit(99)) == true
+  expect(b.count()) == 4
+
+  // Auto-extend past initial length
+  b.set(150)
+  expect(b.len()) == 151
+  expect(b.word_count()) == 3
+  expect(b.contains(150)) == true
+  expect(b.count()) == 5
+
+  b.clear(63)
+  expect(b.contains(63)) == false
+  expect(b.count()) == 4
+
+  b.set_to(63, true)
+  expect(b.contains(63)) == true
+  b.set_to(63, false)
+  expect(b.contains(63)) == false
+
+  b.clear_all()
+  expect(b.count()) == 0
+  expect(b.len()) == 151
+
+  b.set_all()
+  expect(b.count()) == 151
+}
+
+test "bitset complement and clean_last_word" {
+  let b = bitset_new(100)
+  let c = b.complement()
+  expect(c.len()) == 100
+  expect(c.count()) == 100
+  expect(c.contains(99)) == true
+  expect(c.contains(100)) == false
+
+  var d = c.clone()
+  d.clear(5)
+  expect(d.count()) == 99
+  expect(c.count()) == 100
+
+  let e = bitset_from(c.bytes())
+  expect(e.len()) == 128
+  expect(e.count()) == 100
+}
+
+test "bitset in_place_union and equal" {
+  var a = bitset_new(10)
+  a.set(1)
+  a.set(5)
+
+  var b = bitset_new(130)
+  b.set(5)
+  b.set(129)
+
+  expect(a.equal(b)) == false
+  a.in_place_union(b)
+  expect(a.len()) == 130
+  expect(a.contains(1)) == true
+  expect(a.contains(5)) == true
+  expect(a.contains(129)) == true
+  expect(a.count()) == 3
+
+  let c = a.clone()
+  expect(a.equal(c)) == true
+  expect(bitset_new(0).equal(bitset_new(0))) == true
+  expect(bitset_new(0).equal(bitset_new(1))) == false
+}
+
+test "bitset binary encoding matches big-endian Go bitset layout" {
+  var b = bitset_new(70)
+  b.set(0)
+  b.set(63)
+  b.set(69)
+
+  let raw = b.marshal_binary()
+  expect(raw.len()) == 8 + 2 * 8
+  expect(b.binary_storage_size()) == raw.len()
+  expect(binary.get_u64_be(raw, 0)) == 70
+  expect(UInt64.from_bits(binary.get_u64_be(raw, 8))) == 0x8000000000000001
+  expect(UInt64.from_bits(binary.get_u64_be(raw, 16))) == 0x0000000000000020
+
+  let decoded = bitset_from_binary(raw)?
+  expect(decoded.equal(b)) == true
+
+  var into = bitset_new(1)
+  into.unmarshal_binary(raw)?
+  expect(into.equal(b)) == true
+
+  let (n, at_off) = bitset_read_from(b"xx" + raw, at: 2)?
+  expect(n) == raw.len()
+  expect(at_off.equal(b)) == true
+}
+
+test "bitset binary error cases" {
+  let e1 = bitset_from_binary(b"short")
+  expect(e1) == Err(BitSetErr.UnexpectedEof)
+  expect(e1.err()?.display()) == "unexpected EOF"
+
+  // Claims 100 bits (2 words = 16 bytes) but provides only 8 bytes.
+  let e2 = bitset_from_binary(binary.u64_be(100) + binary.u64_be(0))
+  expect(e2) == Err(BitSetErr.UnexpectedEof)
+
+  // Length with bit 63 set exceeds signed 64-bit Int.
+  let e3 = bitset_from_binary(binary.u64_be(-1))
+  expect(e3 is Err(InvalidBinary(_))) == true
+}
+
+test "bitset JSON encoding uses base64 URL encoding" {
+  let empty = bitset_new(0)
+  expect(empty.to_json()) == "\"AAAAAAAAAAA=\""
+  let empty_round = bitset_from_json(empty.to_json())?
+  expect(empty_round.equal(empty)) == true
+
+  var b = bitset_new(70)
+  b.set(0)
+  b.set(62)
+  b.set(63)
+  b.set(69)
+  let s = json.encode_str(b)
+  // URL encoding uses '-' and '_' instead of '+' and '/'.
+  let raw_str = json.decode_str[Str](s)?
+  expect(raw_str.contains("+")) == false
+  expect(raw_str.contains("/")) == false
+  let round = json.decode_str[BitSet](s)?
+  expect(round.equal(b)) == true
+
+  expect(bitset_from_json("123").is_err()) == true
+  expect(bitset_from_json("\"!!!\"").is_err()) == true
+}
+
+test "bitset from_with_length" {
+  let b = bitset_from_with_length(65, [UInt64(1), UInt64(2)])
+  expect(b.len()) == 65
+  expect(b.contains(0)) == true
+  expect(b.contains(65)) == false
+  expect(b.words()) == [UInt64(1), UInt64(2)]
+}

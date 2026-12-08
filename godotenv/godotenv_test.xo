@@ -1,0 +1,462 @@
+// Tests for godotenv public API (`read`, `load`, `overload`, `write`, `marshal`,
+// `escape`, `exec`, `MemEnvStore`, and all fixture files) over `MemFs`, `FakeEnv`,
+// and `FakeProc`.
+
+const FIXTURE_COMMENTS: Str = r"""
+# Full line comment
+qux=thud # fred # other
+thud=fred#qux # other
+fred=qux#baz # other # more
+foo=bar # baz
+bar=foo#baz
+baz="foo"#bar
+"""
+
+const FIXTURE_EQUALS: Str = r"export OPTION_A='postgres://localhost:5432/database?sslmode=disable'"
+
+const FIXTURE_EXPORTED: Str = r"""
+export OPTION_A=2
+export OPTION_B='\n'
+"""
+
+const FIXTURE_HYPHEN: Str = "OPTION_A=abc\nOPTION-B=def\n"
+
+const FIXTURE_INVALID1: Str = "INVALID LINE\nfoo=bar"
+
+const FIXTURE_PLAIN: Str = "OPTION_A=1\nOPTION_B=2\nOPTION_C= 3\nOPTION_D =4\nOPTION_E = 5\nOPTION_F = \nOPTION_G=\nOPTION_H=1 2"
+
+const FIXTURE_QUOTED: Str = r"""
+OPTION_A='1'
+OPTION_B='2'
+OPTION_C=''
+OPTION_D='\n'
+OPTION_E="1"
+OPTION_F="2"
+OPTION_G=""
+OPTION_H="\n"
+OPTION_I = "echo 'asd'"
+OPTION_J='line 1
+line 2'
+OPTION_K='line one
+this is \'quoted\'
+one more line'
+OPTION_L="line 1
+line 2"
+OPTION_M="line one
+this is \"quoted\"
+one more line"
+"""
+
+const FIXTURE_SUBSTITUTIONS: Str = r"""
+OPTION_A=1
+OPTION_B=${OPTION_A}
+OPTION_C=$OPTION_B
+OPTION_D=${OPTION_A}${OPTION_B}
+OPTION_E=${OPTION_NOT_DEFINED}
+OPTION_F=${GLOBAL_OPTION}
+"""
+
+fn seed_fixtures(fs: Fs) -> () ! FsErr uses fs.write {
+  fs.create_dir_all("fixtures")?
+  fs.write("fixtures/comments.env", FIXTURE_COMMENTS.bytes())?
+  fs.write("fixtures/equals.env", FIXTURE_EQUALS.bytes())?
+  fs.write("fixtures/exported.env", FIXTURE_EXPORTED.bytes())?
+  fs.write("fixtures/hyphen.env", FIXTURE_HYPHEN.bytes())?
+  fs.write("fixtures/invalid1.env", FIXTURE_INVALID1.bytes())?
+  fs.write("fixtures/plain.env", FIXTURE_PLAIN.bytes())?
+  fs.write("fixtures/quoted.env", FIXTURE_QUOTED.bytes())?
+  fs.write("fixtures/substitutions.env", FIXTURE_SUBSTITUTIONS.bytes())?
+  ()
+}
+
+fn load_env_and_compare(
+  fs: Fs,
+  env_file: Str,
+  expected: Map[Str, Str],
+  presets: Map[Str, Str],
+  do_overload: Bool,
+) {
+  var store = mem_env_store_from_map(presets)
+  let res = if do_overload {
+    overload(fs, store, [env_file])
+  } else {
+    load(fs, store, [env_file])
+  }
+  res ?? e => fault("error loading ${env_file}: ${e}")
+  for (k, want) in expected {
+    let got = store.get(k) ?? ""
+    expect(got) == want
+  }
+}
+
+struct RecordingStore {
+  inner: MemEnvStore
+  sets: List[(Str, Str)]
+}
+
+fn (s: RecordingStore) get(name: Str) -> Str? {
+  s.inner.get(name)
+}
+
+fn (var s: RecordingStore) set(name: Str, value: Str) {
+  s.inner.set(name, value)
+  s.sets.push((name, value))
+}
+
+test "load with no args defaults to .env" {
+  var store = mem_env_store()
+  match load(os.fs, store) {
+    Err(DotenvErr.Fs(FsErr.NotFound(path))) => expect(path) == ".env"
+    other => fault("expected NotFound(.env), got ${other:?}")
+  }
+}
+
+test "overload with no args defaults to .env" {
+  var store = mem_env_store()
+  match overload(os.fs, store) {
+    Err(DotenvErr.Fs(FsErr.NotFound(path))) => expect(path) == ".env"
+    other => fault("expected NotFound(.env), got ${other:?}")
+  }
+}
+
+test "load and overload file not found" {
+  var store = mem_env_store()
+  expect(load(os.fs, store, ["somefilethatwillneverexistever.env"]).is_err()) == true
+  expect(overload(os.fs, store, ["somefilethatwillneverexistever.env"]).is_err()) == true
+}
+
+test "read plain env fixture" {
+  seed_fixtures(os.fs)?
+  let expected: Map[Str, Str] = {
+    "OPTION_A": "1",
+    "OPTION_B": "2",
+    "OPTION_C": "3",
+    "OPTION_D": "4",
+    "OPTION_E": "5",
+    "OPTION_F": "",
+    "OPTION_G": "",
+    "OPTION_H": "1 2",
+  }
+  let env_map = read(os.fs, ["fixtures/plain.env"])?
+  expect(env_map.len()) == expected.len()
+  expect(env_map) == expected
+}
+
+test "parse open file and parse_env" {
+  os.fs.write("sample.env", b"ONE=1\nTWO='2'\nTHREE = \"3\"")?
+  let f = os.fs.open("sample.env")?
+  let env_map = parse(f)?
+  f.close()?
+  expect(env_map) == {"ONE": "1", "TWO": "2", "THREE": "3"}
+
+  os.env.set("APP_ROOT", "/srv/app")
+  os.fs.write("with_env.env", b"DIR=${APP_ROOT}/data\n")?
+  let f2 = os.fs.open("with_env.env")?
+  let env_map2 = parse_env(f2, os.env)?
+  f2.close()?
+  expect(env_map2) == {"DIR": "/srv/app/data"}
+}
+
+test "load does not override existing variables including empty string" {
+  seed_fixtures(os.fs)?
+  load_env_and_compare(
+    os.fs,
+    "fixtures/plain.env",
+    {"OPTION_A": "do_not_override", "OPTION_B": ""},
+    {"OPTION_A": "do_not_override", "OPTION_B": ""},
+    false,
+  )
+}
+
+test "overload overrides existing variables" {
+  seed_fixtures(os.fs)?
+  load_env_and_compare(
+    os.fs,
+    "fixtures/plain.env",
+    {"OPTION_A": "1"},
+    {"OPTION_A": "do_not_override"},
+    true,
+  )
+}
+
+test "load plain, exported, equals, and hyphen fixtures" {
+  seed_fixtures(os.fs)?
+  load_env_and_compare(
+    os.fs,
+    "fixtures/plain.env",
+    {
+      "OPTION_A": "1",
+      "OPTION_B": "2",
+      "OPTION_C": "3",
+      "OPTION_D": "4",
+      "OPTION_E": "5",
+      "OPTION_H": "1 2",
+    },
+    {},
+    false,
+  )
+  load_env_and_compare(
+    os.fs,
+    "fixtures/exported.env",
+    {"OPTION_A": "2", "OPTION_B": "\\n"},
+    {},
+    false,
+  )
+  load_env_and_compare(
+    os.fs,
+    "fixtures/equals.env",
+    {"OPTION_A": "postgres://localhost:5432/database?sslmode=disable"},
+    {},
+    false,
+  )
+  load_env_and_compare(
+    os.fs,
+    "fixtures/hyphen.env",
+    {"OPTION_A": "abc", "OPTION-B": "def"},
+    {},
+    false,
+  )
+}
+
+test "load quoted fixture" {
+  seed_fixtures(os.fs)?
+  load_env_and_compare(
+    os.fs,
+    "fixtures/quoted.env",
+    {
+      "OPTION_A": "1",
+      "OPTION_B": "2",
+      "OPTION_C": "",
+      "OPTION_D": "\\n",
+      "OPTION_E": "1",
+      "OPTION_F": "2",
+      "OPTION_G": "",
+      "OPTION_H": "\n",
+      "OPTION_I": "echo 'asd'",
+      "OPTION_J": "line 1\nline 2",
+      "OPTION_K": "line one\nthis is \\'quoted\\'\none more line",
+      "OPTION_L": "line 1\nline 2",
+      "OPTION_M": "line one\nthis is \"quoted\"\none more line",
+    },
+    {},
+    false,
+  )
+}
+
+test "substitutions fixture with MemEnvStore and FakeEnv" {
+  seed_fixtures(os.fs)?
+  let expected: Map[Str, Str] = {
+    "OPTION_A": "1",
+    "OPTION_B": "1",
+    "OPTION_C": "1",
+    "OPTION_D": "11",
+    "OPTION_E": "",
+    "OPTION_F": "global",
+  }
+  load_env_and_compare(
+    os.fs,
+    "fixtures/substitutions.env",
+    expected,
+    {"GLOBAL_OPTION": "global"},
+    false,
+  )
+
+  os.env.set("GLOBAL_OPTION", "global")
+  let from_fake_env = read_env(os.fs, os.env, ["fixtures/substitutions.env"])?
+  expect(from_fake_env) == expected
+}
+
+test "comments fixture" {
+  seed_fixtures(os.fs)?
+  load_env_and_compare(
+    os.fs,
+    "fixtures/comments.env",
+    {
+      "qux": "thud",
+      "thud": "fred#qux",
+      "fred": "qux#baz",
+      "foo": "bar",
+      "bar": "foo#baz",
+      "baz": "foo",
+    },
+    {},
+    false,
+  )
+}
+
+test "error reading directory and invalid fixture" {
+  seed_fixtures(os.fs)?
+  match read(os.fs, ["fixtures"]) {
+    Err(DotenvErr.Fs(_)) => {}
+    other => fault("expected Fs error reading directory, got ${other:?}")
+  }
+
+  match read(os.fs, ["fixtures/invalid1.env"]) {
+    Err(DotenvErr.UnexpectedChar(line, _, _)) => expect(line) == 1
+    other => fault("expected UnexpectedChar error, got ${other:?}")
+  }
+}
+
+test "is_int edge cases" {
+  expect(is_int("")) == false
+  expect(is_int("+123")) == false
+  expect(is_int("+12a3")) == false
+  expect(is_int("12a3")) == false
+  expect(is_int("abc")) == false
+  expect(is_int("12 3")) == false
+  expect(is_int("-")) == false
+  expect(is_int(" ")) == false
+
+  expect(is_int("-123")) == true
+  expect(is_int("123")) == true
+  expect(is_int("-922337203685477580868712")) == true
+  expect(is_int("922337203685477580837281")) == true
+}
+
+test "marshal and escape formatting" {
+  let check_marshal = fn(raw: Str, expected: Str) {
+    let m = unmarshal(raw) ?? e => fault("unmarshal failed: ${e}")
+    expect(marshal(m)) == expected
+  }
+
+  check_marshal("key=value", "key=\"value\"")
+  check_marshal("key=va\"lu\"e", "key=\"va\\\"lu\\\"e\"")
+  check_marshal("key=va'lu'e", "key=\"va'lu'e\"")
+  check_marshal(r#"foo="\n\r\\r!""#, r#"foo="\n\r\\r\!""#)
+  check_marshal("foo=bar\nbaz=buzz", "baz=\"buzz\"\nfoo=\"bar\"")
+  check_marshal(r#"key="10""#, "key=10")
+  check_marshal("key=+123", "key=\"+123\"")
+  check_marshal("key=007", "key=007")
+
+  expect(escape("plain")) == "plain"
+  expect(escape("a\\b\nc\rd\"e!f$g`h")) == r#"a\\b\nc\rd\"e\!f\$g\`h"#
+}
+
+test "write serializes and persists to MemFs" {
+  let env_map: Map[Str, Str] = {"FOO": "bar", "NUM": "42", "QUOTED": "a\"b\nc"}
+  write(os.fs, env_map, ".env.written")?
+  let raw = os.fs.read_text(".env.written")?
+  expect(raw.ends_with("\n")) == true
+  let parsed = read(os.fs, [".env.written"])?
+  expect(parsed) == env_map
+}
+
+test "roundtrip fixtures through marshal and unmarshal" {
+  seed_fixtures(os.fs)?
+  for name in ["equals.env", "exported.env", "plain.env", "quoted.env"] {
+    let path = "fixtures/${name}"
+    let env_map = read(os.fs, [path])?
+    let rep = marshal(env_map)
+    let roundtripped = unmarshal(rep)?
+    expect(roundtripped) == env_map
+  }
+}
+
+test "multiple files precedence in read, load, and overload" {
+  os.fs.write("base.env", b"A=1\nB=from_base\n")?
+  os.fs.write("local.env", b"B=from_local\nC=${B}\nD=${A}\n")?
+
+  let r = read(os.fs, ["base.env", "local.env"])?
+  expect(r) == {"A": "1", "B": "from_local", "C": "from_local", "D": ""}
+
+  var store = mem_env_store_from_map({"A": "preset"})
+  load(os.fs, store, ["base.env", "local.env"])?
+  expect(store.get("A")) == Some("preset")
+  expect(store.get("B")) == Some("from_base")
+  // Within local.env, C expands B from local.env before store deduplication;
+  // D falls back to store because A is not in local.env.
+  expect(store.get("C")) == Some("from_local")
+  expect(store.get("D")) == Some("preset")
+
+  var store2 = mem_env_store_from_map({"A": "preset"})
+  overload(os.fs, store2, ["base.env", "local.env"])?
+  expect(store2.get("A")) == Some("1")
+  expect(store2.get("B")) == Some("from_local")
+  expect(store2.get("C")) == Some("from_local")
+  expect(store2.get("D")) == Some("1")
+}
+
+test "read_with and parse_with using MemEnvStore lookup" {
+  os.fs.write("cfg.env", b"HOST=${DEFAULT_HOST}\n")?
+  let defaults = mem_env_store_from_map({"DEFAULT_HOST": "localhost"})
+  let m = read_with(os.fs, defaults, ["cfg.env"])?
+  expect(m) == {"HOST": "localhost"}
+
+  let f = os.fs.open("cfg.env")?
+  let m2 = parse_with(f, defaults)?
+  f.close()?
+  expect(m2) == {"HOST": "localhost"}
+}
+
+test "write propagates filesystem errors and supports read-only attenuation" {
+  let ro = os.fs.read_only()
+  match write(ro, {"K": "V"}, ".env.ro") {
+    Err(DotenvErr.Fs(FsErr.Denied(_))) => {}
+    other => fault("expected Denied error, got ${other:?}")
+  }
+}
+
+test "DotenvErr display formatting across variants" {
+  let fs_err = DotenvErr.Fs(FsErr.NotFound(path: ".env"))
+  expect(fs_err.display().contains(".env")) == true
+
+  let proc_err = DotenvErr.Proc(ProcErr.NotFound(cmd: "missing"))
+  expect(proc_err.display().contains("missing")) == true
+
+  let uc = DotenvErr.UnexpectedChar(line: 3, char: "$", near: "a$b")
+  expect(uc.display().starts_with("line 3: unexpected character")) == true
+}
+
+test "MemEnvStore methods and custom EnvStore polymorphism" {
+  var s = mem_env_store()
+  expect(s.is_empty()) == true
+  expect(s.len()) == 0
+  expect(s.has("K")) == false
+  s.set("K", "V")
+  expect(s.has("K")) == true
+  expect(s.get("K")) == Some("V")
+  expect(s.len()) == 1
+  expect(s.vars()) == {"K": "V"}
+  expect(s.unset("K")) == Some("V")
+  expect(s.unset("K")) == None
+  s.set("X", "1")
+  s.clear()
+  expect(s.is_empty()) == true
+
+  os.fs.write(".env", b"FOO=bar\nBAZ=qux\n")?
+  var rec = RecordingStore{inner: mem_env_store_from_map({"FOO": "keep"}), sets: []}
+  load(os.fs, rec)?
+  expect(rec.get("FOO")) == Some("keep")
+  expect(rec.get("BAZ")) == Some("qux")
+  expect(rec.sets) == [("BAZ", "qux")]
+}
+
+test "read_env respects attenuated Env.only" {
+  seed_fixtures(os.fs)?
+  os.env.set("GLOBAL_OPTION", "secret")
+  let empty_only = os.env.only(["OTHER"])
+  let m1 = read_env(os.fs, empty_only, ["fixtures/substitutions.env"])?
+  expect(m1.get("OPTION_F")) == Some("")
+
+  let allowed_only = os.env.only(["GLOBAL_OPTION"])
+  let m2 = read_env(os.fs, allowed_only, ["fixtures/substitutions.env"])?
+  expect(m2.get("OPTION_F")) == Some("secret")
+}
+
+test "exec runs command with FakeProc and propagates errors" {
+  os.fs.write(".env", b"APP_ENV=prod\n")?
+  os.proc.on_run("echo", ProcOutput{code: 0, stdout: b"ok\n", stderr: b""})
+  let code = exec(os.fs, os.env, os.proc, [], "echo", ["hi"])?
+  expect(code) == 0
+
+  os.env.set("APP_ENV", "dev")
+  let code2 = exec(os.fs, os.env, os.proc, [".env"], "echo", ["reloaded"], overload_existing: true)?
+  expect(code2) == 0
+  expect(os.proc.runs()) == ["echo hi", "echo reloaded"]
+
+  expect(exec(os.fs, os.env, os.proc, ["missing.env"], "echo", ["hi"]).is_err()) == true
+  match exec(os.fs, os.env, os.proc, [], "unknown_cmd") {
+    Err(DotenvErr.Proc(ProcErr.NotFound(cmd))) => expect(cmd) == "unknown_cmd"
+    other => fault("expected ProcErr.NotFound, got ${other:?}")
+  }
+}

@@ -1,0 +1,45 @@
+// Two-step circuit breaker wrapper for manual request admission and completion reporting.
+
+/// TwoStepCircuitBreaker checks whether a request can proceed (`allow` / `allow_err`)
+/// and returns a completion callback so the caller can report the outcome separately.
+pub struct TwoStepCircuitBreaker {
+  cb: CircuitBreaker[()]
+}
+
+/// Creates a new `TwoStepCircuitBreaker` configured with `st` and reading time from `clock`.
+pub fn new_two_step_circuit_breaker(st: Settings, clock: Clock[clock]) -> TwoStepCircuitBreaker uses clock {
+  TwoStepCircuitBreaker{cb: new_circuit_breaker[()](st, clock)}
+}
+
+/// Returns the name of the `TwoStepCircuitBreaker`.
+pub fn (tscb: TwoStepCircuitBreaker) name() -> Str { tscb.cb.name() }
+
+/// Returns the current `State` of the `TwoStepCircuitBreaker`.
+pub fn (tscb: TwoStepCircuitBreaker) state() -> State uses clock { tscb.cb.state() }
+
+/// Returns a snapshot of the internal `Counts`.
+pub fn (tscb: TwoStepCircuitBreaker) counts() -> Counts { tscb.cb.counts() }
+
+struct BoolStepErr {}
+
+fn (_e: BoolStepErr) display() -> Str { "two-step failure" }
+
+/// Checks if a new request can proceed and returns a completion callback `done(success: Bool)`.
+pub fn (tscb: TwoStepCircuitBreaker) allow() -> fn(Bool) -> () uses (clock, sync) ! AllowErr uses clock {
+  let (generation, age) = tscb.cb.before_request()?
+  let cb = tscb.cb
+  fn(success: Bool) uses clock, sync {
+    let err: Error? = if success { None } else { Some(BoolStepErr{}) }
+    cb.after_request(generation, age, err)
+  }
+}
+
+/// Checks if a new request can proceed and returns a completion callback `done(err: Error?)`,
+/// allowing `is_excluded` and `is_successful` predicates to inspect the reported error.
+pub fn (tscb: TwoStepCircuitBreaker) allow_err() -> fn(Error?) -> () uses (clock, sync) ! AllowErr uses clock {
+  let (generation, age) = tscb.cb.before_request()?
+  let cb = tscb.cb
+  fn(err: Error?) uses clock, sync {
+    cb.after_request(generation, age, err)
+  }
+}

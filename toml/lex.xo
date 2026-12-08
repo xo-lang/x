@@ -1,0 +1,1582 @@
+// TOML 1.0 lexer ported from BurntSushi/toml with strict TOML 1.0 rules.
+
+/// Token kind produced by the TOML 1.0 lexer.
+pub enum ItemType {
+  Error
+  Eof
+  Text
+  String
+  StringEsc
+  RawString
+  MultilineString
+  RawMultilineString
+  Bool
+  Integer
+  Float
+  Datetime
+  Array
+  ArrayEnd
+  TableStart
+  TableEnd
+  ArrayTableStart
+  ArrayTableEnd
+  KeyStart
+  KeyEnd
+  CommentStart
+  InlineTableStart
+  InlineTableEnd
+} derive Debug, Eq
+
+/// Returns the human-readable token type name.
+pub fn (it: ItemType) display() -> Str {
+  match it {
+    Error => "Error"
+    Eof => "EOF"
+    Text => "Text"
+    String | StringEsc | RawString | MultilineString | RawMultilineString => "String"
+    Bool => "Bool"
+    Integer => "Integer"
+    Float => "Float"
+    Datetime => "DateTime"
+    Array => "Array"
+    ArrayEnd => "ArrayEnd"
+    TableStart => "TableStart"
+    TableEnd => "TableEnd"
+    ArrayTableStart => "ArrayTableStart"
+    ArrayTableEnd => "ArrayTableEnd"
+    KeyStart => "KeyStart"
+    KeyEnd => "KeyEnd"
+    CommentStart => "CommentStart"
+    InlineTableStart => "InlineTableStart"
+    InlineTableEnd => "InlineTableEnd"
+  }
+}
+
+/// A single lexed TOML token with source position.
+pub struct Item {
+  pub typ: ItemType
+  pub val: Str
+  pub pos: Position
+  pub err_msg: Str = ""
+  pub err_usage: Str = ""
+  pub err_kind: ParseErrorKind = ParseErrorKind.Other
+} derive Debug, Eq
+
+/// Returns `"(Type, Value)"`.
+pub fn (it: Item) display() -> Str {
+  "(${it.typ}, ${it.val})"
+}
+
+/// Internal lexer state machine states.
+pub enum LexState {
+  Top
+  TopEnd
+  TableStart
+  TableEnd
+  ArrayTableEnd
+  TableNameStart
+  TableNameEnd
+  BareName
+  QuotedName
+  KeyStart
+  KeyNameStart
+  KeyEnd
+  Value
+  ArrayValue
+  ArrayValueEnd
+  InlineTableValue
+  InlineTableValueEnd
+  String
+  MultilineString
+  RawString
+  MultilineRawString
+  MultilineStringEscape
+  StringEscape
+  NumberOrDateStart
+  NumberOrDate
+  Datetime
+  HexInteger
+  OctalInteger
+  BinaryInteger
+  DecimalNumber
+  DecimalNumberStart
+  BaseNumberOrDate
+  Float
+  Bool
+  CommentStart
+  Comment
+  Done
+} derive Debug, Eq
+
+/// Returns the Go-style state function name (e.g. `"lexString()"` or `"<nil>"`).
+pub fn (s: LexState) display() -> Str {
+  match s {
+    Top => "lexTop()"
+    TopEnd => "lexTopEnd()"
+    TableStart => "lexTableStart()"
+    TableEnd => "lexTableEnd()"
+    ArrayTableEnd => "lexArrayTableEnd()"
+    TableNameStart => "lexTableNameStart()"
+    TableNameEnd => "lexTableNameEnd()"
+    BareName => "lexBareName()"
+    QuotedName => "lexQuotedName()"
+    KeyStart => "lexKeyStart()"
+    KeyNameStart => "lexKeyNameStart()"
+    KeyEnd => "lexKeyEnd()"
+    Value => "lexValue()"
+    ArrayValue => "lexArrayValue()"
+    ArrayValueEnd => "lexArrayValueEnd()"
+    InlineTableValue => "lexInlineTableValue()"
+    InlineTableValueEnd => "lexInlineTableValueEnd()"
+    String => "lexString()"
+    MultilineString => "lexMultilineString()"
+    RawString => "lexRawString()"
+    MultilineRawString => "lexMultilineRawString()"
+    MultilineStringEscape => "lexMultilineStringEscape()"
+    StringEscape => "lexStringEscape()"
+    NumberOrDateStart => "lexNumberOrDateStart()"
+    NumberOrDate => "lexNumberOrDate()"
+    Datetime => "lexDatetime()"
+    HexInteger => "lexHexInteger()"
+    OctalInteger => "lexOctalInteger()"
+    BinaryInteger => "lexBinaryInteger()"
+    DecimalNumber => "lexDecimalNumber()"
+    DecimalNumberStart => "lexDecimalNumberStart()"
+    BaseNumberOrDate => "lexBaseNumberOrDate()"
+    Float => "lexFloat()"
+    Bool => "lexBool()"
+    CommentStart => "lexCommentStart()"
+    Comment => "lexComment()"
+    Done => "<nil>"
+  }
+}
+
+/// Stateful TOML 1.0 lexer operating over UTF-8 bytes.
+pub struct Lexer {
+  input: Bytes
+  start: Int = 0
+  pos: Int = 0
+  line: Int = 1
+  state: LexState = LexState.Top
+  queue: List[Item] = []
+  qhead: Int = 0
+  esc: Bool = false
+  in_multiline_esc: Bool = false
+  pw0: Int = 0
+  pw1: Int = 0
+  pw2: Int = 0
+  pw3: Int = 0
+  nprev: Int = 0
+  at_eof: Bool = false
+  has_err: Bool = false
+  stack: List[LexState] = []
+}
+
+/// Creates a new `Lexer` over a TOML string.
+pub fn new_lexer(input: Str) -> Lexer {
+  Lexer{input: input.bytes()}
+}
+
+/// Creates a new `Lexer` over raw TOML bytes.
+pub fn new_bytes_lexer(input: Bytes) -> Lexer {
+  Lexer{input: input}
+}
+
+/// Lexes an entire TOML 1.0 string into tokens, or returns `ParseError`.
+pub fn lex_toml(input: Str) -> List[Item] ! ParseError {
+  lex_bytes(input.bytes(), input)
+}
+
+/// Lexes raw TOML bytes into tokens, validating UTF-8 and TOML 1.0 lexical rules.
+pub fn lex_bytes(input: Bytes, display_input: Str = "") -> List[Item] ! ParseError {
+  let diag_input = if display_input != "" { display_input } else { input.to_str_lossy() }
+  var lx = new_bytes_lexer(input)
+  var items: List[Item] = []
+  while {
+    let it = lx.next_item()
+    match it.typ {
+      Error => {
+        let pe = ParseError{
+          message: it.err_msg,
+          usage: it.err_usage,
+          position: it.pos,
+          kind: it.err_kind,
+        }
+        return Err(finalize_parse_error(pe, diag_input))
+      }
+      Eof => {
+        items.push(it)
+        break
+      }
+      _ => items.push(it)
+    }
+  }
+  items
+}
+
+/// Returns the next token from the lexer (including `Eof` or `Error`).
+pub fn (var lx: Lexer) next_item() -> Item {
+  while lx.qhead >= lx.queue.len() {
+    if lx.state is LexState.Done {
+      return Item{typ: ItemType.Eof, val: "", pos: lx.get_pos()}
+    }
+    lx.state = lx.step(lx.state)
+  }
+  let it = lx.queue[lx.qhead]
+  lx.qhead += 1
+  if lx.qhead >= lx.queue.len() {
+    lx.queue = []
+    lx.qhead = 0
+  }
+  it
+}
+
+fn (var lx: Lexer) push(s: LexState) {
+  lx.stack.push(s)
+}
+
+fn (var lx: Lexer) pop() -> LexState {
+  lx.stack.pop() ?? fault("BUG in lexer: no states to pop")
+}
+
+fn (lx: Lexer) current_bytes() -> Bytes {
+  lx.input[lx.start..lx.pos]
+}
+
+fn (lx: Lexer) current_str() -> Str {
+  lx.input[lx.start..lx.pos].to_str_lossy()
+}
+
+fn (lx: Lexer) get_pos() -> Position {
+  let raw_len = lx.pos - lx.start
+  let len = if raw_len <= 0 { 1 } else { raw_len }
+  Position{line: lx.line, start: lx.start, len: len}
+}
+
+fn (var lx: Lexer) emit(typ: ItemType) {
+  if lx.start > lx.pos {
+    let b = if lx.pos < lx.input.len() { lx.input[lx.pos] } else { UInt8(0) }
+    let _ = lx.error_utf8(b)
+    return ()
+  }
+  let slice = lx.input[lx.start..lx.pos]
+  let text = slice.to_str() ?? {
+    let b = if lx.start < lx.input.len() { lx.input[lx.start] } else { UInt8(0) }
+    let _ = lx.error_utf8(b)
+    return ()
+  }
+  lx.queue.push(Item{typ: typ, val: text.clone(), pos: lx.get_pos()})
+  lx.start = lx.pos
+}
+
+fn (var lx: Lexer) emit_trim(typ: ItemType) {
+  let slice = lx.input[lx.start..lx.pos]
+  let text = slice.to_str() ?? {
+    let b = if lx.start < lx.input.len() { lx.input[lx.start] } else { UInt8(0) }
+    let _ = lx.error_utf8(b)
+    return ()
+  }
+  lx.queue.push(Item{typ: typ, val: text.trim().clone(), pos: lx.get_pos()})
+  lx.start = lx.pos
+}
+
+fn (var lx: Lexer) next() -> Rune {
+  if lx.at_eof {
+    fault("BUG in lexer: next called after EOF")
+  }
+  if lx.pos >= lx.input.len() {
+    lx.at_eof = true
+    return '\0'
+  }
+  let b = lx.input[lx.pos]
+  if b == 0x0a {
+    lx.line += 1
+  }
+  lx.pw3 = lx.pw2
+  lx.pw2 = lx.pw1
+  lx.pw1 = lx.pw0
+  if lx.nprev < 4 {
+    lx.nprev += 1
+  }
+  let (r, w) = lx.input.decode_rune(lx.pos)
+  if r == '\u{FFFD}' && w == 1 {
+    let _ = lx.error_utf8(b)
+    return '\u{FFFD}'
+  }
+  if is_control_rune(r) ||
+    (r == '\r' && (lx.pos + 1 >= lx.input.len() || lx.input[lx.pos + 1] != 0x0a)) {
+    let _ = lx.error_control_char(r)
+    return '\u{FFFD}'
+  }
+  lx.pw0 = w
+  lx.pos += w
+  r
+}
+
+fn (var lx: Lexer) ignore() {
+  lx.start = lx.pos
+}
+
+fn (var lx: Lexer) backup() {
+  if lx.at_eof {
+    lx.at_eof = false
+    return ()
+  }
+  if lx.nprev < 1 {
+    fault("BUG in lexer: backed up too far")
+  }
+  let w = lx.pw0
+  lx.pw0 = lx.pw1
+  lx.pw1 = lx.pw2
+  lx.pw2 = lx.pw3
+  lx.nprev -= 1
+  lx.pos -= w
+  if lx.pos < lx.input.len() && lx.input[lx.pos] == 0x0a {
+    lx.line -= 1
+  }
+}
+
+fn (var lx: Lexer) accept(valid: Rune) -> Bool {
+  let r = lx.next()
+  if lx.has_err {
+    return false
+  }
+  if r == valid {
+    return true
+  }
+  lx.backup()
+  false
+}
+
+fn (var lx: Lexer) peek() -> Rune {
+  let r = lx.next()
+  if lx.has_err {
+    return '\u{FFFD}'
+  }
+  lx.backup()
+  r
+}
+
+fn (var lx: Lexer) skip_ws() -> Bool {
+  while {
+    let r = lx.next()
+    if lx.has_err {
+      return false
+    }
+    if is_lex_ws(r) {
+      continue
+    }
+    lx.backup()
+    lx.ignore()
+    return true
+  }
+}
+
+fn (var lx: Lexer) skip_ws_nl() -> Bool {
+  while {
+    let r = lx.next()
+    if lx.has_err {
+      return false
+    }
+    if is_lex_ws(r) || is_lex_nl(r) {
+      continue
+    }
+    lx.backup()
+    lx.ignore()
+    return true
+  }
+}
+
+fn (var lx: Lexer) fail(msg: Str, usage: Str = "", kind: ParseErrorKind = ParseErrorKind.Syntax) -> LexState {
+  lx.has_err = true
+  var pos = lx.get_pos()
+  if lx.at_eof {
+    if lx.pos >= 1 && lx.input[lx.pos - 1] == 0x0a {
+      pos = pos with {line: (pos.line - 1).max(1)}
+    }
+    pos = pos with {len: 1, start: (lx.pos - 1).max(0)}
+  }
+  lx.queue.push(
+    Item{
+      typ: ItemType.Error,
+      val: msg,
+      pos: pos,
+      err_msg: msg,
+      err_usage: usage,
+      err_kind: kind,
+    },
+  )
+  LexState.Done
+}
+
+fn (var lx: Lexer) fail_prev_line(
+  r: Rune,
+  msg: Str,
+  usage: Str = "",
+  kind: ParseErrorKind = ParseErrorKind.Syntax,
+) -> LexState {
+  lx.has_err = true
+  var pos = lx.get_pos()
+  if r == '\n' {
+    pos = pos with {line: (pos.line - 1).max(1)}
+  }
+  pos = pos with {len: 1, start: (lx.pos - 1).max(0)}
+  lx.queue.push(
+    Item{
+      typ: ItemType.Error,
+      val: msg,
+      pos: pos,
+      err_msg: msg,
+      err_usage: usage,
+      err_kind: kind,
+    },
+  )
+  LexState.Done
+}
+
+fn (var lx: Lexer) fail_pos(
+  start: Int,
+  len: Int,
+  msg: Str,
+  usage: Str = "",
+  kind: ParseErrorKind = ParseErrorKind.Syntax,
+) -> LexState {
+  lx.has_err = true
+  var pos = lx.get_pos()
+  pos = pos with {start: start.max(0), len: len.max(1)}
+  lx.queue.push(
+    Item{
+      typ: ItemType.Error,
+      val: msg,
+      pos: pos,
+      err_msg: msg,
+      err_usage: usage,
+      err_kind: kind,
+    },
+  )
+  LexState.Done
+}
+
+fn (var lx: Lexer) error_utf8(b: UInt8) -> LexState {
+  let msg = "invalid UTF-8 byte: 0x${Int(b).to_str_width(2, base: 16, zero: true)}"
+  lx.fail_pos(lx.pos, 1, msg, kind: ParseErrorKind.LexUtf8)
+}
+
+fn (var lx: Lexer) error_control_char(r: Rune) -> LexState {
+  let msg = "TOML files cannot contain control characters: '0x${Int(r).to_str_width(2, base: 16, zero: true)}'"
+  lx.fail_pos(lx.pos, 1, msg, kind: ParseErrorKind.LexControl)
+}
+
+fn (var lx: Lexer) error_escape(r: Rune) -> LexState {
+  let msg = if r == '\0' || r == '\r' || r == '\n' {
+    "unexpected end of line after '\\'"
+  } else {
+    "invalid escape in string '\\${r}'"
+  }
+  lx.fail(msg, usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape)
+}
+
+fn (var lx: Lexer) step(st: LexState) -> LexState {
+  match st {
+    Top => lx.lex_top()
+    TopEnd => lx.lex_top_end()
+    TableStart => lx.lex_table_start()
+    TableEnd => lx.lex_table_end()
+    ArrayTableEnd => lx.lex_array_table_end()
+    TableNameStart => lx.lex_table_name_start()
+    TableNameEnd => lx.lex_table_name_end()
+    BareName => lx.lex_bare_name()
+    QuotedName => lx.lex_quoted_name()
+    KeyStart => lx.lex_key_start()
+    KeyNameStart => lx.lex_key_name_start()
+    KeyEnd => lx.lex_key_end()
+    Value => lx.lex_value()
+    ArrayValue => lx.lex_array_value()
+    ArrayValueEnd => lx.lex_array_value_end()
+    InlineTableValue => lx.lex_inline_table_value()
+    InlineTableValueEnd => lx.lex_inline_table_value_end()
+    String => lx.lex_string()
+    MultilineString => lx.lex_multiline_string()
+    RawString => lx.lex_raw_string()
+    MultilineRawString => lx.lex_multiline_raw_string()
+    MultilineStringEscape => lx.lex_multiline_string_escape()
+    StringEscape => lx.lex_string_escape()
+    NumberOrDateStart => lx.lex_number_or_date_start()
+    NumberOrDate => lx.lex_number_or_date()
+    Datetime => lx.lex_datetime()
+    HexInteger => lx.lex_hex_integer()
+    OctalInteger => lx.lex_octal_integer()
+    BinaryInteger => lx.lex_binary_integer()
+    DecimalNumber => lx.lex_decimal_number()
+    DecimalNumberStart => lx.lex_decimal_number_start()
+    BaseNumberOrDate => lx.lex_base_number_or_date()
+    Float => lx.lex_float()
+    Bool => lx.lex_bool()
+    CommentStart => lx.lex_comment_start()
+    Comment => lx.lex_comment()
+    Done => LexState.Done
+  }
+}
+
+fn (var lx: Lexer) lex_top() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) || is_lex_nl(r) {
+    lx.ignore()
+    return LexState.Top
+  }
+  match r {
+    '#' => {
+      lx.push(LexState.Top)
+      return LexState.CommentStart
+    }
+    '[' => return LexState.TableStart
+    '\0' => {
+      if lx.pos > lx.start {
+        return lx.fail("unexpected EOF")
+      }
+      lx.emit(ItemType.Eof)
+      return LexState.Done
+    }
+    _ => ()
+  }
+  lx.backup()
+  lx.push(LexState.TopEnd)
+  LexState.KeyStart
+}
+
+fn (var lx: Lexer) lex_top_end() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '#' {
+    lx.push(LexState.Top)
+    return LexState.CommentStart
+  }
+  if is_lex_ws(r) {
+    return LexState.TopEnd
+  }
+  if is_lex_nl(r) {
+    lx.ignore()
+    return LexState.Top
+  }
+  if r == '\0' {
+    lx.emit(ItemType.Eof)
+    return LexState.Done
+  }
+  lx.fail("expected a top-level item to end with a newline, comment, or EOF, but got ${r.quote()} instead")
+}
+
+fn (var lx: Lexer) lex_table_start() -> LexState {
+  let next_r = lx.peek()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if next_r == '[' {
+    let _ = lx.next()
+    if lx.has_err {
+      return LexState.Done
+    }
+    lx.emit(ItemType.ArrayTableStart)
+    lx.push(LexState.ArrayTableEnd)
+  } else {
+    lx.emit(ItemType.TableStart)
+    lx.push(LexState.TableEnd)
+  }
+  LexState.TableNameStart
+}
+
+fn (var lx: Lexer) lex_table_end() -> LexState {
+  lx.emit(ItemType.TableEnd)
+  LexState.TopEnd
+}
+
+fn (var lx: Lexer) lex_array_table_end() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r != ']' {
+    return lx.fail("expected end of table array name delimiter ']', but got ${rune_or_eof_quoted(r)} instead")
+  }
+  lx.emit(ItemType.ArrayTableEnd)
+  LexState.TopEnd
+}
+
+fn (var lx: Lexer) lex_table_name_start() -> LexState {
+  if !lx.skip_ws() {
+    return LexState.Done
+  }
+  let r = lx.peek()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == ']' || r == '\0' {
+    return lx.fail("unexpected end of table name (table names cannot be empty)")
+  }
+  if r == '.' {
+    return lx.fail("unexpected table separator (table names cannot be empty)")
+  }
+  if r == '"' || r == '\'' {
+    lx.ignore()
+    lx.push(LexState.TableNameEnd)
+    return LexState.QuotedName
+  }
+  lx.push(LexState.TableNameEnd)
+  LexState.BareName
+}
+
+fn (var lx: Lexer) lex_table_name_end() -> LexState {
+  if !lx.skip_ws() {
+    return LexState.Done
+  }
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '.' {
+    lx.ignore()
+    return LexState.TableNameStart
+  }
+  if r == ']' {
+    return lx.pop()
+  }
+  lx.fail("expected '.' or ']' to end table name, but got ${rune_or_eof_quoted(r)} instead")
+}
+
+fn (var lx: Lexer) lex_bare_name() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_bare_key_rune(r) {
+    return LexState.BareName
+  }
+  lx.backup()
+  lx.emit(ItemType.Text)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_quoted_name() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '"' {
+    lx.ignore()
+    return LexState.String
+  }
+  if r == '\'' {
+    lx.ignore()
+    return LexState.RawString
+  }
+  if is_lex_ws(r) {
+    lx.ignore()
+    return LexState.Value
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected value")
+  }
+  lx.fail("expected value but found ${r.quote()} instead")
+}
+
+fn (var lx: Lexer) lex_key_start() -> LexState {
+  if !lx.skip_ws() {
+    return LexState.Done
+  }
+  let r = lx.peek()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '=' || r == '\0' {
+    return lx.fail("unexpected '=': key name appears blank")
+  }
+  if r == '.' {
+    return lx.fail("unexpected '.': keys cannot start with a '.'")
+  }
+  if r == '"' || r == '\'' {
+    lx.ignore()
+  }
+  lx.emit(ItemType.KeyStart)
+  LexState.KeyNameStart
+}
+
+fn (var lx: Lexer) lex_key_name_start() -> LexState {
+  if !lx.skip_ws() {
+    return LexState.Done
+  }
+  let r = lx.peek()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '"' || r == '\'' {
+    lx.ignore()
+    lx.push(LexState.KeyEnd)
+    return LexState.QuotedName
+  }
+  if r == '=' || r == '\0' {
+    return lx.fail("unexpected '='")
+  }
+  if r == '.' {
+    return lx.fail("unexpected '.'")
+  }
+  lx.push(LexState.KeyEnd)
+  LexState.BareName
+}
+
+fn (var lx: Lexer) lex_key_end() -> LexState {
+  if !lx.skip_ws() {
+    return LexState.Done
+  }
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) {
+    lx.ignore()
+    return LexState.KeyEnd
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected key separator '='")
+  }
+  if r == '.' {
+    lx.ignore()
+    return LexState.KeyNameStart
+  }
+  if r == '=' {
+    lx.emit(ItemType.KeyEnd)
+    lx.ignore()
+    return LexState.Value
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(r, "expected '.' or '=', but got ${r.quote()} instead")
+  }
+  lx.fail("expected '.' or '=', but got ${r.quote()} instead")
+}
+
+fn (var lx: Lexer) lex_value() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) {
+    lx.ignore()
+    return LexState.Value
+  }
+  if is_ascii_digit(r) {
+    lx.backup()
+    return LexState.NumberOrDateStart
+  }
+  match r {
+    '[' => {
+      lx.ignore()
+      lx.emit(ItemType.Array)
+      return LexState.ArrayValue
+    }
+    '{' => {
+      lx.ignore()
+      lx.emit(ItemType.InlineTableStart)
+      return LexState.InlineTableValue
+    }
+    '"' => {
+      if lx.accept('"') {
+        if lx.accept('"') {
+          lx.ignore()
+          return LexState.MultilineString
+        }
+        lx.backup()
+      }
+      if lx.has_err {
+        return LexState.Done
+      }
+      lx.ignore()
+      return LexState.String
+    }
+    '\'' => {
+      if lx.accept('\'') {
+        if lx.accept('\'') {
+          lx.ignore()
+          return LexState.MultilineRawString
+        }
+        lx.backup()
+      }
+      if lx.has_err {
+        return LexState.Done
+      }
+      lx.ignore()
+      return LexState.RawString
+    }
+    '.' => return lx.fail("floats must start with a digit, not '.'")
+    'i' => {
+      if lx.pos + 1 < lx.input.len() &&
+        lx.input[lx.pos] == 0x6e &&
+        lx.input[lx.pos + 1] == 0x66 {
+        let _ = lx.next()
+        let _ = lx.next()
+        if lx.has_err {
+          return LexState.Done
+        }
+        lx.emit(ItemType.Float)
+        return lx.pop()
+      }
+    }
+    'n' => {
+      if lx.pos + 1 < lx.input.len() &&
+        lx.input[lx.pos] == 0x61 &&
+        lx.input[lx.pos + 1] == 0x6e {
+        let _ = lx.next()
+        let _ = lx.next()
+        if lx.has_err {
+          return LexState.Done
+        }
+        lx.emit(ItemType.Float)
+        return lx.pop()
+      }
+    }
+    '-' | '+' => return LexState.DecimalNumberStart
+    _ => ()
+  }
+  if r.is_letter() {
+    lx.backup()
+    return LexState.Bool
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected value")
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(r, "expected value but found ${r.quote()} instead")
+  }
+  lx.fail("expected value but found ${r.quote()} instead")
+}
+
+fn (var lx: Lexer) lex_array_value() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) || is_lex_nl(r) {
+    lx.ignore()
+    return LexState.ArrayValue
+  }
+  if r == '#' {
+    lx.push(LexState.ArrayValue)
+    return LexState.CommentStart
+  }
+  if r == ',' {
+    return lx.fail("unexpected comma")
+  }
+  if r == ']' {
+    lx.ignore()
+    lx.emit(ItemType.ArrayEnd)
+    return lx.pop()
+  }
+  lx.backup()
+  lx.push(LexState.ArrayValueEnd)
+  LexState.Value
+}
+
+fn (var lx: Lexer) lex_array_value_end() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) || is_lex_nl(r) {
+    lx.ignore()
+    return LexState.ArrayValueEnd
+  }
+  if r == '#' {
+    lx.push(LexState.ArrayValueEnd)
+    return LexState.CommentStart
+  }
+  if r == ',' {
+    lx.ignore()
+    return LexState.ArrayValue
+  }
+  if r == ']' {
+    lx.ignore()
+    lx.emit(ItemType.ArrayEnd)
+    return lx.pop()
+  }
+  lx.fail("expected a comma (',') or array terminator (']'), but got ${rune_or_eof(r)}")
+}
+
+fn (var lx: Lexer) lex_inline_table_value() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) {
+    lx.ignore()
+    return LexState.InlineTableValue
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(
+      r,
+      "newlines not allowed within inline tables",
+      usage: USAGE_INLINE_TABLE_NEWLINE,
+      kind: ParseErrorKind.LexInlineTableNewline,
+    )
+  }
+  if r == '#' {
+    lx.push(LexState.InlineTableValue)
+    return LexState.CommentStart
+  }
+  if r == ',' {
+    return lx.fail("unexpected comma")
+  }
+  if r == '}' {
+    lx.ignore()
+    lx.emit(ItemType.InlineTableEnd)
+    return lx.pop()
+  }
+  lx.backup()
+  lx.push(LexState.InlineTableValueEnd)
+  LexState.KeyStart
+}
+
+fn (var lx: Lexer) lex_inline_table_value_end() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_ws(r) {
+    lx.ignore()
+    return LexState.InlineTableValueEnd
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(
+      r,
+      "newlines not allowed within inline tables",
+      usage: USAGE_INLINE_TABLE_NEWLINE,
+      kind: ParseErrorKind.LexInlineTableNewline,
+    )
+  }
+  if r == '#' {
+    lx.push(LexState.InlineTableValueEnd)
+    return LexState.CommentStart
+  }
+  if r == ',' {
+    lx.ignore()
+    if !lx.skip_ws() {
+      return LexState.Done
+    }
+    let pk = lx.peek()
+    if lx.has_err {
+      return LexState.Done
+    }
+    if pk == '}' {
+      return lx.fail("trailing comma not allowed in inline tables")
+    }
+    if is_lex_nl(pk) {
+      let nlr = lx.next()
+      if lx.has_err {
+        return LexState.Done
+      }
+      return lx.fail_prev_line(
+        nlr,
+        "newlines not allowed within inline tables",
+        usage: USAGE_INLINE_TABLE_NEWLINE,
+        kind: ParseErrorKind.LexInlineTableNewline,
+      )
+    }
+    return LexState.InlineTableValue
+  }
+  if r == '}' {
+    lx.ignore()
+    lx.emit(ItemType.InlineTableEnd)
+    return lx.pop()
+  }
+  lx.fail("expected a comma or an inline table terminator '}', but got ${rune_or_eof(r)} instead")
+}
+
+fn (var lx: Lexer) lex_string() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected '\"'")
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(
+      r,
+      "strings cannot contain newlines",
+      usage: USAGE_STRING_NEWLINE,
+      kind: ParseErrorKind.LexStringNewline,
+    )
+  }
+  if r == '\\' {
+    lx.in_multiline_esc = false
+    lx.push(LexState.String)
+    return LexState.StringEscape
+  }
+  if r == '"' {
+    lx.backup()
+    if lx.esc {
+      lx.esc = false
+      lx.emit(ItemType.StringEsc)
+    } else {
+      lx.emit(ItemType.String)
+    }
+    if lx.has_err {
+      return LexState.Done
+    }
+    let _ = lx.next()
+    lx.ignore()
+    return lx.pop()
+  }
+  LexState.String
+}
+
+fn (var lx: Lexer) lex_multiline_string() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected '\"\"\"'")
+  }
+  if r == '\\' {
+    return LexState.MultilineStringEscape
+  }
+  if r == '"' {
+    if lx.accept('"') {
+      if lx.accept('"') {
+        let pk = lx.peek()
+        if lx.has_err {
+          return LexState.Done
+        }
+        if pk == '"' {
+          if has_unescaped_five_quotes(lx.current_bytes(), 0x22) {
+            return lx.fail("unexpected '\"\"\"\"\"\"'")
+          }
+          lx.backup()
+          lx.backup()
+          return LexState.MultilineString
+        }
+        lx.backup()
+        lx.backup()
+        lx.backup()
+        lx.esc = false
+        lx.emit(ItemType.MultilineString)
+        if lx.has_err {
+          return LexState.Done
+        }
+        let _ = lx.next()
+        let _ = lx.next()
+        let _ = lx.next()
+        lx.ignore()
+        return lx.pop()
+      }
+      lx.backup()
+    }
+    if lx.has_err {
+      return LexState.Done
+    }
+  }
+  LexState.MultilineString
+}
+
+fn (var lx: Lexer) lex_raw_string() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected \"'\"")
+  }
+  if is_lex_nl(r) {
+    return lx.fail_prev_line(
+      r,
+      "strings cannot contain newlines",
+      usage: USAGE_STRING_NEWLINE,
+      kind: ParseErrorKind.LexStringNewline,
+    )
+  }
+  if r == '\'' {
+    lx.backup()
+    lx.emit(ItemType.RawString)
+    if lx.has_err {
+      return LexState.Done
+    }
+    let _ = lx.next()
+    lx.ignore()
+    return lx.pop()
+  }
+  LexState.RawString
+}
+
+fn (var lx: Lexer) lex_multiline_raw_string() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '\0' {
+    return lx.fail("unexpected EOF; expected \"'''\"")
+  }
+  if r == '\'' {
+    if lx.accept('\'') {
+      if lx.accept('\'') {
+        let pk = lx.peek()
+        if lx.has_err {
+          return LexState.Done
+        }
+        if pk == '\'' {
+          if ends_with_five_bytes(lx.current_bytes(), 0x27) {
+            return lx.fail("unexpected \"''''''\"")
+          }
+          lx.backup()
+          lx.backup()
+          return LexState.MultilineRawString
+        }
+        lx.backup()
+        lx.backup()
+        lx.backup()
+        lx.emit(ItemType.RawMultilineString)
+        if lx.has_err {
+          return LexState.Done
+        }
+        let _ = lx.next()
+        let _ = lx.next()
+        let _ = lx.next()
+        lx.ignore()
+        return lx.pop()
+      }
+      lx.backup()
+    }
+    if lx.has_err {
+      return LexState.Done
+    }
+  }
+  LexState.MultilineRawString
+}
+
+fn (var lx: Lexer) lex_multiline_string_escape() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_nl(r) {
+    return LexState.MultilineString
+  }
+  lx.backup()
+  lx.in_multiline_esc = true
+  lx.push(LexState.MultilineString)
+  LexState.StringEscape
+}
+
+fn (var lx: Lexer) lex_string_escape() -> LexState {
+  lx.esc = true
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  match r {
+    'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\' => return lx.pop()
+    ' ' | '\t' => {
+      if lx.in_multiline_esc {
+        return lx.pop()
+      }
+      return lx.error_escape(r)
+    }
+    'u' => {
+      for _ in 0..4 {
+        let h = lx.next()
+        if lx.has_err {
+          return LexState.Done
+        }
+        if !is_hex_rune(h) {
+          return lx.fail(
+            "expected four hexadecimal digits after '\\u', but got ${lx.current_str().quote()} instead",
+            usage: USAGE_ESCAPE,
+            kind: ParseErrorKind.LexEscape,
+          )
+        }
+      }
+      return lx.pop()
+    }
+    'U' => {
+      for _ in 0..8 {
+        let h = lx.next()
+        if lx.has_err {
+          return LexState.Done
+        }
+        if !is_hex_rune(h) {
+          return lx.fail(
+            "expected eight hexadecimal digits after '\\U', but got ${lx.current_str().quote()} instead",
+            usage: USAGE_ESCAPE,
+            kind: ParseErrorKind.LexEscape,
+          )
+        }
+      }
+      return lx.pop()
+    }
+    _ => return lx.error_escape(r)
+  }
+}
+
+fn (var lx: Lexer) lex_number_or_date_start() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if r == '0' {
+    return LexState.BaseNumberOrDate
+  }
+  LexState.NumberOrDate
+}
+
+fn (var lx: Lexer) lex_number_or_date() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_ascii_digit(r) {
+    return LexState.NumberOrDate
+  }
+  match r {
+    '-' | ':' => return LexState.Datetime
+    '_' => return LexState.DecimalNumber
+    '.' | 'e' | 'E' => return LexState.Float
+    _ => ()
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_datetime() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_ascii_digit(r) {
+    return LexState.Datetime
+  }
+  match r {
+    '-' | ':' | 'T' | 't' | ' ' | '.' | 'Z' | 'z' | '+' => return LexState.Datetime
+    _ => ()
+  }
+  lx.backup()
+  lx.emit_trim(ItemType.Datetime)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_hex_integer() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_hex_rune(r) || r == '_' {
+    return LexState.HexInteger
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_octal_integer() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_octal_rune(r) || r == '_' {
+    return LexState.OctalInteger
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_binary_integer() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_binary_rune(r) || r == '_' {
+    return LexState.BinaryInteger
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_decimal_number() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_ascii_digit(r) || r == '_' {
+    return LexState.DecimalNumber
+  }
+  if r == '.' || r == 'e' || r == 'E' {
+    return LexState.Float
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_decimal_number_start() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  match r {
+    'i' => {
+      if !lx.accept('n') || !lx.accept('f') {
+        if lx.has_err {
+          return LexState.Done
+        }
+        return lx.fail("invalid float: '${lx.current_str()}'")
+      }
+      lx.emit(ItemType.Float)
+      return lx.pop()
+    }
+    'n' => {
+      if !lx.accept('a') || !lx.accept('n') {
+        if lx.has_err {
+          return LexState.Done
+        }
+        return lx.fail("invalid float: '${lx.current_str()}'")
+      }
+      lx.emit(ItemType.Float)
+      return lx.pop()
+    }
+    '0' => {
+      let pk = lx.peek()
+      if lx.has_err {
+        return LexState.Done
+      }
+      if pk == 'b' || pk == 'o' || pk == 'x' {
+        return lx.fail("cannot use sign with non-decimal numbers: '${lx.current_str()}${pk}'")
+      }
+    }
+    '.' => return lx.fail("floats must start with a digit, not '.'")
+    _ => ()
+  }
+  if is_ascii_digit(r) {
+    return LexState.DecimalNumber
+  }
+  lx.fail("expected a digit but got ${r.quote()}")
+}
+
+fn (var lx: Lexer) lex_base_number_or_date() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_ascii_digit(r) {
+    return LexState.NumberOrDate
+  }
+  match r {
+    '_' => return LexState.DecimalNumber
+    '.' | 'e' | 'E' => return LexState.Float
+    'b' => {
+      let pk = lx.peek()
+      if lx.has_err {
+        return LexState.Done
+      }
+      if !is_binary_rune(pk) {
+        return lx.fail("not a binary number: '${lx.current_str()}${pk}'")
+      }
+      return LexState.BinaryInteger
+    }
+    'o' => {
+      let pk = lx.peek()
+      if lx.has_err {
+        return LexState.Done
+      }
+      if !is_octal_rune(pk) {
+        return lx.fail("not an octal number: '${lx.current_str()}${pk}'")
+      }
+      return LexState.OctalInteger
+    }
+    'x' => {
+      let pk = lx.peek()
+      if lx.has_err {
+        return LexState.Done
+      }
+      if !is_hex_rune(pk) {
+        return lx.fail("not a hexadecimal number: '${lx.current_str()}${pk}'")
+      }
+      return LexState.HexInteger
+    }
+    _ => ()
+  }
+  lx.backup()
+  lx.emit(ItemType.Integer)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_float() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_ascii_digit(r) {
+    return LexState.Float
+  }
+  match r {
+    '_' | '.' | '-' | '+' | 'e' | 'E' => return LexState.Float
+    _ => ()
+  }
+  lx.backup()
+  lx.emit(ItemType.Float)
+  if lx.has_err {
+    return LexState.Done
+  }
+  lx.pop()
+}
+
+fn (var lx: Lexer) lex_bool() -> LexState {
+  var bb = BytesBuilder.new()
+  while {
+    let r = lx.next()
+    if lx.has_err {
+      return LexState.Done
+    }
+    if !r.is_letter() {
+      lx.backup()
+      break
+    }
+    bb.write_rune(r)
+  }
+  let s = bb.freeze().to_str_lossy()
+  if s == "true" || s == "false" {
+    lx.emit(ItemType.Bool)
+    if lx.has_err {
+      return LexState.Done
+    }
+    return lx.pop()
+  }
+  lx.fail("expected value but found ${s.quote()} instead")
+}
+
+fn (var lx: Lexer) lex_comment_start() -> LexState {
+  lx.ignore()
+  lx.emit(ItemType.CommentStart)
+  LexState.Comment
+}
+
+fn (var lx: Lexer) lex_comment() -> LexState {
+  let r = lx.next()
+  if lx.has_err {
+    return LexState.Done
+  }
+  if is_lex_nl(r) || r == '\0' {
+    lx.backup()
+    lx.emit(ItemType.Text)
+    if lx.has_err {
+      return LexState.Done
+    }
+    return lx.pop()
+  }
+  LexState.Comment
+}
+
+fn ends_with_five_bytes(b: Bytes, ch: UInt8) -> Bool {
+  let n = b.len()
+  if n < 5 {
+    return false
+  }
+  b[n - 1] == ch &&
+    b[n - 2] == ch &&
+    b[n - 3] == ch &&
+    b[n - 4] == ch &&
+    b[n - 5] == ch
+}
+
+fn has_unescaped_five_quotes(b: Bytes, ch: UInt8) -> Bool {
+  if !ends_with_five_bytes(b, ch) {
+    return false
+  }
+  var bs = 0
+  var idx = b.len() - 6
+  while idx >= 0 && b[idx] == 0x5c {
+    bs += 1
+    idx -= 1
+  }
+  bs % 2 == 0
+}
+
+fn rune_or_eof(r: Rune) -> Str {
+  if r == '\0' {
+    return "end of file"
+  }
+  "'${r}'"
+}
+
+fn rune_or_eof_quoted(r: Rune) -> Str {
+  if r == '\0' {
+    return "end of file"
+  }
+  r.quote()
+}
+
+fn is_lex_ws(r: Rune) -> Bool {
+  r == '\t' || r == ' '
+}
+
+fn is_lex_nl(r: Rune) -> Bool {
+  r == '\n' || r == '\r'
+}
+
+fn is_control_rune(r: Rune) -> Bool {
+  if r == '\t' || r == '\r' || r == '\n' {
+    return false
+  }
+  let code = Int(r)
+  (code >= 0x00 && code <= 0x1f) || code == 0x7f
+}
+
+fn is_ascii_digit(r: Rune) -> Bool {
+  r >= '0' && r <= '9'
+}
+
+fn is_binary_rune(r: Rune) -> Bool {
+  r == '0' || r == '1'
+}
+
+fn is_octal_rune(r: Rune) -> Bool {
+  r >= '0' && r <= '7'
+}
+
+fn is_hex_rune(r: Rune) -> Bool {
+  (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+fn is_bare_key_rune(r: Rune) -> Bool {
+  (r >= 'A' && r <= 'Z') ||
+    (r >= 'a' && r <= 'z') ||
+    (r >= '0' && r <= '9') ||
+    r == '_' ||
+    r == '-'
+}

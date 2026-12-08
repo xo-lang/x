@@ -1,0 +1,347 @@
+// Tests for sjson JSON path mutation (ported from tidwall/sjson).
+
+use std/json
+
+fn sort_json_text(s: Str) -> Str {
+  match json.parse_value(s) {
+    Ok(v) => sort_val(v).encode()
+    Err(_) => s
+  }
+}
+
+fn sort_val(v: json.Value) -> json.Value {
+  match v {
+    Object(fields) => {
+      var sorted = fields.sort_by(fn(p) { p.0 })
+      var out: List[(Str, json.Value)] = []
+      for (k, fv) in sorted {
+        out.push((k, sort_val(fv)))
+      }
+      json.Value.Object(out)
+    }
+    List(items) => {
+      var out: List[json.Value] = []
+      for item in items {
+        out.push(sort_val(item))
+      }
+      json.Value.List(out)
+    }
+    Null => json.Value.Null
+    Bool(b) => json.Value.Bool(b)
+    Int(n) => json.Value.Int(n)
+    Num(n) => json.Value.Num(n)
+    Str(s) => json.Value.Str(s)
+    Trusted(kind, s) => json.Value.Trusted(kind: kind, s: s)
+  }
+}
+
+fn assert_raw_case(expected_in: Str, doc: Str, path: Str, val: Str) -> () ! Error {
+  let expected = sort_json_text(expected_in)
+  let out1 = set_raw(doc, path, val)?
+  expect(sort_json_text(out1)) == expected
+  let out2 = set_raw_bytes(doc.bytes(), path, val.bytes())?
+  expect(sort_json_text(out2.to_str_lossy())) == expected
+}
+
+fn assert_val_case(expected_in: Str, doc: Str, path: Str, val: JsonVal) -> () ! Error {
+  let expected = sort_json_text(expected_in)
+  let out1 = set(doc, path, val)?
+  expect(sort_json_text(out1)) == expected
+  let out2 = set_bytes(doc.bytes(), path, val)?
+  expect(sort_json_text(out2.to_str_lossy())) == expected
+}
+
+fn assert_delete_case(expected_in: Str, doc: Str, path: Str) -> () ! Error {
+  let expected = sort_json_text(expected_in)
+  let out1 = delete(doc, path)?
+  expect(sort_json_text(out1)) == expected
+  let out2 = delete_bytes(doc.bytes(), path)?
+  expect(sort_json_text(out2.to_str_lossy())) == expected
+}
+
+test "basic set and set_raw" {
+  assert_raw_case(r#"[{"hiw":"planet","hi":"world"}]"#, r#"[{"hi":"world"}]"#, "0.hiw", r#""planet""#)?
+  assert_raw_case("[true]", "", "0", "true")?
+  assert_raw_case("[null,true]", "", "1", "true")?
+  assert_raw_case("[1,null,true]", "[1]", "2", "true")?
+  assert_raw_case("[1,true,false]", "[1,null,false]", "1", "true")?
+  assert_raw_case(
+    r#"[1,{"hello":"when","this":[0,null,2]},false]"#,
+    r#"[1,{"hello":"when","this":[0,1,2]},false]"#,
+    "1.this.1",
+    "null",
+  )?
+  assert_raw_case(
+    r#"{"a":1,"b":{"hello":"when","this":[0,null,2]},"c":false}"#,
+    r#"{"a":1,"b":{"hello":"when","this":[0,1,2]},"c":false}"#,
+    "b.this.1",
+    "null",
+  )?
+  assert_raw_case(
+    r#"{"a":1,"b":{"hello":"when","this":[0,null,2,null,4]},"c":false}"#,
+    r#"{"a":1,"b":{"hello":"when","this":[0,null,2]},"c":false}"#,
+    "b.this.4",
+    "4",
+  )?
+  assert_raw_case(r#"{"b":{"this":[null,null,null,null,4]}}"#, "", "b.this.4", "4")?
+  assert_raw_case(r#"[null,{"this":[null,null,null,null,4]}]"#, "", "1.this.4", "4")?
+  assert_raw_case(r#"{"1":{"this":[null,null,null,null,4]}}"#, "", ":1.this.4", "4")?
+  assert_raw_case(r#"{":1":{"this":[null,null,null,null,4]}}"#, "", r"\:1.this.4", "4")?
+  assert_raw_case(r#"{":\\1":{"this":[null,null,null,null,{".HI":4}]}}"#, "", r"\:\\1.this.4.\.HI", "4")?
+  assert_raw_case(r#"{"app.token":"cde"}"#, r#"{"app.token":"abc"}"#, r"app\.token", r#""cde""#)?
+  assert_raw_case(r#"{"b":{"this":{"😇":""}}}"#, "", "b.this.😇", "\"\"")?
+  assert_raw_case("[ 1,2  ,3]", "  [ 1,2  ] ", "-1", "3")?
+  // Formatting preservation check on array append:
+  expect(set_raw("  [ 1,2  ] ", "-1", "3")?) == "[ 1,2  ,3]"
+
+  assert_val_case("[1234]", "", "0", JsonVal.Int(1234))?
+  assert_val_case("[1234.5]", "", "0", JsonVal.Float(1234.5))?
+  assert_val_case(r#"["1234.5"]"#, "", "0", JsonVal.Str("1234.5"))?
+  assert_val_case("[true]", "", "0", JsonVal.Bool(true))?
+  assert_val_case("[null]", "", "0", JsonVal.Null)?
+  assert_val_case(r#"{"arr":[1]}"#, "", "arr.-1", JsonVal.Int(1))?
+  assert_val_case(r#"{"a":"\\"}"#, "", "a", JsonVal.Str(r"\"))?
+  assert_val_case(r#"{"a":"C:\\Windows\\System32"}"#, "", "a", JsonVal.Str(r"C:\Windows\System32"))?
+}
+
+test "delete basic and edge cases" {
+  assert_delete_case("[456]", "[123,456]", "0")?
+  assert_delete_case("[123,789]", "[123,456,789]", "1")?
+  assert_delete_case("[123,456]", "[123,456,789]", "-1")?
+  assert_delete_case(r#"{"a":[123,456]}"#, r#"{"a":[123,456,789]}"#, "a.-1")?
+  assert_delete_case(r#"{"and":"another"}"#, r#"{"this":"that","and":"another"}"#, "this")?
+  assert_delete_case(r#"{"this":"that"}"#, r#"{"this":"that","and":"another"}"#, "and")?
+  assert_delete_case("{}", r#"{"and":"another"}"#, "and")?
+  assert_delete_case(r#"{"1":"2"}"#, r#"{"1":"2"}"#, "3")?
+}
+
+test "delete issue 21" {
+  let doc = r#"{"country_code_from":"NZ","country_code_to":"SA","date_created":"2018-09-13T02:56:11.25783Z","date_updated":"2018-09-14T03:15:16.67356Z","disabled":false,"last_edited_by":"Developers","id":"a3e...bc454","merchant_id":"f2b...b91abf","signed_date":"2018-02-01T00:00:00Z","start_date":"2018-03-01T00:00:00Z","url":"https://www.google.com"}"#
+  expect(get_raw(doc, "date_updated").is_some()) == true
+  let updated = delete(doc, "date_updated")?
+  expect(get_raw(updated, "date_updated").is_some()) == false
+  expect(get_raw(updated, "date_created").is_some()) == true
+
+  let cases = [
+    (
+      r#"{"1":"","0":"012345678901234567890123456789012345678901234567890123456789012345678901234567","to_delete":"0","2":""}"#,
+      r#"{"1":"","0":"012345678901234567890123456789012345678901234567890123456789012345678901234567","2":""}"#,
+    ),
+    (
+      r#"{"1":"","0":"0123456789012345678901234567890123456789012345678901234567890123456789012345678","to_delete":"0","2":""}"#,
+      r#"{"1":"","0":"0123456789012345678901234567890123456789012345678901234567890123456789012345678","2":""}"#,
+    ),
+    (
+      r#"{"1":"","0":"01234567890123456789012345678901234567890123456789012345678901234567890123456","to_delete":"0","2":""}"#,
+      r#"{"1":"","0":"01234567890123456789012345678901234567890123456789012345678901234567890123456","2":""}"#,
+    ),
+  ]
+  for (input, want) in cases {
+    expect(delete(input, "to_delete")?) == want
+  }
+}
+
+test "dot keys and escaped quotes issues 10, 19, 36, 77, 99, 100" {
+  expect(set_str(r#"{"app.token":"abc"}"#, r"app\.token", "cde")?) == r#"{"app.token":"cde"}"#
+  expect(delete_bytes(r#"{"data":{"key1":"value1","key2.something":"value2"}}"#.bytes(), r"data.key2\.something")?) == r#"{"data":{"key1":"value1"}}"#.bytes()
+
+  let doc36 = """
+  {
+      "size": 1000
+    }
+  """
+  let raw36 = """
+  {
+      "sample": "hello"
+  }
+  """
+  let res36 = set_raw(doc36, "aggs", raw36)?
+  expect(is_valid(res36)) == true
+  expect(get_raw(res36, "aggs.sample")) == Some(r#""hello""#)
+
+  // Issue 77: empty key ""
+  expect(delete(r#"{"":"1","1":"2"}"#, "")?) == r#"{"1":"2"}"#
+
+  // Issue 99: "-1" key on object
+  expect(delete(r##"{"#":200,"-1":true}"##, "-1")?) == r##"{"#":200}"##
+
+  // Issue 100: quote and backslash combinations in keys
+  expect(delete(r#"{"\"":[0,1]}"#, "\"")?) == "{}"
+  expect(delete(r#"{"\"":[0,1]}"#, r#"".1"#)?) == r#"{"\"":[0]}"#
+  expect(delete(r#"[1,{"\"":[0,1]}]"#, r#"1.""#)?) == "[1,{}]"
+  expect(delete(r#"[1,{"1\"":[0,1]}]"#, r#"1.1""#)?) == "[1,{}]"
+  expect(delete(r#"[1,{"\"1":[0,1]}]"#, r#"1."1"#)?) == "[1,{}]"
+  expect(delete(r#"[1,{"\"1\"":[0,1]}]"#, r#"1."1""#)?) == "[1,{}]"
+  expect(delete(r#"[1,{"\\\"1\"":[0,1]}]"#, r#"1.\\"1""#)?) == "[1,{}]"
+  expect(delete(r#"[1,{"A\\\"1\"":[0,1]}]"#, r#"1.A\\"1""#)?) == "[1,{}]"
+
+  // Trailing escaped backslash in key (stricter than upstream Go parity bug)
+  expect(delete(r#"{"a\\":[0,1]}"#, r"a\\")?) == "{}"
+}
+
+test "query index, indexes, issue 61, issue 101, and malformed scalars" {
+  let example = r#"
+{
+	"name": {"first": "Tom", "last": "Anderson"},
+	"age":37,
+	"children": ["Sara","Alex","Jack"],
+	"fav.movie": "Deer Hunter",
+	"friends": [
+	  {"first": "Dale", "last": "Murphy", "age": 44, "nets": ["ig", "fb", "tw"]},
+	  {"first": "Roger", "last": "Craig", "age": 68, "nets": ["fb", "tw"]},
+	  {"first": "Jane", "last": "Murphy", "age": 47, "nets": ["ig", "tw"]}
+	]
+  }
+  "#
+
+  let r1 = set_str(example, r#"friends.#(last="Murphy").last"#, "Johnson")?
+  expect(get_raw_list(r1, "friends.#.last")) == [r#""Johnson""#, r#""Craig""#, r#""Murphy""#]
+
+  let r2 = set_str(example, r#"friends.#(last="Murphy")#.last"#, "Johnson")?
+  expect(get_raw_list(r2, "friends.#.last")) == [r#""Johnson""#, r#""Craig""#, r#""Johnson""#]
+
+  // Issue 61: '@' in object keys
+  let j61 = r#"{
+		"@context": {
+		  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+		  "@vocab": "http://schema.org/",
+		  "sh": "http://www.w3.org/ns/shacl#"
+		}
+	}"#
+  let r61 = set_str(j61, "@context.@vocab", "newval")?
+  expect(get_raw(r61, "@context.@vocab")) == Some(r#""newval""#)
+
+  // Issue GJSON 409: scalar / broken strings stay unchanged on delete
+  expect(delete(r#""a[0]b""#, "0")?) == r#""a[0]b""#
+  expect(delete(r#""[0""#, "0")?) == r#""[0""#
+
+  // Issue 101: projections
+  let out101a = set_int(r#"{"a":[{"b":[{"c":1}]}]}"#, "a.#.b", 9)?
+  expect(out101a) == r#"{"a":[{"b":9}]}"#
+
+  let out101b = set_int(r#"{"a":[{"b":[{"c":1}]}]}"#, "a.#.b.#.c", 9)?
+  expect(out101b) == r#"{"a":[{"b":[{"c":1}]}]}"#
+
+  let deep = r#"{"object1":{"object2":[{"nested_object1":{"nested_object2":[{"nested2_object1":1},{"nested2_object1":1}]}}]}}"#
+  expect(set_int(deep, "object1.object2.#.nested_object1.nested_object2.#.nested2_object1", 2)?) == deep
+}
+
+test "issue 97 invalid floats and issue 98 array pad limits" {
+  expect(set_float(r#"{"rate":0}"#, "rate", Float.nan).is_err()) == true
+  expect(set_float(r#"{"rate":0}"#, "rate", Float.inf).is_err()) == true
+  expect(set_float(r#"{"rate":0}"#, "rate", -Float.inf).is_err()) == true
+
+  let e1 = set_int("[1,2,3]", "18446744073709551616", 4)
+  expect(e1.is_err()) == true
+  expect("${e1.err()?}") == "cannot set array element for non-numeric key '18446744073709551616'"
+
+  expect(set_int("[1,2,3]", "100001", 4).is_ok()) == true
+  expect(set_int("[1,2,3]", "100003", 4).is_ok()) == true
+  let e2 = set_int("[1,2,3]", "100004", 4)
+  expect(e2.is_err()) == true
+  expect("${e2.err()?}") == "cannot pad array for key '100004', has 3 elements, limit is 100000"
+
+  expect(set_str("", "b.this.4", "5")?) == r#"{"b":{"this":[null,null,null,null,"5"]}}"#
+  let e3 = set_str("", "b.this.100001", "5")
+  expect(e3.is_err()) == true
+  expect("${e3.err()?}") == "cannot pad array for key '100001', has 0 elements, limit is 100000"
+  expect(set_str("", "b.this.18446744073709551616", "5")?) == r#"{"b":{"this":{"18446744073709551616":"5"}}}"#
+}
+
+struct UserPatch {
+  name: Str
+  active: Bool
+  score: Int
+} derive Json
+
+test "options optimistic, replace_in_place, typed helpers, and generic set_json" {
+  let doc = r#"{"user": {"name": "AliceLong", "age": 30}, "tags": ["a", "b"]}"#
+
+  // Optimistic update preserving exact whitespace
+  let u1 = set_str(doc, "user.name", "Bob", Options{optimistic: true})?
+  expect(u1) == r#"{"user": {"name": "Bob", "age": 30}, "tags": ["a", "b"]}"#
+
+  // Replace in place on Bytes when smaller or equal
+  let b1 = set_bytes_options(doc.bytes(), "user.name", JsonVal.Str("Bo"), Options{optimistic: true, replace_in_place: true})?
+  expect(b1) == r#"{"user": {"name": "Bo", "age": 30}, "tags": ["a", "b"]}"#.bytes()
+
+  // Replace in place fallback when larger than original
+  let b2 = set_bytes_options(doc.bytes(), "user.name", JsonVal.Str("AlexanderTheGreat"), Options{optimistic: true, replace_in_place: true})?
+  expect(b2) == r#"{"user": {"name": "AlexanderTheGreat", "age": 30}, "tags": ["a", "b"]}"#.bytes()
+
+  // Typed helpers and JsonVal Array/Object
+  let d2 = set_bool("{}", "ok", true)?
+  let d3 = set_null(d2, "missing")?
+  let d4 = set_json(d3, "patch", UserPatch{name: "Ada", active: true, score: 99})?
+  expect(d4) == r#"{"ok":true,"missing":null,"patch":{"name":"Ada","active":true,"score":99}}"#
+
+  let d5 = set("", "nested", JsonVal.Object([
+    ("nums", JsonVal.Array([JsonVal.Int(1), JsonVal.Int(2)])),
+    ("raw", JsonVal.Raw(r#"{"x":true}"#)),
+  ]))?
+  expect(d5) == r#"{"nested":{"nums":[1,2],"raw":{"x":true}}}"#
+
+  let jb = set_json_bytes(b"{}", "u", UserPatch{name: "Lin", active: false, score: 7})?
+  expect(jb) == r#"{"u":{"name":"Lin","active":false,"score":7}}"#.bytes()
+
+  // Delete options on complex path returns CannotDeleteComplexPath
+  expect(delete_options(r#"{"a":[1,2]}"#, "a.#", Options{}) is Err(SjsonErr.CannotDeleteComplexPath)) == true
+  expect(delete_bytes_options(r#"{"a":[1,2]}"#.bytes(), "a.#", Options{}) is Err(SjsonErr.CannotDeleteComplexPath)) == true
+
+  // Formatting, indentation, and key-order preservation
+  let formatted = """
+  {
+    "widget": {
+      "debug": "on",
+      "window": {
+        "title": "Sample",
+        "name": "main_window",
+        "width": 500
+      }
+    }
+  }
+  """
+  let want_formatted = """
+  {
+    "widget": {
+      "debug": "off",
+      "window": {
+        "title": "Sample",
+        "name": "main_window",
+        "width": 500
+      }
+    }
+  }
+  """
+  expect(set_str(formatted, "widget.debug", "off", Options{optimistic: true})?) == want_formatted
+  expect(set_raw_options(formatted, "widget.window.width", "800", Options{optimistic: true})?) == """
+  {
+    "widget": {
+      "debug": "on",
+      "window": {
+        "title": "Sample",
+        "name": "main_window",
+        "width": 800
+      }
+    }
+  }
+  """
+
+  // Complex query operators & wildcards
+  let users = r#"{"items":[{"name":"alice","age":30,"active":true},{"name":"bob","age":19,"active":false},{"name":"alex","age":25,"active":true}]}"#
+  let q1 = set_int(users, "items.#(age>=25)#.age", 40)?
+  expect(get_raw_list(q1, "items.#.age")) == ["40", "19", "40"]
+  let q2 = set_bool(users, "items.#(name%\"al*\")#.active", false)?
+  expect(get_raw_list(q2, "items.#.active")) == ["false", "false", "false"]
+  let q3 = set(users, "items.#(active==false).name", JsonVal.Bytes(b"robert"))?
+  expect(get_raw(q3, "items.1.name")) == Some(r#""robert""#)
+}
+
+test "random malformed inputs never fault" {
+  for _ in 0..2000 {
+    let n = os.rand.int(0, 128)
+    let raw = os.rand.bytes(n)
+    let _ = set_raw_bytes(raw, "zzzz.zzzz.zzzz", b"123").ok()
+    let _ = delete_bytes(raw, "zzzz.zzzz").ok()
+  }
+}

@@ -1,0 +1,23 @@
+// Package humanize converts boring ugly numbers to human-friendly strings and back.
+//
+// Ported from dustin/go-humanize.
+
+/// Errors returned by humanize parsing and formatting functions.
+pub enum HumanizeErr {
+  InvalidInput(msg: Str)
+  UnhandledSize(name: Str)
+  Overflow(input: Str)
+  InvalidNumber(input: Str)
+  InvalidFormat(msg: Str)
+} derive Debug, Eq
+
+/// Formats a HumanizeErr as a human-readable message.
+pub fn (e: HumanizeErr) display() -> Str {
+  match e {
+    InvalidInput(msg) => msg
+    UnhandledSize(name) => "unhandled size name: ${name}"
+    Overflow(input) => "too large: ${input}"
+    InvalidNumber(input) => "invalid number: ${input}"
+    InvalidFormat(msg) => msg
+  }
+}

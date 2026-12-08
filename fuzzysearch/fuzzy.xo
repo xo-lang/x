@@ -1,0 +1,266 @@
+// Fuzzy string matching, normalization, case folding, and ranking.
+// Faithfully ported from github.com/lithammer/fuzzysearch/fuzzy.
+
+use std/norm
+use std/uniclass
+
+/// A match result produced by `rank_find*`, recording the source query,
+/// matched target, Levenshtein distance, and index in the original target list.
+// Fields are ordered so derived `Ord` (`ranks.sort()`, `<`) orders primarily by
+// `distance` (matching Go's `Ranks.Less`), then `original_index`, `source`, `target`.
+pub struct Rank {
+  pub distance: Int
+  pub original_index: Int
+  pub source: Str
+  pub target: Str
+} derive Display, Ord
+
+/// Compares two `Rank` values by `distance` alone (matching Go's `Ranks.Less`).
+pub fn (r: Rank) cmp_distance(other: Rank) -> Ordering {
+  r.distance.cmp(other.distance)
+}
+
+/// Returns a new list of `Rank` values stably sorted by ascending `distance`.
+pub fn sort_ranks(ranks: List[Rank]) -> List[Rank] {
+  ranks.sort_with(fn(a, b) { a.distance.cmp(b.distance) })
+}
+
+/// Reports whether the runes in `source` occur in order in `target`.
+pub fn is_match(source: Str, target: Str) -> Bool {
+  match_transformed(source, target)
+}
+
+/// Reports whether the runes in `source` occur in order in `target`,
+/// ignoring Unicode case differences via simple case folding (`to_lower`).
+pub fn match_fold(source: Str, target: Str) -> Bool {
+  match_transformed(source.to_lower(), target.to_lower())
+}
+
+/// Reports whether the runes in `source` occur in order in `target`
+/// after Unicode NFD decomposition, removal of nonspacing marks (`Mn`), and NFC recomposition.
+pub fn match_normalized(source: Str, target: Str) -> Bool {
+  match_transformed(normalize_strip_marks(source), normalize_strip_marks(target))
+}
+
+/// Reports whether the runes in `source` occur in order in `target`
+/// after both Unicode accent normalization and case folding.
+pub fn match_normalized_fold(source: Str, target: Str) -> Bool {
+  match_transformed(normalize_fold(source), normalize_fold(target))
+}
+
+/// Returns all strings in `targets` that fuzzy match `source`, preserving order.
+pub fn find(source: Str, targets: List[Str]) -> List[Str] {
+  find_with(source, targets, fn(s) { s })
+}
+
+/// Case-insensitive version of `find`.
+pub fn find_fold(source: Str, targets: List[Str]) -> List[Str] {
+  find_with(source, targets, fn(s) { s.to_lower() })
+}
+
+/// Unicode-normalized (accent-insensitive) version of `find`.
+pub fn find_normalized(source: Str, targets: List[Str]) -> List[Str] {
+  find_with(source, targets, normalize_strip_marks)
+}
+
+/// Unicode-normalized and case-insensitive version of `find`.
+pub fn find_normalized_fold(source: Str, targets: List[Str]) -> List[Str] {
+  find_with(source, targets, normalize_fold)
+}
+
+/// Returns the number of runes to remove from `target` to match `source`,
+/// or `-1` when `is_match` reports a miss.
+pub fn rank_match(source: Str, target: Str) -> Int {
+  rank_transformed(source, target)
+}
+
+/// Case-insensitive version of `rank_match`.
+pub fn rank_match_fold(source: Str, target: Str) -> Int {
+  rank_transformed(source.to_lower(), target.to_lower())
+}
+
+/// Unicode-normalized version of `rank_match`.
+pub fn rank_match_normalized(source: Str, target: Str) -> Int {
+  rank_transformed(normalize_strip_marks(source), normalize_strip_marks(target))
+}
+
+/// Unicode-normalized and case-insensitive version of `rank_match`.
+pub fn rank_match_normalized_fold(source: Str, target: Str) -> Int {
+  rank_transformed(normalize_fold(source), normalize_fold(target))
+}
+
+/// Similar to `find`, returning `Rank` entries with Levenshtein distances
+/// between the original `source` and each matching target.
+pub fn rank_find(source: Str, targets: List[Str]) -> List[Rank] {
+  rank_find_with(source, targets, fn(s) { s })
+}
+
+/// Case-insensitive version of `rank_find`.
+pub fn rank_find_fold(source: Str, targets: List[Str]) -> List[Rank] {
+  rank_find_with(source, targets, fn(s) { s.to_lower() })
+}
+
+/// Unicode-normalized version of `rank_find`.
+pub fn rank_find_normalized(source: Str, targets: List[Str]) -> List[Rank] {
+  rank_find_with(source, targets, normalize_strip_marks)
+}
+
+/// Unicode-normalized and case-insensitive version of `rank_find`.
+pub fn rank_find_normalized_fold(source: Str, targets: List[Str]) -> List[Rank] {
+  rank_find_with(source, targets, normalize_fold)
+}
+
+// `match` is a reserved keyword in Xo, so `is_match` follows `std/path` and `std/regexp`.
+
+fn find_with(source: Str, targets: List[Str], transform: fn(Str) -> Str) -> List[Str] {
+  let source_t = transform(source)
+  var matches: List[Str] = []
+  for target in targets {
+    let target_t = transform(target)
+    if match_transformed(source_t, target_t) {
+      matches.push(target)
+    }
+  }
+  matches
+}
+
+fn rank_find_with(source: Str, targets: List[Str], transform: fn(Str) -> Str) -> List[Rank] {
+  let source_t = transform(source)
+  var ranks: List[Rank] = []
+  for (index, target) in targets.indexed() {
+    let target_t = transform(target)
+    if match_transformed(source_t, target_t) {
+      let dist = levenshtein_distance(source, target)
+      ranks.push(Rank{
+        source: source,
+        target: target,
+        distance: dist,
+        original_index: index,
+      })
+    }
+  }
+  ranks
+}
+
+fn match_transformed(source: Str, target: Str) -> Bool {
+  let (_, skipped) = match_subsequence(source, target)
+  skipped >= 0
+}
+
+fn rank_transformed(source: Str, target: Str) -> Int {
+  let (suffix, skipped) = match_subsequence(source, target)
+  if skipped < 0 {
+    return -1
+  }
+  skipped + suffix.rune_count()
+}
+
+// Matches `source` as a rune subsequence of `target`.
+// Returns `(remaining_suffix, skipped_rune_count)` where `skipped_rune_count == -1` on miss.
+fn match_subsequence(source: Str, target: Str) -> (Str, Int) {
+  if source == target {
+    return ("", 0)
+  }
+  let tb = target.bytes()
+  let tn = tb.len()
+  var ti = 0
+  var skipped = 0
+  for want in source.runes() {
+    while true {
+      if ti >= tn {
+        return ("", -1)
+      }
+      let (got, w) = if tb[ti] < 128 {
+        (Rune(tb[ti]), 1)
+      } else {
+        tb.decode_rune(ti)
+      }
+      ti += w
+      if got == want {
+        break
+      }
+      skipped += 1
+    }
+  }
+  (target[ti..], skipped)
+}
+
+// Unicode NFD -> strip Nonspacing_Mark (Mn) -> NFC, matching Go's
+// transform.Chain(norm.NFD, runes.Remove(runes.In(unicode.Mn)), norm.NFC).
+fn normalize_strip_marks(s: Str) -> Str {
+  if is_ascii(s) {
+    return s
+  }
+  let nfd = norm.normalize(s, norm.Form.Nfd)
+  var b = BytesBuilder.with_capacity(nfd.len())
+  var changed = false
+  for r in nfd.runes() {
+    if is_nonspacing_mark(r) {
+      changed = true
+    } else {
+      b.write_rune(r)
+    }
+  }
+  if !changed {
+    return norm.normalize(nfd, norm.Form.Nfc)
+  }
+  let stripped = b.freeze().to_str() ?? nfd
+  norm.normalize(stripped, norm.Form.Nfc)
+}
+
+fn normalize_fold(s: Str) -> Str {
+  normalize_strip_marks(s).to_lower()
+}
+
+fn is_ascii(s: Str) -> Bool {
+  for c in s.bytes() {
+    if c >= 0x80 {
+      return false
+    }
+  }
+  true
+}
+
+// Cached Mn range table from std/uniclass (`"Mn" => (125, 126, 1)`).
+const MN_RANGES: List[Int] = build_mn_ranges()
+
+fn build_mn_ranges() -> List[Int] {
+  let (tab, _, _) = uniclass.class_of("Mn")
+  let t = uniclass.TABLES
+  let r = uniclass.RANGES
+  let first = u24(t, 6 * tab)
+  let n = u24(t, 6 * tab + 3)
+  var out = List[Int].with_capacity(n * 2)
+  for i in first..(first + n) {
+    out.push(u24(r, 6 * i))
+    out.push(u24(r, 6 * i + 3))
+  }
+  out
+}
+
+fn u24(t: Bytes, i: Int) -> Int {
+  (Int(t[i]) << 16) | (Int(t[i + 1]) << 8) | Int(t[i + 2])
+}
+
+fn is_nonspacing_mark(r: Rune) -> Bool {
+  let cp = Int(r)
+  if cp < 0x300 {
+    return false
+  }
+  // Binary search inclusive (lo, hi) pairs in MN_RANGES.
+  var lo = 0
+  var hi = MN_RANGES.len() / 2 - 1
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    let r_lo = MN_RANGES[mid * 2]
+    let r_hi = MN_RANGES[mid * 2 + 1]
+    if cp < r_lo {
+      hi = mid - 1
+    } else if cp > r_hi {
+      lo = mid + 1
+    } else {
+      return true
+    }
+  }
+  false
+}

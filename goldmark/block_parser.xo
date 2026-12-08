@@ -1,0 +1,1958 @@
+// CommonMark + GFM block-level parser, HTML block scanners, link reference definitions, and attribute parser.
+
+/// Parser configuration controlling CommonMark & GFM block/inline extensions.
+pub struct ParserConfig {
+  pub auto_heading_id: Bool
+  pub attribute: Bool
+  pub enable_table: Bool
+  pub enable_tasklist: Bool
+  pub enable_strikethrough: Bool
+  pub enable_linkify: Bool
+  pub linkify_allowed_protocols: List[Str]
+  pub linkify_use_custom_protocols: Bool
+  pub linkify_url_pattern: Str
+  pub linkify_www_pattern: Str
+  pub linkify_email_pattern: Str
+}
+
+/// Returns the default pure CommonMark `ParserConfig`.
+pub fn default_parser_config() -> ParserConfig {
+  ParserConfig{
+    auto_heading_id: false,
+    attribute: false,
+    enable_table: false,
+    enable_tasklist: false,
+    enable_strikethrough: false,
+    enable_linkify: false,
+    linkify_allowed_protocols: [],
+    linkify_use_custom_protocols: false,
+    linkify_url_pattern: "",
+    linkify_www_pattern: "",
+    linkify_email_pattern: "",
+  }
+}
+
+/// Returns a `ParserConfig` with GitHub Flavored Markdown (GFM) extensions enabled.
+pub fn gfm_parser_config() -> ParserConfig {
+  ParserConfig{
+    auto_heading_id: false,
+    attribute: false,
+    enable_table: true,
+    enable_tasklist: true,
+    enable_strikethrough: true,
+    enable_linkify: true,
+    linkify_allowed_protocols: [],
+    linkify_use_custom_protocols: false,
+    linkify_url_pattern: "",
+    linkify_www_pattern: "",
+    linkify_email_pattern: "",
+  }
+}
+
+enum BlockKind {
+  Document
+  SetextHeading
+  ThematicBreak
+  List
+  ListItem
+  CodeBlock
+  ATXHeading
+  FencedCodeBlock
+  Blockquote
+  HtmlBlock
+  Paragraph
+}
+
+struct OpenBlock {
+  node_id: Int
+  kind: BlockKind
+  has_blank_after_child: Bool
+  // ListItem / List / Fence / HtmlBlock state kept directly on stack entry:
+  fence_char: UInt8
+  fence_len: Int
+  fence_indent: Int
+  code_ended: Bool
+}
+
+fn new_open_block(node_id: Int, kind: BlockKind) -> OpenBlock {
+  OpenBlock{
+    node_id: node_id,
+    kind: kind,
+    has_blank_after_child: false,
+    fence_char: 0,
+    fence_len: 0,
+    fence_indent: 0,
+    code_ended: false,
+  }
+}
+
+/// Parses Markdown source bytes into an AST `Document` (blocks first, then paragraphs/GFM tables, then inlines).
+pub fn parse_document(raw_src: Bytes, config: ParserConfig) -> Document {
+  var reader = new_reader(raw_src)
+  var doc = new_document(reader.source)
+  parse_blocks(doc, reader, config)
+  transform_link_ref_paragraphs(doc)
+  if config.enable_table {
+    transform_tables(doc)
+  }
+  parse_inlines_tree(doc, config)
+  if config.auto_heading_id {
+    assign_auto_heading_ids(doc)
+  }
+  doc
+}
+
+fn transform_link_ref_paragraphs(var doc: Document) {
+  var id = 0
+  let n = doc.nodes.len()
+  while id < n {
+    if doc.nodes[id].kind == NodeKind.Paragraph && doc.nodes[id].parent >= 0 {
+      consume_link_ref_definitions(doc, id)
+      if doc.nodes[id].lines.is_empty() {
+        let parent = doc.nodes[id].parent
+        if parent >= 0 {
+          doc.remove_child(parent, id)
+        }
+      }
+    }
+    id += 1
+  }
+}
+
+// --- Block Parsing State Machine ---
+
+const ST_CONTINUE: Int = 1
+const ST_CLOSE: Int = 2
+
+fn parse_blocks(var doc: Document, var reader: Reader, config: ParserConfig) {
+  var opened: List[OpenBlock] = [new_open_block(0, BlockKind.Document)]
+
+  while !reader.is_eof() {
+    let saved = reader.save_pos()
+    let start_line_idx = reader.line_idx
+    // 1. Continue currently open blocks from outer to inner.
+    var matched_last = 0
+    var i = 1
+    while i < opened.len() {
+      let ok = continue_open_block(doc, opened, i, reader)
+      if !ok {
+        break
+      }
+      matched_last = i
+      i += 1
+    }
+
+    let (line_now, _) = reader.peek_line()
+    let line_is_blank = is_blank(line_now)
+
+    // 2. If all open blocks continued and the innermost is a leaf block that swallows lines
+    //    (CodeBlock, FencedCodeBlock, HtmlBlock), consume the line directly and loop.
+    if matched_last == opened.len() - 1 {
+      let tip_kind = opened[matched_last].kind
+      if tip_kind == BlockKind.CodeBlock ||
+        tip_kind == BlockKind.FencedCodeBlock ||
+        tip_kind == BlockKind.HtmlBlock {
+        if tip_kind == BlockKind.CodeBlock && opened[matched_last].code_ended {
+          // Blank line inside indented code already consumed by continue_open_block.
+          continue
+        }
+        if tip_kind == BlockKind.FencedCodeBlock && opened[matched_last].code_ended {
+          close_tail_blocks(doc, opened, matched_last, config)
+          continue
+        }
+        if tip_kind == BlockKind.HtmlBlock && opened[matched_last].code_ended {
+          close_tail_blocks(doc, opened, matched_last, config)
+          continue
+        }
+        let (_, seg) = reader.peek_line()
+        if !seg.is_unset() {
+          if tip_kind == BlockKind.FencedCodeBlock {
+            let findent = opened[matched_last].fence_indent
+            if findent > 0 {
+              let (bline, _) = reader.peek_line()
+              let (pos, pad) = dedent_position(bline, reader.line_offset(), findent)
+              reader.advance_and_set_padding(pos, pad)
+            }
+          }
+          let (_, content_seg) = reader.peek_line()
+          if !content_seg.is_unset() {
+            doc.append_line(opened[matched_last].node_id, content_seg)
+            if tip_kind == BlockKind.HtmlBlock {
+              if check_html_block_end_on_line(doc, opened[matched_last].node_id, content_seg.value(doc.source)) {
+                opened[matched_last].code_ended = true
+              }
+            }
+          }
+          reader.advance_line()
+        }
+        continue
+      }
+    }
+
+    // 3. Special case: blank line.
+    if line_is_blank {
+      // Close any unmatched inner blocks (including Paragraph / empty ListItem).
+      if matched_last < opened.len() - 1 {
+        close_tail_blocks(doc, opened, matched_last + 1, config)
+      }
+      // If innermost matched block is Paragraph, close it too.
+      if opened.len() > 1 && opened[opened.len() - 1].kind == BlockKind.Paragraph {
+        close_tail_blocks(doc, opened, opened.len() - 1, config)
+      }
+      // Record trailing blank on the innermost surviving container (if any non-Doc or Doc).
+      let last_idx = opened.len() - 1
+      if last_idx >= 0 {
+        // An empty ListItem that had 0 children closes on its second blank line (already handled in continue).
+        // Mark container as having seen a blank line after its current child.
+        if doc.has_children(opened[last_idx].node_id) {
+          opened[last_idx].has_blank_after_child = true
+        }
+      }
+      reader.advance_line()
+      continue
+    }
+
+    // 4. Non-blank line: try opening child blocks starting at `matched_last`.
+    var container_idx = matched_last
+    let tip_is_paragraph = opened[opened.len() - 1].kind == BlockKind.Paragraph
+    var exited_list = false
+
+    // If `container_idx` is a `List`, check if we can open a matching `ListItem` (or ThematicBreak which closes List).
+    var opened_new_block = false
+    var converted_setext = false
+
+    // Loop opening nested container/leaf blocks (e.g. `> - # foo`).
+    var keep_opening = true
+    while keep_opening {
+      keep_opening = false
+      let parent_ob = opened[container_idx]
+
+      // If parent is `List`, ONLY a matching `ListItem` (not preceded by a ThematicBreak) can open under `List`.
+      if parent_ob.kind == BlockKind.List {
+        // ThematicBreak (200) takes precedence over ListItem (`- - -`).
+        if can_open_thematic_break(reader) {
+          // ThematicBreak cannot live inside List; pop up to List's parent!
+          container_idx -= 1
+          exited_list = true
+          keep_opening = true
+          continue
+        }
+        match try_open_list_item_in_list(doc, parent_ob.node_id, reader, true) {
+          Some(item_ob) => {
+            if container_idx + 1 < opened.len() {
+              close_tail_blocks(doc, opened, container_idx + 1, config)
+            }
+            attach_block_with_blank(doc, opened[container_idx], item_ob)
+            opened.push(item_ob)
+            container_idx = opened.len() - 1
+            opened_new_block = true
+            exited_list = false
+            keep_opening = reader.line_idx == start_line_idx && !reader.is_eof() && !is_blank_at_cursor(reader)
+            continue
+          }
+          None => {
+            // Cannot open matching ListItem here.
+            if container_idx > 0 {
+              container_idx -= 1
+              exited_list = true
+              keep_opening = true
+              continue
+            }
+            break
+          }
+        }
+      }
+
+      // If we are right after a continuing Paragraph (all ancestors matched and innermost is Paragraph),
+      // try SetextHeading FIRST!
+      if container_idx == opened.len() - 1 && parent_ob.kind == BlockKind.Paragraph {
+        if try_open_setext_heading(doc, opened, container_idx, reader, config) {
+          converted_setext = true
+          opened_new_block = true
+          break
+        }
+      }
+
+      // Now try opening standard block parsers inside `opened[container_idx]`.
+      let interrupting = tip_is_paragraph && !opened_new_block
+      match try_open_block(doc, opened, container_idx, reader, interrupting, exited_list, config) {
+        Some((new_ob, has_children, done_line)) => {
+          // Close everything below `container_idx` before attaching the new block.
+          if container_idx + 1 < opened.len() {
+            close_tail_blocks(doc, opened, container_idx + 1, config)
+          }
+          // Note: if `opened[container_idx]` was Paragraph, close it too before adding sibling!
+          var target_parent_idx = container_idx
+          if opened[target_parent_idx].kind == BlockKind.Paragraph {
+            close_tail_blocks(doc, opened, target_parent_idx, config)
+            target_parent_idx -= 1
+          }
+          // When opening a List directly under a non-List container, check if a List with matching marker
+          // isn't already open (handled above). Notice `try_open_block` for List creates `[List, ListItem]`.
+          if new_ob.kind == BlockKind.List {
+            // First attach List, then immediately open its first ListItem inside it!
+            attach_block_with_blank(doc, opened[target_parent_idx], new_ob)
+            opened.push(new_ob)
+            let list_idx = opened.len() - 1
+            match try_open_list_item_in_list(doc, new_ob.node_id, reader, false) {
+              Some(item_ob) => {
+                attach_block_with_blank(doc, opened[list_idx], item_ob)
+                opened.push(item_ob)
+                container_idx = opened.len() - 1
+                opened_new_block = true
+                exited_list = false
+                keep_opening = reader.line_idx == start_line_idx && !reader.is_eof() && !is_blank_at_cursor(reader)
+                continue
+              }
+              None => {
+                break
+              }
+            }
+          } else {
+            attach_block_with_blank(doc, opened[target_parent_idx], new_ob)
+            opened.push(new_ob)
+            opened_new_block = true
+            exited_list = false
+            if has_children && !done_line && reader.line_idx == start_line_idx && !reader.is_eof() && !is_blank_at_cursor(reader) {
+              container_idx = opened.len() - 1
+              keep_opening = true
+              continue
+            }
+            if !has_children {
+              break
+            }
+          }
+        }
+        None => {
+          ()
+        }
+      }
+    }
+
+    if converted_setext {
+      // Setext replaced Paragraph -> Paragraph is already converted and closed on this line.
+      continue
+    }
+
+    if !opened_new_block {
+      // Check lazy continuation of an unmatched open Paragraph!
+      if tip_is_paragraph && reader.line_idx == start_line_idx {
+        let p_id = opened[opened.len() - 1].node_id
+        let (_, seg) = reader.peek_line()
+        if !seg.is_unset() {
+          doc.append_line(p_id, seg)
+          reader.advance_line()
+        }
+        continue
+      }
+
+      // Not a lazy paragraph continuation: close all unmatched blocks above `matched_last`.
+      if matched_last < opened.len() - 1 {
+        close_tail_blocks(doc, opened, matched_last + 1, config)
+      }
+      // Also if innermost surviving block is a List that didn't open a ListItem, close it too.
+      while opened.len() > 1 && opened[opened.len() - 1].kind == BlockKind.List {
+        close_tail_blocks(doc, opened, opened.len() - 1, config)
+      }
+      if reader.line_idx == start_line_idx {
+        let top_idx = opened.len() - 1
+        let (_, seg) = reader.peek_line()
+        if !seg.is_unset() {
+          let pid = doc.alloc_node(NodeKind.Paragraph, NodeDetail.None)
+          let trimmed_seg = trim_left_horiz_segment(seg, doc.source)
+          doc.append_line(pid, trimmed_seg)
+          let p_ob = new_open_block(pid, BlockKind.Paragraph)
+          attach_block_with_blank(doc, opened[top_idx], p_ob)
+          opened.push(p_ob)
+          reader.advance_line()
+        }
+      }
+      continue
+    }
+
+    // `opened_new_block == true`:
+    // If we opened a container block (`ListItem`, `Blockquote`) and there's still non-blank text
+    // left on the SAME line that didn't open another container/leaf block, open a Paragraph for it!
+    let tip = opened[opened.len() - 1]
+    if reader.line_idx == start_line_idx {
+      if (tip.kind == BlockKind.Blockquote || tip.kind == BlockKind.ListItem) &&
+        !reader.is_eof() &&
+        !is_blank_at_cursor(reader) {
+        let (_, seg) = reader.peek_line()
+        if !seg.is_unset() {
+          let pid = doc.alloc_node(NodeKind.Paragraph, NodeDetail.None)
+          let trimmed_seg = trim_left_horiz_segment(seg, doc.source)
+          doc.append_line(pid, trimmed_seg)
+          let p_ob = new_open_block(pid, BlockKind.Paragraph)
+          attach_block_with_blank(doc, opened[opened.len() - 1], p_ob)
+          opened.push(p_ob)
+          reader.advance_line()
+        }
+      } else if !reader.is_eof() &&
+        (tip.kind == BlockKind.Blockquote || tip.kind == BlockKind.ListItem) &&
+        is_blank_at_cursor(reader) {
+        reader.advance_line()
+      }
+    }
+    let _ = saved
+  }
+
+  // Close all remaining open blocks at EOF.
+  if opened.len() > 1 {
+    close_tail_blocks(doc, opened, 1, config)
+  }
+}
+
+fn is_blank_at_cursor(r: Reader) -> Bool {
+  let (line, _) = r.peek_line()
+  is_blank(line)
+}
+
+fn trim_left_horiz_segment(seg: Segment, src: Bytes) -> Segment {
+  var st = seg.start
+  var pad = seg.padding
+  if pad > 0 {
+    pad = 0
+  }
+  while st < seg.stop && is_horiz_space(src[st]) {
+    st += 1
+  }
+  segment_with_padding(st, seg.stop, pad)
+}
+
+fn attach_block_with_blank(var doc: Document, var parent_ob: OpenBlock, child_ob: OpenBlock) {
+  if parent_ob.has_blank_after_child {
+    doc.nodes[child_ob.node_id].blank_previous_lines = true
+    parent_ob.has_blank_after_child = false
+  }
+  doc.append_child(parent_ob.node_id, child_ob.node_id)
+}
+
+fn close_tail_blocks(var doc: Document, var opened: List[OpenBlock], from_idx: Int, config: ParserConfig) {
+  var idx = opened.len() - 1
+  while idx >= from_idx {
+    let ob = opened[idx]
+    close_single_block(doc, ob, config)
+    let _ = opened.pop()
+    // Propagate trailing blank line up from List/ListItem containers (not Blockquote `>` blank lines).
+    if ob.has_blank_after_child && (ob.kind == BlockKind.List || ob.kind == BlockKind.ListItem) && idx - 1 >= 0 {
+      let pk = opened[idx - 1].kind
+      if pk == BlockKind.Document || pk == BlockKind.List || pk == BlockKind.ListItem || pk == BlockKind.Blockquote {
+        if doc.has_children(opened[idx - 1].node_id) {
+          opened[idx - 1].has_blank_after_child = true
+        }
+      }
+    }
+    idx -= 1
+  }
+}
+
+fn close_single_block(var doc: Document, ob: OpenBlock, config: ParserConfig) {
+  match ob.kind {
+    BlockKind.CodeBlock => {
+      // Strip trailing blank lines from indented code block.
+      var nlines = doc.nodes[ob.node_id].lines
+      while !nlines.is_empty() && is_blank(nlines[nlines.len() - 1].value(doc.source)) {
+        let _ = nlines.pop()
+      }
+      doc.nodes[ob.node_id].lines = nlines
+    }
+    BlockKind.List => {
+      // Determine list tightness per CommonMark 5.3.
+      let tight = compute_list_is_tight(doc, ob.node_id)
+      match doc.nodes[ob.node_id].detail {
+        NodeDetail.ListData(marker, _, start, is_ordered) => {
+          doc.nodes[ob.node_id].detail = NodeDetail.ListData(
+            marker: marker,
+            is_tight: tight,
+            start: start,
+            is_ordered: is_ordered,
+          )
+        }
+        _ => ()
+      }
+    }
+    BlockKind.Paragraph => ()
+    _ => ()
+  }
+  let _ = config
+}
+
+fn compute_list_is_tight(doc: Document, list_id: Int) -> Bool {
+  var item = doc.nodes[list_id].first_child
+  var item_index = 0
+  while item >= 0 {
+    if item_index > 0 && doc.nodes[item].blank_previous_lines {
+      return false
+    }
+    var child = doc.nodes[item].first_child
+    var child_index = 0
+    while child >= 0 {
+      if child_index > 0 && doc.nodes[child].blank_previous_lines {
+        return false
+      }
+      child_index += 1
+      child = doc.nodes[child].next_sibling
+    }
+    item_index += 1
+    item = doc.nodes[item].next_sibling
+  }
+  true
+}
+
+// --- OpenBlock Continuation ---
+
+fn continue_open_block(
+  var doc: Document,
+  var opened: List[OpenBlock],
+  idx: Int,
+  var reader: Reader,
+) -> Bool {
+  let ob = opened[idx]
+  match ob.kind {
+    BlockKind.Document => true
+    BlockKind.List => true
+    BlockKind.ListItem => continue_list_item(doc, ob.node_id, reader)
+    BlockKind.Blockquote => continue_blockquote(reader)
+    BlockKind.CodeBlock => continue_code_block(doc, opened, idx, reader)
+    BlockKind.FencedCodeBlock => continue_fenced_code_block(opened, idx, reader)
+    BlockKind.HtmlBlock => continue_html_block(doc, opened, idx, reader)
+    BlockKind.Paragraph => {
+      let (line, _) = reader.peek_line()
+      !is_blank(line)
+    }
+    BlockKind.SetextHeading | BlockKind.ThematicBreak | BlockKind.ATXHeading => false
+  }
+}
+
+fn continue_blockquote(var reader: Reader) -> Bool {
+  let (line, _) = reader.peek_line()
+  if line.is_empty() {
+    return false
+  }
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w < 4 && pos < line.len() && line[pos] == '>' {
+    reader.advance(pos + 1)
+    let (after, _) = reader.peek_line()
+    if !after.is_empty() && (after[0] == ' ' || after[0] == '\t') {
+      let (_, pad) = dedent_position(after, reader.line_offset(), 1)
+      reader.advance_and_set_padding(1, pad)
+    }
+    return true
+  }
+  false
+}
+
+fn continue_list_item(doc: Document, item_id: Int, var reader: Reader) -> Bool {
+  let offset = match doc.nodes[item_id].detail {
+    NodeDetail.ListItemData(off) => off
+    _ => 0
+  }
+  let (line, _) = reader.peek_line()
+  if line.is_empty() {
+    return false
+  }
+  if is_blank(line) {
+    // An empty list item cannot continue across a blank line once started!
+    if !doc.has_children(item_id) {
+      return false
+    }
+    let (pos, pad) = dedent_position(line, reader.line_offset(), offset)
+    reader.advance_and_set_padding(pos, pad)
+    return true
+  }
+  let (w, _) = indent_width(line, reader.line_offset())
+  if w >= offset {
+    let (pos, pad) = indent_position(line, reader.line_offset(), offset)
+    if pos >= 0 {
+      reader.advance_and_set_padding(pos, pad)
+      return true
+    }
+  }
+  false
+}
+
+fn continue_code_block(
+  var doc: Document,
+  var opened: List[OpenBlock],
+  idx: Int,
+  var reader: Reader,
+) -> Bool {
+  opened[idx].code_ended = false
+  let (line, _) = reader.peek_line()
+  if line.is_empty() {
+    return false
+  }
+  let (w, _) = indent_width(line, reader.line_offset())
+  if w < 4 {
+    if is_blank(line) {
+      // Blank line with < 4 columns becomes an empty line (newline) inside the code block.
+      let (_, seg) = reader.peek_line()
+      let last_non_space = trim_left_space_length(line)
+      let blank_seg = segment_with_padding(seg.start + (last_non_space - seg.padding), seg.stop, 0)
+      let _ = blank_seg
+      // Use line up to '\n' with empty body: just newline segment!
+      let nseg = if seg.stop > seg.start && doc.source[seg.stop - 1] == '\n' {
+        new_segment(seg.stop - 1, seg.stop)
+      } else {
+        new_segment(seg.stop, seg.stop)
+      }
+      doc.append_line(opened[idx].node_id, nseg)
+      reader.advance_line()
+      opened[idx].code_ended = true
+      return true
+    }
+    return false
+  }
+  let (pos, pad) = indent_position(line, reader.line_offset(), 4)
+  if pos < 0 {
+    return false
+  }
+  reader.advance_and_set_padding(pos, pad)
+  true
+}
+
+fn continue_fenced_code_block(var opened: List[OpenBlock], idx: Int, var reader: Reader) -> Bool {
+  let (line, _) = reader.peek_line()
+  if line.is_empty() {
+    return false
+  }
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w < 4 && pos < line.len() {
+    let fchar = opened[idx].fence_char
+    let flen = opened[idx].fence_len
+    if line[pos] == fchar {
+      var i = pos
+      while i < line.len() && line[i] == fchar {
+        i += 1
+      }
+      if i - pos >= flen && is_blank(line[i..]) {
+        reader.advance_to_eol()
+        opened[idx].code_ended = true
+        return true
+      }
+    }
+  }
+  true
+}
+
+fn continue_html_block(
+  doc: Document,
+  var opened: List[OpenBlock],
+  idx: Int,
+  var reader: Reader,
+) -> Bool {
+  if opened[idx].code_ended {
+    return false
+  }
+  let nid = opened[idx].node_id
+  let (btype, has_closure) = match doc.nodes[nid].detail {
+    NodeDetail.HtmlBlockData(bt, hc, _, _) => (bt, hc)
+    _ => return false
+  }
+  let (line, _) = reader.peek_line()
+  if line.is_empty() {
+    return false
+  }
+  if is_blank(line) {
+    // Types 6 and 7 close on blank line (do NOT consume blank line).
+    if btype == HtmlBlockType.Type6 || btype == HtmlBlockType.Type7 {
+      return false
+    }
+  }
+  let _ = has_closure
+  true
+}
+
+fn check_html_block_end_on_line(doc: Document, nid: Int, line: Bytes) -> Bool {
+  match doc.nodes[nid].detail {
+    NodeDetail.HtmlBlockData(btype, _, _, _) => {
+      match btype {
+        HtmlBlockType.Type1 => contains_html_type1_end(line)
+        HtmlBlockType.Type2 => line.find(b"-->").is_some()
+        HtmlBlockType.Type3 => line.find(b"?>").is_some()
+        HtmlBlockType.Type4 => line.find(b">").is_some()
+        HtmlBlockType.Type5 => line.find(b"]]>").is_some()
+        HtmlBlockType.Type6 | HtmlBlockType.Type7 => false
+      }
+    }
+    _ => false
+  }
+}
+
+// --- Opening New Blocks ---
+
+fn try_open_block(
+  var doc: Document,
+  opened: List[OpenBlock],
+  parent_idx: Int,
+  var reader: Reader,
+  interrupting_paragraph: Bool,
+  replacing_list: Bool,
+  config: ParserConfig,
+) -> (OpenBlock, Bool, Bool)? {
+  // Priority order matching CommonMark & goldmark:
+  // 200 ThematicBreak
+  if let Some(ob) = try_open_thematic_break(doc, reader) {
+    return Some((ob, false, true))
+  }
+  // 300 List
+  if let Some(ob) = try_open_list(doc, reader, interrupting_paragraph && !replacing_list) {
+    return Some((ob, true, false))
+  }
+  // 500 Indented CodeBlock (cannot interrupt Paragraph)
+  if !interrupting_paragraph {
+    if let Some(ob) = try_open_code_block(doc, reader) {
+      return Some((ob, false, true))
+    }
+  }
+  // 600 ATXHeading
+  if let Some(ob) = try_open_atx_heading(doc, reader, config.attribute) {
+    return Some((ob, false, true))
+  }
+  // 700 FencedCodeBlock
+  if let Some(ob) = try_open_fenced_code_block(doc, reader) {
+    return Some((ob, false, true))
+  }
+  // 800 Blockquote
+  if let Some(ob) = try_open_blockquote(doc, reader) {
+    return Some((ob, true, false))
+  }
+  // 900 HtmlBlock
+  if let Some(ob) = try_open_html_block(doc, reader, interrupting_paragraph) {
+    return Some((ob, false, true))
+  }
+  let _ = opened
+  let _ = parent_idx
+  None
+}
+
+// 100: Setext Heading
+fn try_open_setext_heading(
+  var doc: Document,
+  var opened: List[OpenBlock],
+  para_idx: Int,
+  var reader: Reader,
+  config: ParserConfig,
+) -> Bool {
+  let (line, _) = reader.peek_line()
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w >= 4 || pos >= line.len() {
+    return false
+  }
+  let marker = line[pos]
+  if marker != '=' && marker != '-' {
+    return false
+  }
+  var i = pos
+  while i < line.len() && line[i] == marker {
+    i += 1
+  }
+  var parsed_attrs: List[Attribute] = []
+  if config.attribute {
+    let saved_setext = reader.save_pos()
+    reader.advance(i)
+    let (attrs, ok_attr) = parse_attributes(reader)
+    if ok_attr {
+      let (rem_line, _) = reader.peek_line()
+      if is_blank(rem_line) {
+        parsed_attrs = attrs
+      } else {
+        reader.restore_pos(saved_setext)
+        if !is_blank(line[i..]) {
+          return false
+        }
+      }
+    } else {
+      reader.restore_pos(saved_setext)
+      if !is_blank(line[i..]) {
+        return false
+      }
+    }
+  } else if !is_blank(line[i..]) {
+    return false
+  }
+  let pid = opened[para_idx].node_id
+  // First consume any leading link reference definitions at the top of this paragraph!
+  consume_link_ref_definitions(doc, pid)
+  if doc.nodes[pid].lines.is_empty() {
+    // Nothing remains of the paragraph to turn into a heading!
+    return false
+  }
+
+  let level = if marker == '=' { 1 } else { 2 }
+  var hlines = doc.nodes[pid].lines
+  var li = 0
+  while li < hlines.len() {
+    hlines[li] = hlines[li].trim_left_space(doc.source)
+    if li == hlines.len() - 1 {
+      hlines[li] = hlines[li].trim_right_space(doc.source)
+    }
+    li += 1
+  }
+  doc.nodes[pid].kind = NodeKind.Heading
+  doc.nodes[pid].detail = NodeDetail.HeadingData(level: level, kind: HeadingKind.Setext)
+  doc.nodes[pid].lines = hlines
+  for a in parsed_attrs {
+    doc.set_attr(pid, a.name, a.value)
+  }
+  reader.advance_to_eol()
+  let _ = opened.pop()
+  true
+}
+
+// 200: Thematic Break
+fn can_open_thematic_break(reader: Reader) -> Bool {
+  let (line, _) = reader.peek_line()
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w >= 4 || pos >= line.len() {
+    return false
+  }
+  let ch = line[pos]
+  if ch != '*' && ch != '-' && ch != '_' {
+    return false
+  }
+  var count = 0
+  var i = pos
+  while i < line.len() {
+    let c = line[i]
+    if c == ch {
+      count += 1
+    } else if !is_space(c) {
+      return false
+    }
+    i += 1
+  }
+  count >= 3
+}
+
+fn try_open_thematic_break(var doc: Document, var reader: Reader) -> OpenBlock? {
+  if !can_open_thematic_break(reader) {
+    return None
+  }
+  reader.advance_to_eol()
+  let id = doc.alloc_node(NodeKind.ThematicBreak, NodeDetail.None)
+  Some(new_open_block(id, BlockKind.ThematicBreak))
+}
+
+// 300 / 400: List & ListItem
+struct ListMarkerMatch {
+  marker: UInt8
+  is_ordered: Bool
+  start: Int
+  end_pos_in_line: Int
+  item_offset: Int
+  empty_after_marker: Bool
+  consume_advance: Int
+  consume_padding: Int
+}
+
+fn scan_list_marker(line: Bytes, line_offset: Int) -> ListMarkerMatch? {
+  let (w, pos) = indent_width(line, line_offset)
+  if w >= 4 || pos >= line.len() {
+    return None
+  }
+  let c = line[pos]
+  var is_ordered = false
+  var marker: UInt8 = 0
+  var start_num = 1
+  var after_marker = pos
+
+  if c == '-' || c == '*' || c == '+' {
+    marker = c
+    after_marker = pos + 1
+  } else if is_numeric(c) {
+    is_ordered = true
+    var num = 0
+    var digits = 0
+    var j = pos
+    while j < line.len() && is_numeric(line[j]) {
+      if digits >= 9 {
+        return None
+      }
+      num = num * 10 + (Int(line[j]) - Int('0'))
+      digits += 1
+      j += 1
+    }
+    if j >= line.len() {
+      return None
+    }
+    let delim = line[j]
+    if delim != '.' && delim != ')' {
+      return None
+    }
+    marker = delim
+    start_num = num
+    after_marker = j + 1
+  } else {
+    return None
+  }
+
+  // Must be followed by EOL or 1+ space/tab!
+  if after_marker < line.len() && !is_space(line[after_marker]) {
+    return None
+  }
+  // Check trailing spaces/tabs after marker (in columns relative to col_after_marker).
+  // Compute column right after marker:
+  var col_after = line_offset + w + (after_marker - pos)
+  let rest = line[after_marker..]
+  let (sp_width, sp_bytes) = indent_width(rest, col_after)
+  let after_spaces = after_marker + sp_bytes
+  let is_empty_line = after_spaces >= line.len() || is_blank(line[after_spaces..])
+
+  if !is_empty_line && sp_width == 0 {
+    return None
+  }
+
+  let base_indent = w + (after_marker - pos)
+  if is_empty_line {
+    // Empty item line: offset is base + 1, consume whole line (to EOL).
+    return Some(ListMarkerMatch{
+      marker: marker,
+      is_ordered: is_ordered,
+      start: start_num,
+      end_pos_in_line: line.len(),
+      item_offset: base_indent + 1,
+      empty_after_marker: true,
+      consume_advance: after_spaces,
+      consume_padding: 0,
+    })
+  }
+
+  // If >= 5 columns of whitespace after marker, item starts with indented code -> only 1 col consumed!
+  let content_pad = if sp_width >= 5 { 1 } else { sp_width }
+  let item_offset = base_indent + content_pad
+  let (cpos, cpad) = indent_position(rest, col_after, content_pad)
+  let adv = if cpos >= 0 { after_marker + cpos } else { after_marker }
+  let pad = if cpos >= 0 { cpad } else { 0 }
+
+  Some(ListMarkerMatch{
+    marker: marker,
+    is_ordered: is_ordered,
+    start: start_num,
+    end_pos_in_line: after_marker,
+    item_offset: item_offset,
+    empty_after_marker: false,
+    consume_advance: adv,
+    consume_padding: pad,
+  })
+}
+
+fn try_open_list(var doc: Document, reader: Reader, interrupting_paragraph: Bool) -> OpenBlock? {
+  let (line, _) = reader.peek_line()
+  let m = scan_list_marker(line, reader.line_offset()) ?? return None
+  if interrupting_paragraph {
+    if m.empty_after_marker {
+      return None
+    }
+    if m.is_ordered && m.start != 1 {
+      return None
+    }
+  }
+  let id = doc.alloc_node(NodeKind.List, NodeDetail.ListData(
+    marker: m.marker,
+    is_tight: true,
+    start: m.start,
+    is_ordered: m.is_ordered,
+  ))
+  Some(new_open_block(id, BlockKind.List))
+}
+
+fn try_open_list_item_in_list(
+  var doc: Document,
+  list_id: Int,
+  var reader: Reader,
+  check_marker_match: Bool,
+) -> OpenBlock? {
+  let (line, _) = reader.peek_line()
+  let m = scan_list_marker(line, reader.line_offset()) ?? return None
+  if check_marker_match {
+    match doc.nodes[list_id].detail {
+      NodeDetail.ListData(lmarker, _, _, lordered) => {
+        if m.marker != lmarker || m.is_ordered != lordered {
+          return None
+        }
+      }
+      _ => return None
+    }
+  }
+  if m.empty_after_marker {
+    reader.advance_to_eol()
+  } else {
+    reader.advance_and_set_padding(m.consume_advance, m.consume_padding)
+  }
+  let id = doc.alloc_node(NodeKind.ListItem, NodeDetail.ListItemData(offset: m.item_offset))
+  Some(new_open_block(id, BlockKind.ListItem))
+}
+
+// 500: Indented CodeBlock
+fn try_open_code_block(var doc: Document, var reader: Reader) -> OpenBlock? {
+  let (line, _) = reader.peek_line()
+  if is_blank(line) {
+    return None
+  }
+  let (w, _) = indent_width(line, reader.line_offset())
+  if w < 4 {
+    return None
+  }
+  let (pos, pad) = indent_position(line, reader.line_offset(), 4)
+  if pos < 0 {
+    return None
+  }
+  reader.advance_and_set_padding(pos, pad)
+  let (_, content_seg) = reader.peek_line()
+  let id = doc.alloc_node(NodeKind.CodeBlock, NodeDetail.None)
+  if !content_seg.is_unset() {
+    doc.append_line(id, content_seg)
+  }
+  reader.advance_line()
+  Some(new_open_block(id, BlockKind.CodeBlock))
+}
+
+// 600: ATX Heading
+fn try_open_atx_heading(var doc: Document, var reader: Reader, parse_attrs: Bool) -> OpenBlock? {
+  let (line, seg) = reader.peek_line()
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w >= 4 || pos >= line.len() || line[pos] != '#' {
+    return None
+  }
+  var hashes = 0
+  var i = pos
+  while i < line.len() && line[i] == '#' {
+    hashes += 1
+    i += 1
+  }
+  if hashes > 6 {
+    return None
+  }
+  // Must be followed by EOL or whitespace.
+  if i < line.len() && !is_space(line[i]) {
+    return None
+  }
+  let content_start = i
+  var end = line.len()
+  // Trim trailing whitespace (including '\n').
+  while end > content_start && is_space(line[end - 1]) {
+    end -= 1
+  }
+  var parsed_attrs: List[Attribute] = []
+  if parse_attrs && end > content_start && line[end - 1] == '}' {
+    var brace = end - 2
+    while brace >= content_start && line[brace] != '{' {
+      brace -= 1
+    }
+    if brace >= content_start && (brace == content_start || is_horiz_space(line[brace - 1])) {
+      var areader = new_reader(line[brace..end])
+      let (attrs, ok_attr) = parse_attributes(areader)
+      if ok_attr && areader.is_eof() {
+        parsed_attrs = attrs
+        end = brace
+        while end > content_start && is_horiz_space(line[end - 1]) {
+          end -= 1
+        }
+      }
+    }
+  }
+  // Optional trailing `#` sequence preceded by space/tab (or covering the whole remaining slice).
+  var j = end
+  while j > content_start && line[j - 1] == '#' {
+    j -= 1
+  }
+  if j < end {
+    if j == content_start || is_horiz_space(line[j - 1]) {
+      end = j
+      while end > content_start && is_horiz_space(line[end - 1]) {
+        end -= 1
+      }
+    }
+  }
+  // Trim leading spaces/tabs from content.
+  var st = content_start
+  while st < end && is_horiz_space(line[st]) {
+    st += 1
+  }
+
+  let delta_start = st - seg.padding
+  let delta_stop = end - seg.padding
+  let id = doc.alloc_node(NodeKind.Heading, NodeDetail.HeadingData(level: hashes, kind: HeadingKind.Atx))
+  for a in parsed_attrs {
+    doc.set_attr(id, a.name, a.value)
+  }
+  if delta_stop > delta_start {
+    let real_start = if delta_start < 0 { seg.start } else { seg.start + delta_start }
+    let real_stop = seg.start + delta_stop
+    let cseg = new_segment(real_start, real_stop)
+    doc.append_line(id, cseg)
+  }
+  reader.advance_to_eol()
+  Some(new_open_block(id, BlockKind.ATXHeading))
+}
+
+// 700: Fenced CodeBlock
+fn try_open_fenced_code_block(var doc: Document, var reader: Reader) -> OpenBlock? {
+  let (line, seg) = reader.peek_line()
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w >= 4 || pos >= line.len() {
+    return None
+  }
+  let fchar = line[pos]
+  if fchar != '`' && fchar != '~' {
+    return None
+  }
+  var i = pos
+  while i < line.len() && line[i] == fchar {
+    i += 1
+  }
+  let flen = i - pos
+  if flen < 3 {
+    return None
+  }
+  // Backtick code fences cannot have unescaped or literal backticks in info string.
+  let info_bytes = trim_space(line[i..])
+  if fchar == '`' && info_bytes.find(b"`").is_some() {
+    return None
+  }
+  var info_seg = empty_segment()
+  var has_info = false
+  if !info_bytes.is_empty() {
+    // Locate trimmed slice inside seg.
+    var is_st = i
+    while is_st < line.len() && is_space(line[is_st]) {
+      is_st += 1
+    }
+    var is_sp = line.len()
+    while is_sp > is_st && is_space(line[is_sp - 1]) {
+      is_sp -= 1
+    }
+    info_seg = new_segment(seg.start + is_st - seg.padding, seg.start + is_sp - seg.padding)
+    has_info = true
+  }
+  let id = doc.alloc_node(
+    NodeKind.FencedCodeBlock,
+    NodeDetail.FencedCodeBlockData(info_seg: info_seg, has_info: has_info),
+  )
+  reader.advance_to_eol()
+  var ob = new_open_block(id, BlockKind.FencedCodeBlock)
+  ob.fence_char = fchar
+  ob.fence_len = flen
+  ob.fence_indent = w
+  Some(ob)
+}
+
+// 800: Blockquote
+fn try_open_blockquote(var doc: Document, var reader: Reader) -> OpenBlock? {
+  if !continue_blockquote(reader) {
+    return None
+  }
+  let id = doc.alloc_node(NodeKind.Blockquote, NodeDetail.None)
+  Some(new_open_block(id, BlockKind.Blockquote))
+}
+
+// 900: HtmlBlock (CommonMark 4.6 types 1-7)
+const HTML_BLOCK_TYPE6_TAGS: List[Str] = [
+  "address",
+  "article",
+  "aside",
+  "base",
+  "basefont",
+  "blockquote",
+  "body",
+  "caption",
+  "center",
+  "col",
+  "colgroup",
+  "dd",
+  "details",
+  "dialog",
+  "dir",
+  "div",
+  "dl",
+  "dt",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "frame",
+  "frameset",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "head",
+  "header",
+  "hr",
+  "html",
+  "iframe",
+  "legend",
+  "li",
+  "link",
+  "main",
+  "menu",
+  "menuitem",
+  "nav",
+  "noframes",
+  "ol",
+  "optgroup",
+  "option",
+  "p",
+  "param",
+  "search",
+  "section",
+  "summary",
+  "table",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
+  "title",
+  "tr",
+  "track",
+  "ul",
+]
+
+fn is_html_type6_tag(tag_lower: Str) -> Bool {
+  for t in HTML_BLOCK_TYPE6_TAGS {
+    if t == tag_lower {
+      return true
+    }
+  }
+  false
+}
+
+fn lower_ascii_str(b: Bytes) -> Str {
+  var bb = BytesBuilder.with_capacity(b.len())
+  for c in b {
+    bb.write_byte(to_lower_ascii(c))
+  }
+  bb.freeze().to_str_lossy()
+}
+
+fn contains_ascii_ci(hay: Bytes, needle_lower: Bytes) -> Bool {
+  let hl = hay.len()
+  let nl = needle_lower.len()
+  if nl == 0 {
+    return true
+  }
+  if hl < nl {
+    return false
+  }
+  var i = 0
+  while i <= hl - nl {
+    var ok = true
+    var j = 0
+    while j < nl {
+      if to_lower_ascii(hay[i + j]) != needle_lower[j] {
+        ok = false
+        break
+      }
+      j += 1
+    }
+    if ok {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+fn contains_html_type1_end(line: Bytes) -> Bool {
+  contains_ascii_ci(line, b"</pre>") ||
+    contains_ascii_ci(line, b"</script>") ||
+    contains_ascii_ci(line, b"</style>") ||
+    contains_ascii_ci(line, b"</textarea>")
+}
+
+fn try_open_html_block(var doc: Document, var reader: Reader, interrupting_paragraph: Bool) -> OpenBlock? {
+  let (line, _) = reader.peek_line()
+  let (w, pos) = indent_width(line, reader.line_offset())
+  if w >= 4 || pos >= line.len() || line[pos] != '<' {
+    return None
+  }
+  let sub = line[pos..]
+  if sub.len() < 2 {
+    return None
+  }
+
+  var matched_type: HtmlBlockType? = None
+  // Type 2: <!--
+  if sub.starts_with(b"<!--") {
+    matched_type = Some(HtmlBlockType.Type2)
+  } else if sub.starts_with(b"<?") {
+    matched_type = Some(HtmlBlockType.Type3)
+  } else if sub.starts_with(b"<![CDATA[") {
+    matched_type = Some(HtmlBlockType.Type5)
+  } else if sub.len() >= 3 && sub[1] == '!' && is_alpha(sub[2]) {
+    matched_type = Some(HtmlBlockType.Type4)
+  } else {
+    // Check tag name for Type 1 / Type 6 / Type 7.
+    let is_close = sub[1] == '/'
+    let tag_start = if is_close { 2 } else { 1 }
+    if tag_start < sub.len() && is_alpha(sub[tag_start]) {
+      var ti = tag_start
+      while ti < sub.len() && (is_alpha_numeric(sub[ti]) || sub[ti] == '-') {
+        ti += 1
+      }
+      let tag_lower = lower_ascii_str(sub[tag_start..ti])
+      let is_type1_tag = tag_lower == "pre" ||
+        tag_lower == "script" ||
+        tag_lower == "style" ||
+        tag_lower == "textarea"
+      let ends_boundary = ti >= sub.len() ||
+        is_space(sub[ti]) ||
+        sub[ti] == '>' ||
+        (sub[ti] == '/' && ti + 1 < sub.len() && sub[ti + 1] == '>')
+      // Type 1: <pre, <script, <style, <textarea (opening only, followed by space, >, or EOL)
+      if !is_close &&
+        is_type1_tag &&
+        (ti >= sub.len() || is_space(sub[ti]) || sub[ti] == '>') {
+        matched_type = Some(HtmlBlockType.Type1)
+      } else if ends_boundary && is_html_type6_tag(tag_lower) {
+        matched_type = Some(HtmlBlockType.Type6)
+      } else if !interrupting_paragraph && (!is_type1_tag || is_close) && is_complete_type7_tag_line(sub, is_close) {
+        matched_type = Some(HtmlBlockType.Type7)
+      }
+    }
+  }
+
+  let bt = matched_type ?? return None
+  let (_, seg) = reader.peek_line()
+  let nid = doc.alloc_node(NodeKind.HtmlBlock, NodeDetail.HtmlBlockData(
+    block_type: bt,
+    has_closure: false,
+    closure_line: empty_segment(),
+    closed_at_open: false,
+  ))
+  doc.append_line(nid, seg)
+  let ended = check_html_block_end_on_line(doc, nid, sub)
+  reader.advance_line()
+  var ob = new_open_block(nid, BlockKind.HtmlBlock)
+  ob.code_ended = ended
+  Some(ob)
+}
+
+/// Scans a single-line HTML open or closing tag per CommonMark HTML block Type 7
+/// (complete tag followed only by optional whitespace up to EOL).
+fn is_complete_type7_tag_line(b: Bytes, is_close: Bool) -> Bool {
+  let n = b.len()
+  if n < 3 || b[0] != '<' {
+    return false
+  }
+  if is_close {
+    // Closing tag: </tagname [whitespace]* > [whitespace]* $
+    var i = 2
+    if i >= n || !is_alpha(b[i]) {
+      return false
+    }
+    while i < n && (is_alpha_numeric(b[i]) || b[i] == '-') {
+      i += 1
+    }
+    while i < n && is_horiz_space(b[i]) {
+      i += 1
+    }
+    if i >= n || b[i] != '>' {
+      return false
+    }
+    return is_blank(b[i + 1..])
+  }
+  // Open tag: <tagname (whitespace + attribute)* whitespace* /? > whitespace* $
+  var i = 1
+  if i >= n || !is_alpha(b[i]) {
+    return false
+  }
+  while i < n && (is_alpha_numeric(b[i]) || b[i] == '-') {
+    i += 1
+  }
+  while i < n {
+    var ws = 0
+    while i < n && is_horiz_space(b[i]) {
+      ws += 1
+      i += 1
+    }
+    if i >= n {
+      return false
+    }
+    if b[i] == '>' {
+      return is_blank(b[i + 1..])
+    }
+    if b[i] == '/' {
+      if i + 1 < n && b[i + 1] == '>' {
+        return is_blank(b[i + 2..])
+      }
+      return false
+    }
+    if ws == 0 {
+      return false
+    }
+    // Attribute name: [A-Za-z_:][A-Za-z0-9_.:-]*
+    let ac = b[i]
+    if !(is_alpha(ac) || ac == '_' || ac == ':') {
+      return false
+    }
+    i += 1
+    while i < n && (is_alpha_numeric(b[i]) || b[i] == '_' || b[i] == '.' || b[i] == ':' || b[i] == '-') {
+      i += 1
+    }
+    // Optional value specification: whitespace* = whitespace* value
+    let before_eq = i
+    while i < n && is_horiz_space(b[i]) {
+      i += 1
+    }
+    if i < n && b[i] == '=' {
+      i += 1
+      while i < n && is_horiz_space(b[i]) {
+        i += 1
+      }
+      if i >= n {
+        return false
+      }
+      let q = b[i]
+      if q == '\'' || q == '"' {
+        i += 1
+        while i < n && b[i] != q && b[i] != '\n' {
+          i += 1
+        }
+        if i >= n || b[i] != q {
+          return false
+        }
+        i += 1
+      } else {
+        // Unquoted value: cannot be empty or contain space, ", ', =, <, >, `, \n
+        let vs = i
+        while i < n {
+          let vc = b[i]
+          if is_space(vc) || vc == '"' || vc == '\'' || vc == '=' || vc == '<' || vc == '>' || vc == '`' {
+            break
+          }
+          i += 1
+        }
+        if i == vs {
+          return false
+        }
+      }
+    } else {
+      i = before_eq
+    }
+  }
+  false
+}
+
+// --- Link Reference Definitions (CommonMark 4.7) ---
+
+fn consume_link_ref_definitions(var doc: Document, para_id: Int) {
+  let lines = doc.nodes[para_id].lines
+  if lines.is_empty() {
+    return
+  }
+  var reader = new_block_reader(doc.source, lines)
+  while !reader.is_eof() {
+    let saved = reader.save_pos()
+    if !parse_one_link_ref_def(doc, reader) {
+      reader.restore_pos(saved)
+      break
+    }
+  }
+  if reader.line_idx == 0 && reader.byte_pos == lines[0].start && reader.pad_rem == lines[0].padding {
+    return
+  }
+  var rem: List[Segment] = []
+  var idx = reader.line_idx
+  while idx < lines.len() {
+    if idx == reader.line_idx {
+      let cur = lines[idx]
+      if reader.byte_pos < cur.stop {
+        rem.push(segment_with_padding(reader.byte_pos, cur.stop, reader.pad_rem))
+      }
+    } else {
+      rem.push(lines[idx])
+    }
+    idx += 1
+  }
+  // If remaining first line had leading spaces left over after title line? Trim left on first remaining line!
+  if !rem.is_empty() {
+    rem[0] = rem[0].trim_left_space(doc.source)
+  }
+  doc.nodes[para_id].lines = rem
+}
+
+fn parse_one_link_ref_def(var doc: Document, var reader: Reader) -> Bool {
+  let (_, _) = reader.skip_spaces()
+  if reader.peek() != Int('[') {
+    return false
+  }
+  // Parse link label [label] followed by ':'.
+  let label_bytes = scan_link_label_bytes(reader) ?? return false
+  if reader.peek() != Int(':') {
+    return false
+  }
+  reader.advance(1)
+
+  // Skip whitespace (including at most one newline) before destination.
+  if !skip_optional_single_newline_spaces(reader) {
+    return false
+  }
+  if reader.is_eof() {
+    return false
+  }
+
+  // Parse destination.
+  let dest = scan_link_destination(reader) ?? return false
+
+  // Save position right after destination; if optional title fails across a newline,
+  // CommonMark accepts the link ref def without title!
+  let after_dest = reader.save_pos()
+  let (_, _) = reader.skip_spaces()
+  if reader.is_eof() {
+    let key = to_link_reference(label_bytes)
+    doc.add_link_ref(key, LinkReference{label: key, destination: dest, title: ""})
+    return true
+  }
+
+  let (rest_line, _) = reader.peek_line()
+  var title = ""
+  var had_newline_before_title = false
+  if !rest_line.is_empty() && rest_line[0] == '\n' {
+    had_newline_before_title = true
+    reader.advance_line()
+    let (_, _) = reader.skip_spaces()
+  } else {
+    // Title on the same line requires at least 1 whitespace after destination!
+    let c_at = reader.peek()
+    if c_at == Int('"') || c_at == Int('\'') || c_at == Int('(') {
+      // Did we actually skip >=1 space between after_dest and here?
+      let after_ws = reader.save_pos()
+      if after_ws.byte_pos == after_dest.byte_pos && after_ws.pad_rem == after_dest.pad_rem {
+        return false
+      }
+    }
+  }
+
+  let next_ch = reader.peek()
+  var valid_title = false
+  if next_ch == Int('"') || next_ch == Int('\'') || next_ch == Int('(') {
+    match scan_link_title(reader) {
+      Some(t) => {
+        let (tail, _) = reader.peek_line()
+        if is_blank(tail) {
+          title = t
+          valid_title = true
+          if !reader.is_eof() {
+            reader.advance_line()
+          }
+        }
+      }
+      None => ()
+    }
+  } else if had_newline_before_title {
+    // Destination ended at end of line cleanly, next line does not start a title -> valid without title!
+    reader.restore_pos(after_dest)
+    reader.advance_line()
+    let key = to_link_reference(label_bytes)
+    doc.add_link_ref(key, LinkReference{label: key, destination: dest, title: ""})
+    return true
+  }
+
+  if valid_title {
+    let key = to_link_reference(label_bytes)
+    doc.add_link_ref(key, LinkReference{label: key, destination: dest, title: title})
+    return true
+  }
+
+  // If title parsing failed AND we crossed a newline, backtrack to `after_dest` and finish that line!
+  if had_newline_before_title {
+    reader.restore_pos(after_dest)
+    let (tail_on_dest, _) = reader.peek_line()
+    if is_blank(tail_on_dest) {
+      reader.advance_line()
+      let key = to_link_reference(label_bytes)
+      doc.add_link_ref(key, LinkReference{label: key, destination: dest, title: ""})
+      return true
+    }
+  }
+
+  // If no newline before title candidate, fail unless nothing but spaces remained on destination line.
+  reader.restore_pos(after_dest)
+  let (tail_same, _) = reader.peek_line()
+  if is_blank(tail_same) {
+    reader.advance_line()
+    let key = to_link_reference(label_bytes)
+    doc.add_link_ref(key, LinkReference{label: key, destination: dest, title: ""})
+    return true
+  }
+  false
+}
+
+fn skip_optional_single_newline_spaces(var reader: Reader) -> Bool {
+  let (_, _) = reader.skip_spaces()
+  let (line, _) = reader.peek_line()
+  if !line.is_empty() && line[0] == '\n' {
+    reader.advance_line()
+    let (_, _) = reader.skip_spaces()
+  }
+  true
+}
+
+/// Scans a `[link label]` starting at `[` (up to 999 interior chars, non-blank, no unescaped `[`/`]`).
+pub fn scan_link_label_bytes(var reader: Reader) -> Bytes? {
+  if reader.peek() != Int('[') {
+    return None
+  }
+  reader.advance(1)
+  var bb = BytesBuilder.new()
+  var length = 0
+  var has_non_space = false
+  var escaped = false
+
+  while !reader.is_eof() {
+    let (line, _) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    var i = 0
+    while i < line.len() {
+      let c = line[i]
+      length += 1
+      if length > 999 {
+        return None
+      }
+      if escaped {
+        escaped = false
+        if !is_space(c) {
+          has_non_space = true
+        }
+        bb.write_byte(c)
+        i += 1
+        continue
+      }
+      if c == '\\' {
+        escaped = true
+        has_non_space = true
+        bb.write_byte(c)
+        i += 1
+        continue
+      }
+      if c == '[' {
+        return None
+      }
+      if c == ']' {
+        if !has_non_space {
+          return None
+        }
+        reader.advance(i + 1)
+        return Some(bb.freeze())
+      }
+      if !is_space(c) {
+        has_non_space = true
+      }
+      bb.write_byte(c)
+      i += 1
+    }
+    reader.advance_line()
+  }
+  None
+}
+
+/// Scans a CommonMark link destination (`<...>` or bare destination with balanced `()` up to depth 32).
+pub fn scan_link_destination(var reader: Reader) -> Str? {
+  let c0 = reader.peek()
+  if c0 == EOF {
+    return None
+  }
+  if c0 == Int('<') {
+    reader.advance(1)
+    let (line, _) = reader.peek_line()
+    var i = 0
+    var escaped = false
+    while i < line.len() {
+      let c = line[i]
+      if escaped {
+        escaped = false
+        i += 1
+        continue
+      }
+      if c == '\\' {
+        escaped = true
+        i += 1
+        continue
+      }
+      if c == '\n' || c == '<' {
+        return None
+      }
+      if c == '>' {
+        let dest = decode_markdown(line[..i], true, true).to_str_lossy()
+        reader.advance(i + 1)
+        return Some(dest)
+      }
+      i += 1
+    }
+    return None
+  }
+
+  let (line, _) = reader.peek_line()
+  var i = 0
+  var parens = 0
+  var escaped = false
+  while i < line.len() {
+    let c = line[i]
+    if escaped {
+      escaped = false
+      if is_space(c) {
+        return None
+      }
+      i += 1
+      continue
+    }
+    if c == '\\' {
+      escaped = true
+      i += 1
+      continue
+    }
+    if is_space(c) {
+      break
+    }
+    if c == '(' {
+      parens += 1
+      if parens > 32 {
+        return None
+      }
+    } else if c == ')' {
+      if parens == 0 {
+        break
+      }
+      parens -= 1
+    }
+    i += 1
+  }
+  if i == 0 || parens != 0 || escaped {
+    return None
+  }
+  let dest = decode_markdown(line[..i], true, true).to_str_lossy()
+  reader.advance(i)
+  Some(dest)
+}
+
+/// Scans a CommonMark link title delimited by `"..."`, `'...'`, or `(...)`.
+pub fn scan_link_title(var reader: Reader) -> Str? {
+  let opener = reader.peek()
+  if opener != Int('"') && opener != Int('\'') && opener != Int('(') {
+    return None
+  }
+  let closer = if opener == Int('(') { Int(')') } else { opener }
+  reader.advance(1)
+  var bb = BytesBuilder.new()
+  var escaped = false
+
+  while !reader.is_eof() {
+    let (line, _) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    var i = 0
+    while i < line.len() {
+      let c = line[i]
+      if escaped {
+        escaped = false
+        bb.write_byte(c)
+        i += 1
+        continue
+      }
+      if c == '\\' {
+        escaped = true
+        bb.write_byte(c)
+        i += 1
+        continue
+      }
+      if opener == Int('(') && c == '(' {
+        return None
+      }
+      if Int(c) == closer {
+        reader.advance(i + 1)
+        return Some(decode_markdown(bb.freeze(), true, true).to_str_lossy())
+      }
+      bb.write_byte(c)
+      i += 1
+    }
+    reader.advance_line()
+    let (_, _) = reader.skip_spaces()
+  }
+  None
+}
+
+// --- AutoHeadingIDs & Attributes ---
+
+fn assign_auto_heading_ids(var doc: Document) {
+  var used: Map[Str, Int] = {}
+  var id = 0
+  while id < doc.nodes.len() {
+    if doc.nodes[id].kind == NodeKind.Heading && doc.get_attr(id, "id").is_none() {
+      let raw = doc.text_content(id)
+      let base = slugify_heading_id(raw)
+      let unique = deduplicate_heading_id(base, used)
+      doc.set_attr(id, "id", unique)
+    }
+    id += 1
+  }
+}
+
+fn slugify_heading_id(s: Str) -> Str {
+  var bb = BytesBuilder.new()
+  for r in s.runes() {
+    let cp = Int(r)
+    if r.is_letter() {
+      bb.write_rune(r.to_lower())
+    } else if cp >= Int('0') && cp <= Int('9') {
+      bb.write_rune(r)
+    } else if r == ' ' || r == '-' {
+      bb.write_byte('-')
+    }
+  }
+  let res = bb.freeze().to_str_lossy()
+  if res.is_empty() { "heading" } else { res }
+}
+
+fn deduplicate_heading_id(base: Str, var used: Map[Str, Int]) -> Str {
+  if !used.contains(base) {
+    used.put(base, 0)
+    return base
+  }
+  var n = 1
+  while true {
+    let candidate = "${base}-${n}"
+    if !used.contains(candidate) {
+      used.put(candidate, 0)
+      return candidate
+    }
+    n += 1
+  }
+  base
+}
+
+/// Parses an attribute list `{#id .class key="val" ...}` at `reader`.
+pub fn parse_attributes(var reader: Reader) -> (List[Attribute], Bool) {
+  let saved = reader.save_pos()
+  let (_, _) = reader.skip_spaces()
+  if reader.peek() != Int('{') {
+    reader.restore_pos(saved)
+    return ([], false)
+  }
+  reader.advance(1)
+  var attrs: List[Attribute] = []
+  while true {
+    if reader.peek() == Int('}') {
+      reader.advance(1)
+      return (attrs, true)
+    }
+    if reader.peek() == EOF {
+      reader.restore_pos(saved)
+      return ([], false)
+    }
+    match parse_single_attribute(reader) {
+      Some(attr) => {
+        if attr.name == "class" {
+          var updated = false
+          var i = 0
+          while i < attrs.len() {
+            if attrs[i].name == "class" {
+              attrs[i].value = "${attrs[i].value} ${attr.value}"
+              updated = true
+              break
+            }
+            i += 1
+          }
+          if !updated {
+            attrs.push(attr)
+          }
+        } else {
+          attrs.push(attr)
+        }
+      }
+      None => {
+        reader.restore_pos(saved)
+        return ([], false)
+      }
+    }
+    let (_, _) = reader.skip_spaces()
+  }
+  ([], false)
+}
+
+fn is_invalid_attr_name_byte(c: UInt8) -> Bool {
+  Int(c) <= 0x20 ||
+    Int(c) == 0x7F ||
+    c == '"' || c == '\'' || c == '<' || c == '>' || c == '/' || c == '=' || c == '}'
+}
+
+fn parse_single_attribute(var reader: Reader) -> Attribute? {
+  let (_, _) = reader.skip_spaces()
+  let c = reader.peek()
+  if c == Int('#') || c == Int('.') {
+    reader.advance(1)
+    let (line, _) = reader.peek_line()
+    var i = 0
+    while i < line.len() &&
+      !is_space(line[i]) &&
+      (!is_punct(line[i]) || line[i] == '_' || line[i] == '-' || line[i] == ':' || line[i] == '.') {
+      i += 1
+    }
+    if i == 0 {
+      return None
+    }
+    let name = if c == Int('#') { "id" } else { "class" }
+    let val = decode_markdown(line[..i], false, true).to_str_lossy()
+    reader.advance(i)
+    return Some(Attribute{name: name, value: val})
+  }
+  let (line, _) = reader.peek_line()
+  if line.is_empty() || is_invalid_attr_name_byte(line[0]) {
+    return None
+  }
+  var i = 0
+  while i < line.len() && !is_invalid_attr_name_byte(line[i]) {
+    i += 1
+  }
+  let name = line[..i].to_str_lossy()
+  reader.advance(i)
+  let (_, _) = reader.skip_spaces()
+  if reader.peek() != Int('=') {
+    return Some(Attribute{name: name, value: name})
+  }
+  reader.advance(1)
+  let (_, _) = reader.skip_spaces()
+  let vc = reader.peek()
+  if vc == EOF {
+    return None
+  }
+  if vc == Int('"') || vc == Int('\'') {
+    let q = UInt8(vc)
+    reader.advance(1)
+    var bb = BytesBuilder.new()
+    while !reader.is_eof() {
+      let (ql, _) = reader.peek_line()
+      if ql.is_empty() {
+        break
+      }
+      var k = 0
+      while k < ql.len() {
+        if ql[k] == q {
+          bb.write(ql[..k])
+          reader.advance(k + 1)
+          return Some(Attribute{name: name, value: decode_markdown(bb.freeze(), false, true).to_str_lossy()})
+        }
+        k += 1
+      }
+      bb.write(ql)
+      reader.advance_line()
+    }
+    return None
+  }
+  let (ul, _) = reader.peek_line()
+  var k = 0
+  while k < ul.len() && !is_space(ul[k]) && ul[k] != '}' {
+    k += 1
+  }
+  reader.advance(k)
+  Some(Attribute{name: name, value: decode_markdown(ul[..k], false, true).to_str_lossy()})
+}

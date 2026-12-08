@@ -1,0 +1,573 @@
+// Composable HTTP multiplexer implementing go-chi/chi/v5's Mux and Router semantics.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+struct MuxState {
+  handler: routectx.Handler?
+  middlewares: List[routectx.Middleware]
+  not_found_handler: routectx.Handler?
+  method_not_allowed_handler: routectx.Handler?
+  inline: Bool
+  parent: Mux?
+  mounted_subs: List[Mux]
+}
+
+/// Composable HTTP route multiplexer backed by a radix trie (`Tree`).
+///
+/// Implements `routectx.Routes` and integrates with both `std/http.Router`
+/// (via `to_http_router`) and direct in-memory dispatching (via `serve_http`).
+pub struct Mux {
+  tree: Tree
+  state: Mutex[MuxState]
+}
+
+/// Creates a new initialized `Mux`.
+pub fn new_mux() -> Mux {
+  Mux{
+    tree: new_tree(),
+    state: Mutex.new(MuxState{
+      handler: None,
+      middlewares: [],
+      not_found_handler: None,
+      method_not_allowed_handler: None,
+      inline: false,
+      parent: None,
+      mounted_subs: [],
+    }),
+  }
+}
+
+/// Registers a custom HTTP method (normalized to uppercase) on `self` so it can be routed.
+pub fn (mx: Mux) register_method(method: Str) -> Int {
+  mx.tree.methods.register(method)
+}
+
+/// Dispatches `req` through `self`'s middleware stack and routing tree.
+pub fn (mx: Mux) serve_http(req: http.Request) -> http.Response {
+  let h_opt = mx.state.with_read(fn(s: MuxState) -> routectx.Handler? { s.handler })
+  let h = match h_opt {
+    Some(hf) => hf
+    None => {
+      let nf = mx.not_found_handler()
+      return nf(req)
+    }
+  }
+
+  match routectx.route_context(req) {
+    Some(_) => h(req)
+    None => {
+      let rctx = routectx.new_route_context()
+      rctx.set_routes(Some(mx))
+      let req2 = routectx.with_route_context(req, rctx)
+      h(req2)
+    }
+  }
+}
+
+/// Returns `self` wrapped as a `routectx.Handler` closure.
+pub fn (mx: Mux) handler() -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    mx.serve_http(req)
+  }
+}
+
+/// Bridges `self` to a `std/http.Router` for standard server deployment or `Router.call`.
+pub fn (mx: Mux) to_http_router() -> http.Router {
+  var r = http.router()
+  let h = mx.handler()
+  r.not_found(h)
+  r
+}
+
+/// Appends a single middleware to `self`'s stack before any routes are defined.
+pub fn (mx: Mux) use_mw(mw: routectx.Middleware) {
+  mx.use_mws([mw])
+}
+
+/// Appends a list of middlewares to `self`'s stack before any routes are defined.
+pub fn (mx: Mux) use_mws(mws: List[routectx.Middleware]) {
+  mx.state.with(fn(var s: MuxState) {
+    if s.handler.is_some() {
+      fault("chi: all middlewares must be defined before routes on a mux")
+    }
+    for mw in mws {
+      s.middlewares.push(mw)
+    }
+  })
+}
+
+/// Registers `h` on `pattern` for all HTTP methods (or `"METHOD /path"` if space-separated).
+pub fn (mx: Mux) handle(pattern: Str, h: routectx.Handler) {
+  match split_method_pattern(pattern) {
+    Some((method_part, rest_part)) => mx.method(method_part, rest_part, h)
+    None => {
+      let all_mask = mx.tree.methods.all_mask()
+      let _ = mx.insert_route(all_mask, pattern, h)
+    }
+  }
+}
+
+/// Alias for `handle`, matching Go chi's `HandleFunc`.
+pub fn (mx: Mux) handle_func(pattern: Str, h: routectx.Handler) {
+  mx.handle(pattern, h)
+}
+
+/// Registers `h` on `pattern` restricted to HTTP `method_name`.
+pub fn (mx: Mux) method(method_name: Str, pattern: Str, h: routectx.Handler) {
+  let upper = method_name.to_upper()
+  match mx.tree.methods.lookup(upper) {
+    Some(m) => {
+      let _ = mx.insert_route(m, pattern, h)
+    }
+    None => fault("chi: '${method_name}' http method is not supported.")
+  }
+}
+
+/// Alias for `method`, matching Go chi's `MethodFunc`.
+pub fn (mx: Mux) method_func(method_name: Str, pattern: Str, h: routectx.Handler) {
+  mx.method(method_name, pattern, h)
+}
+
+/// Registers a `CONNECT` route on `pattern`.
+pub fn (mx: Mux) connect(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_CONNECT, pattern, h)
+}
+
+/// Registers a `DELETE` route on `pattern`.
+pub fn (mx: Mux) delete(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_DELETE, pattern, h)
+}
+
+/// Registers a `GET` route on `pattern`.
+pub fn (mx: Mux) get(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_GET, pattern, h)
+}
+
+/// Registers a `HEAD` route on `pattern`.
+pub fn (mx: Mux) head(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_HEAD, pattern, h)
+}
+
+/// Registers an `OPTIONS` route on `pattern`.
+pub fn (mx: Mux) options(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_OPTIONS, pattern, h)
+}
+
+/// Registers a `PATCH` route on `pattern`.
+pub fn (mx: Mux) patch(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_PATCH, pattern, h)
+}
+
+/// Registers a `POST` route on `pattern`.
+pub fn (mx: Mux) post(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_POST, pattern, h)
+}
+
+/// Registers a `PUT` route on `pattern`.
+pub fn (mx: Mux) put(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_PUT, pattern, h)
+}
+
+/// Registers a `QUERY` route on `pattern`.
+pub fn (mx: Mux) query(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_QUERY, pattern, h)
+}
+
+/// Registers a `TRACE` route on `pattern`.
+pub fn (mx: Mux) trace(pattern: Str, h: routectx.Handler) {
+  let _ = mx.insert_route(routectx.M_TRACE, pattern, h)
+}
+
+/// Sets a custom 404 handler on `self` (and unconfigured mounted subrouters).
+pub fn (mx: Mux) not_found(h: routectx.Handler) {
+  let info = mx.state.with_read(fn(s: MuxState) -> (Bool, Mux?, List[routectx.Middleware]) {
+    (s.inline, s.parent, s.middlewares.clone())
+  })
+  var target = mx
+  var fn_to_set = h
+  if info.0 {
+    if let Some(p) = info.1 {
+      target = p
+      fn_to_set = chain(info.2).handler_func(h)
+    }
+  }
+  target.state.with(fn(var s: MuxState) {
+    s.not_found_handler = Some(fn_to_set)
+  })
+  target.update_sub_routes(fn(sub: Mux) {
+    let sub_nf = sub.state.with_read(fn(ss: MuxState) -> routectx.Handler? { ss.not_found_handler })
+    if sub_nf.is_none() {
+      sub.not_found(fn_to_set)
+    }
+  })
+}
+
+/// Sets a custom 405 handler on `self` (and unconfigured mounted subrouters).
+pub fn (mx: Mux) method_not_allowed(h: routectx.Handler) {
+  let info = mx.state.with_read(fn(s: MuxState) -> (Bool, Mux?, List[routectx.Middleware]) {
+    (s.inline, s.parent, s.middlewares.clone())
+  })
+  var target = mx
+  var fn_to_set = h
+  if info.0 {
+    if let Some(p) = info.1 {
+      target = p
+      fn_to_set = chain(info.2).handler_func(h)
+    }
+  }
+  target.state.with(fn(var s: MuxState) {
+    s.method_not_allowed_handler = Some(fn_to_set)
+  })
+  target.update_sub_routes(fn(sub: Mux) {
+    let sub_mna = sub.state.with_read(fn(ss: MuxState) -> routectx.Handler? { ss.method_not_allowed_handler })
+    if sub_mna.is_none() {
+      sub.method_not_allowed(fn_to_set)
+    }
+  })
+}
+
+/// Returns an inline `Mux` with `mw` appended to its inline middleware chain.
+pub fn (mx: Mux) with_mw(mw: routectx.Middleware) -> Mux {
+  mx.with_mws([mw])
+}
+
+/// Returns an inline `Mux` with `middlewares` appended to its inline middleware chain.
+pub fn (mx: Mux) with_mws(middlewares: List[routectx.Middleware]) -> Mux {
+  mx.ensure_route_handler()
+  let snap = mx.state.with_read(fn(s: MuxState) -> (Bool, List[routectx.Middleware], routectx.Handler?, routectx.Handler?) {
+    (s.inline, s.middlewares.clone(), s.not_found_handler, s.method_not_allowed_handler)
+  })
+  var mws: List[routectx.Middleware] = []
+  if snap.0 {
+    for existing in snap.1 {
+      mws.push(existing)
+    }
+  }
+  for mw in middlewares {
+    mws.push(mw)
+  }
+  Mux{
+    tree: mx.tree,
+    state: Mutex.new(MuxState{
+      handler: None,
+      middlewares: mws,
+      not_found_handler: snap.2,
+      method_not_allowed_handler: snap.3,
+      inline: true,
+      parent: Some(mx),
+      mounted_subs: [],
+    }),
+  }
+}
+
+/// Creates a new inline `Mux` group sharing `self`'s tree and invokes `f` to populate routes.
+pub fn (mx: Mux) group(f: fn(Mux) uses sync) -> Mux {
+  let im = mx.with_mws([])
+  f(im)
+  im
+}
+
+/// Creates a new subrouter `Mux`, invokes `f` on it, and mounts it at `pattern`.
+pub fn (mx: Mux) route(pattern: Str, f: fn(Mux) uses sync) -> Mux {
+  let sub = new_mux()
+  sub.tree.methods.merge_from(mx.tree.methods)
+  f(sub)
+  mx.mount_mux(pattern, sub)
+  sub
+}
+
+/// Attaches a `Handler` along `pattern` (serving as a sub-handler at `pattern/*`).
+pub fn (mx: Mux) mount(pattern: Str, h: routectx.Handler) {
+  mx.mount_impl(pattern, h, None)
+}
+
+/// Attaches a subrouter `Mux` along `pattern` with self-mount checks and 404/405 propagation.
+pub fn (mx: Mux) mount_mux(pattern: Str, sub: Mux) {
+  if sub.tree.is_same(mx.tree) {
+    fault("chi: attempting to Mount() a router onto itself on '${pattern}'")
+  }
+  sub.tree.methods.merge_from(mx.tree.methods)
+  mx.tree.methods.merge_from(sub.tree.methods)
+
+  let parent_hooks = mx.state.with(fn(var s: MuxState) -> (routectx.Handler?, routectx.Handler?) {
+    s.mounted_subs.push(sub)
+    (s.not_found_handler, s.method_not_allowed_handler)
+  })
+  let sub_hooks = sub.state.with_read(fn(s: MuxState) -> (routectx.Handler?, routectx.Handler?) {
+    (s.not_found_handler, s.method_not_allowed_handler)
+  })
+  if sub_hooks.0.is_none() {
+    if let Some(nf) = parent_hooks.0 {
+      sub.not_found(nf)
+    }
+  }
+  if sub_hooks.1.is_none() {
+    if let Some(mna) = parent_hooks.1 {
+      sub.method_not_allowed(mna)
+    }
+  }
+
+  mx.mount_impl(pattern, sub.handler(), Some(sub))
+}
+
+fn (mx: Mux) mount_impl(pattern: Str, h: routectx.Handler, sub_opt: Mux?) {
+  if mx.tree.find_pattern(pattern + "*") || mx.tree.find_pattern(pattern + "/*") {
+    fault("chi: attempting to Mount() a handler on an existing path, '${pattern}'")
+  }
+
+  let mount_handler: routectx.Handler = fn(req: http.Request) -> http.Response uses sync {
+    if let Some(rctx) = routectx.route_context(req) {
+      let next_p = next_route_path(rctx)
+      rctx.with_state(fn(var s: routectx.RouteContextState) {
+        s.route_path = next_p
+        let n = s.url_params.keys.len() - 1
+        if n >= 0 && s.url_params.keys[n] == "*" && s.url_params.values.len() > n {
+          s.url_params.values[n] = ""
+        }
+      })
+    }
+    h(req)
+  }
+
+  let all_mask = mx.tree.methods.all_mask()
+  var pat = pattern
+  if pat.is_empty() || !pat.ends_with("/") {
+    let _ = mx.insert_route(all_mask | routectx.M_STUB, pat, mount_handler)
+    let _ = mx.insert_route(all_mask | routectx.M_STUB, pat + "/", mount_handler)
+    pat = pat + "/"
+  }
+
+  var method = all_mask
+  if sub_opt.is_some() {
+    method = method | routectx.M_STUB
+  }
+  let nid = mx.insert_route(method, pat + "*", mount_handler)
+  if let Some(sub) = sub_opt {
+    mx.tree.set_subroutes(nid, sub)
+  }
+}
+
+/// Returns all routes registered on `self`'s radix tree.
+pub fn (mx: Mux) routes() -> List[routectx.Route] {
+  mx.tree.routes()
+}
+
+/// Returns the middleware stack registered on `self`.
+pub fn (mx: Mux) middlewares() -> List[routectx.Middleware] {
+  mx.state.with_read(fn(s: MuxState) -> List[routectx.Middleware] {
+    s.middlewares.clone()
+  })
+}
+
+/// Reports whether `self` has a route matching `method` and `path`, updating `rctx`.
+pub fn (mx: Mux) matches(rctx: routectx.RouteContext, method: Str, path: Str) -> Bool {
+  !mx.find(rctx, method, path).is_empty()
+}
+
+/// Searches the routing tree for the full pattern matching `method` and `path`.
+pub fn (mx: Mux) find(rctx: routectx.RouteContext, method: Str, path: Str) -> Str {
+  let m = mx.tree.methods.lookup(method) ?? return ""
+
+  let res = mx.tree.find_route(rctx, m, path)
+  var pattern = rctx.with_state_read(fn(s: routectx.RouteContextState) -> Str { s.route_pattern })
+
+  if res.matched {
+    match res.subroutes {
+      None => return res.pattern
+      Some(sub) => {
+        let next_p = next_route_path(rctx)
+        rctx.set_route_path(next_p)
+        let sub_pattern = sub.find(rctx, method, next_p)
+        if sub_pattern.is_empty() {
+          return ""
+        }
+        if pattern.ends_with("/*") {
+          pattern = pattern[0..pattern.len() - 2]
+        }
+        pattern = pattern + sub_pattern
+      }
+    }
+  }
+
+  pattern
+}
+
+/// Returns the configured 404 handler or the default `http.not_found()`.
+pub fn (mx: Mux) not_found_handler() -> routectx.Handler {
+  let nf = mx.state.with_read(fn(s: MuxState) -> routectx.Handler? { s.not_found_handler })
+  match nf {
+    Some(h) => h
+    None => fn(_req: http.Request) -> http.Response uses sync {
+      http.not_found()
+    }
+  }
+}
+
+/// Returns the configured 405 handler or a default 405 responder setting `Allow` headers.
+pub fn (mx: Mux) method_not_allowed_handler(methods_allowed: List[Int] = []) -> routectx.Handler {
+  let mna = mx.state.with_read(fn(s: MuxState) -> routectx.Handler? { s.method_not_allowed_handler })
+  match mna {
+    Some(h) => h
+    None => {
+      var names: List[Str] = []
+      for bit in methods_allowed {
+        let name = mx.tree.methods.name_of(bit)
+        if !name.is_empty() && !names.contains(name) {
+          names.push(name)
+        }
+      }
+      method_not_allowed_responder(names)
+    }
+  }
+}
+
+fn method_not_allowed_responder(names: List[Str]) -> routectx.Handler {
+  fn(_req: http.Request) -> http.Response uses sync {
+    var resp = http.empty(405)
+    for name in names {
+      resp = resp.add_header("Allow", name)
+    }
+    resp
+  }
+}
+
+fn (mx: Mux) ensure_route_handler() {
+  mx.state.with(fn(var s: MuxState) {
+    if !s.inline && s.handler.is_none() {
+      let rh: routectx.Handler = fn(req: http.Request) -> http.Response uses sync {
+        mx.route_http(req)
+      }
+      s.handler = Some(compose_chain(s.middlewares, rh))
+    }
+  })
+}
+
+fn (mx: Mux) insert_route(method: Int, pattern: Str, handler: routectx.Handler) -> Int {
+  if pattern.is_empty() || !pattern.starts_with("/") {
+    fault("chi: routing pattern must begin with '/' in '${pattern}'")
+  }
+
+  let (is_inline, mws) = mx.state.with(fn(var s: MuxState) -> (Bool, List[routectx.Middleware]) {
+    if !s.inline && s.handler.is_none() {
+      let rh: routectx.Handler = fn(req: http.Request) -> http.Response uses sync {
+        mx.route_http(req)
+      }
+      s.handler = Some(compose_chain(s.middlewares, rh))
+    }
+    if s.inline {
+      let rh: routectx.Handler = fn(req: http.Request) -> http.Response uses sync {
+        mx.route_http(req)
+      }
+      s.handler = Some(rh)
+    }
+    (s.inline, s.middlewares.clone())
+  })
+
+  if is_inline {
+    let ch = chain(mws).handler(handler)
+    return mx.tree.insert_route(method, pattern, ch.handler(), Some(ch))
+  }
+  mx.tree.insert_route(method, pattern, handler, None)
+}
+
+fn (mx: Mux) route_http(req: http.Request) -> http.Response {
+  let rctx = match routectx.route_context(req) {
+    Some(existing) => existing
+    None => {
+      let created = routectx.new_route_context()
+      created.set_routes(Some(mx))
+      created
+    }
+  }
+
+  var route_path = rctx.route_path()
+  if route_path.is_empty() {
+    route_path = req.value(routectx.raw_path_key()) ?? ""
+    if route_path.is_empty() {
+      let ep = req.escaped_path()
+      route_path = if !ep.is_empty() { ep } else { req.url.path }
+    }
+    if route_path.is_empty() {
+      route_path = "/"
+    }
+  }
+
+  if rctx.route_method().is_empty() {
+    rctx.set_route_method(req.method)
+  }
+  let rmethod = rctx.route_method()
+
+  let method = match mx.tree.methods.lookup(rmethod) {
+    Some(m) => m
+    None => {
+      let mna = mx.method_not_allowed_handler([])
+      return mna(req)
+    }
+  }
+
+  let res = mx.tree.find_route(rctx, method, route_path)
+  if let Some(eh) = res.handler {
+    let pvals = rctx.with_state_read(fn(s: routectx.RouteContextState) -> Map[Str, Str] {
+      var m: Map[Str, Str] = {}
+      var i = 0
+      while i < s.url_params.keys.len() && i < s.url_params.values.len() {
+        m[s.url_params.keys[i]] = s.url_params.values[i]
+        i += 1
+      }
+      m
+    })
+    let pat = rctx.route_pattern()
+    let req2 = req
+      .with_value(routectx.route_ctx_key(), rctx)
+      .with_value(routectx.path_values_key(), pvals)
+      .with_value(routectx.pattern_key(), pat)
+    return eh(req2)
+  }
+
+  let (mna_flag, allowed_bits) = rctx.with_state_read(fn(s: routectx.RouteContextState) -> (Bool, List[Int]) {
+    (s.method_not_allowed, s.methods_allowed.clone())
+  })
+  if mna_flag {
+    let mna = mx.method_not_allowed_handler(allowed_bits)
+    return mna(req)
+  }
+
+  let nf = mx.not_found_handler()
+  nf(req)
+}
+
+fn (mx: Mux) update_sub_routes(f: fn(Mux)) {
+  let subs = mx.state.with_read(fn(s: MuxState) -> List[Mux] { s.mounted_subs.clone() })
+  for sub in subs {
+    f(sub)
+  }
+}
+
+fn next_route_path(rctx: routectx.RouteContext) -> Str {
+  rctx.with_state_read(fn(s: routectx.RouteContextState) -> Str {
+    let nx = s.route_params.keys.len() - 1
+    if nx >= 0 && s.route_params.keys[nx] == "*" && s.route_params.values.len() > nx {
+      return "/" + s.route_params.values[nx]
+    }
+    "/"
+  })
+}
+
+fn split_method_pattern(pattern: Str) -> (Str, Str)? {
+  let bs = pattern.bytes()
+  var i = 0
+  while i < bs.len() {
+    let b = Int(bs[i])
+    if b == 32 || b == 9 { // ' ' or '\t'
+      let method_part = pattern[0..i]
+      var j = i + 1
+      while j < bs.len() && (Int(bs[j]) == 32 || Int(bs[j]) == 9) {
+        j += 1
+      }
+      return Some((method_part, pattern[j..]))
+    }
+    i += 1
+  }
+  None
+}

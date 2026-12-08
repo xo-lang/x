@@ -1,0 +1,33 @@
+// Middleware chain composition tests.
+
+use std/http
+
+test "chain ordering" {
+  let mw_a: Middleware = fn(next: Handler) -> Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let resp = next(req)
+      resp.with_header("X-Order", (resp.header("X-Order") ?? "") + "A")
+    }
+  }
+  let mw_b: Middleware = fn(next: Handler) -> Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let resp = next(req)
+      resp.with_header("X-Order", (resp.header("X-Order") ?? "") + "B")
+    }
+  }
+
+  let endpoint: Handler = fn(_req: http.Request) -> http.Response uses sync {
+    http.text(200, "ok").with_header("X-Order", "E")
+  }
+
+  let ch = chain([mw_a, mw_b]).handler(endpoint)
+  let resp = ch.call(http.new_request("GET", "/"))
+  // Outer A runs around inner B around E: E runs first -> B appends B -> A appends A.
+  expect(resp.text()) == Some("ok")
+  expect(resp.header("X-Order")) == Some("EBA")
+  expect(ch.middlewares.len()) == 2
+
+  let empty_h = chain([]).handler_func(endpoint)
+  let resp2 = empty_h(http.new_request("GET", "/"))
+  expect(resp2.header("X-Order")) == Some("E")
+}

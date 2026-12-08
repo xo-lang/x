@@ -1,0 +1,201 @@
+// InsertBuilder for fluent SQL INSERT and REPLACE statements.
+
+/// Fluent builder for SQL `INSERT` (and `REPLACE`) statements.
+pub struct InsertBuilder {
+  placeholder_fmt: PlaceholderFormat = QUESTION
+  prefixes: List[Part] = []
+  statement_keyword: Str = ""
+  opts: List[Str] = []
+  into_table: Str = ""
+  cols: List[Str] = []
+  rows: List[List[SqlVal]] = []
+  suffixes: List[Part] = []
+  select_src: Part = Part.Empty
+}
+
+/// Sets the `PlaceholderFormat` used by `to_sql()`.
+pub fn (b: InsertBuilder) placeholder_format(f: PlaceholderFormat) -> InsertBuilder {
+  b with {placeholder_fmt: f}
+}
+
+/// Adds a prefix SQL expression to the beginning of the query.
+pub fn (b: InsertBuilder) prefix(sql: Str, args: List[SqlVal] = []) -> InsertBuilder {
+  b.prefix_expr(expr(sql, args))
+}
+
+/// Adds a `Sqlizer` prefix expression to the beginning of the query.
+pub fn (b: InsertBuilder) prefix_expr(e: Sqlizer) -> InsertBuilder {
+  var next = b.prefixes
+  next.push(Part.Sql(e))
+  b with {prefixes: next}
+}
+
+/// Adds a `RawSqlizer` prefix expression.
+pub fn (b: InsertBuilder) prefix_raw(e: RawSqlizer) -> InsertBuilder {
+  var next = b.prefixes
+  next.push(Part.RawSql(e))
+  b with {prefixes: next}
+}
+
+/// Adds keyword options between `INSERT` and `INTO` (e.g. `DELAYED`, `IGNORE`, `OR REPLACE`).
+pub fn (b: InsertBuilder) options(opts: List[Str]) -> InsertBuilder {
+  var next = b.opts
+  for o in opts {
+    next.push(o)
+  }
+  b with {opts: next}
+}
+
+/// Sets the target table name for `INTO <table>`.
+pub fn (b: InsertBuilder) into(table: Str) -> InsertBuilder {
+  b with {into_table: table}
+}
+
+/// Appends column names for the `(<col1>,<col2>,...)` list.
+pub fn (b: InsertBuilder) columns(columns: List[Str]) -> InsertBuilder {
+  var next = b.cols
+  for c in columns {
+    next.push(c)
+  }
+  b with {cols: next}
+}
+
+/// Appends one row of values to the `VALUES` clause.
+pub fn (b: InsertBuilder) values(vals: List[SqlVal]) -> InsertBuilder {
+  var next = b.rows
+  next.push(vals)
+  b with {rows: next}
+}
+
+/// Sets columns and a single row of values from `clauses` sorted alphabetically by column name.
+/// Replaces any previously set columns or rows.
+pub fn (b: InsertBuilder) set_map(clauses: Map[Str, SqlVal]) -> InsertBuilder {
+  var cols = clauses.keys()
+  cols.sort_in_place()
+  var vals: List[SqlVal] = List[SqlVal].with_capacity(cols.len())
+  for col in cols {
+    vals.push(clauses.get_or_fault(col, "key from map.keys() must exist"))
+  }
+  b with {cols: cols, rows: [vals]}
+}
+
+/// Sets a `SelectBuilder` source (`INSERT INTO ... SELECT ...`).
+/// When both `values` and `select` are set, `select` takes precedence.
+pub fn (b: InsertBuilder) from_select(sb: SelectBuilder) -> InsertBuilder {
+  b with {select_src: Part.RawSql(sb)}
+}
+
+/// Appends a suffix SQL expression (e.g. `RETURNING id`, `ON CONFLICT ...`).
+pub fn (b: InsertBuilder) suffix(sql: Str, args: List[SqlVal] = []) -> InsertBuilder {
+  b.suffix_expr(expr(sql, args))
+}
+
+/// Appends a `Sqlizer` suffix expression.
+pub fn (b: InsertBuilder) suffix_expr(e: Sqlizer) -> InsertBuilder {
+  var next = b.suffixes
+  next.push(Part.Sql(e))
+  b with {suffixes: next}
+}
+
+/// Builds the raw SQL string (retaining `?` placeholders) and bound arguments.
+pub fn (b: InsertBuilder) to_sql_raw() -> (Str, List[SqlVal]) ! BuilderErr {
+  if b.into_table.is_empty() {
+    return Err(BuilderErr.MissingTable("insert"))
+  }
+  if b.rows.is_empty() && b.select_src is Empty {
+    return Err(BuilderErr.MissingValues)
+  }
+
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+
+  if !b.prefixes.is_empty() {
+    append_parts_to_sql(b.prefixes, buf, " ", args)?
+    buf.write(" ")
+  }
+
+  if b.statement_keyword.is_empty() {
+    buf.write("INSERT ")
+  } else {
+    buf.write(b.statement_keyword)
+    buf.write(" ")
+  }
+
+  if !b.opts.is_empty() {
+    buf.write(b.opts.join(" "))
+    buf.write(" ")
+  }
+
+  buf.write("INTO ")
+  buf.write(b.into_table)
+  buf.write(" ")
+
+  if !b.cols.is_empty() {
+    buf.write("(")
+    buf.write(b.cols.join(","))
+    buf.write(") ")
+  }
+
+  match b.select_src {
+    RawSql(_) | Sql(_) | Raw(_, _) => {
+      let (ssql, sargs) = part_to_sql(b.select_src)?
+      buf.write(ssql)
+      for a in sargs {
+        args.push(a)
+      }
+    }
+    Empty => {
+      buf.write("VALUES ")
+      var row_strs: List[Str] = List[Str].with_capacity(b.rows.len())
+      for row in b.rows {
+        var val_strs: List[Str] = List[Str].with_capacity(row.len())
+        for val in row {
+          match val {
+            Sql(sub) => {
+              let (vsql, vargs) = sub.to_sql()?
+              val_strs.push(vsql)
+              for a in vargs {
+                args.push(a)
+              }
+            }
+            Subquery(sub) => {
+              let (vsql, vargs) = sub.to_sql()?
+              val_strs.push("(${vsql})")
+              for a in vargs {
+                args.push(a)
+              }
+            }
+            Null | Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | List(_) => {
+              val_strs.push("?")
+              args.push(val)
+            }
+          }
+        }
+        row_strs.push("(${val_strs.join(",")})")
+      }
+      buf.write(row_strs.join(","))
+    }
+  }
+
+  if !b.suffixes.is_empty() {
+    buf.write(" ")
+    append_parts_to_sql(b.suffixes, buf, " ", args)?
+  }
+
+  Ok((buf.freeze(), args))
+}
+
+/// Builds the `INSERT` SQL statement with placeholders formatted via `placeholder_fmt`.
+pub fn (b: InsertBuilder) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  let (raw_sql, args) = b.to_sql_raw()?
+  let final_sql = b.placeholder_fmt.replace_placeholders(raw_sql)?
+  Ok((final_sql, args))
+}
+
+/// Builds the `INSERT` SQL statement or faults on error.
+pub fn (b: InsertBuilder) must_sql() -> (Str, List[SqlVal]) {
+  match b.to_sql() {
+    Ok(res) => res
+    Err(e) => fault(e.display())
+  }
+}

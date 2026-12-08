@@ -1,0 +1,431 @@
+use std/json
+use std/random
+use std/time
+
+fn test_seed(tag: UInt8) -> Bytes {
+  var b = BytesBuilder.with_capacity(32)
+  for i in 0..32 {
+    b.write_byte(UInt8.wrapping_from(Int(tag) + i * 7))
+  }
+  b.freeze()
+}
+
+/// Custom deterministic Rand returning fixed short bytes to test short-read handling.
+struct ShortRand {}
+
+fn (r: ShortRand) int(lo: Int, _hi: Int) -> Int { lo }
+fn (r: ShortRand) float() -> Float { 0.0 }
+fn (r: ShortRand) bool() -> Bool { false }
+fn (r: ShortRand) bytes(_n: Int) -> Bytes { b"\x01\x02\x03" }
+fn (r: ShortRand) shuffle[T](xs: List[T]) -> List[T] { xs }
+
+/// Custom Rand returning all zero bytes.
+struct ZeroRand {}
+
+fn (r: ZeroRand) int(lo: Int, _hi: Int) -> Int { lo }
+fn (r: ZeroRand) float() -> Float { 0.0 }
+fn (r: ZeroRand) bool() -> Bool { false }
+fn (r: ZeroRand) bytes(n: Int) -> Bytes { Bytes.zeroed(n) }
+fn (r: ZeroRand) shuffle[T](xs: List[T]) -> List[T] { xs }
+
+fn repeat_byte(v: UInt8, n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for _ in 0..n {
+    b.write_byte(v)
+  }
+  b.freeze()
+}
+
+fn ulid_from_pair(hi: Int, lo: Int) -> Ulid {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_be(hi, 8)
+  b.write_be(lo, 8)
+  from_bytes(b.freeze()).or_fault("16 bytes always valid")
+}
+
+test "from_time and from_entropy and new" {
+  let u0 = from_time(100000)?
+  expect(u0.bytes()) == b"\x00\x00\x00\x01\x86\xa0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+  expect(u0.time_ms()) == 100000
+
+  let ff10 = repeat_byte(0xFF, 10)
+  let u1 = from_entropy(100000, ff10)?
+  expect(u1.bytes()) == b"\x00\x00\x00\x01\x86\xa0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+  expect(u1.entropy()) == ff10
+
+  let u2 = new(100000, random.fixed(ff10))?
+  expect(u2) == u1
+
+  expect(new(MAX_TIME_MS + 1, ZeroRand{})) == Err(UlidErr.BigTime)
+  expect(new(-1, ZeroRand{})) == Err(UlidErr.BigTime)
+  expect(from_time(MAX_TIME_MS + 1)) == Err(UlidErr.BigTime)
+  expect(from_time(-1)) == Err(UlidErr.BigTime)
+  expect(new(0, ShortRand{})) == Err(UlidErr.DataSize)
+}
+
+test "make with os capabilities and virtual clock / seeded rand" {
+  let id = make(os.rand, os.clock)
+  let rt = parse_strict(id.to_str())?
+  expect(rt) == id
+  expect(id.to_str().len()) == ENCODED_SIZE
+
+  // Pure deterministic path using time.virtual + random.seeded.
+  let clk = time.virtual(Time.from_unix_millis(1469918176385))
+  let id_zero = make(ZeroRand{}, clk)
+  expect(id_zero.to_str()) == "01ARYZ6S410000000000000000"
+
+  let rng = random.seeded(test_seed(42))
+  let id_det1 = make(rng, clk)
+  let id_det2 = make(random.seeded(test_seed(42)), clk)
+  expect(id_det1) == id_det2
+  expect(id_det1.time_ms()) == 1469918176385
+}
+
+test "round trips property" for hi: Int, lo: Int {
+  let id = ulid_from_pair(hi, lo)
+  let bin = id.marshal_binary()
+  let txt = id.marshal_text()
+  let a = unmarshal_binary(bin)?
+  let b = unmarshal_text(txt)?
+  let c = unmarshal_text_strict(txt)?
+  expect(a) == id
+  expect(b) == id
+  expect(c) == id
+  expect(parse(id.to_str())) == Ok(id)
+  expect(parse_strict(id.to_str())) == Ok(id)
+  expect(id.display()) == id.to_str()
+}
+
+test "marshaling and buffer size errors" {
+  let id = ZERO
+  expect(unmarshal_binary(b"")) == Err(UlidErr.DataSize)
+  expect(unmarshal_binary(b"123456789012345")) == Err(UlidErr.DataSize)
+  expect(unmarshal_text(b"")) == Err(UlidErr.DataSize)
+  expect(unmarshal_text(b"0000XSNJG0MQJHBF4QX1EFD6Y")) == Err(UlidErr.DataSize)
+  expect(parse("")) == Err(UlidErr.DataSize)
+  expect(parse_strict("")) == Err(UlidErr.DataSize)
+
+  var empty_buf: List[UInt8] = []
+  expect(id.marshal_binary_to(empty_buf)) == Err(UlidErr.BufferSize)
+  expect(id.marshal_text_to(empty_buf)) == Err(UlidErr.BufferSize)
+
+  var bin_buf = List[UInt8].filled(BINARY_SIZE, 0)
+  var txt_buf = List[UInt8].filled(ENCODED_SIZE, 0)
+  let sample = parse_strict("01ARYZ6S41TSV4RRFFQ69G5FAV")?
+  sample.marshal_binary_to(bin_buf)?
+  sample.marshal_text_to(txt_buf)?
+  expect(from_bytes(Bytes.from_list(bin_buf))) == Ok(sample)
+  expect(unmarshal_text_strict(Bytes.from_list(txt_buf))) == Ok(sample)
+}
+
+test "parse_strict rejects invalid characters at every position" {
+  let base = "0000XSNJG0MQJHBF4QX1EFD6Y3"
+  for i in 0..ENCODED_SIZE {
+    let prefix = base[0..i]
+    let suffix = base[i + 1..ENCODED_SIZE]
+    for bad in ["!", "I", "L", "O", "U", "i", "l", "o", "u", " "] {
+      let candidate = "${prefix}${bad}${suffix}"
+      expect(parse_strict(candidate)) == Err(UlidErr.InvalidCharacters)
+    }
+  }
+  // Also test non-ASCII / 0xFF and 0x00 bytes via unmarshal_text_strict
+  let raw = base.bytes()
+  for i in 0..ENCODED_SIZE {
+    for bad_byte in [UInt8(0x00), UInt8(0xFF)] {
+      var bb = BytesBuilder.with_capacity(ENCODED_SIZE)
+      bb.write(raw[0..i])
+      bb.write_byte(bad_byte)
+      bb.write(raw[i + 1..ENCODED_SIZE])
+      expect(unmarshal_text_strict(bb.freeze())) == Err(UlidErr.InvalidCharacters)
+    }
+  }
+}
+
+test "alizain specification compatibility" {
+  let ts = 1469918176385
+  let got = from_time(ts)?
+  let want = parse_strict("01ARYZ6S410000000000000000")?
+  expect(got) == want
+  expect(got.to_str()) == "01ARYZ6S410000000000000000"
+}
+
+test "encoding alphabet property" for hi: Int, lo: Int {
+  let id = ulid_from_pair(hi, lo)
+  let s = id.to_str()
+  expect(s.len()) == ENCODED_SIZE
+  for b in s.bytes() {
+    expect(ENCODING.contains_rune(Rune(b))) == true
+    let idx = Int(b)
+    expect(idx >= 48 && idx <= 90) == true
+  }
+}
+
+test "lexicographical order property and boundaries" for hi1: Int, lo1: Int, hi2: Int, lo2: Int {
+  let a = ulid_from_pair(hi1, lo1)
+  let b = ulid_from_pair(hi2, lo2)
+  let t1 = a.time_ms()
+  let t2 = b.time_ms()
+  let s1 = a.to_str()
+  let s2 = b.to_str()
+  if t1 > t2 {
+    expect(s1 > s2) == true
+    expect(a > b) == true
+    expect(a.compare(b)) == Ordering.Greater
+  } else if t1 < t2 {
+    expect(s1 < s2) == true
+    expect(a < b) == true
+    expect(a.compare(b)) == Ordering.Less
+  }
+  expect(a.compare(b)) == s1.cmp(s2)
+  expect(a.cmp(b)) == s1.cmp(s2)
+}
+
+test "lexicographical order upper boundary" {
+  var top = from_time(MAX_TIME_MS)?
+  for _ in 0..10 {
+    let next = from_time(top.time_ms() - 1)?
+    expect(top > next) == true
+    expect(top.to_str() > next.to_str()) == true
+    expect(top.compare(next)) == Ordering.Greater
+    top = next
+  }
+}
+
+test "case insensitivity property" for hi: Int, lo: Int {
+  let id = ulid_from_pair(hi, lo)
+  let upper = parse_strict(id.to_str().to_upper())?
+  let lower = parse_strict(id.to_str().to_lower())?
+  expect(upper) == id
+  expect(lower) == id
+  expect(parse(id.to_str().to_lower())) == Ok(id)
+}
+
+test "parse robustness on raw arbitrary 26 bytes" {
+  let raw_case = b"\x01\xc0\x73\x62\x4a\xaf\x39\x78\x51\x4e\xf8\x44\x3b\xb2\xa8\x59\xc7\x5f\xc3\xcc\x6a\xf2\x6d\x5a\xaa\x20"
+  expect(unmarshal_text(raw_case).is_ok()) == true
+}
+
+test "parse robustness property" for b0: UInt8, tail: Bytes {
+  var bb = BytesBuilder.with_capacity(ENCODED_SIZE)
+  // Constrain first byte to <= '7' (55) so it doesn't trigger Overflow.
+  let c0 = UInt8(Int(b0) % 56)
+  bb.write_byte(c0)
+  for i in 0..25 {
+    let v = if i < tail.len() { tail[i] } else { UInt8(48) }
+    bb.write_byte(v)
+  }
+  expect(unmarshal_text(bb.freeze()).is_ok()) == true
+}
+
+test "timestamp and time_from_ms conversions" {
+  let t = Time.from_unix_nanos(1_000_001_000)
+  expect(timestamp_ms(t)) == 1000
+
+  let id = from_time(1700000000123)?
+  expect(id.time_ms()) == 1700000000123
+  expect(id.timestamp()) == Some(Time.from_unix_millis(1700000000123))
+
+  // MAX_TIME_MS is in year 10889, outside Time's 1677..2262 range -> time_from_ms returns None.
+  let max_id = from_time(MAX_TIME_MS)?
+  expect(max_id.time_ms()) == MAX_TIME_MS
+  expect(max_id.timestamp()) == None
+
+  var u = ZERO
+  u.set_time(123456789)?
+  expect(u.time_ms()) == 123456789
+  expect(u.set_time(MAX_TIME_MS + 1)) == Err(UlidErr.BigTime)
+  expect(u.set_time(-1)) == Err(UlidErr.BigTime)
+
+  let u2 = u.with_time(987654321)?
+  expect(u2.time_ms()) == 987654321
+  expect(u.time_ms()) == 123456789
+}
+
+test "zero and is_zero" {
+  expect(ZERO.is_zero()) == true
+  expect(zero().is_zero()) == true
+  expect(ZERO.to_str()) == "00000000000000000000000000"
+
+  let non_zero = make(os.rand, os.clock)
+  expect(non_zero.is_zero()) == false
+}
+
+test "entropy get, set, and copy isolation" {
+  var u = ZERO
+  expect(u.set_entropy(b"")) == Err(UlidErr.DataSize)
+  expect(u.set_entropy(b"123456789")) == Err(UlidErr.DataSize)
+
+  let ent = b"\x01\x23\x45\x67\x89\xab\xcd\xef\xfe\xdc"
+  u.set_entropy(ent)?
+  expect(u.entropy()) == ent
+  expect(u.time_ms()) == 0
+
+  let u2 = u.with_entropy(b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11\x22\x33")?
+  expect(u2.entropy()) == b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11\x22\x33"
+  expect(u.entropy()) == ent
+}
+
+test "overflow handling on parse" {
+  expect(parse("00000000000000000000000000").is_ok()) == true
+  expect(parse("70000000000000000000000000").is_ok()) == true
+  expect(parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ").is_ok()) == true
+  expect(parse("80000000000000000000000000")) == Err(UlidErr.Overflow)
+  expect(parse("80000000000000000000000001")) == Err(UlidErr.Overflow)
+  expect(parse("ZZZZZZZZZZZZZZZZZZZZZZZZZZ")) == Err(UlidErr.Overflow)
+  expect(parse_strict("80000000000000000000000000")) == Err(UlidErr.Overflow)
+  expect(parse_strict("ZZZZZZZZZZZZZZZZZZZZZZZZZZ")) == Err(UlidErr.Overflow)
+}
+
+test "monotonic generator across increments and deterministic rand" {
+  let incs = [0, 1, 2, 256, 65536, 4294967296]
+  for inc in incs {
+    var gen = monotonic(random.seeded(test_seed(UInt8.wrapping_from(inc + 1))), inc)
+    var prev = ZERO
+    for _ in 0..500 {
+      let next = gen.next(123)?
+      expect(prev < next) == true
+      expect(prev.to_str() < next.to_str()) == true
+      expect(next.time_ms()) == 123
+      prev = next
+    }
+    // Moving to a new timestamp resets entropy and succeeds.
+    let later = gen.next(124)?
+    expect(prev < later) == true
+    expect(later.time_ms()) == 124
+  }
+
+  // With os.rand as well
+  var os_gen = monotonic(os.rand, 0)
+  var p = ZERO
+  for _ in 0..200 {
+    let n = os_gen.next(555)?
+    expect(p < n) == true
+    p = n
+  }
+}
+
+test "monotonic generator with virtual clock make" {
+  let clk = time.virtual(Time.from_unix_millis(1700000000000))
+  var gen = monotonic(random.seeded(test_seed(7)), 0)
+  var prev = ZERO
+  for _ in 0..50 {
+    let next = gen.make(clk)?
+    expect(prev < next) == true
+    prev = next
+  }
+  clk.advance(1ms)
+  let next_ms = gen.make(clk)?
+  expect(prev < next_ms) == true
+  expect(next_ms.time_ms()) == 1700000000001
+}
+
+test "monotonic overflow handling" {
+  // 10 bytes of 0xFF followed by bytes for increment draw
+  let data = repeat_byte(0xFF, 10) + repeat_byte(0x01, 16)
+  var gen = monotonic(random.fixed(data), 0)
+  let prev = gen.next(0)?
+  expect(prev.entropy()) == repeat_byte(0xFF, 10)
+  expect(gen.next(prev.time_ms())) == Err(UlidErr.MonotonicOverflow)
+
+  // With inc = 1 and entropy 0xFFFF...FFFE -> succeeds once, then overflows
+  let near_max = repeat_byte(0xFF, 9) + b"\xfe" + repeat_byte(0x01, 16)
+  var gen1 = monotonic(random.fixed(near_max), 1)
+  let a = gen1.next(10)?
+  let b = gen1.next(10)?
+  expect(a < b) == true
+  expect(b.entropy()) == repeat_byte(0xFF, 10)
+  expect(gen1.next(10)) == Err(UlidErr.MonotonicOverflow)
+
+  // Advancing timestamp recovers cleanly.
+  let c = gen1.next(11)?
+  expect(b < c) == true
+  expect(c.time_ms()) == 11
+
+  // Even with exact 10-byte 0xFF fixed seed and no further bytes, overflow is returned cleanly.
+  var gen_exact = monotonic(random.fixed(repeat_byte(0xFF, 10)), 0)
+  let first_exact = gen_exact.next(77)?
+  expect(first_exact.entropy()) == repeat_byte(0xFF, 10)
+  expect(gen_exact.next(77)) == Err(UlidErr.MonotonicOverflow)
+}
+
+test "locked monotonic safe across concurrent tasks" {
+  let lm = locked_monotonic(random.seeded(test_seed(99)), 0)
+  let t0 = 1700000001000
+  let ch = Chan[List[Ulid]].new(cap: 16)
+
+  scope s {
+    for _ in 0..16 {
+      s.spawn(fn() -> () ! UlidErr {
+        var batch = List[Ulid].with_capacity(64)
+        for _ in 0..64 {
+          batch.push(lm.next(t0)?)
+        }
+        ch.send(batch)
+        Ok(())
+      })
+    }
+  }
+  ch.close()
+
+  var seen: Set[Ulid] = #{}
+  for batch in ch {
+    var prev = ZERO
+    for id in batch {
+      expect(prev < id) == true
+      expect(seen.contains(id)) == false
+      seen.add(id)
+      prev = id
+    }
+  }
+  expect(seen.len()) == 1024
+}
+
+struct Event {
+  id: Ulid
+  name: Str
+} derive Eq, Json
+
+test "JSON codec encode and decode" {
+  let id = parse_strict("01ARYZ6S41TSV4RRFFQ69G5FAV")?
+  expect(json.encode_str(id)) == "\"01ARYZ6S41TSV4RRFFQ69G5FAV\""
+  expect(json.decode_str[Ulid]("\"01ARYZ6S41TSV4RRFFQ69G5FAV\"")) == Ok(id)
+  expect(json.decode_str[Ulid]("\"01aryz6s41tsv4rrffq69g5fav\"")) == Ok(id)
+  expect(json.decode_str[Ulid?]("null")) == Ok(None)
+
+  let ev = Event{id: id, name: "created"}
+  let enc = json.encode_str(ev)
+  expect(json.decode_str[Event](enc)) == Ok(ev)
+
+  // Invalid ULIDs in JSON produce DecodeErr
+  expect(json.decode_str[Ulid]("\"short\"").is_err()) == true
+  expect(json.decode_str[Ulid]("\"01ARYZ6S41TSV4RRFFQ69G5FAI\"").is_err()) == true
+  expect(json.decode_str[Ulid]("\"80000000000000000000000000\"").is_err()) == true
+  expect(json.decode_str[Ulid]("123").is_err()) == true
+}
+
+test "Map keys, Set elements, and sorting" {
+  let u1 = from_time(100)?
+  let u2 = from_time(200)?
+  let u3 = from_time(300)?
+  expect([u3, u1, u2].sort()) == [u1, u2, u3]
+
+  var m: Map[Ulid, Str] = {}
+  m.put(u2, "two")
+  m.put(u1, "one")
+  expect(m.get(u1)) == Some("one")
+  expect(m.get(u2)) == Some("two")
+  expect(m.get(u3)) == None
+
+  let s = #{u1, u2}
+  expect(s.contains(u1)) == true
+  expect(s.contains(u3)) == false
+}
+
+test "UlidErr display messages" {
+  expect(UlidErr.DataSize.display()) == "ulid: bad data size when unmarshaling"
+  expect(UlidErr.InvalidCharacters.display()) == "ulid: bad data characters when unmarshaling"
+  expect(UlidErr.BufferSize.display()) == "ulid: bad buffer size when marshaling"
+  expect(UlidErr.BigTime.display()) == "ulid: time too big"
+  expect(UlidErr.Overflow.display()) == "ulid: overflow when unmarshaling"
+  expect(UlidErr.MonotonicOverflow.display()) == "ulid: monotonic entropy overflow"
+}

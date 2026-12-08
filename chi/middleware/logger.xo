@@ -1,0 +1,156 @@
+// Structured request logging middleware matching go-chi/chi/v5/middleware/logger.go.
+
+use std/http
+use std/time
+use github.com/xo-lang/x/chi/routectx
+
+/// Interface for formatting a single request's log lifecycle.
+pub interface LogFormatter {
+  fn new_log_entry(self, req: http.Request) -> LogEntry
+}
+
+/// Per-request log sink receiving final status, bytes written, response headers, elapsed time,
+/// and any recovered fault information.
+pub interface LogEntry {
+  fn write(self, status: Int, bytes_written: Int, headers: Map[Str, Str], elapsed: Duration)
+  fn panic(self, msg: Str, location: Str, frames: List[Str])
+}
+
+/// Context key storing the active `LogEntry` on an `http.Request`.
+pub fn log_entry_key() -> http.Key[LogEntry] {
+  http.key("chi/middleware.LogEntry")
+}
+
+/// Retrieves the `LogEntry` stored on `req`, if present.
+pub fn get_log_entry(req: http.Request) -> LogEntry? {
+  req.value(log_entry_key())
+}
+
+/// Returns a copy of `req` carrying `entry` under `log_entry_key()`.
+pub fn with_log_entry(req: http.Request, entry: LogEntry) -> http.Request {
+  req.with_value(log_entry_key(), entry)
+}
+
+/// Thread-safe in-memory log buffer suitable for deterministic testing and embedded logging.
+pub struct MemoryLogger {
+  pub lines: Mutex[List[Str]]
+  pub faults: Mutex[List[Str]]
+}
+
+/// Creates an empty `MemoryLogger`.
+pub fn new_memory_logger() -> MemoryLogger {
+  MemoryLogger{
+    lines: Mutex.new([]),
+    faults: Mutex.new([]),
+  }
+}
+
+/// Appends a formatted line to `self`.
+pub fn (l: MemoryLogger) print(line: Str) {
+  l.lines.with(fn(var xs: List[Str]) { xs.push(line) })
+}
+
+/// Appends a formatted fault record to `self`.
+pub fn (l: MemoryLogger) record_fault(msg: Str) {
+  l.faults.with(fn(var xs: List[Str]) { xs.push(msg) })
+}
+
+/// Returns all captured log lines in emission order.
+pub fn (l: MemoryLogger) entries() -> List[Str] {
+  l.lines.with_read(fn(xs: List[Str]) -> List[Str] { xs.clone() })
+}
+
+/// Returns all captured fault records in emission order.
+pub fn (l: MemoryLogger) recorded_faults() -> List[Str] {
+  l.faults.with_read(fn(xs: List[Str]) -> List[Str] { xs.clone() })
+}
+
+/// Default chi log formatter recording `"METHOD scheme://host/path" from ip - STATUS Nbytes in elapsed`.
+pub struct DefaultLogFormatter {
+  pub out: MemoryLogger
+  pub no_color: Bool
+}
+
+struct DefaultLogEntry {
+  formatter: DefaultLogFormatter
+  req: http.Request
+  prefix: Str
+}
+
+/// Creates a `DefaultLogEntry` capturing the request preamble.
+pub fn (f: DefaultLogFormatter) new_log_entry(req: http.Request) -> LogEntry {
+  let req_id = get_req_id(req)
+  var b = StrBuilder.new()
+  if !req_id.is_empty() {
+    b.write("[${req_id}] ")
+  }
+  let scheme = if req.tls() { "https" } else { "http" }
+  let host = req.host()
+  let path = if !req.raw_query().is_empty() {
+    "${req.url.path}?${req.raw_query()}"
+  } else {
+    req.url.path
+  }
+  let mut_client = get_client_ip(req)
+  let client_ip = if !mut_client.is_empty() { mut_client } else { req.remote_ip }
+  b.write("\"${req.method} ${scheme}://${host}${path} HTTP/1.1\" from ${client_ip} - ")
+
+  DefaultLogEntry{
+    formatter: f,
+    req: req,
+    prefix: b.freeze(),
+  }
+}
+
+/// Writes the completed response summary line to the underlying `MemoryLogger`.
+pub fn (e: DefaultLogEntry) write(
+  status: Int,
+  bytes_written: Int,
+  _headers: Map[Str, Str],
+  elapsed: Duration,
+) {
+  var st = status.display()
+  while st.len() < 3 {
+    st = "0" + st
+  }
+  e.formatter.out.print("${e.prefix}${st} ${bytes_written}B in ${elapsed}")
+}
+
+/// Records fault details reported by `recoverer`.
+pub fn (e: DefaultLogEntry) panic(msg: Str, location: Str, _frames: List[Str]) {
+  e.formatter.out.record_fault("panic: ${msg} (${location})")
+}
+
+/// Returns middleware logging each request through `formatter`, measuring elapsed time with `vclock`
+/// (if provided) so timing remains deterministic and pure under `uses sync`.
+pub fn request_logger(formatter: LogFormatter, vclock: time.Virtual? = None) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let entry = formatter.new_log_entry(req)
+      let t1 = match vclock {
+        Some(vc) => Some(vc.now())
+        None => None
+      }
+      let resp = next(with_log_entry(req, entry))
+      let elapsed = match vclock {
+        Some(vc) => match t1 {
+          Some(start) => vc.since(start)
+          None => 0s
+        }
+        None => 0s
+      }
+      entry.write(resp.status, resp.body.len(), resp.headers, elapsed)
+      resp
+    }
+  }
+}
+
+/// Creates a request logger recording formatted request lines into `out`.
+pub fn logger_to(out: MemoryLogger, no_color: Bool = true, vclock: time.Virtual? = None) -> routectx.Middleware {
+  request_logger(DefaultLogFormatter{out: out, no_color: no_color}, vclock)
+}
+
+/// Creates a default `Logger` middleware writing formatted records to an internal buffer.
+pub fn logger() -> routectx.Middleware {
+  logger_to(new_memory_logger(), true, None)
+}

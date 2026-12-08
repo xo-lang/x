@@ -1,0 +1,72 @@
+// Tests for Ticker and PullTicker ported from ticker_test.go.
+
+test "ticker succeeds on third tick" {
+  let success_on = 3
+  var i = 0
+  let b = new_exponential_back_off(
+    os.clock,
+    os.rand,
+    initial_interval: 10ms,
+    randomization_factor: 0.0,
+  )
+  let t = new_ticker(b, os.clock, os.tasks)
+  defer t.stop()
+
+  var last_ok = false
+  for _tick in t.c {
+    i += 1
+    if i == success_on {
+      last_ok = true
+      break
+    }
+  }
+  expect(last_ok)
+  expect(i) == success_on
+}
+
+test "ticker stop closes channel and is idempotent" {
+  let t = new_ticker(new_constant_back_off(1h), os.clock, os.tasks)
+  let first = t.c.recv()
+  expect(first is Some(_))
+  t.stop()
+  t.stop()
+  expect(t.c.recv()) == None
+}
+
+test "ticker stops when backoff returns STOP" {
+  let t = new_ticker(new_stop_back_off(), os.clock, os.tasks)
+  defer t.stop()
+  let first = t.c.recv()
+  expect(first is Some(_))
+  expect(t.c.recv()) == None
+}
+
+test "ticker delivers no tick after stop returns" {
+  for _ in 0..50 {
+    let t = new_ticker(new_constant_back_off(1ms), os.clock, os.tasks)
+    let first = t.c.recv()
+    expect(first is Some(_))
+    t.stop()
+    expect(t.c.recv()) == None
+  }
+}
+
+test "pull_ticker delivers ticks, honors stop and STOP" {
+  var pt = new_pull_ticker(
+    with_max_retries(new_constant_back_off(10ms), 2),
+    os.clock,
+  )
+  let t1 = pt.next()
+  expect(t1 is Some(_))
+  let t2 = pt.next()
+  expect(t2 is Some(_))
+  let t3 = pt.next()
+  expect(t3 is Some(_))
+  expect(pt.next()) == None
+  expect(os.clock.sleeps()) == [10ms, 10ms]
+
+  var pt2 = new_pull_ticker(new_constant_back_off(1h), os.clock)
+  expect(pt2.next() is Some(_))
+  pt2.stop()
+  expect(pt2.next()) == None
+}

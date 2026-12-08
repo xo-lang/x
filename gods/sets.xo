@@ -1,0 +1,493 @@
+// Set implementations: `HashSet[T]`, `TreeSet[T]` (backed by `RedBlackTree`),
+// and `LinkedHashSet[T]` (preserving insertion order), with set algebra, iterators, and JSON codecs.
+
+use std/json
+
+// ============================================================================
+// HashSet[T]
+// ============================================================================
+
+/// Unordered unique-element set backed by Xo's built-in hash table `Set[T]`.
+pub struct HashSet[T: Hash] {
+  items: Set[T]
+}
+
+/// Creates an empty `HashSet[T]`.
+pub fn hash_set[T: Hash]() -> HashSet[T] {
+  HashSet[T]{items: #{}}
+}
+
+/// Creates a `HashSet[T]` initialized with `values`.
+pub fn hash_set_from[T: Hash](values: List[T]) -> HashSet[T] {
+  var s: Set[T] = #{}
+  for v in values {
+    s.add(v)
+  }
+  HashSet[T]{items: s}
+}
+
+/// Adds all items in `elements` to the set.
+pub fn (var self: HashSet[T]) add(elements: List[T]) {
+  for e in elements {
+    self.items.add(e)
+  }
+}
+
+/// Removes all items in `elements` from the set.
+pub fn (var self: HashSet[T]) remove(elements: List[T]) {
+  for e in elements {
+    let _ = self.items.remove(e)
+  }
+}
+
+/// Returns `true` iff every element in `elements` is in `self` (always `true` for `[]`).
+pub fn (self: HashSet[T]) contains(elements: List[T]) -> Bool {
+  for e in elements {
+    if !self.items.contains(e) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `true` if empty.
+pub fn (self: HashSet[T]) empty() -> Bool { self.items.is_empty() }
+
+/// Returns the number of elements in the set.
+pub fn (self: HashSet[T]) size() -> Int { self.items.len() }
+
+/// Removes all elements.
+pub fn (var self: HashSet[T]) clear() { self.items = #{} }
+
+/// Returns all elements in the set (unspecified order).
+pub fn (self: HashSet[T]) values() -> List[T] {
+  var out = List[T].with_capacity(self.items.len())
+  for v in self.items {
+    out.push(v)
+  }
+  out
+}
+
+/// Returns a new `HashSet[T]` containing elements present in both `self` and `other`.
+pub fn (self: HashSet[T]) intersection(other: HashSet[T]) -> HashSet[T] {
+  var res = hash_set[T]()
+  if self.size() <= other.size() {
+    for v in self.items {
+      if other.items.contains(v) {
+        res.items.add(v)
+      }
+    }
+  } else {
+    for v in other.items {
+      if self.items.contains(v) {
+        res.items.add(v)
+      }
+    }
+  }
+  res
+}
+
+/// Returns a new `HashSet[T]` containing elements in `self` or `other`.
+pub fn (self: HashSet[T]) union(other: HashSet[T]) -> HashSet[T] {
+  var res = hash_set[T]()
+  for v in self.items {
+    res.items.add(v)
+  }
+  for v in other.items {
+    res.items.add(v)
+  }
+  res
+}
+
+/// Returns a new `HashSet[T]` containing elements in `self` but not in `other`.
+pub fn (self: HashSet[T]) difference(other: HashSet[T]) -> HashSet[T] {
+  var res = hash_set[T]()
+  for v in self.items {
+    if !other.items.contains(v) {
+      res.items.add(v)
+    }
+  }
+  res
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: HashSet[T]) display() -> Str {
+  "HashSet\n" + join_display_values(self.values())
+}
+
+/// Encodes `HashSet[T]` as a JSON array.
+pub fn hash_set_to_json[T: Json](s: HashSet[T]) -> Bytes {
+  json.encode(s.values())
+}
+
+/// Decodes a JSON array into a `HashSet[T]`.
+pub fn hash_set_from_json[T: Json](data: Bytes) -> HashSet[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  hash_set_from[T](items)
+}
+
+// ============================================================================
+// TreeSet[T]
+// ============================================================================
+
+/// Ordered unique-element set backed by `RedBlackTree[T, ()]`.
+pub struct TreeSet[T] {
+  tree: RedBlackTree[T, ()]
+}
+
+/// Bidirectional index-based iterator over a `TreeSet[T]` in sorted order.
+pub struct TreeSetIterator[T] {
+  it: RbtIterator[T, ()]
+  idx: Int
+  total: Int
+}
+
+/// Creates an empty `TreeSet[T]` using the natural `Ord` comparator on `T`.
+pub fn tree_set[T: Ord]() -> TreeSet[T] {
+  tree_set_with[T](fn(a: T, b: T) -> Ordering { a.cmp(b) })
+}
+
+/// Creates a `TreeSet[T]` pre-populated with `values` using natural `Ord`.
+pub fn tree_set_from[T: Ord](values: List[T]) -> TreeSet[T] {
+  var s = tree_set[T]()
+  if !values.is_empty() {
+    s.add(values)
+  }
+  s
+}
+
+/// Creates a `TreeSet[T]` using custom comparator `cmp`.
+pub fn tree_set_with[T](cmp: fn(T, T) -> Ordering) -> TreeSet[T] {
+  TreeSet[T]{tree: red_black_tree_with[T, ()](cmp)}
+}
+
+/// Creates a `TreeSet[T]` using custom comparator `cmp` pre-populated with `values`.
+pub fn tree_set_with_values[T](cmp: fn(T, T) -> Ordering, values: List[T]) -> TreeSet[T] {
+  var s = tree_set_with[T](cmp)
+  if !values.is_empty() {
+    s.add(values)
+  }
+  s
+}
+
+/// Adds items in `elements` to the set.
+pub fn (var self: TreeSet[T]) add(elements: List[T]) {
+  for e in elements {
+    self.tree.put(e, ())
+  }
+}
+
+/// Removes items in `elements` from the set.
+pub fn (var self: TreeSet[T]) remove(elements: List[T]) {
+  for e in elements {
+    self.tree.remove(e)
+  }
+}
+
+/// Returns `true` iff every element in `elements` is in `self`.
+pub fn (self: TreeSet[T]) contains(elements: List[T]) -> Bool {
+  for e in elements {
+    if self.tree.get(e).is_none() {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `true` if empty.
+pub fn (self: TreeSet[T]) empty() -> Bool { self.tree.empty() }
+
+/// Returns the number of elements.
+pub fn (self: TreeSet[T]) size() -> Int { self.tree.size() }
+
+/// Removes all elements.
+pub fn (var self: TreeSet[T]) clear() { self.tree.clear() }
+
+/// Returns all elements in ascending sorted order.
+pub fn (self: TreeSet[T]) values() -> List[T] { self.tree.keys() }
+
+/// Returns a new `TreeSet[T]` containing elements in both `self` and `other`.
+pub fn (self: TreeSet[T]) intersection(other: TreeSet[T]) -> TreeSet[T] {
+  var res = tree_set_with[T](self.tree.cmp)
+  if self.size() <= other.size() {
+    var it = self.iterator()
+    while it.next() {
+      let v = it.value()
+      if other.contains([v]) {
+        res.add([v])
+      }
+    }
+  } else {
+    var it = other.iterator()
+    while it.next() {
+      let v = it.value()
+      if self.contains([v]) {
+        res.add([v])
+      }
+    }
+  }
+  res
+}
+
+/// Returns a new `TreeSet[T]` containing elements in `self` or `other`.
+pub fn (self: TreeSet[T]) union(other: TreeSet[T]) -> TreeSet[T] {
+  var res = tree_set_with[T](self.tree.cmp)
+  var it1 = self.iterator()
+  while it1.next() {
+    res.add([it1.value()])
+  }
+  var it2 = other.iterator()
+  while it2.next() {
+    res.add([it2.value()])
+  }
+  res
+}
+
+/// Returns a new `TreeSet[T]` containing elements in `self` but not in `other`.
+pub fn (self: TreeSet[T]) difference(other: TreeSet[T]) -> TreeSet[T] {
+  var res = tree_set_with[T](self.tree.cmp)
+  var it = self.iterator()
+  while it.next() {
+    let v = it.value()
+    if !other.contains([v]) {
+      res.add([v])
+    }
+  }
+  res
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: TreeSet[T]) display() -> Str {
+  "TreeSet\n" + join_display_values(self.values())
+}
+
+/// Encodes `TreeSet[T]` as a sorted JSON array.
+pub fn tree_set_to_json[T: Json](s: TreeSet[T]) -> Bytes {
+  json.encode(s.values())
+}
+
+/// Decodes a JSON array into a `TreeSet[T]` ordered by `cmp`.
+pub fn tree_set_from_json[T: Json](data: Bytes, cmp: fn(T, T) -> Ordering) -> TreeSet[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  tree_set_with_values[T](cmp, items)
+}
+
+// --- EnumerableWithIndex ---
+
+/// Calls `f(index, value)` in sorted order.
+pub fn (self: TreeSet[T]) each[fx: Effects](f: fn(Int, T) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.index(), it.value())
+  }
+}
+
+/// Returns a new `TreeSet[T]` containing `f(index, value)`.
+pub fn (self: TreeSet[T]) map[fx: Effects](f: fn(Int, T) -> T uses fx) -> TreeSet[T] uses fx {
+  var out = tree_set_with[T](self.tree.cmp)
+  var it = self.iterator()
+  while it.next() {
+    out.add([f(it.index(), it.value())])
+  }
+  out
+}
+
+/// Returns a new `TreeSet[T]` containing elements where `f(index, value)` is `true`.
+pub fn (self: TreeSet[T]) filter[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> TreeSet[T] uses fx {
+  var out = tree_set_with[T](self.tree.cmp)
+  var it = self.iterator()
+  while it.next() {
+    let v = it.value()
+    if f(it.index(), v) {
+      out.add([v])
+    }
+  }
+  out
+}
+
+/// Returns `true` if `f(index, value)` is `true` for at least one element.
+pub fn (self: TreeSet[T]) any[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(index, value)` is `true` for all elements.
+pub fn (self: TreeSet[T]) all[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.index(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `Some((index, value))` for the first matching element, or `None`.
+pub fn (self: TreeSet[T]) find[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> (Int, T)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let v = it.value()
+    if f(it.index(), v) {
+      return Some((it.index(), v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional iterator starting before the smallest element.
+pub fn (self: TreeSet[T]) iterator() -> TreeSetIterator[T] {
+  TreeSetIterator[T]{it: self.tree.iterator(), idx: -1, total: self.tree.size()}
+}
+
+/// Advances to the next sorted element.
+pub fn (var it: TreeSetIterator[T]) next() -> Bool {
+  if it.idx < it.total {
+    it.idx += 1
+  }
+  it.it.next()
+}
+
+/// Moves backward to the previous sorted element.
+pub fn (var it: TreeSetIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.it.prev()
+}
+
+/// Returns current element.
+pub fn (it: TreeSetIterator[T]) value() -> T { it.it.key() }
+
+/// Returns current zero-based sorted index.
+pub fn (it: TreeSetIterator[T]) index() -> Int { it.idx }
+
+/// Resets iterator to one-before-first.
+pub fn (var it: TreeSetIterator[T]) begin() {
+  it.idx = -1
+  it.it.begin()
+}
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: TreeSetIterator[T]) end() {
+  it.idx = it.total
+  it.it.end()
+}
+
+/// Moves to first element.
+pub fn (var it: TreeSetIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element.
+pub fn (var it: TreeSetIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: TreeSetIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: TreeSetIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+// ============================================================================
+// LinkedHashSet[T] (insertion-ordered set with O(1) add/remove)
+// ============================================================================
+
+/// Insertion-ordered unique set backed by `Map[T, Int]` + arena `DoublyLinkedList[T]`.
+/// Re-inserting an existing element preserves its original insertion position.
+pub struct LinkedHashSet[T: Hash] {
+  table: Map[T, Int]
+  ordering: DoublyLinkedList[T]
+}
+
+/// Creates an empty `LinkedHashSet[T]`.
+pub fn linked_hash_set[T: Hash]() -> LinkedHashSet[T] {
+  LinkedHashSet[T]{table: {}, ordering: doubly_linked_list[T]()}
+}
+
+/// Creates a `LinkedHashSet[T]` initialized with `values`.
+pub fn linked_hash_set_from[T: Hash](values: List[T]) -> LinkedHashSet[T] {
+  var s = linked_hash_set[T]()
+  if !values.is_empty() {
+    s.add(values)
+  }
+  s
+}
+
+/// Adds items in `elements`, preserving initial insertion order if already present.
+pub fn (var self: LinkedHashSet[T]) add(elements: List[T]) {
+  for e in elements {
+    if !self.table.contains(e) {
+      let node = self.ordering.push_back_node(e)
+      self.table.put(e, node)
+    }
+  }
+}
+
+/// Removes items in `elements` in O(1) per element.
+pub fn (var self: LinkedHashSet[T]) remove(elements: List[T]) {
+  for e in elements {
+    match self.table.remove(e) {
+      Some(node) => self.ordering.unlink_node(node)
+      None => ()
+    }
+  }
+}
+
+/// Returns `true` iff every element in `elements` is in `self`.
+pub fn (self: LinkedHashSet[T]) contains(elements: List[T]) -> Bool {
+  for e in elements {
+    if !self.table.contains(e) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `true` if empty.
+pub fn (self: LinkedHashSet[T]) empty() -> Bool { self.ordering.empty() }
+
+/// Returns the number of elements.
+pub fn (self: LinkedHashSet[T]) size() -> Int { self.ordering.size() }
+
+/// Removes all elements.
+pub fn (var self: LinkedHashSet[T]) clear() {
+  self.table = {}
+  self.ordering.clear()
+}
+
+/// Returns all elements in insertion order.
+pub fn (self: LinkedHashSet[T]) values() -> List[T] { self.ordering.values() }
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: LinkedHashSet[T]) display() -> Str {
+  "LinkedHashSet\n" + join_display_values(self.values())
+}
+
+/// Returns a bidirectional iterator over elements in insertion order.
+pub fn (self: LinkedHashSet[T]) iterator() -> DoublyLinkedListIterator[T] {
+  self.ordering.iterator()
+}

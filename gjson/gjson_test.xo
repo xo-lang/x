@@ -1,0 +1,1988 @@
+// Comprehensive test suite ported from tidwall/gjson/gjson_test.go plus Xo-specific checks.
+
+use std/json
+
+const BASIC_JSON: Str = r"""
+  {"age":100, "name":{"here":"B\\\"R"},
+	"noop":{"what is a wren?":"a bird"},
+	"happy":true,"immortal":false,
+	"items":[1,2,3,{"tags":[1,2,3],"points":[[1,2],[3,4]]},4,5,6,7],
+	"arr":["1",2,"3",{"hello":"world"},"4",5],
+	"vals":[1,2,3,{"sadf":sdf"asdf"}],"name":{"first":"tom","last":null},
+	"created":"2014-05-16T08:28:06.989Z",
+	"loggy":{
+		"programmers": [
+    	    {
+    	        "firstName": "Brett",
+    	        "lastName": "McLaughlin",
+    	        "email": "aaaa",
+				"tag": "good"
+    	    },
+    	    {
+    	        "firstName": "Jason",
+    	        "lastName": "Hunter",
+    	        "email": "bbbb",
+				"tag": "bad"
+    	    },
+    	    {
+    	        "firstName": "Elliotte",
+    	        "lastName": "Harold",
+    	        "email": "cccc",
+				"tag":, "good"
+    	    },
+			{
+				"firstName": 1002.3,
+				"age": 101
+			}
+    	]
+	},
+	"lastly":{"end...ing":"soon","yay":"final"}
+}
+"""
+
+const README_JSON: Str = r"""
+{
+  "name": {"first": "Tom", "last": "Anderson"},
+  "age":37,
+  "children": ["Sara","Alex","Jack"],
+  "fav.movie": "Deer Hunter",
+  "friends": [
+    {"first": "Dale", "last": "Murphy", "age": 44, "nets": ["ig", "fb", "tw"]},
+    {"first": "Roger", "last": "Craig", "age": 68, "nets": ["fb", "tw"]},
+    {"first": "Jane", "last": "Murphy", "age": 47, "nets": ["ig", "tw"]}
+  ]
+}
+"""
+
+const EXAMPLE_JSON: Str = r"""
+{
+	"widget": {
+		"debug": "on",
+		"window": {
+			"title": "Sample Konfabulator Widget",
+			"name": "main_window",
+			"width": 500,
+			"height": 500
+		},
+		"image": {
+			"src": "Images/Sun.png",
+			"hOffset": 250,
+			"vOffset": 250,
+			"alignment": "center"
+		},
+		"text": {
+			"data": "Click Here",
+			"size": 36,
+			"style": "bold",
+			"vOffset": 100,
+			"alignment": "center",
+			"onMouseUp": "sun1.opacity = (sun1.opacity / 100) * 90;"
+		}
+	}
+}
+"""
+
+const COMPLICATED_JSON: Str = r"""
+{
+	"tagged": "OK",
+	"Tagged": "KO",
+	"NotTagged": true,
+	"unsettable": 101,
+	"Nested": {
+		"Yellow": "Green",
+		"yellow": "yellow"
+	},
+	"nestedTagged": {
+		"Green": "Green",
+		"Map": {
+			"this": "that",
+			"and": "the other thing"
+		},
+		"Ints": {
+			"Uint": 99,
+			"Uint16": 16,
+			"Uint32": 32,
+			"Uint64": 65
+		},
+		"Uints": {
+			"int": -99,
+			"Int": -98,
+			"Int16": -16,
+			"Int32": -32,
+			"int64": -64,
+			"Int64": -65
+		},
+		"Uints": {
+			"Float32": 32.32,
+			"Float64": 64.64
+		},
+		"Byte": 254,
+		"Bool": true
+	},
+	"LeftOut": "you shouldn't be here",
+	"SelfPtr": {"tagged":"OK","nestedTagged":{"Ints":{"Uint32":32}}},
+	"SelfSlice": [{"tagged":"OK","nestedTagged":{"Ints":{"Uint32":32}}}],
+	"SelfSlicePtr": [{"tagged":"OK","nestedTagged":{"Ints":{"Uint32":32}}}],
+	"SelfPtrSlice": [{"tagged":"OK","nestedTagged":{"Ints":{"Uint32":32}}}],
+	"interface": "Tile38 Rocks!",
+	"Interface": "Please Download",
+	"Array": [0,2,3,4,5],
+	"time": "2017-05-07T13:24:43-07:00",
+	"Binary": "R0lGODlhPQBEAPeo",
+	"NonBinary": [9,3,100,115]
+}
+"""
+
+const MANY_JSON: Str = r"""  {
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{
+	"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"hello":"world"
+	}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+	"position":{"type":"Point","coordinates":[-115.24,33.09]},
+	"loves":["world peace"],
+	"name":{"last":"Anderson","first":"Nancy"},
+	"age":31
+	"":{"a":"emptya","b":"emptyb"},
+	"name.last":"Yellow",
+	"name.first":"Cat",
+}"""
+
+fn u64(v: UInt64) -> UInt64 { v }
+
+fn get_via_bytes(json_str: Str, path: Str) -> Res {
+  get_bytes(json_str.bytes(), path)
+}
+
+fn test_many_check(json_str: Str, paths: List[Str], expected: List[Str]) {
+  for use_bytes in [false, true] {
+    var single: List[Res] = []
+    for p in paths {
+      if use_bytes {
+        single.push(get_bytes(json_str.bytes(), p))
+      } else {
+        single.push(get(json_str, p))
+      }
+    }
+    let multi = if use_bytes {
+      get_many_bytes(json_str.bytes(), paths)
+    } else {
+      get_many(json_str, paths)
+    }
+    for j in 0..expected.len() {
+      expect(single[j].str()) == expected[j]
+      expect(multi[j].str()) == expected[j]
+    }
+  }
+}
+
+test "random data does not fault" {
+  for _ in 0..2000 {
+    let n = os.rand.int(0, 200)
+    let b = os.rand.bytes(n)
+    let _ = get_bytes(b, "zzzz")
+    let _ = parse_bytes(b)
+    let _ = parse(b.to_str_lossy())
+  }
+}
+
+test "random valid strings roundtrip against std/json" {
+  for _ in 0..1000 {
+    let n = os.rand.int(0, 200)
+    let s = os.rand.bytes(n).to_str_lossy()
+    let sm = json.encode_str(s)
+    let su = json.decode_str[Str](sm)?
+    let token = get("{\"str\":${sm}}", "str")
+    expect(token.kind) == Type.String
+    expect(token.str_val) == su
+  }
+}
+
+test "emoji and UTF-16 surrogate pairs" {
+  let input = "{\"utf8\":\"Example emoji, KO: \\ud83d\\udd13, \\ud83c\\udfc3 OK: \\u2764\\ufe0f \"}"
+  let value = get(input, "utf8")
+  let decoded = json.decode_str[Str](value.raw)?
+  expect(value.str()) == decoded
+}
+
+test "escape path characters" {
+  let j = r"""{
+		"test":{
+			"*":"valZ",
+			"*v":"val0",
+			"keyv*":"val1",
+			"key*v":"val2",
+			"keyv?":"val3",
+			"key?v":"val4",
+			"keyv.":"val5",
+			"key.v":"val6",
+			"keyk*":{"key?":"val7"}
+		}
+	}"""
+  expect(get(j, "test.\\*").str()) == "valZ"
+  expect(get(j, "test.\\*v").str()) == "val0"
+  expect(get(j, "test.keyv\\*").str()) == "val1"
+  expect(get(j, "test.key\\*v").str()) == "val2"
+  expect(get(j, "test.keyv\\?").str()) == "val3"
+  expect(get(j, "test.key\\?v").str()) == "val4"
+  expect(get(j, "test.keyv\\.").str()) == "val5"
+  expect(get(j, "test.key\\.v").str()) == "val6"
+  expect(get(j, "test.keyk\\*.key\\?").str()) == "val7"
+}
+
+test "Res.path roundtrip" {
+  let j = BASIC_JSON
+  expect(get(j, "@this").path(j)) == "@this"
+  expect(parse(j).path(j)) == "@this"
+
+  let obj = parse(j)
+  obj.for_each(fn(key, val) {
+    expect(key.path(j)) == ""
+    let vp = val.path(j)
+    if vp == "name" {
+      return true
+    }
+    expect(obj.get(vp).raw) == val.raw
+    true
+  })
+  let arr = obj.get("loggy.programmers")
+  arr.for_each(fn(_, val) {
+    let vp = val.path(j)
+    expect(get(j, vp).raw) == val.raw
+    true
+  })
+  let check_paths = [
+    "age",
+    "name",
+    "name.here",
+    "noop",
+    "noop.what is a wren?",
+    "arr.0",
+    "arr.1",
+    "arr.2",
+    "arr.3",
+    "arr.3.hello",
+    "arr.4",
+    "arr.5",
+    "loggy.programmers.2.email",
+    "lastly.end\\.\\.\\.ing",
+    "lastly.yay",
+  ]
+  for p in check_paths {
+    let r1 = get(j, p)
+    let p2 = r1.path(j)
+    let r2 = get(j, p2)
+    expect(r1.raw) == r2.raw
+  }
+}
+
+test "time result" {
+  let r = get(BASIC_JSON, "created")
+  expect(r.str()) == r.time()?.format_rfc3339()
+  expect(parse("not a time").time()) == None
+}
+
+test "parse any primitives" {
+  expect(parse("100").float()) == 100.0
+  expect(parse("true").bool()) == true
+  expect(parse("false").bool()) == false
+  expect(parse("yikes").exists()) == false
+}
+
+test "get_many various path counts" {
+  let j = r#"{"a":"a","b":"b","c":"c"}"#
+  let counts = [3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513]
+  let paths = ["a", "b", "c"]
+  let expects = ["a", "b", "c"]
+  for count in counts {
+    var gpaths: List[Str] = []
+    for i in 0..count {
+      if i < paths.len() {
+        gpaths.push(paths[i])
+      } else {
+        gpaths.push("not${i}")
+      }
+    }
+    let results = get_many(j, gpaths)
+    for i in 0..paths.len() {
+      expect(results[i].str()) == expects[i]
+    }
+  }
+}
+
+test "get_many deep recursion" {
+  var j = ""
+  var p = ""
+  for _ in 0..100 {
+    j += "{\"a\":"
+    p += ".a"
+  }
+  j += "\"b\""
+  for _ in 0..100 {
+    j += "}"
+  }
+  let res = get_many(j, [p[1..]])
+  expect(res[0].str()) == "b"
+}
+
+test "byte safety" {
+  let jb = b"{\"name\":\"Janet\",\"age\":38}"
+  let mtok = get_bytes(jb, "name")
+  expect(mtok.str()) == "Janet"
+  let mtok2 = get_bytes(jb, "age")
+  expect(mtok2.raw) == "38"
+}
+
+test "basic queries and bracket compatibility" {
+  let mtok = get_via_bytes(BASIC_JSON, "loggy.programmers.#[tag=\"good\"].firstName")
+  expect(mtok.str()) == "Brett"
+  let mtok2 = get_via_bytes(BASIC_JSON, "loggy.programmers.#[tag=\"good\"]#.firstName")
+  expect(mtok2.str()) == "[\"Brett\",\"Elliotte\"]"
+}
+
+test "is_array and is_object" {
+  let m1 = get_via_bytes(BASIC_JSON, "loggy")
+  expect(m1.is_object()) == true
+  expect(m1.is_array()) == false
+
+  let m2 = get_via_bytes(BASIC_JSON, "loggy.programmers")
+  expect(m2.is_object()) == false
+  expect(m2.is_array()) == true
+
+  let m3 = get_via_bytes(BASIC_JSON, "loggy.programmers.#[tag=\"good\"]#.firstName")
+  expect(m3.is_array()) == true
+
+  let m4 = get_via_bytes(BASIC_JSON, "loggy.programmers.0.firstName")
+  expect(m4.is_object()) == false
+  expect(m4.is_array()) == false
+}
+
+test "plus 53-bit ints and boundary precision" {
+  var j = r#"{"IdentityData":{"GameInstanceId":634866135153775564}}"#
+  var v = get(j, "IdentityData.GameInstanceId")
+  expect(v.uint()) == UInt64(634866135153775564)
+  expect(v.int()) == 634866135153775564
+  expect(v.float()) == 634866135153775616.0
+
+  j = r#"{"IdentityData":{"GameInstanceId":634866135153775564.88172}}"#
+  v = get(j, "IdentityData.GameInstanceId")
+  expect(v.uint()) == UInt64(634866135153775616)
+  expect(v.int()) == 634866135153775616
+  expect(v.float()) == 634866135153775616.88172
+
+  j = """{
+		"min_uint64": 0,
+		"max_uint64": 18446744073709551615,
+		"overflow_uint64": 18446744073709551616,
+		"min_int64": -9223372036854775808,
+		"max_int64": 9223372036854775807,
+		"overflow_int64": 9223372036854775808,
+		"min_uint53":  0,
+		"max_uint53":  4503599627370495,
+		"overflow_uint53": 4503599627370496,
+		"min_int53": -2251799813685248,
+		"max_int53": 2251799813685247,
+		"overflow_int53": 2251799813685248
+	}"""
+  expect(get(j, "min_uint53").uint()) == UInt64(0)
+  expect(get(j, "max_uint53").uint()) == UInt64(4503599627370495)
+  expect(get(j, "overflow_uint53").int()) == 4503599627370496
+  expect(get(j, "min_int53").int()) == -2251799813685248
+  expect(get(j, "max_int53").int()) == 2251799813685247
+  expect(get(j, "overflow_int53").int()) == 2251799813685248
+  expect(get(j, "min_uint64").uint()) == u64(0)
+  expect(get(j, "max_uint64").uint()) == u64(18446744073709551615)
+  expect(get(j, "overflow_uint64").int()) == Int.max
+  expect(get(j, "overflow_uint64").uint()) == UInt64.max
+  expect(get(j, "min_int64").int()) == -9223372036854775808
+  expect(get(j, "max_int64").int()) == 9223372036854775807
+  expect(get(j, "overflow_int64").uint()) == u64(9223372036854775808)
+  expect(get(j, "overflow_int64").int()) == Int.max
+}
+
+test "issue 38 truncated unicode escapes" {
+  let inputs = [
+    r#"["S3O PEDRO DO BUTI\udf93"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93asdf"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u1"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u13"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u134"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u1345"]"#,
+    r#"["S3O PEDRO DO BUTI\udf93\u1345asd"]"#,
+  ]
+  for inp in inputs {
+    let _ = get(inp, "0")
+  }
+}
+
+test "types and conversions" {
+  expect(Type.String.str()) == "String"
+  expect(Type.Number.str()) == "Number"
+  expect(Type.Null.str()) == "Null"
+  expect(Type.False.str()) == "False"
+  expect(Type.True.str()) == "True"
+  expect(Type.Json.str()) == "JSON"
+
+  expect(Res{kind: Type.True}.bool()) == true
+  expect(Res{kind: Type.False}.bool()) == false
+  expect(Res{kind: Type.Number, num: 1.0}.bool()) == true
+  expect(Res{kind: Type.Number, num: 0.0}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "1"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "T"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "t"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "true"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "True"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "TRUE"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "tRuE"}.bool()) == true
+  expect(Res{kind: Type.String, str_val: "0"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "f"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "F"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "false"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "False"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "FALSE"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "fAlSe"}.bool()) == false
+  expect(Res{kind: Type.String, str_val: "random"}.bool()) == false
+
+  expect(Res{kind: Type.String, str_val: "1"}.int()) == 1
+  expect(Res{kind: Type.True}.int()) == 1
+  expect(Res{kind: Type.False}.int()) == 0
+  expect(Res{kind: Type.Number, num: 1.0}.int()) == 1
+
+  expect(Res{kind: Type.String, str_val: "1"}.uint()) == UInt64(1)
+  expect(Res{kind: Type.True}.uint()) == UInt64(1)
+  expect(Res{kind: Type.False}.uint()) == UInt64(0)
+  expect(Res{kind: Type.Number, num: 1.0}.uint()) == UInt64(1)
+
+  expect(Res{kind: Type.String, str_val: "1"}.float()) == 1.0
+  expect(Res{kind: Type.True}.float()) == 1.0
+  expect(Res{kind: Type.False}.float()) == 0.0
+  expect(Res{kind: Type.Number, num: 1.0}.float()) == 1.0
+}
+
+test "for_each edge cases" {
+  Res{}.for_each(fn(_, _) {
+    expect(false) == true
+    true
+  })
+  Res{kind: Type.String, str_val: "Hello"}.for_each(fn(_, value) {
+    expect(value.str()) == "Hello"
+    false
+  })
+  Res{kind: Type.Json, raw: "*invalid*"}.for_each(fn(_, _) {
+    expect(false) == true
+    true
+  })
+
+  let j = r""" {"name": {"first": "Janet","last": "Prichard"},
+	"asd\nf":"\ud83d\udd13","age": 47}"""
+  let count = Atomic[Int].new(0)
+  parse_bytes(j.bytes()).for_each(fn(_, _) {
+    let _ = count.add(1)
+    true
+  })
+  expect(count.get()) == 3
+  parse_bytes(b"{\"bad").for_each(fn(_, _) { true })
+  parse_bytes(b"{\"ok\":\"bad").for_each(fn(_, _) { true })
+}
+
+test "map edge cases" {
+  expect(parse_bytes(b"\"asdf\"").map().len()) == 0
+  expect(parse_bytes(b"{\"asdf\":\"ghjk\"").map().get("asdf")?.str()) == "ghjk"
+  expect(Res{kind: Type.Json, raw: "**invalid**"}.map().len()) == 0
+  expect(Res{kind: Type.Json, raw: "**invalid**"}.value()) == None
+  expect(Res{kind: Type.Json, raw: "{"}.map().len()) == 0
+}
+
+test "basic1 for_each nested" {
+  let mtok = get_via_bytes(BASIC_JSON, "loggy.programmers")
+  let count = Atomic[Int].new(0)
+  mtok.for_each(fn(key, value) {
+    let cur = count.get()
+    expect(key.exists()) == true
+    expect(key.str()) == "${cur}"
+    expect(key.int()) == cur
+    let next = count.add(1)
+    if next == 3 {
+      return false
+    }
+    if next == 1 {
+      let inner = Atomic[Int].new(0)
+      value.for_each(fn(k, v) {
+        let i = inner.get()
+        if i == 0 {
+          expect(k.str()) == "firstName"
+          expect(v.str()) == "Brett"
+        } else if i == 1 {
+          expect(k.str()) == "lastName"
+          expect(v.str()) == "McLaughlin"
+        } else if i == 2 {
+          expect(k.str()) == "email"
+          expect(v.str()) == "aaaa"
+        }
+        let _ = inner.add(1)
+        true
+      })
+    }
+    true
+  })
+  expect(count.get()) == 3
+}
+
+test "basic2 queries and map/array" {
+  expect(get_via_bytes(BASIC_JSON, "loggy.programmers.#[age=101].firstName").str()) == "1002.3"
+  expect(get_via_bytes(BASIC_JSON, "loggy.programmers.#[firstName != \"Brett\"].firstName").str()) == "Jason"
+  expect(get_via_bytes(BASIC_JSON, "loggy.programmers.#[firstName % \"Bre*\"].email").str()) == "aaaa"
+  expect(get_via_bytes(BASIC_JSON, "loggy.programmers.#[firstName !% \"Bre*\"].email").str()) == "bbbb"
+  expect(get_via_bytes(BASIC_JSON, "loggy.programmers.#[firstName == \"Brett\"].email").str()) == "aaaa"
+  let mtok = get_via_bytes(BASIC_JSON, "loggy")
+  expect(mtok.kind) == Type.Json
+  expect(mtok.map().len()) == 1
+  let programmers = mtok.map().get_or_fault("programmers", "present")
+  expect(programmers.array()[1].map().get_or_fault("firstName", "present").str_val) == "Jason"
+}
+
+test "basic3 chained gets and array projection" {
+  expect(parse(BASIC_JSON).get("loggy.programmers").get("1").get("firstName").str_val) == "Jason"
+  expect(parse("-102").num) == -102.0
+  expect(parse("102").num) == 102.0
+  expect(parse("102.2").num) == 102.2
+  expect(parse("\"hello\"").str_val) == "hello"
+  expect(parse("\"\\\"he\\nllo\\\"\"").str_val) == "\"he\nllo\""
+  let mtok = get_via_bytes(BASIC_JSON, "loggy.programmers.#.firstName")
+  let arr = mtok.array()
+  expect(arr.len()) == 4
+  let wants = ["Brett", "Jason", "Elliotte", "1002.3"]
+  for i in 0..wants.len() {
+    expect(arr[i].str()) == wants[i]
+  }
+  let mtok2 = get_via_bytes(BASIC_JSON, "loggy.programmers.#.asd")
+  expect(mtok2.kind) == Type.Json
+  expect(mtok2.array().len()) == 0
+}
+
+test "basic4 counts and values" {
+  expect(get_via_bytes(BASIC_JSON, "items.3.tags.#").num) == 3.0
+  expect(get_via_bytes(BASIC_JSON, "items.3.points.1.#").num) == 2.0
+  expect(get_via_bytes(BASIC_JSON, "items.#").num) == 8.0
+  expect(get_via_bytes(BASIC_JSON, "vals.#").num) == 4.0
+  expect(get_via_bytes(BASIC_JSON, "name.last").exists()) == true
+  expect(get_via_bytes(BASIC_JSON, "name.here").str()) == "B\\\"R"
+  expect(get_via_bytes(BASIC_JSON, "arr.#").str()) == "6"
+  let t1 = get_via_bytes(BASIC_JSON, "arr.3.hello")
+  expect(t1.str()) == "world"
+  expect(t1.value()) == Some(Value.Str("world"))
+  let t2 = get_via_bytes(BASIC_JSON, "name.first")
+  expect(t2.str()) == "tom"
+  expect(t2.value()) == Some(Value.Str("tom"))
+  let t3 = get_via_bytes(BASIC_JSON, "name.last")
+  expect(t3.str()) == ""
+  expect(t3.value()) == None
+}
+
+test "basic5 value types" {
+  let age = get_via_bytes(BASIC_JSON, "age")
+  expect(age.str()) == "100"
+  expect(age.value()) == Some(Value.Num(100.0))
+
+  let happy = get_via_bytes(BASIC_JSON, "happy")
+  expect(happy.str()) == "true"
+  expect(happy.value()) == Some(Value.Bool(true))
+
+  let immortal = get_via_bytes(BASIC_JSON, "immortal")
+  expect(immortal.str()) == "false"
+  expect(immortal.value()) == Some(Value.Bool(false))
+
+  let noop = get_via_bytes(BASIC_JSON, "noop")
+  expect(noop.str()) == r#"{"what is a wren?":"a bird"}"#
+  expect(noop.value()) == Some(Value.Object({"what is a wren?": Some(Value.Str("a bird"))}))
+
+  expect(get_via_bytes(BASIC_JSON, "").value()) == None
+  let _ = get_via_bytes(BASIC_JSON, "vals.hello")
+
+  let root_val = parse(BASIC_JSON).value()?
+  match root_val {
+    Value.Object(m) => match (m.get("loggy")?)? {
+      Value.Object(lm) => match (lm.get("programmers")?)? {
+        Value.Array(ps) => match ps[1]? {
+          Value.Object(p1) => expect((p1.get("firstName")?)?) == Value.Str("Jason")
+          Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => expect(false) == true
+        }
+        Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Object(_) => expect(false) == true
+      }
+      Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => expect(false) == true
+    }
+    Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => expect(false) == true
+  }
+}
+
+test "unicode keys and wildcards" {
+  let j = r#"{"key":0,"的情况下解":{"key":1,"的情况":2}}"#
+  expect(get(j, "的情况下解.key").num) == 1.0
+  expect(get(j, "的情况下解.的情况").num) == 2.0
+  expect(get(j, "的情况下解.的?况").num) == 2.0
+  expect(get(j, "的情况下解.的?*").num) == 2.0
+  expect(get(j, "的情况下解.*?况").num) == 2.0
+  expect(get(j, "的情?下解.*?况").num) == 2.0
+  expect(get(j, "的情下解.*?况").num) == 0.0
+}
+
+test "unescape edge bytes" {
+  expect(unescape(b"\\\\\x00")) == "\\"
+  expect(unescape(b"\\/\\b\\f")) == "/\x08\x0c"
+}
+
+test "less and string_less_insensitive" {
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.Null}, true)) == false
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.False}, true)) == true
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.True}, true)) == true
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.Json}, true)) == true
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.Number}, true)) == true
+  expect(Res{kind: Type.Null}.less(Res{kind: Type.String}, true)) == true
+  expect(Res{kind: Type.False}.less(Res{kind: Type.Null}, true)) == false
+  expect(Res{kind: Type.False}.less(Res{kind: Type.True}, true)) == true
+  expect(Res{kind: Type.String, str_val: "abc"}.less(Res{kind: Type.String, str_val: "bcd"}, true)) == true
+  expect(Res{kind: Type.String, str_val: "ABC"}.less(Res{kind: Type.String, str_val: "abc"}, true)) == true
+  expect(Res{kind: Type.String, str_val: "ABC"}.less(Res{kind: Type.String, str_val: "abc"}, false)) == false
+  expect(Res{kind: Type.Number, num: 123.0}.less(Res{kind: Type.Number, num: 456.0}, true)) == true
+  expect(Res{kind: Type.Number, num: 456.0}.less(Res{kind: Type.Number, num: 123.0}, true)) == false
+  expect(Res{kind: Type.Number, num: 456.0}.less(Res{kind: Type.Number, num: 456.0}, true)) == false
+
+  expect(string_less_insensitive("abcde", "BBCDE")) == true
+  expect(string_less_insensitive("abcde", "bBCDE")) == true
+  expect(string_less_insensitive("Abcde", "BBCDE")) == true
+  expect(string_less_insensitive("Abcde", "bBCDE")) == true
+  expect(string_less_insensitive("bbcde", "aBCDE")) == false
+  expect(string_less_insensitive("bbcde", "ABCDE")) == false
+  expect(string_less_insensitive("Bbcde", "aBCDE")) == false
+  expect(string_less_insensitive("Bbcde", "ABCDE")) == false
+  expect(string_less_insensitive("abcde", "ABCDE")) == false
+  expect(string_less_insensitive("Abcde", "ABCDE")) == false
+  expect(string_less_insensitive("ABCDE", "ABCDE")) == false
+  expect(string_less_insensitive("abcde", "abcde")) == false
+  expect(string_less_insensitive("123abcde", "123Abcde")) == false
+  expect(string_less_insensitive("123Abcde", "123Abcde")) == false
+  expect(string_less_insensitive("123Abcde", "123abcde")) == false
+  expect(string_less_insensitive("123abcde", "123abcde")) == false
+  expect(string_less_insensitive("124abcde", "123abcde")) == false
+  expect(string_less_insensitive("124Abcde", "123Abcde")) == false
+  expect(string_less_insensitive("124Abcde", "123abcde")) == false
+  expect(string_less_insensitive("124abcde", "125abcde")) == true
+  expect(string_less_insensitive("124Abcde", "125Abcde")) == true
+  expect(string_less_insensitive("124Abcde", "125abcde")) == true
+}
+
+test "issue 6 nested matrix" {
+  let data = """{
+      "code": 0,
+      "msg": "",
+      "data": {
+        "sz002024": {
+          "qfqday": [
+            [
+              "2014-01-02",
+              "8.93",
+              "9.03",
+              "9.17",
+              "8.88",
+              "621143.00"
+            ],
+            [
+              "2014-01-03",
+              "9.03",
+              "9.30",
+              "9.47",
+              "8.98",
+              "1624438.00"
+            ]
+          ]
+        }
+      }
+    }"""
+  var nums: List[Str] = []
+  for v in get(data, "data.sz002024.qfqday.0").array() {
+    nums.push(v.str())
+  }
+  expect(nums) == ["2014-01-02", "8.93", "9.03", "9.17", "8.88", "621143.00"]
+}
+
+test "unmarshal map via value()" {
+  let v1 = parse(EXAMPLE_JSON).value()?
+  match v1 {
+    Value.Object(m1) => {
+      let widget = match (m1.get("widget")?)? {
+        Value.Object(w) => w
+        Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => {
+          expect(false) == true
+          {}
+        }
+      }
+      expect((widget.get("debug")?)?) == Value.Str("on")
+      let win = match (widget.get("window")?)? {
+        Value.Object(w) => w
+        Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => {
+          expect(false) == true
+          {}
+        }
+      }
+      expect((win.get("width")?)?) == Value.Num(500.0)
+      expect((win.get("name")?)?) == Value.Str("main_window")
+    }
+    Value.Bool(_) | Value.Num(_) | Value.Str(_) | Value.Array(_) => expect(false) == true
+  }
+}
+
+test "single array value" {
+  let j = r#"{"key": "value","key2":[1,2,3,4,"A"]}"#
+  let arr1 = get(j, "key").array()
+  expect(arr1.len()) == 1
+  expect(arr1[0].str()) == "value"
+  expect(get(j, "key2.#").array().len()) == 1
+  expect(get(j, "key3").array().len()) == 0
+}
+
+test "many basic and deep fallback" {
+  let r1 = get_many_bytes(MANY_JSON.bytes(), ["position.type"])
+  expect(r1.map(fn(x) { x.str() })) == ["Point"]
+  let r2 = get_many_bytes(MANY_JSON.bytes(), [".a", "loves", "age"])
+  expect(r2.map(fn(x) { x.str() })) == ["emptya", "[\"world peace\"]", "31"]
+  let r3 = get_many_bytes(MANY_JSON.bytes(), ["loves"])
+  expect(r3.map(fn(x) { x.str() })) == ["[\"world peace\"]"]
+  let r4 = get_many_bytes(MANY_JSON.bytes(), ["name", "name.first"])
+  expect(r4.map(fn(x) { x.str() })) == ["{\"last\":\"Anderson\",\"first\":\"Nancy\"}", "Nancy"]
+  let r5 = get_many_bytes(MANY_JSON.bytes(), ["a.".repeat(40) + "hello"])
+  expect(r5[0].str()) == ""
+  let res48 = get(MANY_JSON, "a.".repeat(48) + "a")
+  let r6 = get_many_bytes(MANY_JSON.bytes(), ["a.".repeat(48) + "a"])
+  expect(r6[0].str()) == res48.str()
+  let r7 = get_many_bytes(MANY_JSON.bytes(), ["name\\.first", "name.first"])
+  expect(r7.map(fn(x) { x.str() })) == ["Cat", "Nancy"]
+  let r8 = get_many_bytes(MANY_JSON.bytes(), ["a.".repeat(70) + "hello"])
+  expect(r8[0].str()) == "world"
+}
+
+test "issues 20 and 21" {
+  let j20 = r#"{ "name": "FirstName", "name1": "FirstName1", "address": "address1", "addressDetails": "address2", }"#
+  test_many_check(j20, ["name", "name1", "address", "addressDetails"], ["FirstName", "FirstName1", "address1", "address2"])
+
+  let j21 = """{ "Level1Field1":3,
+	           "Level1Field4":4,
+			   "Level1Field2":{ "Level2Field1":[ "value1", "value2" ],
+			   "Level2Field2":{ "Level3Field1":[ { "key1":"value1" } ] } } }"""
+  test_many_check(
+    j21,
+    ["Level1Field1", "Level1Field2.Level2Field1", "Level1Field2.Level2Field2.Level3Field1", "Level1Field4"],
+    ["3", "[ \"value1\", \"value2\" ]", "[ { \"key1\":\"value1\" } ]", "4"],
+  )
+}
+
+test "random many fuzz" {
+  for _ in 0..1000 {
+    let n = os.rand.int(0, 512)
+    let lstr = os.rand.bytes(n).to_str_lossy()
+    let pcount = os.rand.int(0, 16)
+    var paths: List[Str] = []
+    for _ in 0..pcount {
+      let comps = os.rand.int(0, 5)
+      var sb = StrBuilder.new()
+      for j in 0..comps {
+        if j > 0 {
+          sb.write(".")
+        }
+        let nn = os.rand.int(0, 10)
+        for _ in 0..nn {
+          let ch = Rune(Int('a') + os.rand.int(0, 25))
+          sb.write("${ch}")
+        }
+      }
+      paths.push(sb.freeze())
+    }
+    let _ = get_many(lstr, paths)
+  }
+}
+
+test "valid basic cases" {
+  let cases: List[(Str, Bool)] = [
+    ("0", true),
+    ("00", false),
+    ("-00", false),
+    ("-.", false),
+    ("-.123", false),
+    ("0.0", true),
+    ("10.0", true),
+    ("10e1", true),
+    ("10EE", false),
+    ("10E-", false),
+    ("10E+", false),
+    ("10E123", true),
+    ("10E-123", true),
+    ("10E-0123", true),
+    ("", false),
+    (" ", false),
+    ("{}", true),
+    ("{", false),
+    ("-", false),
+    ("-1", true),
+    ("-1.", false),
+    ("-1.0", true),
+    (" -1.0", true),
+    (" -1.0 ", true),
+    ("-1.0 ", true),
+    ("-1.0 i", false),
+    ("true", true),
+    (" true", true),
+    (" true ", true),
+    (" True ", false),
+    (" tru", false),
+    ("false", true),
+    (" false", true),
+    (" false ", true),
+    (" False ", false),
+    (" fals", false),
+    ("null", true),
+    (" null", true),
+    (" null ", true),
+    (" Null ", false),
+    (" nul", false),
+    (" []", true),
+    (" [true]", true),
+    (" [ true, null ]", true),
+    (" [ true,]", false),
+    (r#"{"hello":"world"}"#, true),
+    (r#"{ "hello": "world" }"#, true),
+    (r#"{ "hello": "world", }"#, false),
+    (r#"{"a":"b",}"#, false),
+    (r#"{"a":"b","a"}"#, false),
+    (r#"{"a":"b","a":}"#, false),
+    (r#"{"a":"b","a":1}"#, true),
+    (r#"{"a":"b",2"1":2}"#, false),
+    (r#"{"a":"b","a": 1, "c":{"hi":"there"} }"#, true),
+    (r#"{"a":"b","a": 1, "c":{"hi":"there", "easy":["going",{"mixed":"bag"}]} }"#, true),
+    (r#""""#, true),
+    (r#"""#, false),
+    (r#""\n""#, true),
+    (r#""\""#, false),
+    (r#""\\""#, true),
+    (r#""a\\b""#, true),
+    (r#""a\\b\\\"a""#, true),
+    (r#""a\\b\\\uFFAAa""#, true),
+    (r#""a\\b\\\uFFAZa""#, false),
+    (r#""a\\b\\\uFFA""#, false),
+    (COMPLICATED_JSON, true),
+    (EXAMPLE_JSON, true),
+    ("[-]", false),
+    ("[-.123]", false),
+  ]
+  for (payload, want) in cases {
+    expect(valid(payload)) == want
+    expect(valid_bytes(payload.bytes())) == want
+  }
+}
+
+test "valid random payloads" {
+  let tokens = ["{", "[", ",", ":", "}", "]", "1", "0", "true", "false", "null", "\"\"", "\"\\\"\"", "\"a\""]
+  for _ in 0..300 {
+    let n = os.rand.int(0, 512)
+    let _ = valid_bytes(os.rand.bytes(n))
+    var sb = StrBuilder.new()
+    while sb.len() < n {
+      sb.write(tokens[os.rand.int(0, tokens.len() - 1)])
+    }
+    let _ = valid(sb.freeze())
+  }
+}
+
+test "get_many 47 and 48" {
+  let j47 = r#"{"bar": {"id": 99, "mybar": "my mybar" }, "foo": {"myfoo": [605]}}"#
+  let r47 = get_many(j47, ["foo.myfoo", "bar.id", "bar.mybar", "bar.mybarx"])
+  expect(r47.map(fn(x) { x.str() })) == ["[605]", "99", "my mybar", ""]
+
+  let j48 = r#"{"bar": {"id": 99, "xyz": "my xyz"}, "foo": {"myfoo": [605]}}"#
+  let r48 = get_many(j48, ["foo.myfoo", "bar.id", "bar.xyz", "bar.abc"])
+  expect(r48.map(fn(x) { x.str() })) == ["[605]", "99", "my xyz", ""]
+}
+
+test "result raw for literals and null array" {
+  for lit in ["null", "true", "false"] {
+    expect(parse(lit).raw) == lit
+  }
+  expect(get(r#"{"data":null}"#, "data").array().len()) == 0
+  expect(get(r#"{}"#, "data").array().len()) == 0
+  expect(get(r#"{"data":[]}"#, "data").array().len()) == 0
+  expect(get(r#"{"data":[null]}"#, "data").array().len()) == 1
+}
+
+test "issues 54 55 58 and object grouping" {
+  let j54 = r#"{"MarketName":null,"Nounce":6115}"#
+  let r54a = get_many(j54, ["Nounce", "Buys", "Sells", "Fills"])
+  expect(r54a.map(fn(x) { x.str() }).join("")) == "6115"
+  let r54b = get_many(j54, ["Nounce", "Buys", "Sells"])
+  expect(r54b.map(fn(x) { x.str() }).join("")) == "6115"
+  let r54c = get_many(j54, ["Nounce"])
+  expect(r54c.map(fn(x) { x.str() }).join("")) == "6115"
+
+  let j55 = r#"{"one": {"two": 2, "three": 3}, "four": 4, "five": 5}"#
+  let r55 = get_many(j55, ["four", "five", "one.two", "one.six"])
+  expect(r55.map(fn(x) { x.str() })) == ["4", "5", "2", ""]
+
+  let j58 = r#"{"data":[{"uid": 1},{"uid": 2}]}"#
+  expect(get(j58, "data.#[uid!=1]").raw) == r#"{"uid": 2}"#
+
+  let jgrp = """
+[
+	true,
+	{"name":"tom"},
+	false,
+	{"name":"janet"},
+	null
+]
+"""
+  expect(get(jgrp, "#.name").str()) == r#"["tom","janet"]"#
+}
+
+test "json lines and for_each_line" {
+  let jl = """
+true
+false
+{"name":"tom"}
+[1,2,3,4,5]
+{"name":"janet"}
+null
+12930.1203
+"""
+  let paths = ["..#", "..0", "..2.name", "..#.name", "..6", "..7"]
+  let wants = ["7", "true", "tom", r#"["tom","janet"]"#, "12930.1203", ""]
+  for i in 0..paths.len() {
+    expect(get(jl, paths[i]).str()) == wants[i]
+  }
+
+  let jl2 = """
+{"name": "Gilbert", "wins": [["straight", "7♣"], ["one pair", "10♥"]]}
+{"name": "Alexa", "wins": [["two pair", "4♠"], ["two pair", "9♠"]]}
+{"name": "May", "wins": []}
+{"name": "Deloise", "wins": [["three of a kind", "5♣"]]}
+"""
+  let lines = jl2.trim().split("\n")
+  let idx = Atomic[Int].new(0)
+  for_each_line(jl2, fn(line) {
+    expect(line.raw) == lines[idx.get()]
+    let _ = idx.add(1)
+    true
+  })
+  expect(idx.get()) == 4
+
+  let stopped = Atomic[Int].new(0)
+  for_each_line(jl2, fn(_) {
+    let _ = stopped.add(1)
+    false
+  })
+  expect(stopped.get()) == 1
+}
+
+test "large integer string representation and duplicate keys" {
+  expect(get(r#"{"data":  [  9007199254740993, "hello" ] }"#, "data.0").str()) == "9007199254740993"
+  expect(get(r#"{"data":[ "hello", -9007199254740993 ]}"#, "data.1").str()) == "-9007199254740993"
+  expect(get(r#"{"data":[ "hello", "900719925474099301239109123101" ]}"#, "data.1").str()) == "900719925474099301239109123101"
+
+  let dup = r#"{"name": "Alex","name": "Peter"}"#
+  expect(parse(dup).get("name").str()) == parse(dup).map().get_or_fault("name", "present").str()
+  expect(valid(dup)) == true
+}
+
+test "array values fields" {
+  let j = r#"{"array": ["PERSON1","PERSON2",0],}"#
+  let values = get(j, "array").array()
+  expect(values.len()) == 3
+  expect(values[0]) == Res{kind: Type.String, raw: "\"PERSON1\"", str_val: "PERSON1", num: 0.0, index: 11, indexes: []}
+  expect(values[1]) == Res{kind: Type.String, raw: "\"PERSON2\"", str_val: "PERSON2", num: 0.0, index: 21, indexes: []}
+  expect(values[2]) == Res{kind: Type.Number, raw: "0", str_val: "", num: 0.0, index: 31, indexes: []}
+}
+
+test "modifiers stock and custom registry" {
+  let j = r#"{"other":{"hello":"world"},"arr":[1,2,3,4,5,6]}"#
+  let opts = PrettyOptions{sort_keys: true}
+  let exp = pretty_options(j.bytes(), opts).to_str_lossy()
+  let res1 = get(j, r#"@pretty:{"sortKeys":true}"#).str()
+  expect(res1) == exp
+  let res2 = get(res1, "@pretty|@reverse|@ugly").str()
+  expect(res2) == j
+  expect(get(res2, "@this").str()) == j
+  expect(get(res2, "other.@this").str()) == r#"{"hello":"world"}"#
+  expect(get(res2, "@pretty|@reverse|arr|@reverse|2").str()) == "4"
+
+  var mods = modifiers()
+  expect(mods.exists("pretty")) == true
+  expect(mods.exists("case")) == false
+  mods.add("pretty", fn(_, _) { "hacked" })
+  expect(get(j, "@pretty|@ugly", modifiers: mods).str()) == j
+  mods.add("case", fn(s, arg) {
+    if arg == "upper" {
+      return s.to_upper()
+    }
+    if arg == "lower" {
+      return s.to_lower()
+    }
+    s
+  })
+  expect(mods.exists("case")) == true
+  expect(get(j, "other|@case:upper", modifiers: mods).str()) == r#"{"HELLO":"WORLD"}"#
+}
+
+test "chaining and split_possible_pipe" {
+  let j = """{
+		"info": {
+			"friends": [
+				{"first": "Dale", "last": "Murphy", "age": 44},
+				{"first": "Roger", "last": "Craig", "age": 68},
+				{"first": "Jane", "last": "Murphy", "age": 47}
+			]
+		}
+	  }"""
+  expect(get(j, "info.friends|0|first").str()) == "Dale"
+  expect(get(j, "info.friends|@reverse|0|age").str()) == "47"
+  expect(get(j, "@ugly|i\\nfo|friends.0.first").str()) == "Dale"
+
+  let splits: List[(Str, Str, Str, Bool)] = [
+    ("hello", "", "", false),
+    ("hello.world", "", "", false),
+    ("hello|world", "hello", "world", true),
+    ("hello\\|world", "", "", false),
+    ("hello.#", "", "", false),
+    (r#"hello.#[a|1="asdf\"|1324"]#\|that"#, "", "", false),
+    (r#"hello.#[a|1="asdf\"|1324"]#|that.more|yikes"#, r#"hello.#[a|1="asdf\"|1324"]#"#, "that.more|yikes", true),
+    (r#"a.#[]#\|b"#, "", "", false),
+  ]
+  for (p, el, er, eo) in splits {
+    let (l, r, ok) = split_possible_pipe(p)
+    expect(l) == el
+    expect(r) == er
+    expect(ok) == eo
+  }
+}
+
+test "array ex and pipe dot mixing" {
+  let j = """
+	[
+		{
+			"c":[
+				{"a":10.11}
+			]
+		}, {
+			"c":[
+				{"a":11.11}
+			]
+		}
+	]"""
+  expect(get(j, "@ugly|#.c.#[a=10.11]").str()) == r#"[{"a":10.11}]"#
+  expect(get(j, "@ugly|#.c.#").str()) == "[1,1]"
+  expect(get(j, "@reverse|0|c|0|a").str()) == "11.11"
+  expect(get(j, "#.c|#").str()) == "2"
+
+  let jf = """{
+		"info": {
+			"friends": [
+				{"first": "Dale", "last": "Murphy", "age": 44},
+				{"first": "Roger", "last": "Craig", "age": 68},
+				{"first": "Jane", "last": "Murphy", "age": 47}
+			]
+		}
+	  }"""
+  expect(get(jf, r#"info.friends.#[first="Dale"].last"#).str()) == "Murphy"
+  expect(get(jf, r#"info|friends.#[first="Dale"].last"#).str()) == "Murphy"
+  expect(get(jf, r#"info|friends.#[first="Dale"]|last"#).str()) == "Murphy"
+  expect(get(jf, r#"info|friends|#[first="Dale"]|last"#).str()) == "Murphy"
+  expect(get(jf, r#"@ugly|info|friends|#[first="Dale"]|last"#).str()) == "Murphy"
+  expect(get(jf, r#"@ugly|info.@ugly|friends|#[first="Dale"]|last"#).str()) == "Murphy"
+  expect(get(jf, r#"@ugly.info|@ugly.friends|#[first="Dale"]|last"#).str()) == "Murphy"
+}
+
+test "deep selectors, multi array ex, queries, paren queries" {
+  let j = """{
+		"info": {
+			"friends": [
+				{
+					"first": "Dale", "last": "Murphy", "kind": "Person",
+					"cust1": true,
+					"extra": [10,20,30],
+					"details": {
+						"city": "Tempe",
+						"state": "Arizona"
+					}
+				},
+				{
+					"first": "Roger", "last": "Craig", "kind": "Person",
+					"cust2": false,
+					"extra": [40,50,60],
+					"details": {
+						"city": "Phoenix",
+						"state": "Arizona"
+					}
+				}
+			]
+		}
+	  }"""
+  expect(get(j, r#"info.friends.#[first="Dale"].extra.0"#).str()) == "10"
+  expect(get(j, r#"info.friends.#[first="Dale"].extra|0"#).str()) == "10"
+  expect(get(j, r#"info.friends.#[first="Dale"]|extra|0"#).str()) == "10"
+  expect(get(j, r#"info.friends.#[details.city="Tempe"].last"#).str()) == "Murphy"
+  expect(get(j, r#"info.friends.#[details.city="Phoenix"].last"#).str()) == "Craig"
+  expect(get(j, r#"info.friends.#[details.state="Arizona"].last"#).str()) == "Murphy"
+
+  expect(get(j, r#"info.friends.#[kind="Person"]#.kind|0"#).str()) == "Person"
+  expect(get(j, "info.friends.#.kind|0").str()) == "Person"
+  expect(get(j, r#"info.friends.#[kind="Person"]#.kind"#).str()) == r#"["Person","Person"]"#
+  expect(get(j, "info.friends.#.kind").str()) == r#"["Person","Person"]"#
+  expect(get(j, r#"info.friends.#[kind="Person"]#|kind"#).str()) == ""
+  expect(get(j, "info.friends.#|kind").str()) == ""
+  expect(get(j, r#"i*.f*.#[kind="Other"]#"#).str()) == "[]"
+
+  expect(get(j, "i*.f*.#[extra.0<11].first").exists()) == true
+  expect(get(j, "i*.f*.#[extra.0<=11].first").exists()) == true
+  expect(get(j, "i*.f*.#[extra.0<10].first").exists()) == false
+  expect(get(j, "i*.f*.#[extra.0<=10].first").exists()) == true
+  expect(get(j, "i*.f*.#[extra.0=10].first").exists()) == true
+  expect(get(j, "i*.f*.#[extra.0=11].first").exists()) == false
+  expect(get(j, "i*.f*.#[extra.0!=10].first").str()) == "Roger"
+  expect(get(j, "i*.f*.#[extra.0>10].first").str()) == "Roger"
+  expect(get(j, "i*.f*.#[extra.0>=10].first").str()) == "Dale"
+
+  expect(get(j, r#"i*.f*.#[extra.0<"11"].first"#).exists()) == true
+  expect(get(j, r#"i*.f*.#[first>"Dale"].last"#).str()) == "Craig"
+  expect(get(j, r#"i*.f*.#[first>="Dale"].last"#).str()) == "Murphy"
+  expect(get(j, r#"i*.f*.#[first="Dale"].last"#).str()) == "Murphy"
+  expect(get(j, r#"i*.f*.#[first!="Dale"].last"#).str()) == "Craig"
+  expect(get(j, r#"i*.f*.#[first<"Dale"].last"#).exists()) == false
+  expect(get(j, r#"i*.f*.#[first<="Dale"].last"#).exists()) == true
+  expect(get(j, r#"i*.f*.#[first%"Da*"].last"#).exists()) == true
+  expect(get(j, r#"i*.f*.#[first%"Dale"].last"#).exists()) == true
+  expect(get(j, r#"i*.f*.#[first%"*a*"]#|#"#).str()) == "1"
+  expect(get(j, r#"i*.f*.#[first%"*e*"]#|#"#).str()) == "2"
+  expect(get(j, r#"i*.f*.#[first!%"*e*"]#|#"#).str()) == "0"
+
+  expect(get(j, "i*.f*.#[cust1=true].first").str()) == "Dale"
+  expect(get(j, "i*.f*.#[cust2=false].first").str()) == "Roger"
+  expect(get(j, "i*.f*.#[cust1!=false].first").str()) == "Dale"
+  expect(get(j, "i*.f*.#[cust2!=true].first").str()) == "Roger"
+  expect(get(j, "i*.f*.#[cust1>true].first").exists()) == false
+  expect(get(j, "i*.f*.#[cust1>=true].first").exists()) == true
+  expect(get(j, "i*.f*.#[cust2<false].first").exists()) == false
+  expect(get(j, "i*.f*.#[cust2<=false].first").exists()) == true
+
+  let ja = """{
+		"artists": [
+			["Bob Dylan"],
+			"John Lennon",
+			"Mick Jagger",
+			"Elton John",
+			"Michael Jackson",
+			"John Smith",
+			true,
+			123,
+			456,
+			false,
+			null
+		]
+	}"""
+  expect(get(ja, r#"a*.#[0="Bob Dylan"]#|#"#).str()) == "1"
+  expect(get(ja, r#"a*.#[0="Bob Dylan 2"]#|#"#).str()) == "0"
+  expect(get(ja, r#"a*.#[%"John*"]#|#"#).str()) == "2"
+  expect(get(ja, r#"a*.#[_%"John*"]#|#"#).str()) == "0"
+  expect(get(ja, r#"a*.#[="123"]#|#"#).str()) == "1"
+
+  let jp = r#"{"friends": [{"a":10},{"a":20},{"a":30},{"a":40}]}"#
+  expect(get(jp, "friends.#(a>9)#|#").int()) == 4
+  expect(get(jp, "friends.#(a>10)#|#").int()) == 3
+  expect(get(jp, "friends.#(a>40)#|#").int()) == 0
+}
+
+test "subselectors and projections" {
+  let j = """{
+		"info": {
+			"friends": [
+				{
+					"first": "Dale", "last": "Murphy", "kind": "Person",
+					"cust1": true,
+					"extra": [10,20,30],
+					"details": {
+						"city": "Tempe",
+						"state": "Arizona"
+					}
+				},
+				{
+					"first": "Roger", "last": "Craig", "kind": "Person",
+					"cust2": false,
+					"extra": [40,50,60],
+					"details": {
+						"city": "Phoenix",
+						"state": "Arizona"
+					}
+				}
+			]
+		}
+	  }"""
+  expect(get(j, "[]").str()) == "[]"
+  expect(get(j, "{}").str()) == "{}"
+  let sel = "{" +
+    "abc:info.friends.0.first," +
+    "info.friends.1.last," +
+    "\"a\ra\":info.friends.0.kind," +
+    "\"abc\":info.friends.1.kind," +
+    "{123:info.friends.1.cust2}," +
+    "[info.friends.#[details.city=\"Phoenix\"]#|#]" +
+    "}.@pretty.@ugly"
+  let res = get(j, sel).str()
+  expect(get(res, "abc").str()) == "Dale"
+  expect(get(res, "last").str()) == "Craig"
+  expect(get(res, "\"a\ra\"").str()) == "Person"
+  expect(get(res, "@reverse.abc").str()) == "Person"
+  expect(get(res, "_.123").str()) == "false"
+  expect(get(res, "@reverse._.0").str()) == "1"
+  expect(get(j, "info.friends.[0.first,1.extra.0]").str()) == r#"["Dale",40]"#
+  expect(get(j, "info.friends.#.[first,extra.0]").str()) == r#"[["Dale",10],["Roger",40]]"#
+  expect(get("[1,2,3,4]", "#").raw) == "4"
+}
+
+test "parse_query and nested subqueries" {
+  let (p1, o1, v1, r1, _, _, ok1) = parse_query(r#"#(service_roles.#(=="one").()==asdf).cap"#)
+  expect(ok1) == true
+  expect(p1) == r#"service_roles.#(=="one").()"#
+  expect(o1) == "="
+  expect(v1) == "asdf"
+  expect(r1) == ".cap"
+
+  let (p2, o2, v2, r2, _, _, ok2) = parse_query(r#"#(first_name%"Murphy").last"#)
+  expect(ok2) == true
+  expect(p2) == "first_name"
+  expect(o2) == "%"
+  expect(v2) == "\"Murphy\""
+  expect(r2) == ".last"
+
+  let (p3, o3, v3, r3, _, _, ok3) = parse_query(r#"#( first_name !% "Murphy" ).last"#)
+  expect(ok3) == true
+  expect(p3) == "first_name"
+  expect(o3) == "!%"
+  expect(v3) == "\"Murphy\""
+  expect(r3) == ".last"
+
+  let (p4, o4, v4, r4, _, _, ok4) = parse_query(r#"#(service_roles.#(=="one"))"#)
+  expect(ok4) == true
+  expect(p4) == r#"service_roles.#(=="one")"#
+  expect(o4) == ""
+  expect(v4) == ""
+  expect(r4) == ""
+
+  let (p5, o5, v5, r5, _, _, ok5) = parse_query(r#"#(a\("\"(".#(=="o\"(ne")%"ab\")").remain"#)
+  expect(ok5) == true
+  expect(p5) == r#"a\("\"(".#(=="o\"(ne")"#
+  expect(o5) == "%"
+  expect(v5) == r#""ab\")""#
+  expect(r5) == ".remain"
+
+  let j = """{
+		"topology": {
+		  "instances": [
+			{
+			  "service_version": "1.2.3",
+			  "service_locale": {"lang": "en"},
+			  "service_roles": ["one", "two"]
+			},
+			{
+			  "service_version": "1.2.4",
+			  "service_locale": {"lang": "th"},
+			  "service_roles": ["three", "four"]
+			},
+			{
+			  "service_version": "1.2.2",
+			  "service_locale": {"lang": "en"},
+			  "service_roles": ["one"]
+			}
+		  ]
+		}
+	  }"""
+  expect(get(j, r#"topology.instances.#( service_roles.#(=="one"))#.service_version"#).str()) == r#"["1.2.3","1.2.2"]"#
+}
+
+test "single modifier and modifiers in multipaths" {
+  let data = r#"{"@key": "value"}"#
+  expect(get(data, "@key").str()) == "value"
+  expect(get(data, "\\@key").str()) == "value"
+
+  var mods = modifiers()
+  mods.add("case", fn(s, arg) {
+    if arg == "upper" {
+      return s.to_upper()
+    }
+    if arg == "lower" {
+      return s.to_lower()
+    }
+    s
+  })
+  let j = """{"friends": [
+		{"age": 44, "first": "Dale", "last": "Murphy"},
+		{"age": 68, "first": "Roger", "last": "Craig"},
+		{"age": 47, "first": "Jane", "last": "Murphy"}
+	]}"""
+  expect(get(j, "friends.#.{age,first|@case:upper}|@ugly", modifiers: mods).raw) ==
+    r#"[{"age":44,"@case:upper":"DALE"},{"age":68,"@case:upper":"ROGER"},{"age":47,"@case:upper":"JANE"}]"#
+  expect(get(j, "{friends.#.{age,first:first|@case:upper}|0.first}", modifiers: mods).raw) ==
+    r#"{"first":"DALE"}"#
+  expect(get(README_JSON, r#"{"children":children|@case:upper,"name":name.first,"age":age}"#, modifiers: mods).raw) ==
+    r#"{"children":["SARA","ALEX","JACK"],"name":"Tom","age":37}"#
+}
+
+test "issue 141 and chained modifier string args" {
+  let j141 = r#"{"data": [{"q": 11, "w": 12}, {"q": 21, "w": 22}, {"q": 31, "w": 32} ], "sql": "some stuff here"}"#
+  expect(get(j141, "data.#").int()) == 3
+  expect(get(j141, "data.#.{q}|@ugly").raw) == r#"[{"q":11},{"q":21},{"q":31}]"#
+  expect(get(j141, "data.#.q|@ugly").raw) == "[11,21,31]"
+
+  var mods = modifiers()
+  mods.add("push", fn(s0, arg) {
+    let s = s0.trim()
+    if s.len() < 2 || !parse(s).is_array() {
+      return s
+    }
+    let sb = s.bytes()
+    let inner = sb[1..(sb.len() - 1)].to_str_lossy().trim()
+    if inner.len() == 0 {
+      return "[${arg}]"
+    }
+    "[${inner},${arg}]"
+  })
+  expect(get("[]", r#"@push:"2"|@push:"3"|@push:{"a":"b","c":["e","f"]}|@push:true|@push:10.23"#, modifiers: mods).str()) ==
+    r#"["2","3",{"a":"b","c":["e","f"]},true,10.23]"#
+}
+
+test "flatten, join, valid, and issue 152" {
+  let jf = r#"[1,[2],[3,4],[5,[6,[7]]],{"hi":"there"},8,[9]]"#
+  expect(get(jf, "@flatten").str()) == r#"[1,2,3,4,5,[6,[7]],{"hi":"there"},8,9]"#
+  expect(get(jf, r#"@flatten:{"deep":true}"#).str()) == r#"[1,2,3,4,5,6,7,{"hi":"there"},8,9]"#
+  expect(get(r#"{"9999":1234}"#, "@flatten").str()) == r#"{"9999":1234}"#
+  expect(get("[[1],[2,[[],[3]],[4,[5],[],[[[6]]]]]]", r#"@flatten:{"deep":true}"#).raw) == "[1,2,3,4,5,6]"
+
+  expect(get("[{},{}]", "@join").str()) == "{}"
+  expect(get(r#"[{"a":1},{"b":2}]"#, "@join").str()) == r#"{"a":1,"b":2}"#
+  expect(get(r#"[{"a":1,"b":1},{"b":2}]"#, "@join").str()) == r#"{"a":1,"b":2}"#
+  expect(get(r#"[{"a":1,"b":1},{"b":2},5,{"c":3}]"#, "@join").str()) == r#"{"a":1,"b":2,"c":3}"#
+  expect(get(r#"[{"a":1,"b":1},{"b":2},5,{"c":3}]"#, r#"@join:{"preserve":true}"#).str()) == r#"{"a":1,"b":1,"b":2,"c":3}"#
+  expect(get(r#"[{"a":1,"b":1},{"b":2},5,{"c":3}]"#, r#"@join:{"preserve":true}.b"#).str()) == "1"
+  expect(get(r#"{"9999":1234}"#, "@join").str()) == r#"{"9999":1234}"#
+
+  expect(get("[{}", "@valid").exists()) == false
+  expect(get("[{}]", "@valid").exists()) == true
+
+  let j152 = r#"{"historical":{"summary":{"days":[
+    {"hours":[{"humidity":{"value":92.0}},{"humidity":{"value":92.0}},{"humidity":{"value":91.0}}]},
+    {"hours":[{"humidity":{"value":91.0}},{"humidity":{"value":67.0}}]}
+  ]}}}"#
+  expect(get(j152, "historical.summary.days.#.hours|@flatten|#.humidity.value").raw) == "[92.0,92.0,91.0,91.0,67.0]"
+}
+
+test "fuzz regressions and squash" {
+  expect(squash(r#""000"hello"#)) == r#""000""#
+  expect(squash(r#""000""#)) == r#""000""#
+  expect(squash(r#""000"#)) == r#""000"#
+  expect(squash("\"")) == "\""
+  expect(squash("[000]hello")) == "[000]"
+  expect(squash("[000]")) == "[000]"
+  expect(squash("[000")) == "[000"
+  expect(squash("[")) == "["
+  expect(squash("]")) == "]"
+
+  let tj1 = r#"0.#[[{}]].@valid:"000"#
+  let _ = get(tj1, tj1)
+  let tj2 = "\\**********************************************{**\",**,,**,**,**,**,\"\",**,**,**,**,**,**,**,**,**,**]"
+  let _ = get(tj2, tj2)
+  let tj3 = "[#.@pretty.@join:{\"\"[]\"\"preserve\"3,\"][{]]]"
+  let _ = get(tj3, tj3)
+  let tj4a = r#"["*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,,,,,,"]"#
+  let tj4b = r#"#[%"*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,,,,,,""*,*"]"#
+  let _ = get(tj4a, tj4b)
+}
+
+test "subpaths with multipaths and pipe empty array" {
+  let j = """
+[
+  {"a": 1},
+  {"a": 2, "values": ["a", "b", "c", "d", "e"]},
+  true,
+  ["a", "b", "c", "d", "e"],
+  4
+]
+"""
+  expect(get(j, "1.values.@ugly").raw) == r#"["a","b","c","d","e"]"#
+  expect(get(j, "1.values.[0,3]").raw) == r#"["a","d"]"#
+  expect(get(j, "3.@ugly").raw) == r#"["a","b","c","d","e"]"#
+  expect(get(j, "3.[0,3]").raw) == r#"["a","d"]"#
+  expect(get(j, "#.@ugly").raw) == r#"[{"a":1},{"a":2,"values":["a","b","c","d","e"]},true,["a","b","c","d","e"],4]"#
+  expect(get(j, "#.[0,3]").raw) == r#"[[],[],[],["a","d"],[]]"#
+  expect(get("[]", "#(hello)#").raw) == "[]"
+}
+
+test "encoded query string and tilde queries" {
+  let jf = """{
+		"friends": [
+			{"first": "Dale", "last": "Mur\nphy", "age": 44},
+			{"first": "Roger", "last": "Craig", "age": 68},
+			{"first": "Jane", "last": "Murphy", "age": 47}
+		]
+	}"""
+  expect(get(jf, "friends.#(last==\"Mur\\nphy\").age").int()) == 44
+  expect(get(jf, "friends.#(last==\"Murphy\").age").int()) == 47
+
+  let jt = """{
+		"vals": [
+			{ "a": 1, "b": "data" },
+			{ "a": 2, "b": true },
+			{ "a": 3, "b": false },
+			{ "a": 4, "b": "0" },
+			{ "a": 5, "b": 0 },
+			{ "a": 6, "b": "1" },
+			{ "a": 7, "b": 1 },
+			{ "a": 8, "b": "true" },
+			{ "a": 9, "b": false },
+			{ "a": 10, "b": null },
+			{ "a": 11 }
+		]
+	}"""
+  expect(get(jt, "vals.#(b==~true)#.a").raw) == "[2,6,7,8]"
+  expect(get(jt, "vals.#(b!=~true)#.a").raw) == "[1,3,4,5,9,10,11]"
+  expect(get(jt, "vals.#(b==~false)#.a").raw) == "[3,4,5,9,10,11]"
+  expect(get(jt, "vals.#(b!=~false)#.a").raw) == "[1,2,6,7,8]"
+  expect(get(jt, "vals.#(b==~null)#.a").raw) == "[10,11]"
+  expect(get(jt, "vals.#(b!=~null)#.a").raw) == "[1,2,3,4,5,6,7,8,9]"
+  expect(get(jt, "vals.#(b==~*)#.a").raw) == "[1,2,3,4,5,6,7,8,9,10]"
+  expect(get(jt, "vals.#(b!=~*)#.a").raw) == "[11]"
+
+  let jt2 = """{
+		"vals": [
+		  { "a": 1, "b": "something" },
+		  { "a": 2, "b": "else" },
+		  { "a": 3, "b": false },
+		  { "a": 4, "b": "0" },
+		  { "a": 5, "b": 0 },
+		  { "a": 6, "b": "1" },
+		  { "a": 7, "b": 1 },
+		  { "a": 8, "b": "true" },
+		  { "a": 9, "b": false },
+		  { "a": 10, "b": null },
+		  { "a": 11 }
+		],
+		"anything": "else"
+	}"""
+  expect(get(jt2, "vals.#(b==~true)#.a").raw) == "[6,7,8]"
+  expect(get(jt2, "vals.#(b!=~true)#.a").raw) == "[1,2,3,4,5,9,10,11]"
+  expect(get(jt2, "vals.#(b==~false)#.a").raw) == "[3,4,5,9,10,11]"
+  expect(get(jt2, "vals.#(b!=~false)#.a").raw) == "[1,2,6,7,8]"
+  expect(get(jt2, "vals.#(b==~null)#.a").raw) == "[10,11]"
+  expect(get(jt2, "vals.#(b!=~null)#.a").raw) == "[1,2,3,4,5,6,7,8,9]"
+  expect(get(jt2, "vals.#(b==~*)#.a").raw) == "[1,2,3,4,5,6,7,8,9,10]"
+  expect(get(jt2, "vals.#(b!=~*)#.a").raw) == "[11]"
+}
+
+test "modifier double quotes and indexes" {
+  let j = """{
+		"data": [
+		  {"name": "Product P4", "productId": "1bb3", "vendorId": "10de"},
+		  {"name": "Product P4", "productId": "1cc3", "vendorId": "20de"},
+		  {"name": "Product P4", "productId": "1dd3", "vendorId": "30de"}
+		]
+	  }"""
+  var mods = modifiers()
+  mods.add("string", fn(s, _) { s.quote() })
+  let res = get(j, "data.#.{name,value:{productId,vendorId}.@string.@ugly}", modifiers: mods)
+  expect(res.raw) ==
+    r#"[{"name":"Product P4","value":"{\"productId\":\"1bb3\",\"vendorId\":\"10de\"}"},{"name":"Product P4","value":"{\"productId\":\"1cc3\",\"vendorId\":\"20de\"}"},{"name":"Product P4","value":"{\"productId\":\"1dd3\",\"vendorId\":\"30de\"}"}]"#
+
+  let ex = """{
+		"vals": [
+			[1,66,{test: 3}],
+			[4,5,[6]]
+		],
+		"objectArray":[
+			{"first": "Dale", "age": 44},
+			{"first": "Roger", "age": 68},
+		]
+	}"""
+  let exb = ex.bytes()
+  let r1 = get(ex, "vals.#.1")
+  expect(r1.indexes.len()) == 2
+  expect(exb[r1.indexes[0]..(r1.indexes[0] + 1)].to_str_lossy()) == "6"
+  expect(exb[r1.indexes[1]..(r1.indexes[1] + 1)].to_str_lossy()) == "5"
+
+  let r2 = get(ex, "vals.#.2")
+  expect(r2.indexes.len()) == 2
+  expect(exb[r2.indexes[0]..(r2.indexes[0] + 1)].to_str_lossy()) == "{"
+  expect(exb[r2.indexes[1]..(r2.indexes[1] + 1)].to_str_lossy()) == "["
+
+  let r3 = get(ex, "objectArray.#(age>43)#.first")
+  expect(r3.indexes.len()) == 2
+  expect(exb[r3.indexes[0]..(r3.indexes[0] + 1)].to_str_lossy()) == "\""
+  expect(exb[r3.indexes[1]..(r3.indexes[1] + 1)].to_str_lossy()) == "\""
+
+  let r4 = get(ex, "objectArray.@reverse.#.first")
+  expect(r4.indexes.len()) == 0
+
+  let ex2 = """{
+		"objectArray":[
+			{"first": "Jason", "age": 41},
+			{"first": "Dale", "age": 44},
+			{"first": "Roger", "age": 68},
+			{"first": "Mandy", "age": 32}
+		]
+	}"""
+  let ex2b = ex2.bytes()
+  let rm = get(ex2, "objectArray.#(age>43)#.first")
+  expect(rm.indexes.len()) == 2
+  expect(parse_bytes(ex2b[rm.indexes[0]..ex2b.len()]).str()) == "Dale"
+  expect(parse_bytes(ex2b[rm.indexes[1]..ex2b.len()]).str()) == "Roger"
+  let rm2 = get(ex2, "objectArray.#(age>43)#")
+  expect(parse_bytes(ex2b[rm2.indexes[0]..ex2b.len()]).get("first").str()) == "Dale"
+  expect(parse_bytes(ex2b[rm2.indexes[1]..ex2b.len()]).get("first").str()) == "Roger"
+}
+
+test "issue 240, keys/values modifiers, empty query, parse index" {
+  let non_arr = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"funny_channel","data":{"name":"Jason","company":"good_company","number":12345}}}"#
+  expect(parse(non_arr).get("params.data").array().len()) == 1
+  let with_arr = r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"funny_channel","data":[{"name":"Jason","company":"good_company","number":12345}]}}"#
+  expect(parse(with_arr).get("params.data").array().len()) == 1
+
+  let jkv = """{
+		"1300014": {
+		  "code": "1300014",
+		  "price": 59.18,
+		  "symbol": "300014",
+		  "update": "2020/04/15 15:59:54",
+		},
+		"1300015": {
+		  "code": "1300015",
+		  "price": 43.31,
+		  "symbol": "300015",
+		  "update": "2020/04/15 15:59:54",
+		}
+	  }"""
+  expect(get(jkv, "@keys").str()) == r#"["1300014","1300015"]"#
+  expect(get("", "@keys").str()) == "[]"
+  expect(get("\"hello\"", "@keys").str()) == "[null]"
+  expect(get("[]", "@keys").str()) == "[]"
+  expect(get("[1,2,3]", "@keys").str()) == "[null,null,null]"
+
+  expect(get(jkv, "@values.#.code").str()) == r#"["1300014","1300015"]"#
+  expect(get("", "@values").str()) == "[]"
+  expect(get("\"hello\"", "@values").str()) == r#"["hello"]"#
+  expect(get("[]", "@values").str()) == "[]"
+  expect(get("[1,2,3]", "@values").str()) == "[1,2,3]"
+
+  expect(get(r#"["ig","","tw","fb","tw","ig","tw"]"#, r#"#(!="")#"#).raw) == r#"["ig","tw","fb","tw","ig","tw"]"#
+  expect(get(r#"["ig","","tw","fb","tw","ig","tw"]"#, "#(!=)#").raw) == r#"["ig","tw","fb","tw","ig","tw"]"#
+
+  expect(parse("{}").index) == 0
+  expect(parse(" {}").index) == 1
+  expect(parse(" []").index) == 1
+  expect(parse(" true").index) == 1
+  expect(parse(" false").index) == 1
+  expect(parse(" null").index) == 1
+}
+
+test "rev_squash and Res.paths" {
+  expect(rev_squash(" {}")) == "{}"
+  expect(rev_squash(" }")) == " }"
+  expect(rev_squash(" [123]")) == "[123]"
+  expect(rev_squash(" ,123,123]")) == " ,123,123]"
+  expect(rev_squash(" hello,[[true,false],[0,1,2,3,5],[123]]")) == "[[true,false],[0,1,2,3,5],[123]]"
+  expect(rev_squash(r#" "hello""#)) == r#""hello""#
+  expect(rev_squash(r#" "hel\\lo""#)) == r#""hel\\lo""#
+  expect(rev_squash(r#" "hel\\"lo""#)) == r#""lo""#
+  expect(rev_squash(r#" "hel\\\"lo""#)) == r#""hel\\\"lo""#
+  expect(rev_squash(r#"hel\\\"lo""#)) == r#"hel\\\"lo""#
+  expect(rev_squash(r#"\"hel\\\"lo""#)) == r#"\"hel\\\"lo""#
+  expect(rev_squash(r#"\\\"hel\\\"lo""#)) == r#"\\\"hel\\\"lo""#
+  expect(rev_squash(r#"\\\\"hel\\\"lo""#)) == r#""hel\\\"lo""#
+  expect(rev_squash("hello\"")) == "hello\""
+
+  let jr = r#"true,[0,1,"sadf\"asdf",{"hi":["hello","t\"\"u",{"a":"b"}]},9]"#
+  expect(rev_squash(jr)) == jr[5..]
+  expect(rev_squash(jr[0..(jr.len() - 3)])) == r#"{"hi":["hello","t\"\"u",{"a":"b"}]}"#
+  expect(rev_squash(jr[0..(jr.len() - 4)])) == r#"["hello","t\"\"u",{"a":"b"}]"#
+  expect(rev_squash(jr[0..(jr.len() - 5)])) == r#"{"a":"b"}"#
+  expect(rev_squash(jr[0..(jr.len() - 6)])) == r#""b""#
+  expect(rev_squash(jr[0..(jr.len() - 10)])) == r#""a""#
+  expect(rev_squash(jr[0..(jr.len() - 15)])) == r#""t\"\"u""#
+  expect(rev_squash(jr[0..(jr.len() - 24)])) == r#""hello""#
+  expect(rev_squash(jr[0..(jr.len() - 33)])) == r#""hi""#
+  expect(rev_squash(jr[0..(jr.len() - 39)])) == r#""sadf\"asdf""#
+
+  expect(get(README_JSON, "friends.#.first").paths(README_JSON).join(" ")) ==
+    "friends.0.first friends.1.first friends.2.first"
+  expect(get(README_JSON, "friends.#(last=Murphy)").paths(README_JSON).join(" ")) == ""
+  expect(get(README_JSON, "friends.#(last=Murphy)").path(README_JSON)) == "friends.0"
+  expect(get(README_JSON, "friends.#(last=Murphy)#").paths(README_JSON).join(" ")) == "friends.0 friends.2"
+  let arr = get(README_JSON, "friends.#.first").array()
+  for i in 0..arr.len() {
+    expect(arr[i].path(README_JSON)) == "friends.${i}.first"
+  }
+}
+
+test "static json, array keys, tostr/fromstr, group" {
+  let js = r#"{"name": {"first": "Tom", "last": "Anderson"}}"#
+  expect(get(js, r#""bar""#).raw) == ""
+  expect(get(js, r#"!"bar""#).raw) == r#""bar""#
+  expect(get(js, r#"!{"name":{"first":"Tom"}}.{name.first}.first"#).raw) == r#""Tom""#
+  expect(get(js, r#"{name.last,"foo":!"bar"}"#).raw) == r#"{"last":"Anderson","foo":"bar"}"#
+  expect(get(js, r#"{name.last,"foo":!{"a":"b"},"that"}"#).raw) == r#"{"last":"Anderson","foo":{"a":"b"}}"#
+  expect(get(js, r#"{name.last,"foo":!{"c":"d"},!"that"}"#).raw) == r#"{"last":"Anderson","foo":{"c":"d"},"_":"that"}"#
+  expect(get(js, r#"[!true,!false,!null,!hello,{"name":!"andy",name.last},+inf,!["any","thing"]]"#).raw) ==
+    r#"[true,false,null,{"name":"andy","last":"Anderson"},["any","thing"]]"#
+
+  var sb = StrBuilder.new()
+  sb.write("[")
+  for i in 0..100 {
+    if i > 0 {
+      sb.write(",")
+    }
+    sb.write("${i}")
+  }
+  sb.write("]")
+  let count = Atomic[Int].new(0)
+  parse(sb.freeze()).for_each(fn(key, _) {
+    let cur = count.get()
+    expect(key.str()) == "${cur}"
+    expect(key.int()) == cur
+    let _ = count.add(1)
+    true
+  })
+  expect(count.get()) == 100
+
+  let jtfs = r#"{"Message":"{\"Records\":[{\"eventVersion\":\"2.1\"}]}"}"#
+  expect(get(jtfs, "Message.@fromstr.Records.#.eventVersion.@tostr").raw) == r#"["\"2.1\""]"#
+  expect(get("not json", "@fromstr").raw) == ""
+
+  expect(get(r#"{"id":["123","456","789"],"val":[2,1]}"#, "@group").raw) ==
+    r#"[{"id":"123","val":2},{"id":"456","val":1},{"id":"789"}]"#
+
+  let jgrp = """
+{
+	"issues": [
+	  {
+		"fields": {
+		  "labels": ["milestone_1", "group:foo", "plan:a", "plan:b"]
+		},
+		"id": "123"
+	  },{
+		"fields": {
+		  "labels": ["milestone_1", "group:foo", "plan:a", "plan"]
+		},
+		"id": "456"
+	  }
+	]
+  }"""
+  expect(get(jgrp, r#"{"id":issues.#.id,"plans":issues.#.fields.labels.#(%"plan:*")#|#.#}|@group|#(plans>=2)#.id"#).raw) ==
+    r#"["123"]"#
+}
+
+test "append_json_string and escape_html" {
+  expect(json_string("hello")) == "\"hello\""
+  expect(json_string("he\"llo")) == r#""he\"llo""#
+  expect(json_string("he\"l\\lo")) == r#""he\"l\\lo""#
+  expect(json_string("\x08\x0c\n\r\t")) == r#""\b\f\n\r\t""#
+  expect(json_string("<>&")) == r#""\u003c\u003e\u0026""#
+  expect(json_string("<>&", escape_html: false)) == r#""<>&""#
+  expect(json_string("a\u{2028}\u{2029}b")) == r#""a\u2028\u2029b""#
+
+  var out = BytesBuilder.new()
+  append_json_bytes(out, b"\xfd")
+  expect(out.freeze()) == b"\"\xef\xbf\xbd\""
+}
+
+test "index at symbol, deep pretty options, issue 301, dig, escape" {
+  let jat = "{\n\t\t\"@context\": {\n\t\t  \"rdfs\": \"http://www.w3.org/2000/01/rdf-schema#\",\n\t\t  \"@vocab\": \"http://schema.org/\",\n\t\t  \"sh\": \"http://www.w3.org/ns/shacl#\"\n\t\t}\n\t}"
+  expect(get(jat, "@context.@vocab").index) == 85
+
+  let raw_json = r#"{"x":[{"y":[{"z":{"b":1, "c":   2, "a":3   }    }   ]}]}"#
+  let res_pretty = get_many_bytes(raw_json.bytes(), [r#"x.#.y.#.z.@pretty:{"sortKeys":true}"#])
+  expect(res_pretty.len()) == 1
+  expect(res_pretty[0].raw) == "[[{\"a\": 3, \"b\": 1, \"c\": 2}\n]]"
+
+  let j301 = r#"{"children": ["Sara","Alex","Jack"], "fav.movie": ["Deer Hunter"]}"#
+  expect(get(j301, "children.0").str()) == "Sara"
+  expect(get(j301, "children.[0]").str()) == r#"["Sara"]"#
+  expect(get(j301, "children.1").str()) == "Alex"
+  expect(get(j301, "children.[1]").str()) == r#"["Alex"]"#
+  expect(get(j301, "children.[10]").str()) == "[]"
+  expect(get(j301, "fav\\.movie.0").str()) == "Deer Hunter"
+  expect(get(j301, "fav\\.movie.[0]").str()) == r#"["Deer Hunter"]"#
+  expect(get(j301, "fav\\.movie.1").str()) == ""
+  expect(get(j301, "fav\\.movie.[1]").str()) == "[]"
+
+  let jdig = """{
+		"group": {
+			"issues": [
+				{"fields": {"labels": ["milestone_1"]}, "refid": "123"},
+				{"fields": {"labels": ["milestone_2"]}, "refid": "456"},
+				[{"extra_deep": [{"fields": {"labels": ["milestone_3"]}, "refid": "789"}]}]
+			]
+		}
+	}"""
+  expect(get(jdig, "group.@dig:#(refid=123)|0.fields.labels.0").str()) == "milestone_1"
+  expect(get(jdig, "group.@dig:#(refid=456)|0.fields.labels.0").str()) == "milestone_2"
+  expect(get(jdig, "group.@dig:#(refid=789)|0.fields.labels.0").str()) == "milestone_3"
+
+  let jdig2 = r#"{"something":{"anything":{"abcdefg":{"finally":{"important":{"secret":"password","name":"jake"}},"name":"melinda"}}}}"#
+  expect(get(jdig2, "@dig:name").str()) == r#"["melinda","jake"]"#
+  expect(get(jdig2, "@dig:secret").str()) == r#"["password"]"#
+
+  let jesc = r#"{"user":{"first.name":"Janet","last.name":"Prichard"}}"#
+  let user = get(jesc, "user")
+  expect(user.get(escape("first.name")).str()) == "Janet"
+  expect(user.get(escape("last.name")).str()) == "Prichard"
+  expect(user.get("first.name").str()) == ""
+}
+
+test "int overflow and issues 400..409 and NaN/Inf and SJSON 101" {
+  expect(parse("18446744073709551613").uint()) == u64(18446744073709551613)
+  expect(parse("18446744073709551614").uint()) == u64(18446744073709551614)
+  expect(parse("18446744073709551615").uint()) == u64(18446744073709551615)
+  expect(parse("18446744073709551616").uint()) == u64(18446744073709551615)
+  expect(parse("18446744073709551616.0").uint()) == u64(18446744073709551615)
+  expect(parse("18446744073709551616.1").uint()) == u64(18446744073709551615)
+  expect(parse("18446744073709551617.1").uint()) == u64(18446744073709551615)
+  expect(parse("9223372036854775805").int()) == 9223372036854775805
+  expect(parse("9223372036854775806").int()) == 9223372036854775806
+  expect(parse("9223372036854775807").int()) == 9223372036854775807
+  expect(parse("9223372036854775808").int()) == 9223372036854775807
+  expect(parse("9223372036854775809").int()) == 9223372036854775807
+  expect(parse("9223372036854775809.0").int()) == 9223372036854775807
+  expect(parse("9223372036854775809.1").int()) == 9223372036854775807
+  expect(parse("-9223372036854775805").int()) == -9223372036854775805
+  expect(parse("-9223372036854775806").int()) == -9223372036854775806
+  expect(parse("-9223372036854775807").int()) == -9223372036854775807
+  expect(parse("-9223372036854775808").int()) == -9223372036854775808
+  expect(parse("-9223372036854775809").int()) == -9223372036854775808
+  expect(parse("-9223372036854775809.0").int()) == -9223372036854775808
+  expect(parse("-9223372036854775809.1").int()) == -9223372036854775808
+
+  expect(parse(r#""18446744073709551613""#).uint()) == u64(18446744073709551613)
+  expect(parse(r#""18446744073709551614""#).uint()) == u64(18446744073709551614)
+  expect(parse(r#""18446744073709551615""#).uint()) == u64(18446744073709551615)
+  expect(parse(r#""18446744073709551616""#).uint()) == u64(18446744073709551615)
+  expect(parse(r#""18446744073709551616.0""#).uint()) == u64(18446744073709551615)
+  expect(parse(r#""18446744073709551616.1""#).uint()) == u64(18446744073709551615)
+  expect(parse(r#""18446744073709551617.1""#).uint()) == u64(18446744073709551615)
+  expect(parse(r#""9223372036854775805""#).int()) == 9223372036854775805
+  expect(parse(r#""9223372036854775806""#).int()) == 9223372036854775806
+  expect(parse(r#""9223372036854775807""#).int()) == 9223372036854775807
+  expect(parse(r#""9223372036854775808""#).int()) == 9223372036854775807
+  expect(parse(r#""9223372036854775809""#).int()) == 9223372036854775807
+  expect(parse(r#""9223372036854775809.0""#).int()) == 9223372036854775807
+  expect(parse(r#""9223372036854775809.1""#).int()) == 9223372036854775807
+  expect(parse(r#""-9223372036854775805""#).int()) == -9223372036854775805
+  expect(parse(r#""-9223372036854775806""#).int()) == -9223372036854775806
+  expect(parse(r#""-9223372036854775807""#).int()) == -9223372036854775807
+  expect(parse(r#""-9223372036854775808""#).int()) == -9223372036854775808
+  expect(parse(r#""-9223372036854775809""#).int()) == -9223372036854775808
+  expect(parse(r#""-9223372036854775809.0""#).int()) == -9223372036854775808
+  expect(parse(r#""-9223372036854775809.1""#).int()) == -9223372036854775808
+
+  // Issue 400
+  let _ = get(r#"{"b:"2}"#, "b:").path(r#"{"b:"2}"#)
+
+  // Issue 403
+  for inp in [r#""a\ud83d\u2026b""#, r#""\ud83d\ud83d\ude00""#] {
+    let s1 = json.decode_str[Str](inp)?
+    expect(parse(inp).str()) == s1
+  }
+
+  // Issue 404
+  expect(parse("18446744073709551616").uint()) == UInt64.max
+  expect(parse("92233720368547758070").uint()) == UInt64.max
+  expect(parse("25000000000000000000").uint()) == UInt64.max
+  expect(parse("24134132286002593217").int()) == Int.max
+  expect(parse("-24134132286002593217").int()) == Int.min
+  for _ in 0..200 {
+    let n = os.rand.int(19, 22)
+    var s = ""
+    while s.len() < n {
+      s += "${os.rand.int(0, 999999999)}"
+    }
+    s = s[0..n]
+    let s2 = s.pad_left(22, fill: "0")
+    let x = parse(s).uint()
+    let s3 = "${x}".pad_left(22, fill: "0")
+    if s2 > "0018446744073709551615" {
+      expect(s3) == "0018446744073709551615"
+    } else {
+      expect(s2) == s3
+    }
+  }
+
+  // Issue 405
+  expect(parse("2026-09-17T18:04:00Z").int()) == 0
+  expect(parse("2026-09-17T18:04:00Z").uint()) == UInt64(0)
+  expect(parse("9.99999999999999e+17").int()) == 999999999999998976
+  expect(parse("99999999999999999.99").uint()) == UInt64(100000000000000000)
+  expect(parse("abcdefghijklmnopqrst").uint()) == UInt64(0)
+  expect(parse("abcdefghijklmnopqrst").int()) == 0
+
+  // Issue 406
+  expect(parse(r#""0000009007199254740993""#).int()) == 9007199254740993
+  expect(parse(r#""0000009007199254740993""#).uint()) == UInt64(9007199254740993)
+
+  // Issue 407
+  expect(get(r#"[{}, {"a":1}]"#, r#"@join:{"preserve":true}"#).raw) == r#"{"a":1}"#
+  expect(get(r#"[{"a":1}, {}]"#, r#"@join:{"preserve":true}"#).raw) == r#"{"a":1}"#
+  expect(get(r#"[{}, {}]"#, r#"@join:{"preserve":true}"#).raw) == "{}"
+  expect(get(r#"[{ }, {"a":1}]"#, r#"@join:{"preserve":true}"#).raw) == r#"{"a":1}"#
+  expect(get(r#"[{"a":1},{ }]"#, r#"@join:{"preserve":true}"#).raw) == r#"{"a":1}"#
+  expect(get(r#"[  { }  ,  {"a":1}]"#, r#"@join:{"preserve":true}"#).raw) == r#"{"a":1}"#
+
+  // NaN / Inf
+  expect(parse(r#""nan""#).float().is_nan()) == true
+  expect(parse(r#""NaN""#).float().is_nan()) == true
+  let pinf1 = parse(r#""+inf""#).float()
+  expect(pinf1.is_inf() && pinf1 > 0.0) == true
+  let ninf1 = parse(r#""-inf""#).float()
+  expect(ninf1.is_inf() && ninf1 < 0.0) == true
+  let pinf2 = parse(r#""+INF""#).float()
+  expect(pinf2.is_inf() && pinf2 > 0.0) == true
+  let ninf2 = parse(r#""-INF""#).float()
+  expect(ninf2.is_inf() && ninf2 < 0.0) == true
+  expect(parse("nan").kind) == Type.Null
+  expect(parse("NaN").kind) == Type.Null
+  expect(parse("+inf").kind) == Type.Null
+  expect(parse("+INF").kind) == Type.Null
+  expect(parse("-INF").kind) == Type.Number
+
+  // Issue 409
+  expect(get(r#""[1,2,3]""#, "@this").raw) == r#""[1,2,3]""#
+  expect(get(r#" "[1,2,3]" "#, "@this").raw) == r#""[1,2,3]""#
+  expect(get(r#" "[1,2,3]" "#, "@this.1").raw) == ""
+  expect(get(r#""[1,2,3]""#, "1").raw) == ""
+  expect(get(r#" "[1,2,3]" "#, "1").raw) == ""
+  expect(get(r#""[1,2,3]""#, "#").raw) == ""
+  expect(get(r#""[[[["#, "0").raw) == ""
+  expect(get(r#" "[[[[" "#, "0").raw) == ""
+
+  // Issue SJSON 101
+  let s1 = get("[]", "#")
+  expect(s1.raw == "0" && s1.index == 0 && s1.indexes.is_empty()) == true
+  let s2 = get("[[]]", "#.#")
+  expect(s2.raw == "[0]" && s2.index == 0 && s2.indexes.is_empty()) == true
+  let s3 = get(r#"[  [  {  "a":  "A"  }]  ]"#, "#.#.a")
+  expect(s3.raw == r#"[["A"]]"# && s3.index == 0 && s3.indexes.is_empty()) == true
+  let s4 = get(r#"{"a":[{"b":[{"c":1}]}]}"#, "a.#.b")
+  expect(s4.raw == r#"[[{"c":1}]]"# && s4.index == 0 && s4.indexes.len() == 1 && s4.indexes[0] == 11) == true
+  let s5 = get(r#"{"a":[{"b":[{"c":1}]}]}"#, "a.#.b.#.c")
+  expect(s5.raw == "[[1]]" && s5.index == 0 && s5.indexes.is_empty()) == true
+}
+
+test "pretty options and wildcard match_limit" {
+  let j = r#"{"b":1,"a":[1,2,3],"c":{"y":2,"x":1}}"#
+  let out = pretty_options(j.bytes(), PrettyOptions{sort_keys: true, indent: "    ", prefix: "> ", width: 40}).to_str_lossy()
+  expect(out.contains(">     \"a\": [1, 2, 3]")) == true
+  expect(out.contains("\"x\": 1")) == true
+
+  expect(match_pattern("hello world", "hello*")) == true
+  expect(match_pattern("hello world", "hello?world")) == true
+  expect(match_pattern("hello\\*world", "hello\\\\\\*world")) == true
+  let (m1, st1) = match_limit("a".repeat(30) + "b", "*a*a*a*a*a*a*a*a*a*a*c*", 10)
+  expect(m1) == false
+  expect(st1) == true
+}
+
+test "match_test and pretty_test comprehensive checks" {
+  expect(match_pattern("hello world", "hello world")) == true
+  expect(match_pattern("hello world", "jello world")) == false
+  expect(match_pattern("hello world", "he*o?wor*")) == true
+  expect(match_pattern("hello world", "he*o?*r*")) == true
+  expect(match_pattern("he解lo*world", "he解lo\\*world")) == true
+  expect(match_pattern("的情况下解析一个", "*")) == true
+  expect(match_pattern("的情况下解析一个", "*况下*")) == true
+  expect(match_pattern("的情况下解析一个", "*况?*")) == true
+  expect(match_pattern("的情况下解析一个", "的情况?解析一个")) == true
+  expect(match_pattern("hello world\\", "hello world\\")) == false
+
+  let wc_cases: List[(Str, Str, Bool)] = [
+    ("my-folder/oo*", "my-folder/oo", true),
+    ("my-folder/In*", "my-folder/India/Karnataka/", true),
+    ("my-folder/In*", "my-folder/Karnataka/India/", false),
+    ("my-folder/In*/Ka*/Ban", "my-folder/India/Karnataka/Ban/Ban/Ban/Ban/Ban", true),
+    ("my-folder/In*/Ka*/Ban", "my-folder/India/Karnataka/Bangalore", false),
+    ("my-folder/In*/Ka*/Ban*", "my-folder/India/Karnataka/Bangalore", true),
+    ("my-folder?/abc*", "myfolder/abc", false),
+    ("my-folder?/abc*", "my-folder1/abc", true),
+    ("my-folder/mnop*?", "my-folder/mnop", false),
+    ("my-folder/mnop*?", "my-folder/mnopq", true),
+    ("my-folder/mnop*?and", "my-folder/mnopqand", true),
+    ("my-folder/mnop*?and", "my-folder/mnopand", false),
+    ("my-folder/mnop*?and?", "my-folder/mnopqanda", true),
+    ("my-folder/mnop*?and", "my-folder/mnopqanda", false),
+  ]
+  for (pat, text, want) in wc_cases {
+    expect(match_pattern(text, pat)) == want
+  }
+
+  let (m_stop, stopped) = match_limit(
+    ",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,",
+    "*,*,*,*,*,*,*,*,*,*,*,*,*,*,*,*\"*,*",
+    100,
+  )
+  expect(m_stop) == false
+  expect(stopped) == true
+
+  // Pretty tests from tidwall/pretty
+  let p_no_space = pretty(b"[{\"foo\":1,\"bar\":2},{\"foo\":3,\"bar\":4}]").to_str_lossy()
+  expect(p_no_space.contains(" \n")) == false
+
+  let p_stable = ugly(
+    pretty_options(
+      b"{\"c\":3,\"b\":3,\"a\":3,\"c\":2,\"b\":2,\"a\":2,\"c\":1,\"b\":1,\"a\":1}",
+      PrettyOptions{sort_keys: true},
+    ),
+  ).to_str_lossy()
+  expect(p_stable) == r#"{"a":1,"a":2,"a":3,"b":1,"b":2,"b":3,"c":1,"c":2,"c":3}"#
+
+  let p_stable_narrow = ugly(
+    pretty_options(
+      b"{\"c\":3,\"b\":3,\"a\":3,\"c\":2,\"b\":2,\"a\":2,\"c\":1,\"b\":1,\"a\":1}",
+      PrettyOptions{width: 10, sort_keys: true},
+    ),
+  ).to_str_lossy()
+  expect(p_stable_narrow) == r#"{"a":1,"a":2,"a":3,"b":1,"b":2,"b":3,"c":1,"c":2,"c":3}"#
+
+  for v in ["NaN", "nan", "Nan", "nAn", "inf", "Inf", "-inf", "+Inf"] {
+    let j = "{\"num\":${v}}"
+    expect(ugly(pretty(j.bytes())).to_str_lossy()) == j
+  }
+}
+
+test "SYNTAX.md path examples" {
+  expect(get(README_JSON, "name.last").str()) == "Anderson"
+  expect(get(README_JSON, "name.first").str()) == "Tom"
+  expect(get(README_JSON, "age").int()) == 37
+  expect(get(README_JSON, "children").raw) == r#"["Sara","Alex","Jack"]"#
+  expect(get(README_JSON, "children.0").str()) == "Sara"
+  expect(get(README_JSON, "children.1").str()) == "Alex"
+  expect(get(README_JSON, "friends.1.first").str()) == "Roger"
+  expect(get(README_JSON, "child*.2").str()) == "Jack"
+  expect(get(README_JSON, "c?ildren.0").str()) == "Sara"
+  expect(get(README_JSON, "fav\\.movie").str()) == "Deer Hunter"
+  expect(get(README_JSON, "friends.#").int()) == 3
+  expect(get(README_JSON, "friends.#.age").raw) == "[44,68,47]"
+  expect(get(README_JSON, "friends.#(last==\"Murphy\").first").str()) == "Dale"
+  expect(get(README_JSON, "friends.#(last==\"Murphy\")#.first").raw) == r#"["Dale","Jane"]"#
+  expect(get(README_JSON, "friends.#(age>45)#.last").raw) == r#"["Craig","Murphy"]"#
+  expect(get(README_JSON, "friends.#(first%\"D*\").last").str()) == "Murphy"
+  expect(get(README_JSON, "friends.#(first!%\"D*\").last").str()) == "Craig"
+  expect(get(README_JSON, "children.#(!%\"*a*\")").str()) == "Alex"
+  expect(get(README_JSON, "children.#(%\"*a*\")#").raw) == r#"["Sara","Jack"]"#
+  expect(get(README_JSON, "friends.#(nets.#(==\"fb\"))#.first").raw) == r#"["Dale","Roger"]"#
+  expect(get(README_JSON, "children.@reverse").raw) == r#"["Jack","Alex","Sara"]"#
+  expect(get(README_JSON, "children.@reverse.0").str()) == "Jack"
+  expect(get(README_JSON, r#"{name.first,age,"the_murphys":friends.#(last="Murphy")#.first}"#).raw) ==
+    r#"{"first":"Tom","age":37,"the_murphys":["Dale","Jane"]}"#
+  expect(get(README_JSON, r#"{name.first,age,"company":!"Happysoft","employed":!true}"#).raw) ==
+    r#"{"first":"Tom","age":37,"company":"Happysoft","employed":true}"#
+}

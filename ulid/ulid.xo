@@ -1,0 +1,673 @@
+// Crockford Base32 128-bit lexicographically sortable ULID.
+// Ported from github.com/oklog/ulid/v2.
+
+/// Crockford's Base32 alphabet used for ULID text encoding (excludes I, L, O, U).
+pub const ENCODING: Str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// Length of a text-encoded ULID in bytes/characters.
+pub const ENCODED_SIZE: Int = 26
+
+/// Length of a binary-encoded ULID in bytes.
+pub const BINARY_SIZE: Int = 16
+
+/// Length of the entropy portion of a ULID in bytes.
+pub const ENTROPY_SIZE: Int = 10
+
+/// Maximum Unix time in milliseconds representable in a 48-bit ULID timestamp.
+pub const MAX_TIME_MS: Int = 281474976710655
+
+/// Top bit of a 64-bit word, flipped in stored words so signed Ord matches
+/// unsigned big-endian byte order.
+const TOP: Int = Int.min
+
+/// The zero-value ULID (all 128 bits zero: "00000000000000000000000000").
+pub const ZERO: Ulid = Ulid{hi: TOP, lo: TOP}
+
+/// Errors produced when constructing, parsing, or marshaling ULIDs.
+pub enum UlidErr {
+  /// Input has wrong byte or character length.
+  DataSize
+  /// Input contains a character outside Crockford's Base32 alphabet.
+  InvalidCharacters
+  /// Destination buffer does not have the required size.
+  BufferSize
+  /// Timestamp is negative or exceeds MAX_TIME_MS.
+  BigTime
+  /// Decoded value exceeds 128 bits (first character > '7').
+  Overflow
+  /// Incrementing monotonic entropy within the same millisecond would overflow 80 bits.
+  MonotonicOverflow
+} derive Eq, Debug
+
+/// Returns the canonical error message matching oklog/ulid.
+pub fn (e: UlidErr) display() -> Str {
+  match e {
+    DataSize => "ulid: bad data size when unmarshaling"
+    InvalidCharacters => "ulid: bad data characters when unmarshaling"
+    BufferSize => "ulid: bad buffer size when marshaling"
+    BigTime => "ulid: time too big"
+    Overflow => "ulid: overflow when unmarshaling"
+    MonotonicOverflow => "ulid: monotonic entropy overflow"
+  }
+}
+
+/// A 16-byte Universally Unique Lexicographically Sortable Identifier.
+///
+/// Stored internally as two 64-bit words with their sign bits flipped so that
+/// derived `Ord` matches big-endian byte order and Crockford Base32 text order.
+pub struct Ulid {
+  hi: Int
+  lo: Int
+} derive Ord, Json(via: Str, to: ulid_to_str, from: parse_strict)
+
+fn ulid_to_str(u: Ulid) -> Str { u.to_str() }
+
+/// Constructs a ULID from raw big-endian 64-bit words.
+fn of_words(hi_raw: Int, lo_raw: Int) -> Ulid {
+  Ulid{hi: hi_raw ^ TOP, lo: lo_raw ^ TOP}
+}
+
+/// Constructs a ULID from 16 byte values (each masked to 0..255).
+fn from_16_bytes(b: List[Int]) -> Ulid {
+  let hi = ((b[0] & 0xFF).wrapping_shl(56)) | ((b[1] & 0xFF) << 48) | ((b[2] & 0xFF) << 40) | ((b[3] & 0xFF) << 32) | ((b[4] & 0xFF) << 24) | ((b[5] & 0xFF) << 16) | ((b[6] & 0xFF) << 8) | (b[7] & 0xFF)
+  let lo = ((b[8] & 0xFF).wrapping_shl(56)) | ((b[9] & 0xFF) << 48) | ((b[10] & 0xFF) << 40) | ((b[11] & 0xFF) << 32) | ((b[12] & 0xFF) << 24) | ((b[13] & 0xFF) << 16) | ((b[14] & 0xFF) << 8) | (b[15] & 0xFF)
+  of_words(hi, lo)
+}
+
+/// Returns the zero-value ULID.
+pub fn zero() -> Ulid { ZERO }
+
+/// Converts a `Time` to Unix milliseconds.
+pub fn timestamp_ms(t: Time) -> Int { t.unix_millis() }
+
+/// Converts Unix milliseconds to a `Time`, or `None` if outside `Time`'s range
+/// (roughly years 1677 to 2262).
+pub fn time_from_ms(ms: Int) -> Time? {
+  if ms > Int.max / 1000000 || ms < Int.min / 1000000 {
+    return None
+  }
+  Some(Time.from_unix_millis(ms))
+}
+
+/// Returns the current Unix time in milliseconds from `c`.
+pub fn now_ms[fx: Effects](c: Clock[fx]) -> Int uses fx {
+  c.now().unix_millis()
+}
+
+/// Returns a ULID with the given Unix milliseconds timestamp and zero entropy.
+/// Fails with `UlidErr.BigTime` if `ms < 0` or `ms > MAX_TIME_MS`.
+pub fn from_time(ms: Int) -> Ulid ! UlidErr {
+  var u = ZERO
+  u.set_time(ms)?
+  u
+}
+
+/// Returns a ULID with the given Unix milliseconds timestamp and explicit 10-byte entropy.
+pub fn from_entropy(ms: Int, ent: Bytes) -> Ulid ! UlidErr {
+  var u = from_time(ms)?
+  u.set_entropy(ent)?
+  u
+}
+
+/// Returns a ULID with the given Unix milliseconds timestamp and random entropy
+/// drawn from `r`.
+pub fn new[fx: Effects](ms: Int, r: Rand[fx]) -> Ulid ! UlidErr uses fx {
+  if ms < 0 || ms > MAX_TIME_MS {
+    return Err(UlidErr.BigTime)
+  }
+  let ent = r.bytes(ENTROPY_SIZE)
+  if ent.len() != ENTROPY_SIZE {
+    return Err(UlidErr.DataSize)
+  }
+  from_entropy(ms, ent)
+}
+
+/// Generates a ULID using the current time from `c` and entropy from `r`.
+/// Faults only if the clock returns a time outside `[0, MAX_TIME_MS]`.
+pub fn make[rfx: Effects, cfx: Effects](r: Rand[rfx], c: Clock[cfx]) -> Ulid uses (rfx, cfx) {
+  let ms = c.now().unix_millis()
+  new(ms, r).or_fault("ulid.make: clock timestamp out of ULID range")
+}
+
+/// Parses a 26-character Crockford Base32 ULID string without validating characters.
+///
+/// Returns `UlidErr.DataSize` if length != 26, or `UlidErr.Overflow` if the
+/// first byte exceeds `'7'`. Invalid characters produce undefined ULIDs; use
+/// `parse_strict` to reject invalid Base32 characters.
+pub fn parse(s: Str) -> Ulid ! UlidErr {
+  parse_bytes(s.bytes(), false)
+}
+
+/// Parses a 26-character Crockford Base32 ULID string, validating every character.
+///
+/// Returns `UlidErr.DataSize`, `UlidErr.InvalidCharacters`, or `UlidErr.Overflow`.
+pub fn parse_strict(s: Str) -> Ulid ! UlidErr {
+  parse_bytes(s.bytes(), true)
+}
+
+/// Unmarshals a 26-byte Crockford Base32 text representation (non-strict).
+pub fn unmarshal_text(v: Bytes) -> Ulid ! UlidErr {
+  parse_bytes(v, false)
+}
+
+/// Unmarshals a 26-byte Crockford Base32 text representation with strict validation.
+pub fn unmarshal_text_strict(v: Bytes) -> Ulid ! UlidErr {
+  parse_bytes(v, true)
+}
+
+/// Unmarshals a 16-byte big-endian binary representation into a `Ulid`.
+pub fn from_bytes(b: Bytes) -> Ulid ! UlidErr {
+  if b.len() != BINARY_SIZE {
+    return Err(UlidErr.DataSize)
+  }
+  var hi = 0
+  for i in 0..8 {
+    hi = hi.wrapping_shl(8) | Int(b[i])
+  }
+  var lo = 0
+  for i in 8..16 {
+    lo = lo.wrapping_shl(8) | Int(b[i])
+  }
+  of_words(hi, lo)
+}
+
+/// Unmarshals a 16-byte big-endian binary representation into a `Ulid`.
+pub fn unmarshal_binary(b: Bytes) -> Ulid ! UlidErr {
+  from_bytes(b)
+}
+
+fn parse_bytes(v: Bytes, strict: Bool) -> Ulid ! UlidErr {
+  if v.len() != ENCODED_SIZE {
+    return Err(UlidErr.DataSize)
+  }
+
+  if strict {
+    for i in 0..ENCODED_SIZE {
+      if DEC[v[i]] == 255 {
+        return Err(UlidErr.InvalidCharacters)
+      }
+    }
+  }
+
+  // ASCII '7' is 55; first character > '7' overflows 128 bits.
+  if Int(v[0]) > 55 {
+    return Err(UlidErr.Overflow)
+  }
+
+  let d0 = DEC[v[0]]
+  let d1 = DEC[v[1]]
+  let d2 = DEC[v[2]]
+  let d3 = DEC[v[3]]
+  let d4 = DEC[v[4]]
+  let d5 = DEC[v[5]]
+  let d6 = DEC[v[6]]
+  let d7 = DEC[v[7]]
+  let d8 = DEC[v[8]]
+  let d9 = DEC[v[9]]
+  let d10 = DEC[v[10]]
+  let d11 = DEC[v[11]]
+  let d12 = DEC[v[12]]
+  let d13 = DEC[v[13]]
+  let d14 = DEC[v[14]]
+  let d15 = DEC[v[15]]
+  let d16 = DEC[v[16]]
+  let d17 = DEC[v[17]]
+  let d18 = DEC[v[18]]
+  let d19 = DEC[v[19]]
+  let d20 = DEC[v[20]]
+  let d21 = DEC[v[21]]
+  let d22 = DEC[v[22]]
+  let d23 = DEC[v[23]]
+  let d24 = DEC[v[24]]
+  let d25 = DEC[v[25]]
+
+  let b0 = ((d0 << 5) | d1) & 0xFF
+  let b1 = ((d2 << 3) | (d3 >> 2)) & 0xFF
+  let b2 = ((d3 << 6) | (d4 << 1) | (d5 >> 4)) & 0xFF
+  let b3 = ((d5 << 4) | (d6 >> 1)) & 0xFF
+  let b4 = ((d6 << 7) | (d7 << 2) | (d8 >> 3)) & 0xFF
+  let b5 = ((d8 << 5) | d9) & 0xFF
+
+  let b6 = ((d10 << 3) | (d11 >> 2)) & 0xFF
+  let b7 = ((d11 << 6) | (d12 << 1) | (d13 >> 4)) & 0xFF
+  let b8 = ((d13 << 4) | (d14 >> 1)) & 0xFF
+  let b9 = ((d14 << 7) | (d15 << 2) | (d16 >> 3)) & 0xFF
+  let b10 = ((d16 << 5) | d17) & 0xFF
+  let b11 = ((d18 << 3) | (d19 >> 2)) & 0xFF
+  let b12 = ((d19 << 6) | (d20 << 1) | (d21 >> 4)) & 0xFF
+  let b13 = ((d21 << 4) | (d22 >> 1)) & 0xFF
+  let b14 = ((d22 << 7) | (d23 << 2) | (d24 >> 3)) & 0xFF
+  let b15 = ((d24 << 5) | d25) & 0xFF
+
+  from_16_bytes([b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15])
+}
+
+/// Returns the 16-byte big-endian representation of the ULID.
+pub fn (u: Ulid) bytes() -> Bytes {
+  let hi = u.hi ^ TOP
+  let lo = u.lo ^ TOP
+  var out = BytesBuilder.with_capacity(BINARY_SIZE)
+  out.write_be(hi, 8)
+  out.write_be(lo, 8)
+  out.freeze()
+}
+
+/// Alias for `bytes()`, matching Go's `MarshalBinary`.
+pub fn (u: Ulid) marshal_binary() -> Bytes { u.bytes() }
+
+/// Writes the 16-byte binary encoding into `dst` (must already have length 16).
+pub fn (u: Ulid) marshal_binary_to(var dst: List[UInt8]) -> () ! UlidErr {
+  if dst.len() != BINARY_SIZE {
+    return Err(UlidErr.BufferSize)
+  }
+  let raw = u.bytes()
+  for i in 0..BINARY_SIZE {
+    dst[i] = raw[i]
+  }
+  Ok(())
+}
+
+/// Returns the 26-byte Crockford Base32 encoding as `Bytes`.
+pub fn (u: Ulid) marshal_text() -> Bytes {
+  let raw = u.bytes()
+  let enc = ENCODING.bytes()
+  var out = BytesBuilder.with_capacity(ENCODED_SIZE)
+
+  let b0 = Int(raw[0])
+  let b1 = Int(raw[1])
+  let b2 = Int(raw[2])
+  let b3 = Int(raw[3])
+  let b4 = Int(raw[4])
+  let b5 = Int(raw[5])
+  let b6 = Int(raw[6])
+  let b7 = Int(raw[7])
+  let b8 = Int(raw[8])
+  let b9 = Int(raw[9])
+  let b10 = Int(raw[10])
+  let b11 = Int(raw[11])
+  let b12 = Int(raw[12])
+  let b13 = Int(raw[13])
+  let b14 = Int(raw[14])
+  let b15 = Int(raw[15])
+
+  // 10-char timestamp
+  out.write_byte(enc[(b0 & 224) >> 5])
+  out.write_byte(enc[b0 & 31])
+  out.write_byte(enc[(b1 & 248) >> 3])
+  out.write_byte(enc[((b1 & 7) << 2) | ((b2 & 192) >> 6)])
+  out.write_byte(enc[(b2 & 62) >> 1])
+  out.write_byte(enc[((b2 & 1) << 4) | ((b3 & 240) >> 4)])
+  out.write_byte(enc[((b3 & 15) << 1) | ((b4 & 128) >> 7)])
+  out.write_byte(enc[(b4 & 124) >> 2])
+  out.write_byte(enc[((b4 & 3) << 3) | ((b5 & 224) >> 5)])
+  out.write_byte(enc[b5 & 31])
+
+  // 16-char entropy
+  out.write_byte(enc[(b6 & 248) >> 3])
+  out.write_byte(enc[((b6 & 7) << 2) | ((b7 & 192) >> 6)])
+  out.write_byte(enc[(b7 & 62) >> 1])
+  out.write_byte(enc[((b7 & 1) << 4) | ((b8 & 240) >> 4)])
+  out.write_byte(enc[((b8 & 15) << 1) | ((b9 & 128) >> 7)])
+  out.write_byte(enc[(b9 & 124) >> 2])
+  out.write_byte(enc[((b9 & 3) << 3) | ((b10 & 224) >> 5)])
+  out.write_byte(enc[b10 & 31])
+  out.write_byte(enc[(b11 & 248) >> 3])
+  out.write_byte(enc[((b11 & 7) << 2) | ((b12 & 192) >> 6)])
+  out.write_byte(enc[(b12 & 62) >> 1])
+  out.write_byte(enc[((b12 & 1) << 4) | ((b13 & 240) >> 4)])
+  out.write_byte(enc[((b13 & 15) << 1) | ((b14 & 128) >> 7)])
+  out.write_byte(enc[(b14 & 124) >> 2])
+  out.write_byte(enc[((b14 & 3) << 3) | ((b15 & 224) >> 5)])
+  out.write_byte(enc[b15 & 31])
+
+  out.freeze()
+}
+
+/// Writes the 26-byte text encoding into `dst` (must already have length 26).
+pub fn (u: Ulid) marshal_text_to(var dst: List[UInt8]) -> () ! UlidErr {
+  if dst.len() != ENCODED_SIZE {
+    return Err(UlidErr.BufferSize)
+  }
+  let txt = u.marshal_text()
+  for i in 0..ENCODED_SIZE {
+    dst[i] = txt[i]
+  }
+  Ok(())
+}
+
+/// Returns the canonical 26-character Crockford Base32 string representation.
+pub fn (u: Ulid) to_str() -> Str {
+  u.marshal_text().to_str().or_fault("ulid: encoding is valid ASCII")
+}
+
+/// Implements `Display` using the canonical 26-character ULID string.
+pub fn (u: Ulid) display() -> Str { u.to_str() }
+
+/// Implements `Debug` as `Ulid("...")`.
+pub fn (u: Ulid) debug() -> Str { "Ulid(${u.to_str().quote()})" }
+
+/// Returns the 48-bit Unix time in milliseconds encoded in the ULID.
+pub fn (u: Ulid) time_ms() -> Int {
+  ((u.hi ^ TOP).shr_logical(16)) & MAX_TIME_MS
+}
+
+/// Returns the encoded timestamp as a `Time`, or `None` if outside `Time`'s range.
+pub fn (u: Ulid) timestamp() -> Time? {
+  time_from_ms(u.time_ms())
+}
+
+/// Returns true if the ULID equals `ZERO`.
+pub fn (u: Ulid) is_zero() -> Bool {
+  u == ZERO
+}
+
+/// Returns a copy of this ULID with its 48-bit timestamp replaced by `ms`.
+pub fn (u: Ulid) with_time(ms: Int) -> Ulid ! UlidErr {
+  var next = u
+  next.set_time(ms)?
+  next
+}
+
+/// Sets the 48-bit timestamp component of the ULID to `ms`.
+pub fn (var u: Ulid) set_time(ms: Int) -> () ! UlidErr {
+  if ms < 0 || ms > MAX_TIME_MS {
+    return Err(UlidErr.BigTime)
+  }
+  let raw_hi = u.hi ^ TOP
+  let new_hi = (ms.wrapping_shl(16)) | (raw_hi & 0xFFFF)
+  u.hi = new_hi ^ TOP
+  Ok(())
+}
+
+/// Returns a 10-byte copy of the ULID's entropy component.
+pub fn (u: Ulid) entropy() -> Bytes {
+  u.bytes()[6..16].clone()
+}
+
+/// Returns a copy of this ULID with its 80-bit entropy replaced by `ent` (10 bytes).
+pub fn (u: Ulid) with_entropy(ent: Bytes) -> Ulid ! UlidErr {
+  var next = u
+  next.set_entropy(ent)?
+  next
+}
+
+/// Sets the 80-bit entropy component of the ULID (requires `ent.len() == 10`).
+pub fn (var u: Ulid) set_entropy(ent: Bytes) -> () ! UlidErr {
+  if ent.len() != ENTROPY_SIZE {
+    return Err(UlidErr.DataSize)
+  }
+  let raw_hi = u.hi ^ TOP
+  let new_hi = (raw_hi & -65536) | (Int(ent[0]) << 8) | Int(ent[1])
+  var new_lo = 0
+  for i in 2..10 {
+    new_lo = new_lo.wrapping_shl(8) | Int(ent[i])
+  }
+  u.hi = new_hi ^ TOP
+  u.lo = new_lo ^ TOP
+  Ok(())
+}
+
+/// Compares two ULIDs lexicographically by big-endian byte order.
+pub fn (u: Ulid) compare(other: Ulid) -> Ordering {
+  u.cmp(other)
+}
+
+/// Byte-to-Crockford-Base32-index lookup table (255 = invalid).
+const DEC: List[Int] = [
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  255,
+  18,
+  19,
+  255,
+  20,
+  21,
+  255,
+  22,
+  23,
+  24,
+  25,
+  26,
+  255,
+  27,
+  28,
+  29,
+  30,
+  31,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  255,
+  18,
+  19,
+  255,
+  20,
+  21,
+  255,
+  22,
+  23,
+  24,
+  25,
+  26,
+  255,
+  27,
+  28,
+  29,
+  30,
+  31,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+  255,
+]

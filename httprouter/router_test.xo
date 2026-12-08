@@ -1,0 +1,310 @@
+use std/http
+
+fn mk_req(method: Str, path: Str) -> http.Request {
+  http.new_request(method, "http://example.com" + path)
+}
+
+test "params helpers" {
+  let ps = Params{
+    items: [
+      Param{key: "param1", value: "value1"},
+      Param{key: "param2", value: "value2"},
+      Param{key: "param3", value: "value3"},
+    ],
+  }
+  expect(ps.len()) == 3
+  for p in ps.items {
+    expect(ps.by_name(p.key)) == p.value
+    expect(ps.get(p.key)) == Some(p.value)
+  }
+  expect(ps.by_name("noKey")) == ""
+  expect(ps.get("noKey")) == None
+}
+
+test "router basic dispatch and params" {
+  var r: Router[()] = new()
+  r.handle("GET", "/user/:name", fn(_req: http.Request, ps: Params) -> http.Response {
+    expect(ps.items) == [Param{key: "name", value: "gopher"}]
+    http.text(200, "hello ${ps.by_name("name")}")
+  })
+
+  let resp = r.serve_http(mk_req("GET", "/user/gopher"))
+  expect(resp.status) == 200
+  expect(resp.body.to_str_lossy()) == "hello gopher"
+}
+
+test "router HTTP method shortcuts and handler adapter" {
+  var r: Router[()] = new()
+  r.get("/GET", fn(_req, _ps) { http.text(200, "get") })
+  r.head("/GET", fn(_req, _ps) { http.text(200, "head") })
+  r.options("/GET", fn(_req, _ps) { http.text(200, "options") })
+  r.post("/POST", fn(_req, _ps) { http.text(200, "post") })
+  r.put("/PUT", fn(_req, _ps) { http.text(200, "put") })
+  r.patch("/PATCH", fn(_req, _ps) { http.text(200, "patch") })
+  r.delete("/DELETE", fn(_req, _ps) { http.text(200, "delete") })
+  r.handler("GET", "/Handler", fn(_req) { http.text(200, "handler") })
+
+  expect(r.serve_http(mk_req("GET", "/GET")).body.to_str_lossy()) == "get"
+  expect(r.serve_http(mk_req("HEAD", "/GET")).body.to_str_lossy()) == "head"
+  expect(r.serve_http(mk_req("OPTIONS", "/GET")).body.to_str_lossy()) == "options"
+  expect(r.serve_http(mk_req("POST", "/POST")).body.to_str_lossy()) == "post"
+  expect(r.serve_http(mk_req("PUT", "/PUT")).body.to_str_lossy()) == "put"
+  expect(r.serve_http(mk_req("PATCH", "/PATCH")).body.to_str_lossy()) == "patch"
+  expect(r.serve_http(mk_req("DELETE", "/DELETE")).body.to_str_lossy()) == "delete"
+  expect(r.serve_http(mk_req("GET", "/Handler")).body.to_str_lossy()) == "handler"
+}
+
+test "router invalid input" {
+  var r: Router[()] = new()
+  let h: Handle[()] = fn(_req, _ps) { http.empty(200) }
+  expect(r.try_handle("", "/", h).is_err()) == true
+  expect(r.try_handle("GET", "", h).is_err()) == true
+  expect(r.try_handle("GET", "noSlashRoot", h).is_err()) == true
+}
+
+test "router OPTIONS and Allow header" {
+  var r: Router[()] = new()
+  r.post("/path", fn(_req, _ps) { http.empty(200) })
+
+  let star = r.serve_http(http.Request{
+    method: "OPTIONS",
+    path: "*",
+    url: http.parse_url("http://example.com/")?,
+    headers: {},
+    body: b"",
+    remote_ip: "",
+  })
+  expect(star.status) == 200
+  expect(star.header("Allow")) == Some("OPTIONS, POST")
+
+  let opt_path = r.serve_http(mk_req("OPTIONS", "/path"))
+  expect(opt_path.status) == 200
+  expect(opt_path.header("Allow")) == Some("OPTIONS, POST")
+
+  let missing = r.serve_http(mk_req("OPTIONS", "/doesnotexist"))
+  expect(missing.status) == 404
+
+  r.get("/path", fn(_req, _ps) { http.empty(200) })
+  r.global_options = Some(fn(_req) { http.empty(204) })
+
+  let star2 = r.serve_http(http.Request{
+    method: "OPTIONS",
+    path: "*",
+    url: http.parse_url("http://example.com/")?,
+    headers: {},
+    body: b"",
+    remote_ip: "",
+  })
+  expect(star2.status) == 204
+  expect(star2.header("Allow")) == Some("GET, OPTIONS, POST")
+
+  let opt_path2 = r.serve_http(mk_req("OPTIONS", "/path"))
+  expect(opt_path2.status) == 204
+  expect(opt_path2.header("Allow")) == Some("GET, OPTIONS, POST")
+
+  r.options("/path", fn(_req, _ps) { http.text(200, "custom-options") })
+  let custom_star = r.serve_http(http.Request{
+    method: "OPTIONS",
+    path: "*",
+    url: http.parse_url("http://example.com/")?,
+    headers: {},
+    body: b"",
+    remote_ip: "",
+  })
+  expect(custom_star.status) == 204
+
+  let custom_opt = r.serve_http(mk_req("OPTIONS", "/path"))
+  expect(custom_opt.status) == 200
+  expect(custom_opt.body.to_str_lossy()) == "custom-options"
+}
+
+test "router 405 method not allowed" {
+  var r: Router[()] = new()
+  r.post("/path", fn(_req, _ps) { http.empty(200) })
+
+  let resp = r.serve_http(mk_req("GET", "/path"))
+  expect(resp.status) == 405
+  expect(resp.header("Allow")) == Some("OPTIONS, POST")
+
+  r.delete("/path", fn(_req, _ps) { http.empty(200) })
+  r.options("/path", fn(_req, _ps) { http.empty(200) })
+
+  let resp2 = r.serve_http(mk_req("GET", "/path"))
+  expect(resp2.status) == 405
+  expect(resp2.header("Allow")) == Some("DELETE, OPTIONS, POST")
+
+  r.method_not_allowed = Some(fn(_req) { http.text(418, "custom method") })
+  let resp3 = r.serve_http(mk_req("GET", "/path"))
+  expect(resp3.status) == 418
+  expect(resp3.body.to_str_lossy()) == "custom method"
+  expect(resp3.header("Allow")) == Some("DELETE, OPTIONS, POST")
+}
+
+struct RouteExpect {
+  route: Str
+  code: Int
+  location: Str
+}
+
+test "router redirects and not found" {
+  var r: Router[()] = new()
+  r.get("/path", fn(_req, _ps) { http.empty(200) })
+  r.get("/dir/", fn(_req, _ps) { http.empty(200) })
+  r.get("/", fn(_req, _ps) { http.empty(200) })
+
+  let cases = [
+    RouteExpect{route: "/path/", code: 301, location: "/path"},
+    RouteExpect{route: "/dir", code: 301, location: "/dir/"},
+    RouteExpect{route: "", code: 301, location: "/"},
+    RouteExpect{route: "/PATH", code: 301, location: "/path"},
+    RouteExpect{route: "/DIR/", code: 301, location: "/dir/"},
+    RouteExpect{route: "/PATH/", code: 301, location: "/path"},
+    RouteExpect{route: "/DIR", code: 301, location: "/dir/"},
+    RouteExpect{route: "/../path", code: 301, location: "/path"},
+    RouteExpect{route: "/nope", code: 404, location: ""},
+  ]
+  for tc in cases {
+    let req = http.Request{
+      method: "GET",
+      path: tc.route,
+      url: http.parse_url("http://example.com/")?,
+      headers: {},
+      body: b"",
+      remote_ip: "",
+    }
+    let resp = r.serve_http(req)
+    expect(resp.status) == tc.code
+    if tc.code != 404 {
+      expect(resp.header("Location")) == Some(tc.location)
+    }
+  }
+
+  r.not_found = Some(fn(_req) { http.text(404, "custom-404") })
+  let nf = r.serve_http(mk_req("GET", "/nope"))
+  expect(nf.status) == 404
+  expect(nf.body.to_str_lossy()) == "custom-404"
+
+  r.patch("/path", fn(_req, _ps) { http.empty(200) })
+  let patch_tsr = r.serve_http(mk_req("PATCH", "/path/"))
+  expect(patch_tsr.status) == 308
+  expect(patch_tsr.header("Location")) == Some("/path")
+
+  var r2: Router[()] = new()
+  r2.get("/a", fn(_req, _ps) { http.empty(200) })
+  expect(r2.serve_http(mk_req("GET", "/")).status) == 404
+}
+
+test "router panic handler isolates faults" {
+  var r: Router[()] = new()
+  r.panic_handler = Some(fn(_req, msg) { http.text(500, "recovered: ${msg}") })
+  r.put("/user/:name", fn(_req, _ps) -> http.Response {
+    fault("oops!")
+  })
+
+  let resp = r.serve_http(mk_req("PUT", "/user/gopher"))
+  expect(resp.status) == 500
+  expect(resp.body.to_str_lossy()) == "recovered: oops!"
+}
+
+test "router lookup" {
+  var r: Router[()] = new()
+  let (h0, _, tsr0) = r.lookup("GET", "/nope")
+  expect(h0.is_none()) == true
+  expect(tsr0) == false
+
+  r.get("/user/:name", fn(_req, _ps) { http.text(200, "user-name") })
+  let (h1, ps1, _) = r.lookup("GET", "/user/gopher")
+  expect(h1.is_some()) == true
+  expect(ps1.items) == [Param{key: "name", value: "gopher"}]
+  if let Some(f) = h1 {
+    expect(f(mk_req("GET", "/user/gopher"), ps1).body.to_str_lossy()) == "user-name"
+  }
+
+  r.get("/user", fn(_req, _ps) { http.text(200, "user") })
+  let (h2, ps2, _) = r.lookup("GET", "/user")
+  expect(h2.is_some()) == true
+  expect(ps2.is_empty()) == true
+
+  let (h3, _, tsr3) = r.lookup("GET", "/user/gopher/")
+  expect(h3.is_none()) == true
+  expect(tsr3) == true
+}
+
+test "router params from request context" {
+  var r: Router[()] = new()
+  r.handler("GET", "/user", fn(req) {
+    expect(params_from_request(req)) == None
+    http.text(200, "no-params")
+  })
+  r.handler("GET", "/user/:name", fn(req) {
+    let ps = params_from_request(req).or_fault("missing params")
+    expect(ps.items) == [Param{key: "name", value: "gopher"}]
+    http.text(200, ps.by_name("name"))
+  })
+
+  let r1 = r.serve_http(mk_req("GET", "/user/gopher"))
+  expect(r1.status) == 200
+  expect(r1.body.to_str_lossy()) == "gopher"
+
+  let r2 = r.serve_http(mk_req("GET", "/user"))
+  expect(r2.status) == 200
+  expect(r2.body.to_str_lossy()) == "no-params"
+}
+
+test "router save_matched_route_path" {
+  var r: Router[()] = new()
+  r.save_matched_route_path = true
+  r.get("/user/:name", fn(_req, ps) { http.text(200, ps.matched_route_path()) })
+  r.get("/user/:name/details", fn(_req, ps) { http.text(200, ps.matched_route_path()) })
+  r.get("/", fn(_req, ps) { http.text(200, ps.matched_route_path()) })
+
+  expect(r.serve_http(mk_req("GET", "/user/gopher")).body.to_str_lossy()) == "/user/:name"
+  expect(r.serve_http(mk_req("GET", "/user/gopher/details")).body.to_str_lossy()) == "/user/:name/details"
+  expect(r.serve_http(mk_req("GET", "/")).body.to_str_lossy()) == "/"
+}
+
+test "std/http Router integration and serve_files" {
+  os.fs.create_dir_all("pub")?
+  os.fs.write("pub/hello.txt", b"world")?
+
+  var r: Router[fs.read] = new()
+  r.get("/", fn(_req, _ps) { http.text(200, "root") })
+  r.get("/items/:id", fn(_req, ps) { http.text(200, "item:${ps.by_name("id")}") })
+  r.serve_files("/static/*filepath", os.fs.sub("pub"))
+
+  let hr = r.to_http_router()
+  expect(hr.call(mk_req("GET", "/")).body.to_str_lossy()) == "root"
+  expect(hr.call(mk_req("GET", "/items/42")).body.to_str_lossy()) == "item:42"
+  let fresp = hr.call(mk_req("GET", "/static/hello.txt"))
+  expect(fresp.status) == 200
+  expect(fresp.body.to_str_lossy()) == "world"
+}
+
+test "std/http server and client integration" {
+  var r: Router[()] = new()
+  r.get("/hello/:name", fn(_req, ps) { http.text(200, "hi ${ps.by_name("name")}") })
+  r.post("/echo", fn(req, _ps) { http.text(201, req.body.to_str_lossy()) })
+  r.get("/files/*filepath", fn(_req, ps) { http.text(200, ps.by_name("filepath")) })
+
+  let l = os.net.listen("127.0.0.1:0")?
+  let srv = http.server(l, r.to_http_router())
+  let addr = srv.addr()
+  scope s {
+    s.spawn_background(fn() { srv.serve().ignore_err("server shut down") })
+    let client = http.client(os.net)
+    let r1 = client.get("http://${addr}/hello/xo")?
+    expect(r1.status) == 200
+    expect(r1.text()) == Some("hi xo")
+
+    let r2 = client.send(http.new_request("POST", "http://${addr}/echo", body: b"payload"))?
+    expect(r2.status) == 201
+    expect(r2.text()) == Some("payload")
+
+    let r3 = client.get("http://${addr}/files/a/b/c.txt")?
+    expect(r3.status) == 200
+    expect(r3.text()) == Some("/a/b/c.txt")
+
+    let r4 = client.get("http://${addr}/missing")?
+    expect(r4.status) == 404
+  }
+}

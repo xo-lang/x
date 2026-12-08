@@ -1,0 +1,205 @@
+use std/netip
+
+/// 4-byte IPv4 subnet mask matching Go `net.IPMask`.
+pub struct IpMask {
+  pub raw: Bytes
+} derive Ord
+
+/// Constructs a 4-byte `IpMask` from octets `a.b.c.d`.
+pub fn ipv4_mask(a: UInt8, b: UInt8, c: UInt8, d: UInt8) -> IpMask {
+  var bb = BytesBuilder.with_capacity(4)
+  bb.write_byte(a)
+  bb.write_byte(b)
+  bb.write_byte(c)
+  bb.write_byte(d)
+  IpMask{raw: bb.freeze()}
+}
+
+/// Displays the mask in lowercase 8-character hex (for example `"ffffff00"`), matching Go `net.IPMask.String()`.
+pub fn (m: IpMask) display() -> Str {
+  if m.raw.is_empty() {
+    return "<nil>"
+  }
+  m.raw.to_hex()
+}
+
+/// Parses an IPv4 netmask from dotted quad (`255.255.255.0`), IPv4-mapped IPv6 (`::ffff:255.255.255.0`), or 8-char hex (`ffffff00`).
+pub fn parse_ipv4_mask(s: Str) -> IpMask? {
+  if let Ok(addr) = netip.parse_addr(s) {
+    let u = addr.unmap()
+    if u.is_4() {
+      return Some(IpMask{raw: u.bytes()})
+    }
+    return None
+  }
+  if s.len() != 8 {
+    return None
+  }
+  for c in s.bytes() {
+    let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    if !is_hex {
+      return None
+    }
+  }
+  let bin = Bytes.from_hex(s)?
+  if bin.len() != 4 {
+    return None
+  }
+  Some(IpMask{raw: bin})
+}
+
+/// Parses an IP address for `IpValue` and `IpSliceValue`.
+fn parse_ip_entry(s: Str) -> netip.Addr ! Str {
+  netip.parse_addr(s.trim()) ?? _ => Err("invalid string being converted to IP address: ${s}")
+}
+
+/// Parses a masked CIDR prefix for `IpNetValue` and `IpNetSliceValue`.
+fn parse_cidr_entry(s: Str) -> netip.Prefix ! Str {
+  let p = netip.parse_prefix(s.trim()) ?? _ => return Err("invalid string being converted to CIDR: ${s}")
+  Ok(p.masked())
+}
+
+/// Flag value holding `netip.Addr?` (`kind() == "ip"`).
+pub struct IpValue {
+  pub val: Var[netip.Addr?]
+}
+
+/// Displays `"<nil>"` when `None`, or the formatted IP address.
+pub fn (v: IpValue) string() -> Str {
+  let addr = v.val.get() ?? return "<nil>"
+  addr.display()
+}
+
+/// Parses an IP address (treating `""` as a no-op, matching Go `ipValue.Set`).
+pub fn (var v: IpValue) set(s: Str) -> () ! Str {
+  if s == "" {
+    return Ok(())
+  }
+  let addr = netip.parse_addr(s.trim()) ?? _ => return Err("failed to parse IP: ${s.quote()}")
+  v.val.set(addr)
+  Ok(())
+}
+
+/// Returns `"ip"`.
+pub fn (v: IpValue) kind() -> Str { "ip" }
+
+/// Flag value holding `IpMask?` (`kind() == "ipMask"`).
+pub struct IpMaskValue {
+  pub val: Var[IpMask?]
+}
+
+/// Displays `"<nil>"` when `None`, or lowercase hex netmask.
+pub fn (v: IpMaskValue) string() -> Str {
+  let m = v.val.get() ?? return "<nil>"
+  m.display()
+}
+
+/// Parses an IPv4 netmask into `v`.
+pub fn (var v: IpMaskValue) set(s: Str) -> () ! Str {
+  let m = parse_ipv4_mask(s) ?? return Err("failed to parse IP mask: ${s.quote()}")
+  v.val.set(m)
+  Ok(())
+}
+
+/// Returns `"ipMask"`.
+pub fn (v: IpMaskValue) kind() -> Str { "ipMask" }
+
+/// Flag value holding a masked `netip.Prefix?` (`kind() == "ipNet"`).
+pub struct IpNetValue {
+  pub val: Var[netip.Prefix?]
+}
+
+/// Displays `"<nil>"` when `None` or invalid, otherwise `"network/bits"`.
+pub fn (v: IpNetValue) string() -> Str {
+  let p = v.val.get() ?? return "<nil>"
+  if !p.is_valid() {
+    return "<nil>"
+  }
+  p.display()
+}
+
+/// Parses and masks CIDR notation (`1.2.3.4/8` becomes `1.0.0.0/8`).
+pub fn (var v: IpNetValue) set(s: Str) -> () ! Str {
+  let p = netip.parse_prefix(s.trim()) ?? e => return Err(e.display())
+  v.val.set(p.masked())
+  Ok(())
+}
+
+/// Returns `"ipNet"`.
+pub fn (v: IpNetValue) kind() -> Str { "ipNet" }
+
+/// CSV-separated `List[netip.Addr]` flag value (`kind() == "ipSlice"`).
+pub struct IpSliceValue {
+  pub val: Var[List[netip.Addr]]
+  changed: Bool = false
+}
+
+/// Formats stored IPs inside `[...]`.
+pub fn (s: IpSliceValue) string() -> Str {
+  format_csv_bracket_items(s.val, fn(a) { a.display() })
+}
+
+/// Parses comma-separated IPs (stripping quote characters).
+pub fn (var s: IpSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_csv_slice(val, true, parse_ip_entry)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"ipSlice"`.
+pub fn (s: IpSliceValue) kind() -> Str { "ipSlice" }
+
+/// Appends one parsed IP.
+pub fn (var s: IpSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_ip_entry)
+}
+
+/// Replaces all stored IPs.
+pub fn (var s: IpSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_ip_entry)
+}
+
+/// Returns formatted IP strings.
+pub fn (s: IpSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(a) { a.display() })
+}
+
+/// CSV-separated `List[netip.Prefix]` flag value (`kind() == "ipNetSlice"`).
+pub struct IpNetSliceValue {
+  pub val: Var[List[netip.Prefix]]
+  changed: Bool = false
+}
+
+/// Formats stored masked CIDRs inside `[...]`.
+pub fn (s: IpNetSliceValue) string() -> Str {
+  format_csv_bracket_items(s.val, fn(p) { p.display() })
+}
+
+/// Parses comma-separated CIDRs (stripping quote characters) and masks each prefix.
+pub fn (var s: IpNetSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_csv_slice(val, true, parse_cidr_entry)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"ipNetSlice"`.
+pub fn (s: IpNetSliceValue) kind() -> Str { "ipNetSlice" }
+
+/// Appends one CIDR prefix.
+pub fn (var s: IpNetSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_cidr_entry)
+}
+
+/// Replaces all CIDR prefixes.
+pub fn (var s: IpNetSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_cidr_entry)
+}
+
+/// Returns formatted CIDR strings.
+pub fn (s: IpNetSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(p) { p.display() })
+}

@@ -1,0 +1,183 @@
+// Tests for hierarchical Command trees ported from go_refs/ff/command_test.go.
+
+struct CmdCaptured {
+  selected: Str
+  verbose: Bool
+  config_file: Str
+  alpha: Int
+  beta: Bool
+  delta: Duration
+  epsilon: Float
+  args: List[Str]
+}
+
+fn lorem_ipsum_text() -> Str {
+  [
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nam diam eros,",
+    "vestibulum at pulvinar vulputate, vehicula id lacus. Class aptent taciti",
+    "sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos.",
+    "Mauris venenatis felis orci, ac consectetur mi molestie ac. Integer pharetra",
+    "pharetra odio. Maecenas metus eros, viverra eget efficitur ut, feugiat in",
+    "tortor. Quisque elit nibh, rhoncus in posuere et, bibendum non turpis.",
+    "Maecenas eget dui malesuada, pretium tellus quis, bibendum felis. Duis erat",
+    "enim, faucibus id auctor ac, ornare sed metus.",
+  ].join("\n")
+}
+
+fn capture_cmd_state(name: Str, fl: Flags, args: List[Str], out: Mutex[CmdCaptured?]) -> () ! FfErr {
+  let state = CmdCaptured{
+    selected: name,
+    verbose: flags_get_bool(fl, "verbose")?,
+    config_file: flags_get_str(fl, "config-file")?,
+    alpha: flags_get_int(fl, "alpha") ?? _ => 10,
+    beta: flags_get_bool(fl, "beta") ?? _ => false,
+    delta: flags_get_duration(fl, "delta") ?? _ => 3s,
+    epsilon: flags_get_float(fl, "epsilon") ?? _ => 3.21,
+    args: args,
+  }
+  out.with(fn(var cur) { cur = Some(state) })
+  Ok(())
+}
+
+fn make_test_command_tree(out: Mutex[CmdCaptured?]) -> Command[sync] {
+  var root_flags = new_flag_set("root")
+  let _ = root_flags.bool_flag(Some('v'), "verbose", "verbose logging")
+  let _ = root_flags.str_flag(None, "config-file", "", "config file")
+
+  let foo_flags = new_flag_set("foo").set_parent(root_flags)
+  var foo_flags_mut = foo_flags
+  let _ = foo_flags_mut.int_flag(Some('a'), "alpha", 10, "alpha integer")
+  let _ = foo_flags_mut.bool_flag(Some('b'), "beta", "beta boolean")
+
+  var bar_flags = new_flag_set("bar").set_parent(foo_flags_mut)
+  let _ = bar_flags.duration_flag(Some('d'), "delta", 3s, "delta `δ` duration")
+  let _ = bar_flags.float_flag(Some('e'), "epsilon", 3.21, "epsilon float")
+
+  let bar_cmd = command_fx(
+    name: "bar",
+    usage: "bar [FLAGS] ...",
+    short_help: "the bar subcommand",
+    flags: Some(bar_flags),
+    exec: Some(fn(fl: Flags, args: List[Str]) -> () ! FfErr uses sync {
+      capture_cmd_state("bar", fl, args, out)
+    }),
+  )
+
+  let foo_cmd = command_fx(
+    name: "foo",
+    usage: "foo [FLAGS] <SUBCOMMAND> ...",
+    short_help: "the foo subcommand",
+    flags: Some(foo_flags_mut),
+    subcommands: [bar_cmd],
+    exec: Some(fn(fl: Flags, args: List[Str]) -> () ! FfErr uses sync {
+      capture_cmd_state("foo", fl, args, out)
+    }),
+  )
+
+  command_fx(
+    name: "testcmd",
+    usage: "testcmd [FLAGS] <SUBCOMMAND> ...",
+    long_help: lorem_ipsum_text(),
+    flags: Some(root_flags),
+    subcommands: [foo_cmd],
+  )
+}
+
+test "Command with no flags handles -h, --help, and NoExec" {
+  var cmd = command(name: "root")
+
+  match cmd.parse_and_run_with(["-h"], os.env, os.fs) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_help())
+  }
+  cmd.reset()?
+
+  match cmd.parse_and_run_with(["--help"], os.env, os.fs) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_help())
+  }
+  cmd.reset()?
+
+  match cmd.parse_and_run_with([], os.env, os.fs) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_no_exec())
+  }
+  cmd.reset()?
+}
+
+test "Command subcommand hierarchy, AlreadyParsed, Reset, and parent flag inheritance" {
+  let out = Mutex[CmdCaptured?].new(None)
+  var root = make_test_command_tree(out)
+
+  // First run: select foo with parent --verbose and foo -b + leftover arg
+  root.parse_and_run_with(["--verbose", "foo", "-b", "hello world"], os.env, os.fs)?
+  let c1 = out.with(fn(c) { c }).or_fault("missing capture")
+  expect(c1.selected) == "foo"
+  expect(c1.verbose)
+  expect(c1.beta)
+  expect(c1.alpha) == 10
+  expect(c1.args) == ["hello world"]
+
+  // Second run without reset must fail with AlreadyParsed
+  match root.parse_and_run_with([], os.env, os.fs) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_already_parsed())
+  }
+
+  // Reset restores all defaults and clears parsed state
+  root.reset()?
+
+  // Second run after reset: descend through foo (case-insensitive) -> bar, setting parent -a3 and root --config-file
+  root.parse_and_run_with(["--config-file=my.conf", "FOO", "bar", "-a3", "hello world"], os.env, os.fs)?
+  let c2 = out.with(fn(c) { c }).or_fault("missing capture 2")
+  expect(c2.selected) == "bar"
+  expect(!c2.verbose)
+  expect(c2.config_file) == "my.conf"
+  expect(c2.alpha) == 3
+  expect(!c2.beta)
+  expect(c2.delta) == 3s
+  expect(c2.epsilon) == 3.21
+  expect(c2.args) == ["hello world"]
+
+  let sel = root.get_selected().or_fault("missing selected")
+  expect(sel.name) == "bar"
+  let sel_parent = root.get_selected_parent().or_fault("missing selected parent")
+  expect(sel_parent.name) == "foo"
+}
+
+test "Command supports parent flag specified after subcommand and layered env/config" {
+  os.fs.create_dir_all("cmddata")?
+  os.fs.write("cmddata/app.conf", "alpha 42\nverbose true\n".bytes())?
+  os.env.set("APP_BETA", "true")
+
+  let out = Mutex[CmdCaptured?].new(None)
+  var strict_root = make_test_command_tree(out)
+  match strict_root.parse_and_run_with(
+    ["foo", "bar", "--verbose", "-d", "9s"],
+    os.env,
+    os.fs,
+    [with_config_file("cmddata/app.conf"), with_config_file_parser(plain_parser)],
+  ) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_unknown_flag())
+  }
+
+  var root = make_test_command_tree(out)
+  root.parse_and_run_with(
+    ["foo", "bar", "--verbose", "-d", "9s"],
+    os.env,
+    os.fs,
+    [
+      with_config_file("cmddata/app.conf"),
+      with_config_file_parser(plain_parser),
+      with_config_ignore_undefined_flags(),
+      with_env_var_prefix("APP"),
+    ],
+  )?
+  let cap = out.with(fn(c) { c }).or_fault("missing capture")
+  expect(cap.selected) == "bar"
+  expect(cap.verbose)
+  expect(cap.alpha) == 42
+  expect(cap.beta)
+  expect(cap.delta) == 9s
+}

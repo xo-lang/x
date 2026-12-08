@@ -1,0 +1,23 @@
+// Request body size limiter matching request_size.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Limits incoming request bodies to at most `max_bytes`, returning HTTP 413 when exceeded.
+pub fn request_size(max_bytes: Int) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if max_bytes >= 0 && req.body.len() > max_bytes {
+        return http.error_page(413, "http: request body too large")
+      }
+      if let Some(cl_str) = req.header("Content-Length") {
+        if let Some(cl) = Int.parse(cl_str.trim()) {
+          if max_bytes >= 0 && cl > max_bytes {
+            return http.error_page(413, "http: request body too large")
+          }
+        }
+      }
+      next(req)
+    }
+  }
+}

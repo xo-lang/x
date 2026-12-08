@@ -1,0 +1,452 @@
+// CORS middleware and request/response handler for std/http.
+// Faithfully ported from github.com/rs/cors.
+
+use std/http
+use std/log
+
+const DEFAULT_OPTIONS_SUCCESS_STATUS: Int = 204
+const HEADER_VARY: Str = "Vary"
+const HEADER_ORIGIN: Str = "Origin"
+const HEADER_ACRM: Str = "Access-Control-Request-Method"
+const HEADER_ACRH: Str = "Access-Control-Request-Headers"
+const HEADER_ACRPN: Str = "Access-Control-Request-Private-Network"
+const HEADER_ACAO: Str = "Access-Control-Allow-Origin"
+const HEADER_ACAM: Str = "Access-Control-Allow-Methods"
+const HEADER_ACAH: Str = "Access-Control-Allow-Headers"
+const HEADER_ACAC: Str = "Access-Control-Allow-Credentials"
+const HEADER_ACAPN: Str = "Access-Control-Allow-Private-Network"
+const HEADER_ACMA: Str = "Access-Control-Max-Age"
+const HEADER_ACEH: Str = "Access-Control-Expose-Headers"
+
+/// Reason a CORS preflight request was rejected.
+pub enum CorsErr {
+  /// The request has a missing or empty `Origin` header.
+  EmptyOrigin
+  /// The request `Origin` is not allowed by the configured origins or callbacks.
+  OriginNotAllowed(origin: Str)
+  /// The requested `Access-Control-Request-Method` is not allowed.
+  MethodNotAllowed(method: Str)
+  /// One or more `Access-Control-Request-Headers` entries are not allowed.
+  HeadersNotAllowed(headers: List[Str])
+} derive Debug, Eq
+
+/// Returns a human-readable description of the CORS rejection reason.
+pub fn (e: CorsErr) display() -> Str {
+  match e {
+    CorsErr.EmptyOrigin => "empty origin"
+    CorsErr.OriginNotAllowed(origin) => "origin '${origin}' not allowed"
+    CorsErr.MethodNotAllowed(method) => "method '${method}' not allowed"
+    CorsErr.HeadersNotAllowed(headers) => "headers ${headers:?} not allowed"
+  }
+}
+
+/// Custom logger sink interface for CORS debug messages.
+pub interface Logger {
+  /// Logs a formatted debug message emitted by the CORS handler.
+  fn log(self, msg: Str)
+}
+
+/// Configuration options for constructing a `Cors` handler.
+pub struct Options {
+  /// List of origins a cross-domain request can be executed from.
+  /// `"*"` allows all origins; a single `*` wildcard per origin (e.g.
+  /// `"http://*.domain.com"`) is supported. Defaults to `["*"]`.
+  pub allowed_origins: List[Str] = []
+  /// Custom function to validate an origin. Ignores `allowed_origins` when set.
+  pub allow_origin_func: (fn(Str) -> Bool uses sync)? = None
+  /// Custom function taking the request and origin. Ignores `allowed_origins`
+  /// and `allow_origin_func` when set. (Prefer `allow_origin_vary_request_func`
+  /// when request headers influence the decision.)
+  pub allow_origin_request_func: (fn(http.Request, Str) -> Bool uses sync)? = None
+  /// Custom function returning `(allowed, extra_vary_headers)`. Ignores
+  /// `allowed_origins`, `allow_origin_func`, and `allow_origin_request_func` when set.
+  pub allow_origin_vary_request_func: (fn(http.Request, Str) -> (Bool, List[Str]) uses sync)? = None
+  /// List of HTTP methods allowed for cross-domain requests.
+  /// Defaults to `["GET", "POST", "HEAD"]`.
+  pub allowed_methods: List[Str] = []
+  /// List of non-simple request headers allowed in preflight requests.
+  /// `"*"` allows all headers. Defaults to `["accept", "content-type", "x-requested-with"]`.
+  pub allowed_headers: List[Str] = []
+  /// List of response headers exposed to cross-origin clients.
+  pub exposed_headers: List[Str] = []
+  /// Duration in seconds that preflight results may be cached.
+  /// `0` omits `Access-Control-Max-Age`; negative values send `"0"`.
+  pub max_age: Int = 0
+  /// Indicates whether the request may include user credentials.
+  pub allow_credentials: Bool = false
+  /// Indicates whether to accept cross-origin requests over a private network.
+  pub allow_private_network: Bool = false
+  /// Instructs preflight handling to forward `OPTIONS` requests to the next handler.
+  pub options_passthrough: Bool = false
+  /// Status code returned for handled preflight `OPTIONS` requests (defaults to `204`).
+  pub options_success_status: Int = 0
+  /// Enables CORS debug logging via `std/log` (or `logger` if provided).
+  pub debug: Bool = false
+  /// Custom debug logger; setting it implies `debug` is enabled.
+  pub logger: Logger? = None
+}
+
+/// Configured CORS middleware handler.
+pub struct Cors {
+  debug: Bool
+  log_sink: Logger?
+  allowed_origins: List[Str]
+  allowed_w_origins: List[Wildcard]
+  allow_origin_func: (fn(http.Request, Str) -> (Bool, List[Str]) uses sync)?
+  allowed_headers: SortedSet
+  allowed_methods: List[Str]
+  exposed_headers: Str?
+  max_age: Str?
+  allowed_origins_all: Bool
+  allowed_headers_all: Bool
+  options_success_status: Int
+  allow_credentials: Bool
+  allow_private_network: Bool
+  option_passthrough: Bool
+  preflight_vary: Str
+}
+
+/// Creates a new `Cors` handler with the provided `options`.
+pub fn new(options: Options) -> Cors {
+  var allowed_origins: List[Str] = []
+  var allowed_w_origins: List[Wildcard] = []
+  var allowed_origins_all = false
+  let allow_origin_func: (fn(http.Request, Str) -> (Bool, List[Str]) uses sync)? = if let Some(f) = options.allow_origin_vary_request_func {
+    Some(f)
+  } else if let Some(f) = options.allow_origin_request_func {
+    Some(fn(r: http.Request, origin: Str) -> (Bool, List[Str]) uses sync {
+      (f(r, origin), [])
+    })
+  } else if let Some(f) = options.allow_origin_func {
+    Some(fn(_r: http.Request, origin: Str) -> (Bool, List[Str]) uses sync {
+      (f(origin), [])
+    })
+  } else {
+    None
+  }
+
+  if allow_origin_func.is_none() {
+    if options.allowed_origins.is_empty() {
+      allowed_origins_all = true
+    } else {
+      for origin in options.allowed_origins {
+        let lower = origin.to_lower()
+        if lower == "*" {
+          allowed_origins_all = true
+          allowed_origins = []
+          allowed_w_origins = []
+          break
+        } else if let Some(w) = parse_wildcard(lower) {
+          allowed_w_origins.push(w)
+        } else {
+          allowed_origins.push(lower)
+        }
+      }
+    }
+  }
+
+  var allowed_headers_all = false
+  let allowed_headers = if options.allowed_headers.is_empty() {
+    new_sorted_set(["accept", "content-type", "x-requested-with"])
+  } else if options.allowed_headers.contains("*") {
+    allowed_headers_all = true
+    empty_sorted_set()
+  } else {
+    new_sorted_set(normalize_headers(options.allowed_headers))
+  }
+
+  let allowed_methods = if options.allowed_methods.is_empty() {
+    ["GET", "POST", "HEAD"]
+  } else {
+    options.allowed_methods
+  }
+
+  let options_success_status = if options.options_success_status == 0 {
+    DEFAULT_OPTIONS_SUCCESS_STATUS
+  } else {
+    options.options_success_status
+  }
+
+  let exposed_headers: Str? = if options.exposed_headers.is_empty() {
+    None
+  } else {
+    Some(canonicalize_headers(options.exposed_headers).join(", "))
+  }
+
+  let preflight_vary = if options.allow_private_network {
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"
+  } else {
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+  }
+
+  let max_age: Str? = if options.max_age > 0 {
+    Some("${options.max_age}")
+  } else if options.max_age < 0 {
+    Some("0")
+  } else {
+    None
+  }
+
+  Cors{
+    debug: options.debug || options.logger.is_some(),
+    log_sink: options.logger,
+    allowed_origins: allowed_origins,
+    allowed_w_origins: allowed_w_origins,
+    allow_origin_func: allow_origin_func,
+    allowed_headers: allowed_headers,
+    allowed_methods: allowed_methods,
+    exposed_headers: exposed_headers,
+    max_age: max_age,
+    allowed_origins_all: allowed_origins_all,
+    allowed_headers_all: allowed_headers_all,
+    options_success_status: options_success_status,
+    allow_credentials: options.allow_credentials,
+    allow_private_network: options.allow_private_network,
+    option_passthrough: options.options_passthrough,
+    preflight_vary: preflight_vary,
+  }
+}
+
+/// Creates a new `Cors` handler with default options (all origins, simple methods).
+pub fn default() -> Cors {
+  new(Options{})
+}
+
+/// Creates a permissive `Cors` handler allowing all origins, standard HTTP
+/// methods (`HEAD`, `GET`, `POST`, `PUT`, `PATCH`, `DELETE`), and all headers,
+/// with credentials disabled.
+pub fn allow_all() -> Cors {
+  new(Options{
+    allowed_origins: ["*"],
+    allowed_methods: ["HEAD", "GET", "POST", "PUT", "PATCH", "DELETE"],
+    allowed_headers: ["*"],
+    allow_credentials: false,
+  })
+}
+
+/// Reports whether debug logging is enabled for this handler.
+pub fn (c: Cors) is_debug() -> Bool {
+  c.debug
+}
+
+/// Returns the custom `Logger` configured on this handler, if any.
+pub fn (c: Cors) logger() -> Logger? {
+  c.log_sink
+}
+
+/// Logs `msg` to the custom logger or `std/log` when debug mode is enabled.
+pub fn (c: Cors) log_if_debug(msg: Str) uses log {
+  if let Some(l) = c.log_sink {
+    l.log(msg)
+  } else if c.debug {
+    log.debug("[cors] ${msg}")
+  }
+}
+
+/// Reports whether `req` is a CORS preflight request (`OPTIONS` with a non-empty
+/// `Access-Control-Request-Method` header).
+pub fn is_preflight_request(req: http.Request) -> Bool {
+  req.method == "OPTIONS" && !(req.header(HEADER_ACRM) ?? "").is_empty()
+}
+
+/// Returns a middleware closure suitable for `http.Router.wrap`.
+pub fn (c: Cors) middleware() -> fn(http.Request, http.Next) -> http.Response uses log {
+  fn(req: http.Request, next: http.Next) -> http.Response uses log {
+    c.serve_cors(req, next)
+  }
+}
+
+/// Alias for `middleware()` matching `rs/cors` naming.
+pub fn (c: Cors) handler() -> fn(http.Request, http.Next) -> http.Response uses log {
+  c.middleware()
+}
+
+/// Applies CORS middleware logic to `req`, forwarding to `next` when appropriate.
+pub fn (c: Cors) serve_cors(req: http.Request, next: http.Next) -> http.Response uses log {
+  if is_preflight_request(req) {
+    c.log_if_debug("Handler: Preflight request")
+    let base = if c.option_passthrough {
+      next(req)
+    } else {
+      http.empty(c.options_success_status)
+    }
+    c.handle_preflight(base, req)
+  } else {
+    c.log_if_debug("Handler: Actual request")
+    let resp = next(req)
+    c.handle_actual_request(resp, req)
+  }
+}
+
+/// Handles a single request without delegating to a downstream handler (mirroring
+/// `rs/cors.HandlerFunc`).
+pub fn (c: Cors) handler_func(req: http.Request) -> http.Response uses log {
+  if is_preflight_request(req) {
+    c.log_if_debug("HandlerFunc: Preflight request")
+    c.handle_preflight(http.empty(c.options_success_status), req)
+  } else {
+    c.log_if_debug("HandlerFunc: Actual request")
+    c.handle_actual_request(http.empty(200), req)
+  }
+}
+
+/// Evaluates whether a preflight request would be accepted, returning `Err(CorsErr)`
+/// with the rejection reason if it would be aborted.
+pub fn (c: Cors) validate_preflight(req: http.Request) -> () ! CorsErr {
+  let (_, err) = c.check_preflight(req)
+  if let Some(e) = err {
+    return Err(e)
+  }
+  Ok(())
+}
+
+/// Applies CORS preflight response headers (including `Vary`) to `resp0`.
+pub fn (c: Cors) handle_preflight(resp0: http.Response, req: http.Request) -> http.Response uses log {
+  let (additional_vary, err) = c.check_preflight(req)
+  var resp = with_vary(resp0, c.preflight_vary, additional_vary)
+  if let Some(e) = err {
+    c.log_if_debug("  Preflight aborted: ${e}")
+    return resp
+  }
+
+  resp = with_allow_origin(resp, req, c.allowed_origins_all)
+  resp = with_header_values(resp, HEADER_ACAM, req.header_values(HEADER_ACRM))
+
+  let req_headers = req.header_values(HEADER_ACRH)
+  if req_headers.any(fn(h) { !h.is_empty() }) {
+    resp = with_header_values(resp, HEADER_ACAH, req_headers)
+  }
+  if c.allow_credentials {
+    resp = resp.with_header(HEADER_ACAC, "true")
+  }
+  if c.allow_private_network && (req.header(HEADER_ACRPN) ?? "") == "true" {
+    resp = resp.with_header(HEADER_ACAPN, "true")
+  }
+  if let Some(age) = c.max_age {
+    resp = resp.with_header(HEADER_ACMA, age)
+  }
+  c.log_if_debug("  Preflight response headers: ${resp.headers:?}")
+  resp
+}
+
+/// Applies CORS actual-request response headers (including `Vary`) to `resp0`.
+pub fn (c: Cors) handle_actual_request(resp0: http.Response, req: http.Request) -> http.Response uses log {
+  let origin = req.header(HEADER_ORIGIN) ?? ""
+  let (allowed, additional_vary) = c.is_origin_allowed(req, origin)
+
+  var resp = with_vary(resp0, HEADER_ORIGIN, additional_vary)
+  if origin.is_empty() {
+    c.log_if_debug("  Actual request no headers added: missing origin")
+    return resp
+  }
+  if !allowed {
+    c.log_if_debug("  Actual request no headers added: origin '${origin}' not allowed")
+    return resp
+  }
+  if !c.is_method_allowed(req.method) {
+    c.log_if_debug("  Actual request no headers added: method '${req.method}' not allowed")
+    return resp
+  }
+
+  resp = with_allow_origin(resp, req, c.allowed_origins_all)
+  if let Some(exposed) = c.exposed_headers {
+    resp = resp.with_header(HEADER_ACEH, exposed)
+  }
+  if c.allow_credentials {
+    resp = resp.with_header(HEADER_ACAC, "true")
+  }
+  c.log_if_debug("  Actual response added headers: ${resp.headers:?}")
+  resp
+}
+
+/// Reports whether the `Origin` of `req` is allowed by this configuration.
+pub fn (c: Cors) origin_allowed(req: http.Request) -> Bool {
+  let origin = req.header(HEADER_ORIGIN) ?? ""
+  let (allowed, _) = c.is_origin_allowed(req, origin)
+  allowed
+}
+
+/// Checks whether `origin` is allowed for `req`, returning `(allowed, extra_vary_headers)`.
+pub fn (c: Cors) is_origin_allowed(req: http.Request, origin: Str) -> (Bool, List[Str]) {
+  if let Some(f) = c.allow_origin_func {
+    return f(req, origin)
+  }
+  if c.allowed_origins_all {
+    return (true, [])
+  }
+  let lower = origin.to_lower()
+  if c.allowed_origins.contains(lower) {
+    return (true, [])
+  }
+  let matched = c.allowed_w_origins.any(fn(w) { w.is_match(lower) })
+  (matched, [])
+}
+
+/// Reports whether `method` is permitted for cross-domain requests.
+pub fn (c: Cors) is_method_allowed(method: Str) -> Bool {
+  if c.allowed_methods.is_empty() {
+    return false
+  }
+  if method == "OPTIONS" {
+    return true
+  }
+  c.allowed_methods.contains(method)
+}
+
+/// Reports whether the requested header list is permitted by `allowed_headers`.
+pub fn (c: Cors) are_headers_allowed(req_headers: List[Str]) -> Bool {
+  if c.allowed_headers_all || req_headers.is_empty() {
+    return true
+  }
+  c.allowed_headers.accepts(req_headers)
+}
+
+fn (c: Cors) check_preflight(req: http.Request) -> (List[Str], CorsErr?) {
+  let origin = req.header(HEADER_ORIGIN) ?? ""
+  let (allowed, additional_vary) = c.is_origin_allowed(req, origin)
+  if origin.is_empty() {
+    return (additional_vary, Some(CorsErr.EmptyOrigin))
+  }
+  if !allowed {
+    return (additional_vary, Some(CorsErr.OriginNotAllowed(origin: origin)))
+  }
+  let req_method = req.header(HEADER_ACRM) ?? ""
+  if !c.is_method_allowed(req_method) {
+    return (additional_vary, Some(CorsErr.MethodNotAllowed(method: req_method)))
+  }
+  let req_headers = req.header_values(HEADER_ACRH)
+  if !req_headers.is_empty() && !c.are_headers_allowed(req_headers) {
+    return (additional_vary, Some(CorsErr.HeadersNotAllowed(headers: req_headers)))
+  }
+  (additional_vary, None)
+}
+
+fn with_vary(resp0: http.Response, base_vary: Str, additional_vary: List[Str]) -> http.Response {
+  var resp = resp0.add_header(HEADER_VARY, base_vary)
+  if !additional_vary.is_empty() {
+    resp = resp.add_header(HEADER_VARY, canonicalize_headers(additional_vary).join(", "))
+  }
+  resp
+}
+
+fn with_allow_origin(resp: http.Response, req: http.Request, allow_all_origins: Bool) -> http.Response {
+  if allow_all_origins {
+    resp.with_header(HEADER_ACAO, "*")
+  } else {
+    with_header_values(resp, HEADER_ACAO, req.header_values(HEADER_ORIGIN))
+  }
+}
+
+fn with_header_values(resp: http.Response, name: Str, values: List[Str]) -> http.Response {
+  if values.is_empty() {
+    return resp.without_header(name)
+  }
+  if values.len() == 1 {
+    return resp.with_header(name, values[0])
+  }
+  var out = resp.without_header(name)
+  for v in values {
+    out = out.add_header(name, v)
+  }
+  out
+}

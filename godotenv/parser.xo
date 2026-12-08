@@ -1,0 +1,319 @@
+// Lexer and parser for `.env` files, faithfully matching joho/godotenv.
+
+use std/regexp
+
+const CHAR_COMMENT: UInt8 = '#'
+const PREFIX_SINGLE_QUOTE: UInt8 = '\''
+const PREFIX_DOUBLE_QUOTE: UInt8 = '"'
+const EXPORT_PREFIX: Bytes = b"export"
+
+const ESCAPE_RE: regexp.Regex = regexp.must(r"\\.")
+const UNESCAPE_CHARS_RE: regexp.Regex = regexp.must(r"\\([^$])")
+const EXPAND_VAR_RE: regexp.Regex = regexp.must(r"(\\)?(\$)(\()?\{?([A-Z0-9_]+)?\}?")
+
+/// Parses `.env` content from `src` into a `Map[Str, Str]`, expanding
+/// variable references only against variables defined earlier in `src`.
+pub fn parse_bytes(src: Bytes) -> Map[Str, Str] ! DotenvErr {
+  parse_bytes_with(src, EmptyEnv{})
+}
+
+/// Parses `.env` content from `src` into a `Map[Str, Str]`, consulting
+/// `existing` when an expanded variable is not already present in `src`.
+pub fn parse_bytes_with[L: EnvLookup](src: Bytes, existing: L) -> Map[Str, Str] ! DotenvErr {
+  let normalized = src.replace(b"\r\n", b"\n")
+  var out: Map[Str, Str] = {}
+  var cutset = normalized
+  while true {
+    let start = get_statement_start(cutset) ?? break
+    let (key, after_key) = locate_key_name(start, normalized)?
+    let (val, left) = extract_var_value(after_key, normalized, out, existing)?
+    out.put(key, val)
+    cutset = left
+  }
+  out
+}
+
+/// Parses `.env` content from `src` into a `Map[Str, Str]`, consulting `env`
+/// when an expanded variable is not already present in `src`.
+pub fn parse_bytes_env(src: Bytes, env: Env) -> Map[Str, Str] ! DotenvErr uses env {
+  parse_bytes_with(src, mem_env_store_from_env(env))
+}
+
+/// Parses `.env` content from a `Str` into a `Map[Str, Str]`.
+pub fn unmarshal(text: Str) -> Map[Str, Str] ! DotenvErr {
+  parse_bytes(text.bytes())
+}
+
+/// Parses `.env` content from a `Str` into a `Map[Str, Str]`, consulting
+/// `existing` for fallback variable expansion.
+pub fn unmarshal_with[L: EnvLookup](text: Str, existing: L) -> Map[Str, Str] ! DotenvErr {
+  parse_bytes_with(text.bytes(), existing)
+}
+
+/// Parses `.env` content from a `Str` into a `Map[Str, Str]`, consulting `env`
+/// for fallback variable expansion.
+pub fn unmarshal_env(text: Str, env: Env) -> Map[Str, Str] ! DotenvErr uses env {
+  parse_bytes_env(text.bytes(), env)
+}
+
+/// Reads all bytes from an open `File` and parses them as `.env` entries.
+pub fn parse(file: File) -> Map[Str, Str] ! DotenvErr uses fs.read {
+  parse_with(file, EmptyEnv{})
+}
+
+/// Reads all bytes from an open `File` and parses them as `.env` entries,
+/// consulting `existing` for fallback variable expansion.
+pub fn parse_with[L: EnvLookup](file: File, existing: L) -> Map[Str, Str] ! DotenvErr uses fs.read {
+  let data = read_all_file(file)?
+  parse_bytes_with(data, existing)
+}
+
+/// Reads all bytes from an open `File` and parses them as `.env` entries,
+/// consulting `env` for fallback variable expansion.
+pub fn parse_env(file: File, env: Env) -> Map[Str, Str] ! DotenvErr uses (fs.read, env) {
+  let data = read_all_file(file)?
+  parse_bytes_env(data, env)
+}
+
+fn read_all_file(file: File) -> Bytes ! DotenvErr uses fs.read {
+  var buf = BytesBuilder.new()
+  while true {
+    let chunk = (file.read(32768)?) ?? break
+    if chunk.is_empty() {
+      break
+    }
+    buf.write(chunk)
+  }
+  buf.freeze()
+}
+
+// Skips whitespace and `#` comment lines until the next statement or EOF.
+fn get_statement_start(src: Bytes) -> Bytes? {
+  var cur = src
+  while true {
+    let pos = cur.find_where(fn(r) { !r.is_space() }) ?? return None
+    cur = cur[pos..]
+    if cur[0] != CHAR_COMMENT {
+      return Some(cur)
+    }
+    let nl = cur.find_where(fn(r) { r == '\n' }) ?? return None
+    cur = cur[nl..]
+  }
+  None
+}
+
+// Locates and validates the variable key name and returns `(key, rest)`.
+fn locate_key_name(src: Bytes, whole: Bytes) -> (Str, Bytes) ! DotenvErr {
+  var s = src.trim_start_where(is_space)
+  if let Some(trimmed) = s.cut_prefix(EXPORT_PREFIX) {
+    if trimmed.find_where(is_space) == Some(0) {
+      s = trimmed.trim_start_where(is_space)
+    }
+  }
+
+  var key = ""
+  var offset = 0
+  var i = 0
+  while i < s.len() {
+    let b = s[i]
+    let rchar = Rune.try(Int(b)) ?? '\u{FFFD}'
+    if is_space(rchar) {
+      i += 1
+      continue
+    }
+    if b == '=' || b == ':' {
+      key = s[0..i].to_str_lossy()
+      offset = i + 1
+      break
+    } else if b == '_' {
+      // underscore is valid in variable names
+    } else if rchar.is_letter() || rchar.is_number() || rchar == '.' || rchar == '-' {
+      i += 1
+      continue
+    } else {
+      let err_pos = whole.len() - (s.len() - i)
+      let ch_str = s[i..(i + 1)].to_str_lossy()
+      return Err(DotenvErr.UnexpectedChar(
+        line: line_at(whole, err_pos),
+        char: ch_str,
+        near: s.to_str_lossy(),
+      ))
+    }
+    i += 1
+  }
+
+  if s.is_empty() {
+    let err_pos = whole.len() - s.len()
+    return Err(DotenvErr.ZeroLengthString(line: line_at(whole, err_pos)))
+  }
+
+  let clean_key = key.trim_end().clone()
+  let cutset = s[offset..].trim_start_where(is_space)
+  (clean_key, cutset)
+}
+
+// Extracts an unquoted, single-quoted, or double-quoted value and returns `(value, rest)`.
+fn extract_var_value[L: EnvLookup](
+  src: Bytes,
+  whole: Bytes,
+  vars: Map[Str, Str],
+  existing: L,
+) -> (Str, Bytes) ! DotenvErr {
+  let quote = match has_quote_prefix(src) {
+    Some(q) => q
+    None => {
+      let end_of_line = match src.find_where(is_line_end) {
+        Some(idx) => idx
+        None => {
+          if src.is_empty() {
+            return ("", b"")
+          }
+          src.len()
+        }
+      }
+      let line = src[0..end_of_line].runes()
+      var end_of_var = line.len()
+      if end_of_var == 0 {
+        return ("", src[end_of_line..])
+      }
+      var i = 0
+      while i < end_of_var {
+        if line[i] == '#' {
+          if i > 0 && is_space(line[i - 1]) {
+            end_of_var = i
+            break
+          }
+        }
+        i += 1
+      }
+      var bb = BytesBuilder.with_capacity(end_of_line)
+      var k = 0
+      while k < end_of_var {
+        bb.write_rune(line[k])
+        k += 1
+      }
+      let trimmed = bb.freeze().to_str_lossy().trim_where(is_space).clone()
+      let val = expand_variables(trimmed, vars, existing)
+      return (val, src[end_of_line..])
+    }
+  }
+
+  var i = 1
+  while i < src.len() {
+    if src[i] != quote {
+      i += 1
+      continue
+    }
+    var backslashes = 0
+    var j = i - 1
+    while j >= 0 && src[j] == '\\' {
+      backslashes += 1
+      j -= 1
+    }
+    if backslashes % 2 == 1 {
+      i += 1
+      continue
+    }
+    let inner = src[1..i].to_str_lossy().clone()
+    let val = if quote == PREFIX_DOUBLE_QUOTE {
+      expand_variables(expand_escapes(inner), vars, existing)
+    } else {
+      inner
+    }
+    return (val, src[(i + 1)..])
+  }
+
+  let val_end = src.find_where(fn(r) { r == '\n' }) ?? src.len()
+  let start_pos = whole.len() - src.len()
+  Err(DotenvErr.UnterminatedQuote(
+    line: line_at(whole, start_pos),
+    near: src[0..val_end].to_str_lossy(),
+  ))
+}
+
+fn has_quote_prefix(src: Bytes) -> UInt8? {
+  if src.is_empty() {
+    return None
+  }
+  let prefix = src[0]
+  if prefix == PREFIX_DOUBLE_QUOTE || prefix == PREFIX_SINGLE_QUOTE {
+    Some(prefix)
+  } else {
+    None
+  }
+}
+
+fn expand_escapes(s: Str) -> Str {
+  let out = ESCAPE_RE.replace_all_with(s, fn(m: Str) -> Str {
+    if m == "\\n" {
+      "\n"
+    } else if m == "\\r" {
+      "\r"
+    } else {
+      m
+    }
+  })
+  UNESCAPE_CHARS_RE.replace_all(out, "$1")
+}
+
+fn expand_variables[L: EnvLookup](
+  v: Str,
+  vars: Map[Str, Str],
+  existing: L,
+) -> Str {
+  let matches = EXPAND_VAR_RE.captures_all_index(v)
+  if matches.is_empty() {
+    return v
+  }
+  var b = StrBuilder.new()
+  var last_end = 0
+  for caps in matches {
+    let (m_start, m_end) = caps[0] ?? continue
+    b.write(v[last_end..m_start])
+    last_end = m_end
+    let g1 = match caps[1] {
+      Some((s, e)) => v[s..e]
+      None => ""
+    }
+    let g2 = match caps[2] {
+      Some((s, e)) => v[s..e]
+      None => ""
+    }
+    let g4 = match caps[4] {
+      Some((s, e)) => v[s..e]
+      None => ""
+    }
+    if g1 == "\\" || g2 == "(" {
+      b.write(v[(m_start + 1)..m_end])
+    } else if !g4.is_empty() {
+      match vars.get(g4) {
+        Some(val) => b.write(val)
+        None => b.write(existing.get(g4) ?? "")
+      }
+    } else {
+      b.write(v[m_start..m_end])
+    }
+  }
+  b.write(v[last_end..])
+  b.freeze()
+}
+
+// Horizontal/non-line-break whitespace matching Go godotenv's isSpace.
+fn is_space(r: Rune) -> Bool {
+  r == '\t' || r == '\x0b' || r == '\x0c' || r == '\r' || r == ' ' || r == '\u{85}' || r == '\u{A0}'
+}
+
+fn is_line_end(r: Rune) -> Bool {
+  r == '\n' || r == '\r'
+}
+
+fn line_at(whole: Bytes, offset: Int) -> Int {
+  let clamped = if offset < 0 {
+    0
+  } else if offset > whole.len() {
+    whole.len()
+  } else {
+    offset
+  }
+  1 + whole[0..clamped].count(b"\n")
+}

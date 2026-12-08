@@ -1,0 +1,132 @@
+// Tests for bytes.xo ported from bytes_test.go.
+
+test "parse_bytes" {
+  let cases: List[(Str, UInt64)] = [
+    ("42", 42),
+    ("42MB", 42000000),
+    ("42MiB", 44040192),
+    ("42mb", 42000000),
+    ("42mib", 44040192),
+    ("42MIB", 44040192),
+    ("42 MB", 42000000),
+    ("42 MiB", 44040192),
+    ("42 mb", 42000000),
+    ("42 mib", 44040192),
+    ("42 MIB", 44040192),
+    ("42.5MB", 42500000),
+    ("42.5MiB", 44564480),
+    ("42.5 MB", 42500000),
+    ("42.5 MiB", 44564480),
+    ("42M", 42000000),
+    ("42Mi", 44040192),
+    ("42m", 42000000),
+    ("42mi", 44040192),
+    ("42MI", 44040192),
+    ("42 M", 42000000),
+    ("42 Mi", 44040192),
+    ("42 m", 42000000),
+    ("42 mi", 44040192),
+    ("42 MI", 44040192),
+    ("42.5M", 42500000),
+    ("42.5Mi", 44564480),
+    ("42.5 M", 42500000),
+    ("42.5 Mi", 44564480),
+    ("1,005.03 MB", 1005030000),
+    ("12.5 EB", UInt64(12.5 * Float(E_BYTE))),
+    ("12.5 E", UInt64(12.5 * Float(E_BYTE))),
+    ("12.5 EiB", UInt64(12.5 * Float(EI_BYTE))),
+  ]
+  for (input, exp) in cases {
+    let got = parse_bytes(input)?
+    expect(got) == exp
+  }
+}
+
+test "parse_bytes errors" {
+  expect(parse_bytes("84 JB").is_err())
+  expect(parse_bytes("").is_err())
+  expect(parse_bytes("16 EiB").is_err())
+  expect(parse_bytes("18446744073709551616 EB").is_err())
+  expect(parse_bytes("184467440737095516150 EB").is_err())
+}
+
+test "parse_bytes exact integers" {
+  let cases: List[(Str, UInt64)] = [
+    ("9007199254740993", 9007199254740993),
+    ("9007199254740993B", 9007199254740993),
+    ("18446744073709551615", 18446744073709551615),
+    ("18446744073709551615 B", 18446744073709551615),
+  ]
+  for (input, exp) in cases {
+    let got = parse_bytes(input)?
+    expect(got) == exp
+  }
+}
+
+test "bytes and ibytes formatting" {
+  let cases: List[(Str, Str)] = [
+    (bytes(0), "0 B"),
+    (bytes(1), "1 B"),
+    (bytes(803), "803 B"),
+    (bytes(999), "999 B"),
+    (bytes(1024), "1.0 kB"),
+    (bytes(9999), "10 kB"),
+    (bytes(M_BYTE - BYTE), "1.0 MB"),
+    (bytes(1024 * 1024), "1.0 MB"),
+    (bytes(G_BYTE - K_BYTE), "1.0 GB"),
+    (bytes(G_BYTE), "1.0 GB"),
+    (bytes(T_BYTE - M_BYTE), "1.0 TB"),
+    (bytes(9999 * 1000), "10 MB"),
+    (bytes(T_BYTE), "1.0 TB"),
+    (bytes(P_BYTE - T_BYTE), "999 TB"),
+    (bytes(P_BYTE), "1.0 PB"),
+    (bytes(E_BYTE - P_BYTE), "999 PB"),
+    (bytes(E_BYTE), "1.0 EB"),
+    (bytes_n(1234, 3), "1.23 kB"),
+    (bytes(31350000), "31 MB"),
+    (bytes(31450000), "31 MB"),
+    (ibytes(0), "0 B"),
+    (ibytes(1), "1 B"),
+    (ibytes(803), "803 B"),
+    (ibytes(1023), "1023 B"),
+    (ibytes(1024), "1.0 KiB"),
+    (ibytes(MI_BYTE - I_BYTE), "1.0 MiB"),
+    (ibytes(1024 * 1024), "1.0 MiB"),
+    (ibytes(GI_BYTE - KI_BYTE), "1.0 GiB"),
+    (ibytes(GI_BYTE), "1.0 GiB"),
+    (ibytes(TI_BYTE - MI_BYTE), "1.0 TiB"),
+    (ibytes(TI_BYTE), "1.0 TiB"),
+    (ibytes(PI_BYTE - TI_BYTE), "1023 TiB"),
+    (ibytes(PI_BYTE), "1.0 PiB"),
+    (ibytes(EI_BYTE - PI_BYTE), "1023 PiB"),
+    (ibytes(EI_BYTE), "1.0 EiB"),
+    (ibytes(UInt64(5.5 * Float(GI_BYTE))), "5.5 GiB"),
+    (bytes(UInt64(5.5 * Float(G_BYTE))), "5.5 GB"),
+    (ibytes_n(123456789, 3), "118 MiB"),
+    (ibytes_n(123456789, 6), "117.738 MiB"),
+  ]
+  for (got, want) in cases {
+    expect(got) == want
+  }
+}
+
+test "bytes promote rounded units" {
+  let cases: List[(Str, Str)] = [
+    (bytes(999499), "999 kB"),
+    (bytes(999500), "1.0 MB"),
+    (bytes(M_BYTE - 1), "1.0 MB"),
+    (ibytes(MI_BYTE - 513), "1023 KiB"),
+    (ibytes(MI_BYTE - 512), "1.0 MiB"),
+    (ibytes(MI_BYTE - 1), "1.0 MiB"),
+    (bytes_n(999500, 3), "1.00 MB"),
+    (bytes_n(999949, 4), "999.9 kB"),
+    (bytes_n(999950, 4), "1.000 MB"),
+    (ibytes_n(MI_BYTE - 1, 5), "1.0000 MiB"),
+    (bytes_n(999500, 0), "1 MB"),
+    (bytes(UInt64.max), "18 EB"),
+    (ibytes(UInt64.max), "16 EiB"),
+  ]
+  for (got, want) in cases {
+    expect(got) == want
+  }
+}

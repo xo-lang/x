@@ -1,0 +1,181 @@
+// Request concurrency throttling middleware matching go-chi/chi/v5/middleware/throttle.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+const ERR_CAPACITY_EXCEEDED: Str = "Server capacity exceeded."
+const ERR_TIMED_OUT: Str = "Timed out while waiting for a pending request to complete."
+const ERR_CONTEXT_CANCELED: Str = "Context was canceled."
+
+/// Configuration options for `throttle_with_opts`.
+pub struct ThrottleOpts {
+  pub retry_after_fn: (fn(Bool) -> Duration uses sync)?
+  pub limit: Int
+  pub backlog_limit: Int
+  pub backlog_timeout: Duration
+  pub status_code: Int
+}
+
+/// Creates `ThrottleOpts` with sensible defaults matching chi (`429 Too Many Requests`, `60s` backlog timeout).
+pub fn throttle_opts(
+  limit: Int,
+  backlog_limit: Int = 0,
+  backlog_timeout: Duration = 60s,
+  status_code: Int = 429,
+  retry_after_fn: (fn(Bool) -> Duration uses sync)? = None,
+) -> ThrottleOpts {
+  ThrottleOpts{
+    retry_after_fn: retry_after_fn,
+    limit: limit,
+    backlog_limit: backlog_limit,
+    backlog_timeout: backlog_timeout,
+    status_code: status_code,
+  }
+}
+
+struct Throttler {
+  tokens: Chan[()]
+  backlog_tokens: Chan[()]
+  retry_after_fn: (fn(Bool) -> Duration uses sync)?
+  backlog_timeout: Duration
+  status_code: Int
+}
+
+/// Limits the number of concurrent in-flight requests to `limit`.
+pub fn throttle(limit: Int) -> routectx.Middleware {
+  throttle_with_opts(throttle_opts(limit))
+}
+
+/// Limits concurrent in-flight requests to `limit` with a pending queue of up to `backlog_limit`
+/// waiting up to `backlog_timeout`.
+pub fn throttle_backlog(limit: Int, backlog_limit: Int, backlog_timeout: Duration) -> routectx.Middleware {
+  throttle_with_opts(throttle_opts(limit, backlog_limit, backlog_timeout))
+}
+
+/// Creates throttling middleware from explicit `ThrottleOpts`.
+///
+/// Uses bounded channels (`Chan[()]`) so `limit` and `backlog_limit` are enforced across tasks
+/// under `uses sync`.
+pub fn throttle_with_opts(opts: ThrottleOpts) -> routectx.Middleware {
+  if opts.limit < 1 {
+    fault("chi/middleware: Throttle expects limit > 0")
+  }
+  if opts.backlog_limit < 0 {
+    fault("chi/middleware: Throttle expects backlogLimit to be positive")
+  }
+
+  let status_code = if opts.status_code == 0 { 429 } else { opts.status_code }
+  let total_backlog = opts.limit + opts.backlog_limit
+  let t = Throttler{
+    tokens: Chan[()].new(opts.limit),
+    backlog_tokens: Chan[()].new(total_backlog),
+    retry_after_fn: opts.retry_after_fn,
+    backlog_timeout: opts.backlog_timeout,
+    status_code: status_code,
+  }
+
+  var i = 0
+  while i < total_backlog {
+    if i < opts.limit {
+      let _ = t.tokens.try_send(())
+    }
+    let _ = t.backlog_tokens.try_send(())
+    i += 1
+  }
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      t.serve_req(req, next)
+    }
+  }
+}
+
+/// Clock-aware throttling execution supporting real timer deadlines (`after opts.backlog_timeout`).
+pub fn (t: Throttler) serve_with_clock(
+  req: http.Request,
+  clock: Clock[clock],
+  next: routectx.Handler,
+) -> http.Response uses clock {
+  let gone = req.gone()
+  if gone.try_recv().is_some() {
+    return t.rejected_response(ERR_CONTEXT_CANCELED, true)
+  }
+
+  if !t.backlog_tokens.try_recv().is_some() {
+    return t.rejected_response(ERR_CAPACITY_EXCEEDED, false)
+  }
+  defer t.release_backlog()
+
+  if t.tokens.try_recv().is_some() {
+    defer t.release_token()
+    return next(req)
+  }
+
+  if t.backlog_timeout <= 0s {
+    return t.rejected_response(ERR_TIMED_OUT, false)
+  }
+
+  select {
+    _ = t.tokens.recv() => {
+      defer t.release_token()
+      next(req)
+    }
+    _ = gone.recv() => {
+      t.rejected_response(ERR_CONTEXT_CANCELED, true)
+    }
+    after t.backlog_timeout => {
+      t.rejected_response(ERR_TIMED_OUT, false)
+    }
+  }
+}
+
+fn (t: Throttler) serve_req(req: http.Request, next: routectx.Handler) -> http.Response {
+  let gone = req.gone()
+  if gone.try_recv().is_some() {
+    return t.rejected_response(ERR_CONTEXT_CANCELED, true)
+  }
+
+  if !t.backlog_tokens.try_recv().is_some() {
+    return t.rejected_response(ERR_CAPACITY_EXCEEDED, false)
+  }
+  defer t.release_backlog()
+
+  if t.tokens.try_recv().is_some() {
+    defer t.release_token()
+    return next(req)
+  }
+
+  // Wait for an active slot or client cancellation.
+  select {
+    _ = t.tokens.recv() => {
+      defer t.release_token()
+      next(req)
+    }
+    _ = gone.recv() => {
+      t.rejected_response(ERR_CONTEXT_CANCELED, true)
+    }
+  }
+}
+
+fn (t: Throttler) release_backlog() {
+  let _ = t.backlog_tokens.try_send(())
+}
+
+fn (t: Throttler) release_token() {
+  let _ = t.tokens.try_send(())
+}
+
+fn (t: Throttler) rejected_response(msg: Str, ctx_done: Bool) -> http.Response {
+  var resp = http.error_page(t.status_code, msg)
+  if let Some(rafn) = t.retry_after_fn {
+    let delay = rafn(ctx_done)
+    var secs = delay / 1s
+    if delay < 0s {
+      secs = 0
+    } else if (delay - (secs * 1s)) != 0s {
+      secs += 1
+    }
+    resp = resp.with_header("Retry-After", secs.display())
+  }
+  resp
+}

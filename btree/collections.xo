@@ -1,0 +1,368 @@
+// FIFO Queue, LIFO Stack, and double-ended Deque backed by BTree[T]
+// (matching `tidwall/btree` queue.go, stack.go, and deque.go).
+
+/// A FIFO (first-in, first-out) queue backed by a B-tree with O(log n)
+/// push, pop, and random-access indexing, plus O(1) copy-on-write cloning.
+pub struct Queue[T] {
+  tree: BTree[T]
+  eq_fn: fn(T, T) -> Bool
+}
+
+/// Creates a `Queue[T]` for any `Eq` type `T` with minimum `degree >= 2`.
+pub fn new_queue[T: Eq](degree: Int = DEFAULT_DEGREE) -> Queue[T] {
+  Queue[T]{
+    tree: new_positional(degree),
+    eq_fn: fn(a: T, b: T) -> Bool { a == b },
+  }
+}
+
+/// Creates a `Queue[T]` using a custom equality predicate `eq` for `contains`.
+pub fn new_queue_by[T](eq: fn(T, T) -> Bool, degree: Int = DEFAULT_DEGREE) -> Queue[T] {
+  Queue[T]{
+    tree: new_positional(degree),
+    eq_fn: eq,
+  }
+}
+
+/// Appends `item` to the back of the queue.
+pub fn (var q: Queue[T]) push(item: T) {
+  q.tree.push_back_raw(item)
+}
+
+/// Removes and returns the front item, or `None` if the queue is empty.
+pub fn (var q: Queue[T]) pop() -> T? {
+  q.tree.pop_front()
+}
+
+/// Removes and returns the front item if `cond(front)` returns `true`.
+pub fn (var q: Queue[T]) pop_where[fx: Effects](cond: fn(T) -> Bool uses fx) -> T? uses fx {
+  if let Some(v) = q.front() {
+    if cond(v) {
+      return q.pop()
+    }
+  }
+  None
+}
+
+/// Returns the front item without removing it, or `None` if empty.
+pub fn (q: Queue[T]) front() -> T? {
+  q.tree.front()
+}
+
+/// Returns the item at 0-based offset `pos` from the front, or `None` if out of bounds.
+pub fn (q: Queue[T]) at(pos: Int) -> T? {
+  q.tree.get_at(pos)
+}
+
+/// Returns the number of items in the queue.
+pub fn (q: Queue[T]) len() -> Int {
+  q.tree.len()
+}
+
+/// Returns `true` if the queue is empty.
+pub fn (q: Queue[T]) is_empty() -> Bool {
+  q.tree.is_empty()
+}
+
+/// Removes all items from the queue.
+pub fn (var q: Queue[T]) clear() {
+  q.tree.clear()
+}
+
+/// Returns an O(1) copy-on-write clone of the queue.
+pub fn (q: Queue[T]) clone() -> Queue[T] {
+  q
+}
+
+/// Returns all items from front to back as a `List[T]`.
+pub fn (q: Queue[T]) to_list() -> List[T] {
+  q.tree.items()
+}
+
+/// Returns `true` if any element equals `item`.
+pub fn (q: Queue[T]) contains(item: T) -> Bool {
+  let eq = q.eq_fn
+  var it = q.tree.iter()
+  if !it.first() {
+    return false
+  }
+  while true {
+    if let Some(v) = it.item() {
+      if eq(v, item) {
+        return true
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  false
+}
+
+/// Returns `true` if `pred` holds for any element in the queue.
+pub fn (q: Queue[T]) contains_by[fx: Effects](pred: fn(T) -> Bool uses fx) -> Bool uses fx {
+  var it = q.tree.iter()
+  if !it.first() {
+    return false
+  }
+  while true {
+    if let Some(v) = it.item() {
+      if pred(v) {
+        return true
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  false
+}
+
+/// Verifies the underlying B-tree structure of the queue.
+pub fn (q: Queue[T]) sane() -> Bool {
+  q.tree.sane()
+}
+
+/// A LIFO (last-in, first-out) stack backed by a B-tree with O(log n)
+/// push, pop, and random-access indexing from the top, plus O(1) CoW cloning.
+pub struct Stack[T] {
+  tree: BTree[T]
+  eq_fn: fn(T, T) -> Bool
+}
+
+/// Creates a `Stack[T]` for any `Eq` type `T` with minimum `degree >= 2`.
+pub fn new_stack[T: Eq](degree: Int = DEFAULT_DEGREE) -> Stack[T] {
+  Stack[T]{
+    tree: new_positional(degree),
+    eq_fn: fn(a: T, b: T) -> Bool { a == b },
+  }
+}
+
+/// Creates a `Stack[T]` using a custom equality predicate `eq` for `contains`.
+pub fn new_stack_by[T](eq: fn(T, T) -> Bool, degree: Int = DEFAULT_DEGREE) -> Stack[T] {
+  Stack[T]{
+    tree: new_positional(degree),
+    eq_fn: eq,
+  }
+}
+
+/// Pushes `item` onto the top of the stack.
+pub fn (var s: Stack[T]) push(item: T) {
+  s.tree.push_back_raw(item)
+}
+
+/// Removes and returns the top item, or `None` if the stack is empty.
+pub fn (var s: Stack[T]) pop() -> T? {
+  s.tree.pop_back()
+}
+
+/// Removes and returns the top item if `cond(top)` returns `true`.
+pub fn (var s: Stack[T]) pop_where[fx: Effects](cond: fn(T) -> Bool uses fx) -> T? uses fx {
+  if let Some(v) = s.top() {
+    if cond(v) {
+      return s.pop()
+    }
+  }
+  None
+}
+
+/// Returns the top item without removing it, or `None` if empty.
+pub fn (s: Stack[T]) top() -> T? {
+  s.tree.back()
+}
+
+/// Returns the item at 0-based `pos` from the top (`0` is `top()`), or `None` if out of bounds.
+pub fn (s: Stack[T]) at(pos: Int) -> T? {
+  s.tree.get_at(s.tree.len() - pos - 1)
+}
+
+/// Returns the number of items on the stack.
+pub fn (s: Stack[T]) len() -> Int {
+  s.tree.len()
+}
+
+/// Returns `true` if the stack is empty.
+pub fn (s: Stack[T]) is_empty() -> Bool {
+  s.tree.is_empty()
+}
+
+/// Removes all items from the stack.
+pub fn (var s: Stack[T]) clear() {
+  s.tree.clear()
+}
+
+/// Returns an O(1) copy-on-write clone of the stack.
+pub fn (s: Stack[T]) clone() -> Stack[T] {
+  s
+}
+
+/// Returns all items from top to bottom as a `List[T]`.
+pub fn (s: Stack[T]) to_list() -> List[T] {
+  var out = List[T].with_capacity(s.tree.len())
+  var it = s.tree.iter()
+  if !it.last() {
+    return out
+  }
+  while true {
+    if let Some(v) = it.item() {
+      out.push(v)
+    }
+    if !it.prev() {
+      break
+    }
+  }
+  out
+}
+
+/// Returns `true` if any element equals `item`.
+pub fn (s: Stack[T]) contains(item: T) -> Bool {
+  let eq = s.eq_fn
+  var it = s.tree.iter()
+  if !it.last() {
+    return false
+  }
+  while true {
+    if let Some(v) = it.item() {
+      if eq(v, item) {
+        return true
+      }
+    }
+    if !it.prev() {
+      break
+    }
+  }
+  false
+}
+
+/// Verifies the underlying B-tree structure of the stack.
+pub fn (s: Stack[T]) sane() -> Bool {
+  s.tree.sane()
+}
+
+/// A double-ended queue backed by a B-tree with O(log n) front/back push, pop,
+/// and random-access indexing, plus O(1) copy-on-write cloning.
+pub struct Deque[T] {
+  tree: BTree[T]
+  eq_fn: fn(T, T) -> Bool
+}
+
+/// Creates a `Deque[T]` for any `Eq` type `T` with minimum `degree >= 2`.
+pub fn new_deque[T: Eq](degree: Int = DEFAULT_DEGREE) -> Deque[T] {
+  Deque[T]{
+    tree: new_positional(degree),
+    eq_fn: fn(a: T, b: T) -> Bool { a == b },
+  }
+}
+
+/// Creates a `Deque[T]` using a custom equality predicate `eq` for `contains`.
+pub fn new_deque_by[T](eq: fn(T, T) -> Bool, degree: Int = DEFAULT_DEGREE) -> Deque[T] {
+  Deque[T]{
+    tree: new_positional(degree),
+    eq_fn: eq,
+  }
+}
+
+/// Inserts `item` at the front of the deque.
+pub fn (var d: Deque[T]) push_front(item: T) {
+  d.tree.push_front_raw(item)
+}
+
+/// Appends `item` to the back of the deque.
+pub fn (var d: Deque[T]) push_back(item: T) {
+  d.tree.push_back_raw(item)
+}
+
+/// Removes and returns the front item, or `None` if empty.
+pub fn (var d: Deque[T]) pop_front() -> T? {
+  d.tree.pop_front()
+}
+
+/// Removes and returns the back item, or `None` if empty.
+pub fn (var d: Deque[T]) pop_back() -> T? {
+  d.tree.pop_back()
+}
+
+/// Removes and returns the front item if `cond(front)` returns `true`.
+pub fn (var d: Deque[T]) pop_front_where[fx: Effects](cond: fn(T) -> Bool uses fx) -> T? uses fx {
+  if let Some(v) = d.front() {
+    if cond(v) {
+      return d.pop_front()
+    }
+  }
+  None
+}
+
+/// Removes and returns the back item if `cond(back)` returns `true`.
+pub fn (var d: Deque[T]) pop_back_where[fx: Effects](cond: fn(T) -> Bool uses fx) -> T? uses fx {
+  if let Some(v) = d.back() {
+    if cond(v) {
+      return d.pop_back()
+    }
+  }
+  None
+}
+
+/// Returns the front item without removing it, or `None` if empty.
+pub fn (d: Deque[T]) front() -> T? {
+  d.tree.front()
+}
+
+/// Returns the back item without removing it, or `None` if empty.
+pub fn (d: Deque[T]) back() -> T? {
+  d.tree.back()
+}
+
+/// Returns the item at 0-based `pos` from the front, or `None` if out of bounds.
+pub fn (d: Deque[T]) at(pos: Int) -> T? {
+  d.tree.get_at(pos)
+}
+
+/// Returns the number of items in the deque.
+pub fn (d: Deque[T]) len() -> Int {
+  d.tree.len()
+}
+
+/// Returns `true` if the deque is empty.
+pub fn (d: Deque[T]) is_empty() -> Bool {
+  d.tree.is_empty()
+}
+
+/// Removes all items from the deque.
+pub fn (var d: Deque[T]) clear() {
+  d.tree.clear()
+}
+
+/// Returns an O(1) copy-on-write clone of the deque.
+pub fn (d: Deque[T]) clone() -> Deque[T] {
+  d
+}
+
+/// Returns all items from front to back as a `List[T]`.
+pub fn (d: Deque[T]) to_list() -> List[T] {
+  d.tree.items()
+}
+
+/// Returns `true` if any element equals `item`.
+pub fn (d: Deque[T]) contains(item: T) -> Bool {
+  let eq = d.eq_fn
+  var it = d.tree.iter()
+  if !it.first() {
+    return false
+  }
+  while true {
+    if let Some(v) = it.item() {
+      if eq(v, item) {
+        return true
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  false
+}
+
+/// Verifies the underlying B-tree structure of the deque.
+pub fn (d: Deque[T]) sane() -> Bool {
+  d.tree.sane()
+}

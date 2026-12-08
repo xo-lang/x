@@ -1,0 +1,305 @@
+// Comprehensive TOML 1.0 specification tests ported from BurntSushi/toml
+// toml_test.go and official TOML 1.0 valid/invalid test suites.
+
+const CARGO_TOML_DOC: Str = r#"
+[workspace]
+resolver = "2"
+members = [
+  "crates/*",
+  "credential/*",
+  "benches/benchsuite",
+  "benches/capture",
+]
+exclude = [
+  "target/", # exclude bench testing
+]
+
+[workspace.package]
+rust-version = "1.72.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cargo = { path = "" }
+flate2 = { version = "1.0.27", default-features = false, features = ["zlib"] }
+gix = { version = "0.45.1", default-features = false, features = ["blocking-http-transport-curl", "progress-tree"] }
+gix-features-for-configuration-only = { version = "0.30.0", package = "gix-features", features = [ "parallel" ] }
+openssl ="0.10.57"
+
+[package]
+name = "cargo"
+version = "0.75.0"
+edition.workspace = true
+license.workspace = true
+description = """
+Cargo, a package manager for Rust.
+"""
+
+[dependencies]
+cargo-platform.workspace = true
+curl = { workspace = true, features = ["http2"] }
+
+[target.'cfg(not(windows))'.dependencies]
+openssl = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+workspace = true
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+]
+
+[[bin]]
+name = "cargo"
+test = false
+doc = false
+
+[features]
+all-static = ['vendored-openssl', 'curl/static-curl', 'curl/force-system-lib-on-osx']
+"#
+
+test "Cargo.toml complex document decodes and roundtrips cleanly" {
+  let (val, md) = decode(CARGO_TOML_DOC)?
+  expect(md.is_defined(["workspace", "resolver"])) == true
+  expect(md.is_defined(["package", "edition", "workspace"])) == true
+  expect(md.table_type(["bin"])) == "ArrayHash"
+  expect(md.table_type(["workspace", "dependencies", "flate2"])) == "Hash"
+  expect(md.table_type(["target", "cfg(not(windows))", "dependencies"])) == "Hash"
+
+  let pkg_desc = val.get("package")?.get("description")?.as_str()?
+  expect(pkg_desc) == "Cargo, a package manager for Rust.\n"
+
+  let encoded = Encoder{}.encode(val)?
+  let (roundtrip, _) = decode(encoded)?
+  expect(toml_value_equal(val, roundtrip)) == true
+}
+
+test "MetaData matches BurntSushi/toml metaTests" {
+  let cases: List[(Str, Str)] = [
+    (
+      "[a.b.c]\nanswer = 42\n[a]\nbetter = 43\n",
+      "a.b.c: Hash\na.b.c.answer: Integer\na: Hash\na.better: Integer",
+    ),
+    (
+      "[a]\nbetter = 43\n[a.b.c]\nanswer = 42\n",
+      "a: Hash\na.better: Integer\na.b.c: Hash\na.b.c.answer: Integer",
+    ),
+    (
+      "sectioN = \"a\"\n[section]\nname = \"b\"\nNAME = \"c\"\nName = \"d\"\n[Section]\nname = \"e\"\n\"μ\" = \"f\"\n\"Μ\" = \"g\"\nM = \"h\"\n",
+      "sectioN: String\nsection: Hash\nsection.name: String\nsection.NAME: String\nsection.Name: String\nSection: Hash\nSection.name: String\nSection.\"μ\": String\nSection.\"Μ\": String\nSection.M: String",
+    ),
+    (
+      "name.first = \"A\"\nname.last = \"B\"\nmany.dots.dot.dot.dot = 42\n",
+      "name.first: String\nname.last: String\nmany.dots.dot.dot.dot: Integer",
+    ),
+    (
+      "top.key = 1\n[tbl]\na.b.c = 42.666\n[a.few.dots]\npolka.dot = \"again?\"\npolka.dance-with = \"Dot\"\n",
+      "top.key: Integer\ntbl: Hash\ntbl.a.b.c: Float\na.few.dots: Hash\na.few.dots.polka.dot: String\na.few.dots.polka.dance-with: String",
+    ),
+    (
+      "top.key = 1\n[[arr]]\na.b.c = 1\na.b.d = 2\n[[arr]]\na.b.c = 3\na.b.d = 4\n",
+      "top.key: Integer\narr: ArrayHash\narr.a.b.c: Integer\narr.a.b.d: Integer\narr: ArrayHash\narr.a.b.c: Integer\narr.a.b.d: Integer",
+    ),
+    ("\"\" = \"blank\"\n", "\"\": String"),
+    (
+      "[[albums.songs]]\nname = \"a\"\n",
+      "albums.songs: ArrayHash\nalbums.songs.name: String",
+    ),
+    (
+      "[a]\n",
+      "a: Hash",
+    ),
+    (
+      "[true]\n[false]\n[inf]\n[nan]\n",
+      "true: Hash\nfalse: Hash\ninf: Hash\nnan: Hash",
+    ),
+    (
+      "[a.b.c]\n[a.\"b.c\"]\n[a.\"d.e\"]\n[a.\" x \"]\n[d.e.f]\n[g.h.i]\n[j.\"ʞ\".l]\n[x.1.2]\n",
+      "a.b.c: Hash\na.\"b.c\": Hash\na.\"d.e\": Hash\na.\" x \": Hash\nd.e.f: Hash\ng.h.i: Hash\nj.\"ʞ\".l: Hash\nx.1.2: Hash",
+    ),
+    (
+      "[x.y.z.w]\na = 1\nb = 2\n[x]\nc = 3\nd = 4\n",
+      "x.y.z.w: Hash\nx.y.z.w.a: Integer\nx.y.z.w.b: Integer\nx: Hash\nx.c: Integer\nx.d: Integer",
+    ),
+  ]
+
+  for (doc, want) in cases {
+    let (_, md) = decode(doc)?
+    var lines: List[Str] = []
+    for k in md.keys() {
+      lines.push("${k}: ${md.table_type(k.parts())}")
+    }
+    expect(lines.join("\n")) == want
+  }
+}
+
+test "valid TOML 1.0 strings, escapes, numbers, arrays, tables, and roundtrips" {
+  let valid_docs: List[Str] = [
+    "",
+    "# comment only",
+    "a = 1\r\nb = 2\r\n",
+    "s1 = \"hello\\b\\t\\n\\f\\r\\\"\\\\\\u00e9\\U0001F600\"\ns2 = 'raw\\n\\t'\n",
+    "ml1 = \"\"\"\nline1\nline2\"\"\"\nml2 = \"\"\"\\\n   trimmed  \\\n   end\"\"\"\n",
+    "ml_q = \"\"\"lol\\\"\"\"\"\"\"\nml_q4 = \"\"\"four\"\"\"\"\nml_q5 = \"\"\"five\"\"\"\"\"\n",
+    "ml_bs = \"\"\"a \\\\\\\nb\"\"\"\n",
+    "raw_ml1 = '''\nfirst\\n'''\nraw_ml2 = '''''two'''''\n",
+    "dec = 1_000_000\nneg = -9223372036854775808\npos = +9223372036854775807\nz = -0\npz = +0\n",
+    "hex = 0xDEAD_BEEF\noct = 0o7_5_5\nbin = 0b1101_0110\n",
+    "f1 = 1_000.5_5\nf2 = 3.14e-02\nf3 = -0.0\nf4 = +0e0\nf5 = inf\nf6 = -inf\nf7 = nan\nf8 = -nan\n",
+    "arr = [ 1, 2, 3, ]\nmixed = [ 1, \"two\", 3.0, { k = true }, [4, 5] ]\n",
+    "nested_inline = { a = { b = 1 }, c.d = 2, c.e = 3 }\n",
+    "arr_arr_tbl = [ [ {} ], [ { one = 1 }, { two = 2 } ] ]\n",
+    "[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n[fruit.apple.texture]\nsmooth = true\n",
+    "[fruit]\napple.color = \"red\"\n[[fruit.apple.seeds]]\nsize = 2\n",
+    "[[a.b]]\nx = 1\n[a]\ny = 2\n",
+    "''.x = \"empty.x\"\nx.\"\" = \"x.empty\"\n[a]\n\"\".'' = \"empty.empty\"\n",
+    "2001-02-03 = 1\na.2001-02-08 = 7\n[2002-01-02]\nk = 10\n",
+    "3.14159 = \"pi\"\n",
+  ]
+  for doc in valid_docs {
+    let (v, _) = decode(doc)?
+    let out = Encoder{}.encode(v)?
+    let (v2, _) = decode(out)?
+    expect(toml_value_equal(v, v2)) == true
+  }
+}
+
+test "invalid TOML 1.0 table, dotted-key, and inline-table immutability rules" {
+  let invalid_docs: List[Str] = [
+    // Duplicate and conflicting tables
+    "[a]\nb = 1\n[a]\nc = 2\n",
+    "[fruit]\ntype = \"apple\"\n[fruit.type]\napple = \"yes\"\n",
+    "[fruit]\napple.color = \"red\"\n[[fruit.apple]]\n",
+    "[fruit]\napple.color = \"red\"\n[fruit.apple]\n",
+    "[fruit]\napple.taste.sweet = true\n[fruit.apple.taste]\n",
+    "[tbl]\n[[tbl]]\n",
+    "[[tbl]]\n[tbl]\n",
+    "[a]\nb = { c = 2, d = {} }\n[a.b]\nc = 2\n",
+    "[a]\nfoo=\"bar\"\n[a.b]\nfoo=\"bar\"\n[a]\n",
+    "a = []\n[[a.b]]\n",
+    "a = [{}]\n[[a]]\n",
+    "[a]\n[a.b]\n[a.b]\n",
+    "[a.b]\n[a]\n[a.b]\n",
+    "[a.b]\n[a]\n[a]\n",
+    "[t1]\nt2.t3.v = 0\n[t1.t2]\n",
+    "[t1]\nt2.t3.v = 0\n[t1.t2.t3]\n",
+    // Extending explicitly defined tables or AoT with dotted keys
+    "[a.b.c]\nz = 9\n[a]\nb.c.t = \"bad\"\n",
+    "[a.b.c.d]\nz = 9\n[a]\nb.c.d.k.t = \"bad\"\n",
+    "[[a.b]]\n[a]\nb.y = 2\n",
+    "[[tab.arr]]\n[tab]\narr.val1 = 1\n",
+    "[a.b.c]\nz = 9\n[[totally_unrelated]]\nx = 123\n[a]\nb.c.t = \"bad\"\n",
+    "a.b.c = 1\na.b = 2\n",
+    "a = 1\na.b = 2\n",
+    "a = {k1 = 1, k1.name = \"joe\"}\n",
+    "[[parent-table.arr]]\n[parent-table]\nnot-arr = 1\narr = 2\n",
+    "a = true\n[[a]]\n",
+    "a = 1\n[a.b.c.d]\n",
+    "[a]\nb = 1\n[a.b]\nc = 2\n",
+    // Inline table immutability & duplicate keys
+    "a = { b = 1, b = 2 }\n",
+    "table1 = { table2.dupe = 1, table2.dupe = 2 }\n",
+    "tbl = { fruit = { apple.color = \"red\" }, fruit.apple.texture = { smooth = true } }\n",
+    "tbl = { a.b = \"a_b\", a.b.c = \"a_b_c\" }\n",
+    "a.b = 0\na = {}\n",
+    "a = {}\n[a.b]\n",
+    "a = { b = 1 }\na.b = 2\n",
+    "inline-t = { nest = {} }\n[[inline-t.nest]]\n",
+    "inline-t = { nest = {} }\n[inline-t.nest]\n",
+    "a = { b = 1, b.c = 2 }\n",
+    "tab = { inner.table = [{}], inner.table.val = \"bad\" }\n",
+    "tab = { inner = { dog = \"best\" }, inner.cat = \"worst\" }\n",
+    "[tab.nested]\ninline-t = { nest = {} }\n[tab]\nnested.inline-t.nest = 2\n",
+    "a = { b.a = 1, b = 2, b.c = 3 }\n",
+    "[product]\ntype = { name = \"Nail\" }\ntype.edible = false\n",
+    "[product]\ntype.name = \"Nail\"\ntype = { edible = false }\n",
+  ]
+  for doc in invalid_docs {
+    match decode(doc) {
+      Ok(_) => fault("expected TOML 1.0 error for:\n${doc}")
+      Err(_) => ()
+    }
+  }
+}
+
+test "invalid TOML 1.0 keys, numbers, strings, and arrays" {
+  let invalid_docs: List[Str] = [
+    // Keys
+    "\"\"\"key\"\"\" = 1\n",
+    "'''key''' = 1\n",
+    "a = 1\n\"\\u0061\" = 2\n",
+    "\"\" = 1\n\"\" = 2\n",
+    "first = \"Tom\" last = \"Preston-Werner\"\n",
+    "[error] this = \"bad\"\n",
+    "[[agencies]] owner = \"bad\"\n",
+    "barekey\n = 1\n",
+    "a# = 1\n",
+    // Numbers
+    "v = 01\n",
+    "v = 00\n",
+    "v = 0_0\n",
+    "v = -01\n",
+    "v = +01\n",
+    "v = 123_\n",
+    "v = _123\n",
+    "v = 1__2\n",
+    "v = 0x1_\n",
+    "v = 0x_1\n",
+    "v = -0xff\n",
+    "v = +0o755\n",
+    "v = -0b10\n",
+    "v = 9223372036854775808\n",
+    "v = -9223372036854775809\n",
+    "v = 0xffffffffffffffff\n",
+    "v = 03.14\n",
+    "v = -03.14\n",
+    "v = +03.14\n",
+    "v = .123\n",
+    "v = -.123\n",
+    "v = 1.\n",
+    "v = 1.e2\n",
+    "v = 0..1\n",
+    "v = 0.1.2\n",
+    "v = 1e2.3\n",
+    "v = 1ee2\n",
+    "v = 1e_23\n",
+    "v = 1e23_\n",
+    "v = 1e__23\n",
+    "v = 1_e2\n",
+    "v = 1.2_e2\n",
+    "v = 1_.2\n",
+    "v = 1._2\n",
+    "v = Inf\n",
+    "v = NaN\n",
+    "v = +in\n",
+    "v = -na\n",
+    "v = in_f\n",
+    "v = na_n\n",
+    // Bools
+    "v = True\n",
+    "v = FALSE\n",
+    "v = tru\n",
+    "v = truthy\n",
+    // Strings
+    "v = \"\\uD801\"\n",
+    "v = \"\\U00110000\"\n",
+    "v = \"first\" \"second\"\n",
+    "v = \"\"\"a \"\"\"\"\"\"\"\"\"\n",
+    "v = \"\"\"a \\   b\"\"\"\n",
+    // Arrays
+    "a = [1,,2]\n",
+    "a = [1 2]\n",
+    "a = [,]\n",
+    // Inline table syntax
+    "t = { x = 3 y = 4 }\n",
+    "t = { x = 3,, y = 4 }\n",
+    "t = { a = 1, }\n",
+    "t = { a = 1\n}\n",
+  ]
+  for doc in invalid_docs {
+    match decode(doc) {
+      Ok(_) => fault("expected TOML 1.0 error for:\n${doc}")
+      Err(_) => ()
+    }
+  }
+}

@@ -1,0 +1,356 @@
+// Map inspection, filtering, transforming, and merging helpers.
+
+/// Collects all keys from a list of maps (or single map wrapped in `[m]`).
+pub fn keys[K: Hash, V](maps: List[Map[K, V]]) -> List[K] {
+  var out: List[K] = []
+  for m in maps {
+    for k in m.keys() {
+      out.push(k)
+    }
+  }
+  out
+}
+
+/// Collects unique keys across multiple maps preserving first-seen order.
+pub fn uniq_keys[K: Hash, V](maps: List[Map[K, V]]) -> List[K] {
+  var seen: Set[K] = #{}
+  var out: List[K] = []
+  for m in maps {
+    for k in m.keys() {
+      if !seen.contains(k) {
+        seen.add(k)
+        out.push(k)
+      }
+    }
+  }
+  out
+}
+
+/// Reports whether `key` is present in `m`.
+pub fn has_key[K: Hash, V](m: Map[K, V], key: K) -> Bool {
+  m.contains(key)
+}
+
+/// Collects all values from a list of maps.
+pub fn values[K: Hash, V](maps: List[Map[K, V]]) -> List[V] {
+  var out: List[V] = []
+  for m in maps {
+    for v in m.values() {
+      out.push(v)
+    }
+  }
+  out
+}
+
+/// Collects unique values across multiple maps preserving first-seen order.
+pub fn uniq_values[K: Hash, V: Hash](maps: List[Map[K, V]]) -> List[V] {
+  var seen: Set[V] = #{}
+  var out: List[V] = []
+  for m in maps {
+    for v in m.values() {
+      if !seen.contains(v) {
+        seen.add(v)
+        out.push(v)
+      }
+    }
+  }
+  out
+}
+
+/// Returns `m[key]` if present, otherwise `fallback`.
+pub fn value_or[K: Hash, V](m: Map[K, V], key: K, fallback: V) -> V {
+  m.get(key) ?? fallback
+}
+
+/// Returns a new map retaining only entries where `predicate(key, value)` is true.
+pub fn pick_by[K: Hash, V, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool uses fx,
+) -> Map[K, V] uses fx {
+  m.filter(predicate)
+}
+
+/// Fallible counterpart to `pick_by`.
+pub fn pick_by_err[K: Hash, V, E, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool ! E uses fx,
+) -> Map[K, V] ! E uses fx {
+  var out: Map[K, V] = {}
+  for (k, v) in m {
+    if predicate(k, v)? {
+      out[k] = v
+    }
+  }
+  Ok(out)
+}
+
+/// Returns a new map retaining only entries whose keys appear in `selected_keys`.
+pub fn pick_by_keys[K: Hash, V](m: Map[K, V], selected_keys: List[K]) -> Map[K, V] {
+  var out: Map[K, V] = {}
+  for k in selected_keys {
+    if let Some(v) = m.get(k) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Returns a new map retaining only entries whose values appear in `selected_values`.
+pub fn pick_by_values[K: Hash, V: Hash](m: Map[K, V], selected_values: List[V]) -> Map[K, V] {
+  let want = selected_values.to_set()
+  var out: Map[K, V] = {}
+  for (k, v) in m {
+    if want.contains(v) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Returns a new map omitting entries where `predicate(key, value)` is true.
+pub fn omit_by[K: Hash, V, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool uses fx,
+) -> Map[K, V] uses fx {
+  m.filter(fn(k, v) -> Bool uses fx { !predicate(k, v) })
+}
+
+/// Fallible counterpart to `omit_by`.
+pub fn omit_by_err[K: Hash, V, E, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool ! E uses fx,
+) -> Map[K, V] ! E uses fx {
+  var out: Map[K, V] = {}
+  for (k, v) in m {
+    if !predicate(k, v)? {
+      out[k] = v
+    }
+  }
+  Ok(out)
+}
+
+/// Returns a new map omitting entries whose keys appear in `excluded_keys`.
+pub fn omit_by_keys[K: Hash, V](m: Map[K, V], excluded_keys: List[K]) -> Map[K, V] {
+  let excluded = excluded_keys.to_set()
+  var out: Map[K, V] = {}
+  for (k, v) in m {
+    if !excluded.contains(k) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Returns a new map omitting entries whose values appear in `excluded_values`.
+pub fn omit_by_values[K: Hash, V: Hash](m: Map[K, V], excluded_values: List[V]) -> Map[K, V] {
+  let excluded = excluded_values.to_set()
+  var out: Map[K, V] = {}
+  for (k, v) in m {
+    if !excluded.contains(v) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Converts a map into a list of `Entry[K, V]`.
+pub fn entries[K: Hash, V](m: Map[K, V]) -> List[Entry[K, V]] {
+  var out: List[Entry[K, V]] = []
+  for (k, v) in m {
+    out.push(Entry{key: k, value: v})
+  }
+  out
+}
+
+/// Alias for `entries`.
+pub fn to_pairs[K: Hash, V](m: Map[K, V]) -> List[Entry[K, V]] {
+  entries(m)
+}
+
+/// Builds a map from a list of `Entry[K, V]` (later keys win on duplicates).
+pub fn from_entries[K: Hash, V](items: List[Entry[K, V]]) -> Map[K, V] {
+  var out: Map[K, V] = {}
+  for e in items {
+    out[e.key] = e.value
+  }
+  out
+}
+
+/// Alias for `from_entries`.
+pub fn from_pairs[K: Hash, V](items: List[Entry[K, V]]) -> Map[K, V] {
+  from_entries(items)
+}
+
+/// Swaps keys and values of a map (arbitrary winner if duplicate values exist).
+pub fn invert[K: Hash, V: Hash](m: Map[K, V]) -> Map[V, K] {
+  var out: Map[V, K] = {}
+  for (k, v) in m {
+    out[v] = k
+  }
+  out
+}
+
+/// Merges multiple maps left-to-right (later maps override earlier keys).
+pub fn assign[K: Hash, V](maps: List[Map[K, V]]) -> Map[K, V] {
+  var out: Map[K, V] = {}
+  for m in maps {
+    out.extend(m)
+  }
+  out
+}
+
+/// Splits map entries into chunks of at most `size` keys per sub-map.
+pub fn chunk_entries[K: Hash, V](m: Map[K, V], size: Int) -> List[Map[K, V]] {
+  if size <= 0 {
+    return fail_with("lo.chunk_entries: size must be greater than 0")
+  }
+  var out: List[Map[K, V]] = []
+  var cur: Map[K, V] = {}
+  for (k, v) in m {
+    cur[k] = v
+    if cur.len() >= size {
+      out.push(cur)
+      cur = {}
+    }
+  }
+  if !cur.is_empty() {
+    out.push(cur)
+  }
+  out
+}
+
+/// Transforms keys using `iteratee(value, key)`.
+pub fn map_keys[K: Hash, V, R: Hash, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(V, K) -> R uses fx,
+) -> Map[R, V] uses fx {
+  var out: Map[R, V] = {}
+  for (k, v) in m {
+    out[iteratee(v, k)] = v
+  }
+  out
+}
+
+/// Fallible counterpart to `map_keys`.
+pub fn map_keys_err[K: Hash, V, R: Hash, E, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(V, K) -> R ! E uses fx,
+) -> Map[R, V] ! E uses fx {
+  var out: Map[R, V] = {}
+  for (k, v) in m {
+    out[iteratee(v, k)?] = v
+  }
+  Ok(out)
+}
+
+/// Transforms values using `iteratee(value, key)`.
+pub fn map_values[K: Hash, V, R, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(V, K) -> R uses fx,
+) -> Map[K, R] uses fx {
+  m.map(fn(k, v) -> R uses fx { iteratee(v, k) })
+}
+
+/// Fallible counterpart to `map_values`.
+pub fn map_values_err[K: Hash, V, R, E, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(V, K) -> R ! E uses fx,
+) -> Map[K, R] ! E uses fx {
+  var out: Map[K, R] = {}
+  for (k, v) in m {
+    out[k] = iteratee(v, k)?
+  }
+  Ok(out)
+}
+
+/// Transforms both keys and values of a map using `iteratee(key, value) -> (new_key, new_val)`.
+pub fn map_entries[K1: Hash, V1, K2: Hash, V2, fx: Effects](
+  m: Map[K1, V1],
+  iteratee: fn(K1, V1) -> (K2, V2) uses fx,
+) -> Map[K2, V2] uses fx {
+  var out: Map[K2, V2] = {}
+  for (k, v) in m {
+    let (nk, nv) = iteratee(k, v)
+    out[nk] = nv
+  }
+  out
+}
+
+/// Fallible counterpart to `map_entries`.
+pub fn map_entries_err[K1: Hash, V1, K2: Hash, V2, E, fx: Effects](
+  m: Map[K1, V1],
+  iteratee: fn(K1, V1) -> (K2, V2) ! E uses fx,
+) -> Map[K2, V2] ! E uses fx {
+  var out: Map[K2, V2] = {}
+  for (k, v) in m {
+    let (nk, nv) = iteratee(k, v)?
+    out[nk] = nv
+  }
+  Ok(out)
+}
+
+/// Transforms map entries into a list via `iteratee(key, value)`.
+pub fn map_to_slice[K: Hash, V, R, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(K, V) -> R uses fx,
+) -> List[R] uses fx {
+  var out: List[R] = []
+  for (k, v) in m {
+    out.push(iteratee(k, v))
+  }
+  out
+}
+
+/// Fallible counterpart to `map_to_slice`.
+pub fn map_to_slice_err[K: Hash, V, R, E, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(K, V) -> R ! E uses fx,
+) -> List[R] ! E uses fx {
+  var out: List[R] = []
+  for (k, v) in m {
+    out.push(iteratee(k, v)?)
+  }
+  Ok(out)
+}
+
+/// Filters and maps map entries into a list (`None` drops the item).
+pub fn filter_map_to_slice[K: Hash, V, R, fx: Effects](
+  m: Map[K, V],
+  iteratee: fn(K, V) -> R? uses fx,
+) -> List[R] uses fx {
+  var out: List[R] = []
+  for (k, v) in m {
+    if let Some(r) = iteratee(k, v) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+/// Returns keys for which `predicate(key, value)` holds.
+pub fn filter_keys[K: Hash, V, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool uses fx,
+) -> List[K] uses fx {
+  var out: List[K] = []
+  for (k, v) in m {
+    if predicate(k, v) {
+      out.push(k)
+    }
+  }
+  out
+}
+
+/// Returns values for which `predicate(key, value)` holds.
+pub fn filter_values[K: Hash, V, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool uses fx,
+) -> List[V] uses fx {
+  var out: List[V] = []
+  for (k, v) in m {
+    if predicate(k, v) {
+      out.push(v)
+    }
+  }
+  out
+}

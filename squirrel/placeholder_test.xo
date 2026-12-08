@@ -1,0 +1,34 @@
+// Tests for PlaceholderFormat implementations and quote/comment-aware replacement.
+
+test "question format preserves placeholders" {
+  let sql_str = "x = ? AND y = ?"
+  let res = QUESTION.replace_placeholders(sql_str)?
+  expect(res) == sql_str
+}
+
+test "dollar, colon, and atp positional formats" {
+  let sql_str = "x = ? AND y = ?"
+  expect(DOLLAR.replace_placeholders(sql_str)?) == "x = $1 AND y = $2"
+  expect(COLON.replace_placeholders(sql_str)?) == "x = :1 AND y = :2"
+  expect(AT_P.replace_placeholders(sql_str)?) == "x = @p1 AND y = @p2"
+}
+
+test "placeholders helper generates comma-separated question marks" {
+  expect(placeholders(0)) == ""
+  expect(placeholders(-3)) == ""
+  expect(placeholders(1)) == "?"
+  expect(placeholders(2)) == "?,?"
+  expect(placeholders(4)) == "?,?,?,?"
+}
+
+test "positional formats respect quoted string literals, identifiers, comments, and ?? escaping" {
+  let sql_str = "SELECT uuid, \"data?\" #> '{tags}' AS tags FROM nodes WHERE \"data\" -> 'tags' ??| array['?'] AND msg = 'it''s ?' AND enabled = ?"
+  expect(DOLLAR.replace_placeholders(sql_str)?) == "SELECT uuid, \"data?\" #> '{tags}' AS tags FROM nodes WHERE \"data\" -> 'tags' ?| array['?'] AND msg = 'it''s ?' AND enabled = $1"
+  expect(COLON.replace_placeholders(sql_str)?) == "SELECT uuid, \"data?\" #> '{tags}' AS tags FROM nodes WHERE \"data\" -> 'tags' ?| array['?'] AND msg = 'it''s ?' AND enabled = :1"
+  expect(AT_P.replace_placeholders(sql_str)?) == "SELECT uuid, \"data?\" #> '{tags}' AS tags FROM nodes WHERE \"data\" -> 'tags' ?| array['?'] AND msg = 'it''s ?' AND enabled = @p1"
+}
+
+test "positional formats preserve ? inside line and block comments" {
+  let sql_str = "SELECT /* keep ? here */ id FROM t WHERE a = ? -- ignore ? here\nAND b = ?"
+  expect(DOLLAR.replace_placeholders(sql_str)?) == "SELECT /* keep ? here */ id FROM t WHERE a = $1 -- ignore ? here\nAND b = $2"
+}

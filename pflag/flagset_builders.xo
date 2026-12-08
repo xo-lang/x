@@ -1,0 +1,1194 @@
+use std/netip
+use std/time
+use std/timego
+
+/// Looks up `name`, checks expected `kind()`, and converts its formatted string via `conv`.
+fn (f: FlagSet) get_flag_typed[T](name: Str, ftype: Str, conv: fn(Str) -> T ! Str) -> T ! FlagErr {
+  let flag = f.lookup(name) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  if flag.value.kind() != ftype {
+    return Err(FlagErr.ValidationErr("trying to get ${ftype} value of flag of type ${flag.value.kind()}"))
+  }
+  conv(flag.value.string()) ?? msg => Err(FlagErr.ValidationErr(msg))
+}
+
+// --- Bool ---
+
+/// Defines a `Bool` flag bound to an existing `Var[Bool]` without a shorthand.
+pub fn (var f: FlagSet) bool_var(p: Var[Bool], name: Str, value: Bool, usage: Str) {
+  f.bool_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Bool` flag bound to an existing `Var[Bool]` with a shorthand.
+pub fn (var f: FlagSet) bool_var_p(p: Var[Bool], name: Str, shorthand: Str, value: Bool, usage: Str) {
+  p.set(value)
+  let _ = f.bool_var_pf(BoolValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Bool` flag returning a shared `Var[Bool]`.
+pub fn (var f: FlagSet) bool(name: Str, value: Bool, usage: Str) -> Var[Bool] {
+  f.bool_p(name, "", value, usage)
+}
+
+/// Defines a `Bool` flag with shorthand returning a shared `Var[Bool]`.
+pub fn (var f: FlagSet) bool_p(name: Str, shorthand: Str, value: Bool, usage: Str) -> Var[Bool] {
+  let p = new_var(value)
+  f.bool_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Bool` value of flag `name`.
+pub fn (f: FlagSet) get_bool(name: Str) -> Bool ! FlagErr {
+  f.get_flag_typed(name, "bool", fn(s) {
+    Bool.parse(s).or_err("must be true or false")
+  })
+}
+
+// --- Func & BoolFunc ---
+
+/// Defines a callback flag without shorthand.
+pub fn (var f: FlagSet) func(name: Str, usage: Str, cb: fn(Str) -> () ! Str uses sync) {
+  f.func_p(name, "", usage, cb)
+}
+
+/// Defines a callback flag with shorthand.
+pub fn (var f: FlagSet) func_p(name: Str, shorthand: Str, usage: Str, cb: fn(Str) -> () ! Str uses sync) {
+  f.var_p(new_func_value(cb), name, shorthand, usage)
+}
+
+/// Defines a boolean callback flag without shorthand.
+pub fn (var f: FlagSet) bool_func(name: Str, usage: Str, cb: fn(Str) -> () ! Str uses sync) {
+  f.bool_func_p(name, "", usage, cb)
+}
+
+/// Defines a boolean callback flag with shorthand.
+pub fn (var f: FlagSet) bool_func_p(name: Str, shorthand: Str, usage: Str, cb: fn(Str) -> () ! Str uses sync) {
+  let _ = f.bool_var_pf(new_bool_func_value(cb), name, shorthand, usage)
+}
+
+// --- Count ---
+
+/// Defines an incrementing counter flag bound to `p`.
+pub fn (var f: FlagSet) count_var(p: Var[Int], name: Str, usage: Str) {
+  f.count_var_p(p, name, "", usage)
+}
+
+/// Defines an incrementing counter flag bound to `p` with a shorthand (`no_opt_def_val = "+1"`).
+pub fn (var f: FlagSet) count_var_p(p: Var[Int], name: Str, shorthand: Str, usage: Str) {
+  p.set(0)
+  let val = CountValue{val: p}
+  f.add_flag(Flag{
+    name: name,
+    shorthand: shorthand,
+    usage: usage,
+    value: val,
+    def_value: val.string(),
+    no_opt_def_val: "+1",
+  })
+}
+
+/// Defines a counter flag returning a shared `Var[Int]`.
+pub fn (var f: FlagSet) count(name: Str, usage: Str) -> Var[Int] {
+  f.count_p(name, "", usage)
+}
+
+/// Defines a counter flag with shorthand returning a shared `Var[Int]`.
+pub fn (var f: FlagSet) count_p(name: Str, shorthand: Str, usage: Str) -> Var[Int] {
+  let p = new_var(0)
+  f.count_var_p(p, name, shorthand, usage)
+  p
+}
+
+/// Returns the `Int` count of flag `name`.
+pub fn (f: FlagSet) get_count(name: Str) -> Int ! FlagErr {
+  f.get_flag_typed(name, "count", parse_int_strict)
+}
+
+// --- Duration ---
+
+/// Defines a `Duration` flag bound to `p`.
+pub fn (var f: FlagSet) duration_var(p: Var[Duration], name: Str, value: Duration, usage: Str) {
+  f.duration_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Duration` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) duration_var_p(p: Var[Duration], name: Str, shorthand: Str, value: Duration, usage: Str) {
+  p.set(value)
+  f.var_p(DurationValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Duration` flag returning a shared `Var[Duration]`.
+pub fn (var f: FlagSet) duration(name: Str, value: Duration, usage: Str) -> Var[Duration] {
+  f.duration_p(name, "", value, usage)
+}
+
+/// Defines a `Duration` flag with shorthand returning a shared `Var[Duration]`.
+pub fn (var f: FlagSet) duration_p(name: Str, shorthand: Str, value: Duration, usage: Str) -> Var[Duration] {
+  let p = new_var(value)
+  f.duration_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Duration` value of flag `name`.
+pub fn (f: FlagSet) get_duration(name: Str) -> Duration ! FlagErr {
+  f.get_flag_typed(name, "duration", parse_duration_strict)
+}
+
+// --- Float32 / Float64 ---
+
+/// Defines a `Float32` flag bound to `p`.
+pub fn (var f: FlagSet) float32_var(p: Var[Float32], name: Str, value: Float32, usage: Str) {
+  f.float32_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Float32` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) float32_var_p(p: Var[Float32], name: Str, shorthand: Str, value: Float32, usage: Str) {
+  p.set(value)
+  f.var_p(Float32Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Float32` flag returning a shared `Var[Float32]`.
+pub fn (var f: FlagSet) float32(name: Str, value: Float32, usage: Str) -> Var[Float32] {
+  f.float32_p(name, "", value, usage)
+}
+
+/// Defines a `Float32` flag with shorthand returning a shared `Var[Float32]`.
+pub fn (var f: FlagSet) float32_p(name: Str, shorthand: Str, value: Float32, usage: Str) -> Var[Float32] {
+  let p = new_var(value)
+  f.float32_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Float32` value of flag `name`.
+pub fn (f: FlagSet) get_float32(name: Str) -> Float32 ! FlagErr {
+  f.get_flag_typed(name, "float32", parse_float32_checked)
+}
+
+/// Defines a `Float` (`float64`) flag bound to `p`.
+pub fn (var f: FlagSet) float64_var(p: Var[Float], name: Str, value: Float, usage: Str) {
+  f.float64_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Float` (`float64`) flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) float64_var_p(p: Var[Float], name: Str, shorthand: Str, value: Float, usage: Str) {
+  p.set(value)
+  f.var_p(Float64Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Float` (`float64`) flag returning a shared `Var[Float]`.
+pub fn (var f: FlagSet) float64(name: Str, value: Float, usage: Str) -> Var[Float] {
+  f.float64_p(name, "", value, usage)
+}
+
+/// Defines a `Float` (`float64`) flag with shorthand returning a shared `Var[Float]`.
+pub fn (var f: FlagSet) float64_p(name: Str, shorthand: Str, value: Float, usage: Str) -> Var[Float] {
+  let p = new_var(value)
+  f.float64_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Idiomatic alias for `float64`.
+pub fn (var f: FlagSet) float(name: Str, value: Float, usage: Str) -> Var[Float] {
+  f.float64(name, value, usage)
+}
+
+/// Returns the `Float` (`float64`) value of flag `name`.
+pub fn (f: FlagSet) get_float64(name: Str) -> Float ! FlagErr {
+  f.get_flag_typed(name, "float64", parse_float64_checked)
+}
+
+/// Idiomatic alias for `get_float64`.
+pub fn (f: FlagSet) get_float(name: Str) -> Float ! FlagErr {
+  f.get_float64(name)
+}
+
+// --- Signed Integers ---
+
+/// Defines an `Int` flag bound to `p`.
+pub fn (var f: FlagSet) int_var(p: Var[Int], name: Str, value: Int, usage: Str) {
+  f.int_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int_var_p(p: Var[Int], name: Str, shorthand: Str, value: Int, usage: Str) {
+  p.set(value)
+  f.var_p(IntValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int` flag returning a shared `Var[Int]`.
+pub fn (var f: FlagSet) int(name: Str, value: Int, usage: Str) -> Var[Int] {
+  f.int_p(name, "", value, usage)
+}
+
+/// Defines an `Int` flag with shorthand returning a shared `Var[Int]`.
+pub fn (var f: FlagSet) int_p(name: Str, shorthand: Str, value: Int, usage: Str) -> Var[Int] {
+  let p = new_var(value)
+  f.int_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Int` value of flag `name`.
+pub fn (f: FlagSet) get_int(name: Str) -> Int ! FlagErr {
+  f.get_flag_typed(name, "int", parse_int_strict)
+}
+
+/// Defines an `Int8` flag bound to `p`.
+pub fn (var f: FlagSet) int8_var(p: Var[Int8], name: Str, value: Int8, usage: Str) {
+  f.int8_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int8` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int8_var_p(p: Var[Int8], name: Str, shorthand: Str, value: Int8, usage: Str) {
+  p.set(value)
+  f.var_p(Int8Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int8` flag returning a shared `Var[Int8]`.
+pub fn (var f: FlagSet) int8(name: Str, value: Int8, usage: Str) -> Var[Int8] {
+  f.int8_p(name, "", value, usage)
+}
+
+/// Defines an `Int8` flag with shorthand returning a shared `Var[Int8]`.
+pub fn (var f: FlagSet) int8_p(name: Str, shorthand: Str, value: Int8, usage: Str) -> Var[Int8] {
+  let p = new_var(value)
+  f.int8_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Int8` value of flag `name`.
+pub fn (f: FlagSet) get_int8(name: Str) -> Int8 ! FlagErr {
+  f.get_flag_typed(name, "int8", fn(s) {
+    let v = parse_signed_checked(s, Int(Int8.min), Int(Int8.max), "must be an integer")?
+    Int8.try(v).or_err("value out of range")
+  })
+}
+
+/// Defines an `Int16` flag bound to `p`.
+pub fn (var f: FlagSet) int16_var(p: Var[Int16], name: Str, value: Int16, usage: Str) {
+  f.int16_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int16` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int16_var_p(p: Var[Int16], name: Str, shorthand: Str, value: Int16, usage: Str) {
+  p.set(value)
+  f.var_p(Int16Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int16` flag returning a shared `Var[Int16]`.
+pub fn (var f: FlagSet) int16(name: Str, value: Int16, usage: Str) -> Var[Int16] {
+  f.int16_p(name, "", value, usage)
+}
+
+/// Defines an `Int16` flag with shorthand returning a shared `Var[Int16]`.
+pub fn (var f: FlagSet) int16_p(name: Str, shorthand: Str, value: Int16, usage: Str) -> Var[Int16] {
+  let p = new_var(value)
+  f.int16_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Int16` value of flag `name`.
+pub fn (f: FlagSet) get_int16(name: Str) -> Int16 ! FlagErr {
+  f.get_flag_typed(name, "int16", fn(s) {
+    let v = parse_signed_checked(s, Int(Int16.min), Int(Int16.max), "must be an integer")?
+    Int16.try(v).or_err("value out of range")
+  })
+}
+
+/// Defines an `Int32` flag bound to `p`.
+pub fn (var f: FlagSet) int32_var(p: Var[Int32], name: Str, value: Int32, usage: Str) {
+  f.int32_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int32` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int32_var_p(p: Var[Int32], name: Str, shorthand: Str, value: Int32, usage: Str) {
+  p.set(value)
+  f.var_p(Int32Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int32` flag returning a shared `Var[Int32]`.
+pub fn (var f: FlagSet) int32(name: Str, value: Int32, usage: Str) -> Var[Int32] {
+  f.int32_p(name, "", value, usage)
+}
+
+/// Defines an `Int32` flag with shorthand returning a shared `Var[Int32]`.
+pub fn (var f: FlagSet) int32_p(name: Str, shorthand: Str, value: Int32, usage: Str) -> Var[Int32] {
+  let p = new_var(value)
+  f.int32_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Int32` value of flag `name`.
+pub fn (f: FlagSet) get_int32(name: Str) -> Int32 ! FlagErr {
+  f.get_flag_typed(name, "int32", parse_int32_strict)
+}
+
+/// Defines an `Int64` flag bound to `p`.
+pub fn (var f: FlagSet) int64_var(p: Var[Int64], name: Str, value: Int64, usage: Str) {
+  f.int64_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int64` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int64_var_p(p: Var[Int64], name: Str, shorthand: Str, value: Int64, usage: Str) {
+  p.set(value)
+  f.var_p(Int64Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int64` flag returning a shared `Var[Int64]`.
+pub fn (var f: FlagSet) int64(name: Str, value: Int64, usage: Str) -> Var[Int64] {
+  f.int64_p(name, "", value, usage)
+}
+
+/// Defines an `Int64` flag with shorthand returning a shared `Var[Int64]`.
+pub fn (var f: FlagSet) int64_p(name: Str, shorthand: Str, value: Int64, usage: Str) -> Var[Int64] {
+  let p = new_var(value)
+  f.int64_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Int64` value of flag `name`.
+pub fn (f: FlagSet) get_int64(name: Str) -> Int64 ! FlagErr {
+  f.get_flag_typed(name, "int64", parse_int64_strict)
+}
+
+// --- Unsigned Integers ---
+
+/// Defines an unsigned integer flag (`kind() == "uint"`) bound to `p`.
+pub fn (var f: FlagSet) uint_var(p: Var[UInt64], name: Str, value: UInt64, usage: Str) {
+  f.uint_var_p(p, name, "", value, usage)
+}
+
+/// Defines an unsigned integer flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint_var_p(p: Var[UInt64], name: Str, shorthand: Str, value: UInt64, usage: Str) {
+  p.set(value)
+  f.var_p(UIntValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an unsigned integer flag returning a shared `Var[UInt64]`.
+pub fn (var f: FlagSet) uint(name: Str, value: UInt64, usage: Str) -> Var[UInt64] {
+  f.uint_p(name, "", value, usage)
+}
+
+/// Defines an unsigned integer flag with shorthand returning a shared `Var[UInt64]`.
+pub fn (var f: FlagSet) uint_p(name: Str, shorthand: Str, value: UInt64, usage: Str) -> Var[UInt64] {
+  let p = new_var(value)
+  f.uint_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the unsigned integer value of flag `name`.
+pub fn (f: FlagSet) get_uint(name: Str) -> UInt64 ! FlagErr {
+  f.get_flag_typed(name, "uint", parse_uint_strict)
+}
+
+/// Defines a `UInt8` flag bound to `p`.
+pub fn (var f: FlagSet) uint8_var(p: Var[UInt8], name: Str, value: UInt8, usage: Str) {
+  f.uint8_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `UInt8` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint8_var_p(p: Var[UInt8], name: Str, shorthand: Str, value: UInt8, usage: Str) {
+  p.set(value)
+  f.var_p(UInt8Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `UInt8` flag returning a shared `Var[UInt8]`.
+pub fn (var f: FlagSet) uint8(name: Str, value: UInt8, usage: Str) -> Var[UInt8] {
+  f.uint8_p(name, "", value, usage)
+}
+
+/// Defines a `UInt8` flag with shorthand returning a shared `Var[UInt8]`.
+pub fn (var f: FlagSet) uint8_p(name: Str, shorthand: Str, value: UInt8, usage: Str) -> Var[UInt8] {
+  let p = new_var(value)
+  f.uint8_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `UInt8` value of flag `name`.
+pub fn (f: FlagSet) get_uint8(name: Str) -> UInt8 ! FlagErr {
+  f.get_flag_typed(name, "uint8", fn(s) {
+    let v = parse_uint64_checked(s, UInt64(UInt8.max), "must be a non-negative integer")?
+    UInt8.try(Int(v)).or_err("value out of range")
+  })
+}
+
+/// Defines a `UInt16` flag bound to `p`.
+pub fn (var f: FlagSet) uint16_var(p: Var[UInt16], name: Str, value: UInt16, usage: Str) {
+  f.uint16_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `UInt16` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint16_var_p(p: Var[UInt16], name: Str, shorthand: Str, value: UInt16, usage: Str) {
+  p.set(value)
+  f.var_p(UInt16Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `UInt16` flag returning a shared `Var[UInt16]`.
+pub fn (var f: FlagSet) uint16(name: Str, value: UInt16, usage: Str) -> Var[UInt16] {
+  f.uint16_p(name, "", value, usage)
+}
+
+/// Defines a `UInt16` flag with shorthand returning a shared `Var[UInt16]`.
+pub fn (var f: FlagSet) uint16_p(name: Str, shorthand: Str, value: UInt16, usage: Str) -> Var[UInt16] {
+  let p = new_var(value)
+  f.uint16_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `UInt16` value of flag `name`.
+pub fn (f: FlagSet) get_uint16(name: Str) -> UInt16 ! FlagErr {
+  f.get_flag_typed(name, "uint16", fn(s) {
+    let v = parse_uint64_checked(s, UInt64(UInt16.max), "must be a non-negative integer")?
+    UInt16.try(Int(v)).or_err("value out of range")
+  })
+}
+
+/// Defines a `UInt32` flag bound to `p`.
+pub fn (var f: FlagSet) uint32_var(p: Var[UInt32], name: Str, value: UInt32, usage: Str) {
+  f.uint32_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `UInt32` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint32_var_p(p: Var[UInt32], name: Str, shorthand: Str, value: UInt32, usage: Str) {
+  p.set(value)
+  f.var_p(UInt32Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `UInt32` flag returning a shared `Var[UInt32]`.
+pub fn (var f: FlagSet) uint32(name: Str, value: UInt32, usage: Str) -> Var[UInt32] {
+  f.uint32_p(name, "", value, usage)
+}
+
+/// Defines a `UInt32` flag with shorthand returning a shared `Var[UInt32]`.
+pub fn (var f: FlagSet) uint32_p(name: Str, shorthand: Str, value: UInt32, usage: Str) -> Var[UInt32] {
+  let p = new_var(value)
+  f.uint32_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `UInt32` value of flag `name`.
+pub fn (f: FlagSet) get_uint32(name: Str) -> UInt32 ! FlagErr {
+  f.get_flag_typed(name, "uint32", fn(s) {
+    let v = parse_uint64_checked(s, UInt64(UInt32.max), "must be a non-negative integer")?
+    UInt32.try(Int(v)).or_err("value out of range")
+  })
+}
+
+/// Defines a `UInt64` flag bound to `p`.
+pub fn (var f: FlagSet) uint64_var(p: Var[UInt64], name: Str, value: UInt64, usage: Str) {
+  f.uint64_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `UInt64` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint64_var_p(p: Var[UInt64], name: Str, shorthand: Str, value: UInt64, usage: Str) {
+  p.set(value)
+  f.var_p(UInt64Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `UInt64` flag returning a shared `Var[UInt64]`.
+pub fn (var f: FlagSet) uint64(name: Str, value: UInt64, usage: Str) -> Var[UInt64] {
+  f.uint64_p(name, "", value, usage)
+}
+
+/// Defines a `UInt64` flag with shorthand returning a shared `Var[UInt64]`.
+pub fn (var f: FlagSet) uint64_p(name: Str, shorthand: Str, value: UInt64, usage: Str) -> Var[UInt64] {
+  let p = new_var(value)
+  f.uint64_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `UInt64` value of flag `name`.
+pub fn (f: FlagSet) get_uint64(name: Str) -> UInt64 ! FlagErr {
+  f.get_flag_typed(name, "uint64", parse_uint_strict)
+}
+
+// --- Str & Bytes & Time & Text ---
+
+/// Defines a `Str` flag bound to `p`.
+pub fn (var f: FlagSet) string_var(p: Var[Str], name: Str, value: Str, usage: Str) {
+  f.string_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Str` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_var_p(p: Var[Str], name: Str, shorthand: Str, value: Str, usage: Str) {
+  p.set(value)
+  f.var_p(StrValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Str` flag returning a shared `Var[Str]`.
+pub fn (var f: FlagSet) string(name: Str, value: Str, usage: Str) -> Var[Str] {
+  f.string_p(name, "", value, usage)
+}
+
+/// Defines a `Str` flag with shorthand returning a shared `Var[Str]`.
+pub fn (var f: FlagSet) string_p(name: Str, shorthand: Str, value: Str, usage: Str) -> Var[Str] {
+  let p = new_var(value)
+  f.string_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Idiomatic Xo alias for `string`.
+pub fn (var f: FlagSet) str(name: Str, value: Str, usage: Str) -> Var[Str] {
+  f.string(name, value, usage)
+}
+
+/// Idiomatic Xo alias for `string_p`.
+pub fn (var f: FlagSet) str_p(name: Str, shorthand: Str, value: Str, usage: Str) -> Var[Str] {
+  f.string_p(name, shorthand, value, usage)
+}
+
+/// Returns the `Str` value of flag `name`.
+pub fn (f: FlagSet) get_string(name: Str) -> Str ! FlagErr {
+  f.get_flag_typed(name, "string", fn(s) { Ok(s) })
+}
+
+/// Idiomatic Xo alias for `get_string`.
+pub fn (f: FlagSet) get_str(name: Str) -> Str ! FlagErr {
+  f.get_string(name)
+}
+
+/// Defines a hex-encoded `Bytes` flag bound to `p`.
+pub fn (var f: FlagSet) bytes_hex_var(p: Var[Bytes], name: Str, value: Bytes, usage: Str) {
+  f.bytes_hex_var_p(p, name, "", value, usage)
+}
+
+/// Defines a hex-encoded `Bytes` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) bytes_hex_var_p(p: Var[Bytes], name: Str, shorthand: Str, value: Bytes, usage: Str) {
+  p.set(value)
+  f.var_p(BytesHexValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a hex-encoded `Bytes` flag returning a shared `Var[Bytes]`.
+pub fn (var f: FlagSet) bytes_hex(name: Str, value: Bytes, usage: Str) -> Var[Bytes] {
+  f.bytes_hex_p(name, "", value, usage)
+}
+
+/// Defines a hex-encoded `Bytes` flag with shorthand returning a shared `Var[Bytes]`.
+pub fn (var f: FlagSet) bytes_hex_p(name: Str, shorthand: Str, value: Bytes, usage: Str) -> Var[Bytes] {
+  let p = new_var(value)
+  f.bytes_hex_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the decoded `Bytes` of hex flag `name`.
+pub fn (f: FlagSet) get_bytes_hex(name: Str) -> Bytes ! FlagErr {
+  f.get_flag_typed(name, "bytesHex", fn(s) {
+    Bytes.from_hex(s).or_err("invalid string being converted to Bytes: ${s}")
+  })
+}
+
+/// Defines a base64-encoded `Bytes` flag bound to `p`.
+pub fn (var f: FlagSet) bytes_base64_var(p: Var[Bytes], name: Str, value: Bytes, usage: Str) {
+  f.bytes_base64_var_p(p, name, "", value, usage)
+}
+
+/// Defines a base64-encoded `Bytes` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) bytes_base64_var_p(p: Var[Bytes], name: Str, shorthand: Str, value: Bytes, usage: Str) {
+  p.set(value)
+  f.var_p(BytesBase64Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a base64-encoded `Bytes` flag returning a shared `Var[Bytes]`.
+pub fn (var f: FlagSet) bytes_base64(name: Str, value: Bytes, usage: Str) -> Var[Bytes] {
+  f.bytes_base64_p(name, "", value, usage)
+}
+
+/// Defines a base64-encoded `Bytes` flag with shorthand returning a shared `Var[Bytes]`.
+pub fn (var f: FlagSet) bytes_base64_p(name: Str, shorthand: Str, value: Bytes, usage: Str) -> Var[Bytes] {
+  let p = new_var(value)
+  f.bytes_base64_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the decoded `Bytes` of base64 flag `name`.
+pub fn (f: FlagSet) get_bytes_base64(name: Str) -> Bytes ! FlagErr {
+  f.get_flag_typed(name, "bytesBase64", fn(s) {
+    Bytes.from_base64(s).or_err("invalid string being converted to Bytes: ${s}")
+  })
+}
+
+/// Defines a `Time?` flag bound to `p` using accepted Go time `formats`.
+pub fn (var f: FlagSet) time_var(p: Var[Time?], name: Str, value: Time?, formats: List[Str], usage: Str) {
+  f.time_var_p(p, name, "", value, formats, usage)
+}
+
+/// Defines a `Time?` flag bound to `p` with shorthand using accepted Go time `formats`.
+pub fn (var f: FlagSet) time_var_p(p: Var[Time?], name: Str, shorthand: Str, value: Time?, formats: List[Str], usage: Str) {
+  p.set(value)
+  f.var_p(TimeValue{val: p, offset: new_var(0s), formats: formats}, name, shorthand, usage)
+}
+
+/// Defines a `Time?` flag returning a shared `Var[Time?]`.
+pub fn (var f: FlagSet) time(name: Str, value: Time?, formats: List[Str], usage: Str) -> Var[Time?] {
+  f.time_p(name, "", value, formats, usage)
+}
+
+/// Defines a `Time?` flag with shorthand returning a shared `Var[Time?]`.
+pub fn (var f: FlagSet) time_p(name: Str, shorthand: Str, value: Time?, formats: List[Str], usage: Str) -> Var[Time?] {
+  let p = new_var(value)
+  f.time_var_p(p, name, shorthand, value, formats, usage)
+  p
+}
+
+/// Returns the `Time` value of flag `name` (or an error if unset/zero).
+pub fn (f: FlagSet) get_time(name: Str) -> Time ! FlagErr {
+  let flag = f.lookup(name) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  if flag.value.kind() != "time" {
+    return Err(FlagErr.ValidationErr("trying to get time value of flag of type ${flag.value.kind()}"))
+  }
+  let raw = flag.value.string()
+  if raw.is_empty() {
+    return Err(FlagErr.ValidationErr("value is empty zero time"))
+  }
+  timego.parse(raw, timego.RFC3339_NANO, time.utc()) ?? e => Err(FlagErr.ValidationErr(e.display()))
+}
+
+/// Defines a `TextCodec`-backed flag bound to `p` without shorthand.
+pub fn (var f: FlagSet) text_var[T: TextCodec](p: Var[T], name: Str, value: T, usage: Str) {
+  f.text_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `TextCodec`-backed flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) text_var_p[T: TextCodec](p: Var[T], name: Str, shorthand: Str, value: T, usage: Str) {
+  p.set(value)
+  f.var_p(TextValue{val: p}, name, shorthand, usage)
+}
+
+/// Decodes flag `name` into `out`, enforcing matching `text_type()`.
+pub fn (f: FlagSet) get_text[T: TextCodec](name: Str, var out: T) -> () ! FlagErr {
+  let flag = f.lookup(name) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  let expected = out.text_type()
+  if flag.value.kind() != expected {
+    return Err(FlagErr.ValidationErr("trying to get ${expected} value of flag of type ${flag.value.kind()}"))
+  }
+  if let Err(msg) = out.unmarshal_text(flag.value.string().bytes()) {
+    return Err(FlagErr.ValidationErr(msg))
+  }
+  Ok(())
+}
+
+// --- Slices ---
+
+/// Defines a `StringSlice` flag bound to `p`.
+pub fn (var f: FlagSet) string_slice_var(p: Var[List[Str]], name: Str, value: List[Str], usage: Str) {
+  f.string_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `StringSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_slice_var_p(p: Var[List[Str]], name: Str, shorthand: Str, value: List[Str], usage: Str) {
+  p.set(value)
+  f.var_p(StringSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `StringSlice` flag returning a shared `Var[List[Str]]`.
+pub fn (var f: FlagSet) string_slice(name: Str, value: List[Str], usage: Str) -> Var[List[Str]] {
+  f.string_slice_p(name, "", value, usage)
+}
+
+/// Defines a `StringSlice` flag with shorthand returning a shared `Var[List[Str]]`.
+pub fn (var f: FlagSet) string_slice_p(name: Str, shorthand: Str, value: List[Str], usage: Str) -> Var[List[Str]] {
+  let p = new_var(value)
+  f.string_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Str]` value of `stringSlice` flag `name`.
+pub fn (f: FlagSet) get_string_slice(name: Str) -> List[Str] ! FlagErr {
+  f.get_flag_typed(name, "stringSlice", parse_bracketed_string_list)
+}
+
+/// Defines a `StringArray` flag bound to `p`.
+pub fn (var f: FlagSet) string_array_var(p: Var[List[Str]], name: Str, value: List[Str], usage: Str) {
+  f.string_array_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `StringArray` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_array_var_p(p: Var[List[Str]], name: Str, shorthand: Str, value: List[Str], usage: Str) {
+  p.set(value)
+  f.var_p(StringArrayValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `StringArray` flag returning a shared `Var[List[Str]]`.
+pub fn (var f: FlagSet) string_array(name: Str, value: List[Str], usage: Str) -> Var[List[Str]] {
+  f.string_array_p(name, "", value, usage)
+}
+
+/// Defines a `StringArray` flag with shorthand returning a shared `Var[List[Str]]`.
+pub fn (var f: FlagSet) string_array_p(name: Str, shorthand: Str, value: List[Str], usage: Str) -> Var[List[Str]] {
+  let p = new_var(value)
+  f.string_array_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Str]` value of `stringArray` flag `name`.
+pub fn (f: FlagSet) get_string_array(name: Str) -> List[Str] ! FlagErr {
+  f.get_flag_typed(name, "stringArray", parse_bracketed_string_list)
+}
+
+/// Defines a `BoolSlice` flag bound to `p`.
+pub fn (var f: FlagSet) bool_slice_var(p: Var[List[Bool]], name: Str, value: List[Bool], usage: Str) {
+  f.bool_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `BoolSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) bool_slice_var_p(p: Var[List[Bool]], name: Str, shorthand: Str, value: List[Bool], usage: Str) {
+  p.set(value)
+  f.var_p(BoolSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `BoolSlice` flag returning a shared `Var[List[Bool]]`.
+pub fn (var f: FlagSet) bool_slice(name: Str, value: List[Bool], usage: Str) -> Var[List[Bool]] {
+  f.bool_slice_p(name, "", value, usage)
+}
+
+/// Defines a `BoolSlice` flag with shorthand returning a shared `Var[List[Bool]]`.
+pub fn (var f: FlagSet) bool_slice_p(name: Str, shorthand: Str, value: List[Bool], usage: Str) -> Var[List[Bool]] {
+  let p = new_var(value)
+  f.bool_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Bool]` value of `boolSlice` flag `name`.
+pub fn (f: FlagSet) get_bool_slice(name: Str) -> List[Bool] ! FlagErr {
+  f.get_flag_typed(name, "boolSlice", fn(s) { conv_bracket_csv_slice(s, parse_bool_strict) })
+}
+
+/// Defines an `IntSlice` flag bound to `p`.
+pub fn (var f: FlagSet) int_slice_var(p: Var[List[Int]], name: Str, value: List[Int], usage: Str) {
+  f.int_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IntSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int_slice_var_p(p: Var[List[Int]], name: Str, shorthand: Str, value: List[Int], usage: Str) {
+  p.set(value)
+  f.var_p(IntSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IntSlice` flag returning a shared `Var[List[Int]]`.
+pub fn (var f: FlagSet) int_slice(name: Str, value: List[Int], usage: Str) -> Var[List[Int]] {
+  f.int_slice_p(name, "", value, usage)
+}
+
+/// Defines an `IntSlice` flag with shorthand returning a shared `Var[List[Int]]`.
+pub fn (var f: FlagSet) int_slice_p(name: Str, shorthand: Str, value: List[Int], usage: Str) -> Var[List[Int]] {
+  let p = new_var(value)
+  f.int_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Int]` value of `intSlice` flag `name`.
+pub fn (f: FlagSet) get_int_slice(name: Str) -> List[Int] ! FlagErr {
+  f.get_flag_typed(name, "intSlice", fn(s) { conv_bracket_comma_slice(s, parse_int_strict) })
+}
+
+/// Defines an `Int32Slice` flag bound to `p`.
+pub fn (var f: FlagSet) int32_slice_var(p: Var[List[Int32]], name: Str, value: List[Int32], usage: Str) {
+  f.int32_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int32Slice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int32_slice_var_p(p: Var[List[Int32]], name: Str, shorthand: Str, value: List[Int32], usage: Str) {
+  p.set(value)
+  f.var_p(Int32SliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int32Slice` flag returning a shared `Var[List[Int32]]`.
+pub fn (var f: FlagSet) int32_slice(name: Str, value: List[Int32], usage: Str) -> Var[List[Int32]] {
+  f.int32_slice_p(name, "", value, usage)
+}
+
+/// Defines an `Int32Slice` flag with shorthand returning a shared `Var[List[Int32]]`.
+pub fn (var f: FlagSet) int32_slice_p(name: Str, shorthand: Str, value: List[Int32], usage: Str) -> Var[List[Int32]] {
+  let p = new_var(value)
+  f.int32_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Int32]` value of `int32Slice` flag `name`.
+pub fn (f: FlagSet) get_int32_slice(name: Str) -> List[Int32] ! FlagErr {
+  f.get_flag_typed(name, "int32Slice", fn(s) { conv_bracket_comma_slice(s, parse_int32_strict) })
+}
+
+/// Defines an `Int64Slice` flag bound to `p`.
+pub fn (var f: FlagSet) int64_slice_var(p: Var[List[Int64]], name: Str, value: List[Int64], usage: Str) {
+  f.int64_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `Int64Slice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) int64_slice_var_p(p: Var[List[Int64]], name: Str, shorthand: Str, value: List[Int64], usage: Str) {
+  p.set(value)
+  f.var_p(Int64SliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `Int64Slice` flag returning a shared `Var[List[Int64]]`.
+pub fn (var f: FlagSet) int64_slice(name: Str, value: List[Int64], usage: Str) -> Var[List[Int64]] {
+  f.int64_slice_p(name, "", value, usage)
+}
+
+/// Defines an `Int64Slice` flag with shorthand returning a shared `Var[List[Int64]]`.
+pub fn (var f: FlagSet) int64_slice_p(name: Str, shorthand: Str, value: List[Int64], usage: Str) -> Var[List[Int64]] {
+  let p = new_var(value)
+  f.int64_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Int64]` value of `int64Slice` flag `name`.
+pub fn (f: FlagSet) get_int64_slice(name: Str) -> List[Int64] ! FlagErr {
+  f.get_flag_typed(name, "int64Slice", fn(s) { conv_bracket_comma_slice(s, parse_int64_strict) })
+}
+
+/// Defines a `UIntSlice` flag bound to `p`.
+pub fn (var f: FlagSet) uint_slice_var(p: Var[List[UInt64]], name: Str, value: List[UInt64], usage: Str) {
+  f.uint_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `UIntSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) uint_slice_var_p(p: Var[List[UInt64]], name: Str, shorthand: Str, value: List[UInt64], usage: Str) {
+  p.set(value)
+  f.var_p(UIntSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `UIntSlice` flag returning a shared `Var[List[UInt64]]`.
+pub fn (var f: FlagSet) uint_slice(name: Str, value: List[UInt64], usage: Str) -> Var[List[UInt64]] {
+  f.uint_slice_p(name, "", value, usage)
+}
+
+/// Defines a `UIntSlice` flag with shorthand returning a shared `Var[List[UInt64]]`.
+pub fn (var f: FlagSet) uint_slice_p(name: Str, shorthand: Str, value: List[UInt64], usage: Str) -> Var[List[UInt64]] {
+  let p = new_var(value)
+  f.uint_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[UInt64]` value of `uintSlice` flag `name`.
+pub fn (f: FlagSet) get_uint_slice(name: Str) -> List[UInt64] ! FlagErr {
+  f.get_flag_typed(name, "uintSlice", fn(s) { conv_bracket_comma_slice(s, parse_uint_strict) })
+}
+
+/// Defines a `Float32Slice` flag bound to `p`.
+pub fn (var f: FlagSet) float32_slice_var(p: Var[List[Float32]], name: Str, value: List[Float32], usage: Str) {
+  f.float32_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Float32Slice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) float32_slice_var_p(p: Var[List[Float32]], name: Str, shorthand: Str, value: List[Float32], usage: Str) {
+  p.set(value)
+  f.var_p(Float32SliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Float32Slice` flag returning a shared `Var[List[Float32]]`.
+pub fn (var f: FlagSet) float32_slice(name: Str, value: List[Float32], usage: Str) -> Var[List[Float32]] {
+  f.float32_slice_p(name, "", value, usage)
+}
+
+/// Defines a `Float32Slice` flag with shorthand returning a shared `Var[List[Float32]]`.
+pub fn (var f: FlagSet) float32_slice_p(name: Str, shorthand: Str, value: List[Float32], usage: Str) -> Var[List[Float32]] {
+  let p = new_var(value)
+  f.float32_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Float32]` value of `float32Slice` flag `name`.
+pub fn (f: FlagSet) get_float32_slice(name: Str) -> List[Float32] ! FlagErr {
+  f.get_flag_typed(name, "float32Slice", fn(s) { conv_bracket_comma_slice(s, parse_float32_checked) })
+}
+
+/// Defines a `Float64Slice` flag bound to `p`.
+pub fn (var f: FlagSet) float64_slice_var(p: Var[List[Float]], name: Str, value: List[Float], usage: Str) {
+  f.float64_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `Float64Slice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) float64_slice_var_p(p: Var[List[Float]], name: Str, shorthand: Str, value: List[Float], usage: Str) {
+  p.set(value)
+  f.var_p(Float64SliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `Float64Slice` flag returning a shared `Var[List[Float]]`.
+pub fn (var f: FlagSet) float64_slice(name: Str, value: List[Float], usage: Str) -> Var[List[Float]] {
+  f.float64_slice_p(name, "", value, usage)
+}
+
+/// Defines a `Float64Slice` flag with shorthand returning a shared `Var[List[Float]]`.
+pub fn (var f: FlagSet) float64_slice_p(name: Str, shorthand: Str, value: List[Float], usage: Str) -> Var[List[Float]] {
+  let p = new_var(value)
+  f.float64_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Float]` value of `float64Slice` flag `name`.
+pub fn (f: FlagSet) get_float64_slice(name: Str) -> List[Float] ! FlagErr {
+  f.get_flag_typed(name, "float64Slice", fn(s) { conv_bracket_comma_slice(s, parse_float64_checked) })
+}
+
+/// Defines a `DurationSlice` flag bound to `p`.
+pub fn (var f: FlagSet) duration_slice_var(p: Var[List[Duration]], name: Str, value: List[Duration], usage: Str) {
+  f.duration_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `DurationSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) duration_slice_var_p(p: Var[List[Duration]], name: Str, shorthand: Str, value: List[Duration], usage: Str) {
+  p.set(value)
+  f.var_p(DurationSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `DurationSlice` flag returning a shared `Var[List[Duration]]`.
+pub fn (var f: FlagSet) duration_slice(name: Str, value: List[Duration], usage: Str) -> Var[List[Duration]] {
+  f.duration_slice_p(name, "", value, usage)
+}
+
+/// Defines a `DurationSlice` flag with shorthand returning a shared `Var[List[Duration]]`.
+pub fn (var f: FlagSet) duration_slice_p(name: Str, shorthand: Str, value: List[Duration], usage: Str) -> Var[List[Duration]] {
+  let p = new_var(value)
+  f.duration_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[Duration]` value of `durationSlice` flag `name`.
+pub fn (f: FlagSet) get_duration_slice(name: Str) -> List[Duration] ! FlagErr {
+  f.get_flag_typed(name, "durationSlice", fn(s) { conv_bracket_comma_slice(s, parse_duration_strict) })
+}
+
+// --- Maps ---
+
+/// Defines a `StringToInt` flag bound to `p`.
+pub fn (var f: FlagSet) string_to_int_var(p: Var[Map[Str, Int]], name: Str, value: Map[Str, Int], usage: Str) {
+  f.string_to_int_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `StringToInt` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_to_int_var_p(p: Var[Map[Str, Int]], name: Str, shorthand: Str, value: Map[Str, Int], usage: Str) {
+  p.set(value)
+  f.var_p(StringToIntValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `StringToInt` flag returning a shared `Var[Map[Str, Int]]`.
+pub fn (var f: FlagSet) string_to_int(name: Str, value: Map[Str, Int], usage: Str) -> Var[Map[Str, Int]] {
+  f.string_to_int_p(name, "", value, usage)
+}
+
+/// Defines a `StringToInt` flag with shorthand returning a shared `Var[Map[Str, Int]]`.
+pub fn (var f: FlagSet) string_to_int_p(name: Str, shorthand: Str, value: Map[Str, Int], usage: Str) -> Var[Map[Str, Int]] {
+  let p = new_var(value)
+  f.string_to_int_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Map[Str, Int]` value of `stringToInt` flag `name`.
+pub fn (f: FlagSet) get_string_to_int(name: Str) -> Map[Str, Int] ! FlagErr {
+  f.get_flag_typed(name, "stringToInt", fn(s) { conv_bracket_kv_map(s, parse_int_strict) })
+}
+
+/// Defines a `StringToInt64` flag bound to `p`.
+pub fn (var f: FlagSet) string_to_int64_var(p: Var[Map[Str, Int64]], name: Str, value: Map[Str, Int64], usage: Str) {
+  f.string_to_int64_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `StringToInt64` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_to_int64_var_p(p: Var[Map[Str, Int64]], name: Str, shorthand: Str, value: Map[Str, Int64], usage: Str) {
+  p.set(value)
+  f.var_p(StringToInt64Value{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `StringToInt64` flag returning a shared `Var[Map[Str, Int64]]`.
+pub fn (var f: FlagSet) string_to_int64(name: Str, value: Map[Str, Int64], usage: Str) -> Var[Map[Str, Int64]] {
+  f.string_to_int64_p(name, "", value, usage)
+}
+
+/// Defines a `StringToInt64` flag with shorthand returning a shared `Var[Map[Str, Int64]]`.
+pub fn (var f: FlagSet) string_to_int64_p(name: Str, shorthand: Str, value: Map[Str, Int64], usage: Str) -> Var[Map[Str, Int64]] {
+  let p = new_var(value)
+  f.string_to_int64_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Map[Str, Int64]` value of `stringToInt64` flag `name`.
+pub fn (f: FlagSet) get_string_to_int64(name: Str) -> Map[Str, Int64] ! FlagErr {
+  f.get_flag_typed(name, "stringToInt64", fn(s) { conv_bracket_kv_map(s, parse_int64_strict) })
+}
+
+/// Defines a `StringToString` flag bound to `p`.
+pub fn (var f: FlagSet) string_to_string_var(p: Var[Map[Str, Str]], name: Str, value: Map[Str, Str], usage: Str) {
+  f.string_to_string_var_p(p, name, "", value, usage)
+}
+
+/// Defines a `StringToString` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) string_to_string_var_p(p: Var[Map[Str, Str]], name: Str, shorthand: Str, value: Map[Str, Str], usage: Str) {
+  p.set(value)
+  f.var_p(StringToStringValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines a `StringToString` flag returning a shared `Var[Map[Str, Str]]`.
+pub fn (var f: FlagSet) string_to_string(name: Str, value: Map[Str, Str], usage: Str) -> Var[Map[Str, Str]] {
+  f.string_to_string_p(name, "", value, usage)
+}
+
+/// Defines a `StringToString` flag with shorthand returning a shared `Var[Map[Str, Str]]`.
+pub fn (var f: FlagSet) string_to_string_p(name: Str, shorthand: Str, value: Map[Str, Str], usage: Str) -> Var[Map[Str, Str]] {
+  let p = new_var(value)
+  f.string_to_string_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `Map[Str, Str]` value of `stringToString` flag `name`.
+pub fn (f: FlagSet) get_string_to_string(name: Str) -> Map[Str, Str] ! FlagErr {
+  f.get_flag_typed(name, "stringToString", conv_string_to_string)
+}
+
+// --- Network (IP, IPMask, IPNet, IP slices) ---
+
+/// Defines an `IP` flag bound to `p`.
+pub fn (var f: FlagSet) ip_var(p: Var[netip.Addr?], name: Str, value: netip.Addr?, usage: Str) {
+  f.ip_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IP` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) ip_var_p(p: Var[netip.Addr?], name: Str, shorthand: Str, value: netip.Addr?, usage: Str) {
+  p.set(value)
+  f.var_p(IpValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IP` flag returning a shared `Var[netip.Addr?]`.
+pub fn (var f: FlagSet) ip(name: Str, value: netip.Addr?, usage: Str) -> Var[netip.Addr?] {
+  f.ip_p(name, "", value, usage)
+}
+
+/// Defines an `IP` flag with shorthand returning a shared `Var[netip.Addr?]`.
+pub fn (var f: FlagSet) ip_p(name: Str, shorthand: Str, value: netip.Addr?, usage: Str) -> Var[netip.Addr?] {
+  let p = new_var(value)
+  f.ip_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `netip.Addr?` value of `ip` flag `name`.
+pub fn (f: FlagSet) get_ip(name: Str) -> netip.Addr? ! FlagErr {
+  f.get_flag_typed(name, "ip", fn(s) {
+    if s.is_empty() || s == "<nil>" {
+      return Ok(None)
+    }
+    let addr = netip.parse_addr(s) ?? _ => return Err("invalid string being converted to IP address: ${s}")
+    Ok(Some(addr))
+  })
+}
+
+/// Defines an `IpMask` flag bound to `p`.
+pub fn (var f: FlagSet) ip_mask_var(p: Var[IpMask?], name: Str, value: IpMask?, usage: Str) {
+  f.ip_mask_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IpMask` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) ip_mask_var_p(p: Var[IpMask?], name: Str, shorthand: Str, value: IpMask?, usage: Str) {
+  p.set(value)
+  f.var_p(IpMaskValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IpMask` flag returning a shared `Var[IpMask?]`.
+pub fn (var f: FlagSet) ip_mask(name: Str, value: IpMask?, usage: Str) -> Var[IpMask?] {
+  f.ip_mask_p(name, "", value, usage)
+}
+
+/// Defines an `IpMask` flag with shorthand returning a shared `Var[IpMask?]`.
+pub fn (var f: FlagSet) ip_mask_p(name: Str, shorthand: Str, value: IpMask?, usage: Str) -> Var[IpMask?] {
+  let p = new_var(value)
+  f.ip_mask_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `IpMask?` value of `ipMask` flag `name`.
+pub fn (f: FlagSet) get_ipv4_mask(name: Str) -> IpMask? ! FlagErr {
+  f.get_flag_typed(name, "ipMask", fn(s) {
+    if s.is_empty() || s == "<nil>" {
+      return Ok(None)
+    }
+    let m = parse_ipv4_mask(s) ?? return Err("unable to parse ${s} as IpMask")
+    Ok(Some(m))
+  })
+}
+
+/// Defines an `IpNet` flag bound to `p`.
+pub fn (var f: FlagSet) ip_net_var(p: Var[netip.Prefix?], name: Str, value: netip.Prefix?, usage: Str) {
+  f.ip_net_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IpNet` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) ip_net_var_p(p: Var[netip.Prefix?], name: Str, shorthand: Str, value: netip.Prefix?, usage: Str) {
+  p.set(value)
+  f.var_p(IpNetValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IpNet` flag returning a shared `Var[netip.Prefix?]`.
+pub fn (var f: FlagSet) ip_net(name: Str, value: netip.Prefix?, usage: Str) -> Var[netip.Prefix?] {
+  f.ip_net_p(name, "", value, usage)
+}
+
+/// Defines an `IpNet` flag with shorthand returning a shared `Var[netip.Prefix?]`.
+pub fn (var f: FlagSet) ip_net_p(name: Str, shorthand: Str, value: netip.Prefix?, usage: Str) -> Var[netip.Prefix?] {
+  let p = new_var(value)
+  f.ip_net_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `netip.Prefix?` value of `ipNet` flag `name`.
+pub fn (f: FlagSet) get_ip_net(name: Str) -> netip.Prefix? ! FlagErr {
+  f.get_flag_typed(name, "ipNet", fn(s) {
+    if s.is_empty() || s == "<nil>" {
+      return Ok(None)
+    }
+    let p = parse_cidr_entry(s)?
+    Ok(Some(p))
+  })
+}
+
+/// Defines an `IpSlice` flag bound to `p`.
+pub fn (var f: FlagSet) ip_slice_var(p: Var[List[netip.Addr]], name: Str, value: List[netip.Addr], usage: Str) {
+  f.ip_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IpSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) ip_slice_var_p(p: Var[List[netip.Addr]], name: Str, shorthand: Str, value: List[netip.Addr], usage: Str) {
+  p.set(value)
+  f.var_p(IpSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IpSlice` flag returning a shared `Var[List[netip.Addr]]`.
+pub fn (var f: FlagSet) ip_slice(name: Str, value: List[netip.Addr], usage: Str) -> Var[List[netip.Addr]] {
+  f.ip_slice_p(name, "", value, usage)
+}
+
+/// Defines an `IpSlice` flag with shorthand returning a shared `Var[List[netip.Addr]]`.
+pub fn (var f: FlagSet) ip_slice_p(name: Str, shorthand: Str, value: List[netip.Addr], usage: Str) -> Var[List[netip.Addr]] {
+  let p = new_var(value)
+  f.ip_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[netip.Addr]` value of `ipSlice` flag `name`.
+pub fn (f: FlagSet) get_ip_slice(name: Str) -> List[netip.Addr] ! FlagErr {
+  f.get_flag_typed(name, "ipSlice", fn(s) { conv_bracket_csv_slice(s, parse_ip_entry) })
+}
+
+/// Defines an `IpNetSlice` flag bound to `p`.
+pub fn (var f: FlagSet) ip_net_slice_var(p: Var[List[netip.Prefix]], name: Str, value: List[netip.Prefix], usage: Str) {
+  f.ip_net_slice_var_p(p, name, "", value, usage)
+}
+
+/// Defines an `IpNetSlice` flag bound to `p` with shorthand.
+pub fn (var f: FlagSet) ip_net_slice_var_p(p: Var[List[netip.Prefix]], name: Str, shorthand: Str, value: List[netip.Prefix], usage: Str) {
+  p.set(value)
+  f.var_p(IpNetSliceValue{val: p}, name, shorthand, usage)
+}
+
+/// Defines an `IpNetSlice` flag returning a shared `Var[List[netip.Prefix]]`.
+pub fn (var f: FlagSet) ip_net_slice(name: Str, value: List[netip.Prefix], usage: Str) -> Var[List[netip.Prefix]] {
+  f.ip_net_slice_p(name, "", value, usage)
+}
+
+/// Defines an `IpNetSlice` flag with shorthand returning a shared `Var[List[netip.Prefix]]`.
+pub fn (var f: FlagSet) ip_net_slice_p(name: Str, shorthand: Str, value: List[netip.Prefix], usage: Str) -> Var[List[netip.Prefix]] {
+  let p = new_var(value)
+  f.ip_net_slice_var_p(p, name, shorthand, value, usage)
+  p
+}
+
+/// Returns the `List[netip.Prefix]` value of `ipNetSlice` flag `name`.
+pub fn (f: FlagSet) get_ip_net_slice(name: Str) -> List[netip.Prefix] ! FlagErr {
+  f.get_flag_typed(name, "ipNetSlice", fn(s) { conv_bracket_csv_slice(s, parse_cidr_entry) })
+}

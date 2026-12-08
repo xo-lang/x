@@ -1,0 +1,68 @@
+// Unit tests ported from samber/lo intersect_test.go.
+
+use std/task
+
+test "contains, every, some, none" {
+  expect(contains([1, 2, 3], 2)) == true
+  expect(contains([1, 2, 3], 4)) == false
+  expect(contains_by([1, 2, 3], fn(x) { x > 2 })) == true
+
+  expect(every([0, 1, 2, 3, 4], [1, 3])) == true
+  expect(every([0, 1, 2, 3, 4], [1, 5])) == false
+  expect(every([0, 1], [])) == true
+  expect(every_by([2, 4, 6], fn(x) { x % 2 == 0 })) == true
+
+  expect(some([0, 1, 2], [2, 9])) == true
+  expect(some([0, 1, 2], [8, 9])) == false
+  expect(some([0, 1, 2], [])) == false
+  expect(some_by([1, 3, 4], fn(x) { x % 2 == 0 })) == true
+
+  expect(none([0, 1, 2], [8, 9])) == true
+  expect(none([0, 1, 2], [2, 9])) == false
+  expect(none_by([1, 3, 5], fn(x) { x % 2 == 0 })) == true
+}
+
+test "count, count_by, count_values" {
+  expect(count([1, 5, 1], 1)) == 2
+  expect(count([1, 5, 1], 4)) == 0
+  expect(count_by([1, 5, 1], fn(x) { x < 4 })) == 2
+  expect(count_by_err([1, 2], fn(x) -> Bool ! Str {
+    if x == 2 { Err("c") } else { Ok(true) }
+  })) == Err("c")
+
+  expect(count_values(["a", "b", "a", "c", "a"])) == {"a": 3, "b": 1, "c": 1}
+  expect(count_values_by(["a", "bb", "cc", "d"], fn(s) { s.len() })) == {1: 2, 2: 2}
+}
+
+test "intersect, difference, union, without, without_empty, without_nth, every_nth, elements_match" {
+  expect(intersect([[0, 1, 2, 3, 2], [2, 3, 4], [3, 2, 9]])) == [2, 3]
+  expect(intersect([[1, 2], [3, 4]])) == []
+  let empty_lists: List[List[Int]] = []
+  expect(intersect(empty_lists)) == []
+
+  let ib = intersect_by(fn(s: Str) { s.len() }, [["a", "bb", "ccc"], ["xx", "yyy"]])
+  expect(ib) == ["bb", "ccc"]
+
+  let (left, right) = difference([0, 1, 2, 3, 4, 5], [0, 2, 6])
+  expect(left) == [1, 3, 4, 5]
+  expect(right) == [6]
+
+  expect(union([[0, 1, 2], [1, 2, 3, 4], [4, 5]])) == [0, 1, 2, 3, 4, 5]
+  expect(union_by(fn(x: Int) { x % 3 }, [[0, 1], [3, 4, 2]])) == [0, 1, 2]
+
+  expect(without([0, 2, 10, 2], [0, 2])) == [10]
+  expect(without_by(["a", "bb", "ccc"], fn(s) { s.len() }, [2])) == ["a", "ccc"]
+  expect(without_by_err(["a", "b"], fn(s) -> Int ! Str {
+    if s == "b" { Err("w") } else { Ok(1) }
+  }, [1])) == Err("w")
+  expect(without_empty(["", "a", "", "b"], "")) == ["a", "b"]
+  expect(without_nth([10, 20, 30, 40], [1, 3])) == [10, 30]
+
+  expect(every_nth([0, 1, 2, 3, 4, 5], 2)) == [0, 2, 4]
+  expect(every_nth([0, 1, 2, 3, 4, 5], 2, 1)) == [1, 3, 5]
+  expect(task.isolate(fn() { every_nth([1, 2], 0) }).is_err()) == true
+
+  expect(elements_match([1, 2, 2, 3], [2, 3, 1, 2])) == true
+  expect(elements_match([1, 2, 2, 3], [2, 3, 1, 1])) == false
+  expect(elements_match_by(["a", "bb"], ["cc", "z"], fn(s) { s.len() })) == true
+}

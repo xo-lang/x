@@ -1,0 +1,125 @@
+test "NotExistError accessors and display" {
+  let e1 = FlagErr.NotExist(kind: NotExistKind.NotExist, name: "foo", shorthands: "bar")
+  expect(e1.specified_name()) == "foo"
+  expect(e1.specified_shortnames()) == "bar"
+  expect(e1.display()) == "flag \"foo\" does not exist"
+
+  let e2 = FlagErr.NotExist(kind: NotExistKind.NoSuchFlag, name: "foo", shorthands: "")
+  expect(e2.display()) == "no such flag -foo"
+
+  let e3 = FlagErr.NotExist(kind: NotExistKind.UnknownFlag, name: "unknown", shorthands: "")
+  expect(e3.display()) == "unknown flag: --unknown"
+
+  let e4 = FlagErr.NotExist(kind: NotExistKind.UnknownShorthand, name: "u", shorthands: "ukn")
+  expect(e4.display()) == "unknown shorthand flag: 'u' in -ukn"
+}
+
+test "ValueRequiredError accessors and display" {
+  let e_long = FlagErr.ValueRequired(flag_name: "int", shorthand: "", specified_name: "int", shorthands: "")
+  expect(e_long.flag_name()) == "int"
+  expect(e_long.specified_name()) == "int"
+  expect(e_long.specified_shortnames()) == ""
+  expect(e_long.display()) == "flag needs an argument: --int"
+
+  let e_short = FlagErr.ValueRequired(flag_name: "stringa", shorthand: "s", specified_name: "s", shorthands: "s")
+  expect(e_short.flag_name()) == "stringa"
+  expect(e_short.specified_name()) == "s"
+  expect(e_short.specified_shortnames()) == "s"
+  expect(e_short.display()) == "flag needs an argument: 's' in -s"
+}
+
+test "InvalidValueError accessors and display" {
+  let e = FlagErr.InvalidValue(
+    flag_name: "foo",
+    shorthand: "f",
+    shorthand_deprecated: "",
+    value: "bar",
+    cause: "must be an integer",
+  )
+  expect(e.flag_name()) == "foo"
+  expect(e.invalid_value()) == "bar"
+  expect(e.cause()) == "must be an integer"
+  expect(e.display()) == "invalid argument \"bar\" for \"-f, --foo\" flag: must be an integer"
+
+  let e_dep = FlagErr.InvalidValue(
+    flag_name: "foo",
+    shorthand: "f",
+    shorthand_deprecated: "use --foo",
+    value: "bar",
+    cause: "bad",
+  )
+  expect(e_dep.display()) == "invalid argument \"bar\" for \"--foo\" flag: bad"
+}
+
+test "InvalidSyntaxError accessors and display" {
+  let e = FlagErr.InvalidSyntax(specified_flag: "--=")
+  expect(e.specified_flag()) == "--="
+  expect(e.display()) == "bad flag syntax: --="
+}
+
+test "Native integer flag range boundaries" {
+  var f = new_flag_set("int-range")
+  let iv = f.int("value", 7, "")
+  for valid in [Int.min, Int.max] {
+    f.set("value", "${valid}")?
+    expect(iv.get()) == valid
+  }
+  for invalid in ["9223372036854775808", "-9223372036854775809"] {
+    match f.set("value", invalid) {
+      Ok(_) => expect("accepted ${invalid}") == "rejected"
+      Err(e) => expect(e.cause()) == "value out of range"
+    }
+    expect(iv.get()) == Int.max
+  }
+
+  var fu = new_flag_set("uint-range")
+  let uv = fu.uint("value", 7, "")
+  let max_u: UInt64 = UInt64.max
+  fu.set("value", "${max_u}")?
+  expect(uv.get()) == max_u
+  match fu.set("value", "18446744073709551616") {
+    Ok(_) => expect("accepted overflow uint") == "rejected"
+    Err(e) => expect(e.cause()) == "value out of range"
+  }
+  expect(uv.get()) == max_u
+}
+
+test "Sized integer range validation preserves previous values" {
+  var f = new_flag_set("sized-range")
+  let i8 = f.int8("i8", 5, "")
+  let i16 = f.int16("i16", 6, "")
+  let i32 = f.int32("i32", 7, "")
+  let u8 = f.uint8("u8", 8, "")
+  let u16 = f.uint16("u16", 9, "")
+  let u32 = f.uint32("u32", 10, "")
+
+  expect(f.set("i8", "128").is_err()) == true
+  expect(i8.get()) == 5
+  f.set("i8", "-128")?
+  expect(i8.get()) == -128
+
+  expect(f.set("i16", "-32769").is_err()) == true
+  expect(i16.get()) == 6
+  f.set("i16", "32767")?
+  expect(i16.get()) == 32767
+
+  expect(f.set("i32", "2147483648").is_err()) == true
+  expect(i32.get()) == 7
+  f.set("i32", "-2147483648")?
+  expect(i32.get()) == -2147483648
+
+  expect(f.set("u8", "256").is_err()) == true
+  expect(u8.get()) == 8
+  f.set("u8", "255")?
+  expect(u8.get()) == 255
+
+  expect(f.set("u16", "65536").is_err()) == true
+  expect(u16.get()) == 9
+  f.set("u16", "65535")?
+  expect(u16.get()) == 65535
+
+  expect(f.set("u32", "4294967296").is_err()) == true
+  expect(u32.get()) == 10
+  f.set("u32", "4294967295")?
+  expect(u32.get()) == 4294967295
+}

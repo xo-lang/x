@@ -1,0 +1,156 @@
+// Tests for FlagValue implementations ported from go_refs/ff/ffval/*_test.go.
+use std/task
+
+struct CustomCsvSlice {
+  items: List[Str] = []
+}
+
+fn (var c: CustomCsvSlice) set(s: Str) -> () ! FfErr {
+  for part in s.split(",") {
+    let trimmed = part.trim()
+    if trimmed != "" {
+      c.items.push(trimmed)
+    }
+  }
+  Ok(())
+}
+
+fn (c: CustomCsvSlice) to_str() -> Str {
+  c.items.join(",")
+}
+
+fn (c: CustomCsvSlice) is_bool_flag() -> Bool {
+  false
+}
+
+fn (c: CustomCsvSlice) get_placeholder() -> Str {
+  "CUSTOMCSV"
+}
+
+fn (var c: CustomCsvSlice) reset() -> () ! FfErr {
+  c.items = []
+  Ok(())
+}
+
+test "scalar FlagValue types set, get, to_str, and reset" {
+  var iv = int_value(7)
+  expect(iv.get()) == 7
+  expect(iv.to_str()) == "7"
+  expect(!iv.is_set())
+  iv.set("123")?
+  expect(iv.get()) == 123
+  expect(iv.to_str()) == "123"
+  expect(iv.is_set())
+  iv.reset()?
+  expect(iv.get()) == 7
+  expect(!iv.is_set())
+  expect(iv.set("nope") is Err(_))
+
+  var bv = bool_value(false)
+  expect(bv.is_bool_flag())
+  bv.set("true")?
+  expect(bv.get())
+  expect(bv.to_str()) == "true"
+  bv.set("0")?
+  expect(!bv.get())
+  expect(bv.set("maybe") is Err(_))
+
+  var fv = float_value(0.5)
+  fv.set("1.25")?
+  expect(fv.get()) == 1.25
+  expect(fv.to_str()) == "1.25"
+  expect(float_value(0.0).to_str()) == "0"
+
+  var dv = duration_value(2s)
+  dv.set("1m30s")?
+  expect(dv.get()) == 90s
+  expect(dv.to_str()) == "1m30s"
+  dv.reset()?
+  expect(dv.get()) == 2s
+  expect(dv.set("bad") is Err(_))
+}
+
+test "ScalarValue with custom parser and reset" {
+  var sv = new_scalar_value(
+    fn(s: Str) -> Str ! FfErr { Ok(s) },
+    fn(s: Str) -> Str { s },
+    "zombo.com",
+    "SITE",
+    false,
+  )
+  expect(sv.get()) == "zombo.com"
+  sv.set("party.pizza")?
+  expect(sv.get()) == "party.pizza"
+  expect(sv.is_set())
+  sv.reset()?
+  expect(sv.get()) == "zombo.com"
+  expect(!sv.is_set())
+}
+
+test "ListValue permits duplicates and resets cleanly" {
+  var lv = str_list_value()
+  lv.set("alpha")?
+  lv.set("beta")?
+  lv.set("alpha")?
+  expect(lv.get()) == ["alpha", "beta", "alpha"]
+  expect(lv.to_str()) == "alpha, beta, alpha"
+  expect(lv.is_set())
+  lv.reset()?
+  expect(lv.get()) == []
+  expect(!lv.is_set())
+}
+
+test "UniqueListValue deduplicates silently or fails with err_duplicate" {
+  var uv = str_set_value()
+  uv.set("a")?
+  uv.set("b")?
+  uv.set("a")?
+  expect(uv.get()) == ["a", "b"]
+  expect(uv.to_str()) == "a, b"
+  uv.reset()?
+  expect(uv.get()) == []
+
+  var strict = str_set_value(Some(FfErr.InvalidValue("dup")))
+  strict.set("x")?
+  strict.set("y")?
+  expect(strict.set("x") is Err(_))
+  expect(strict.get()) == ["x", "y"]
+}
+
+test "EnumValue validates values, supports custom default, and faults on empty valid list" {
+  var ev = str_enum_value(["red", "green", "blue"], Some("green"))
+  expect(ev.get()) == "green"
+  expect(ev.get_default_val()) == "green"
+  ev.set("blue")?
+  expect(ev.get()) == "blue"
+  match ev.set("yellow") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_invalid_value())
+  }
+  ev.reset()?
+  expect(ev.get()) == "green"
+
+  let ev_fallback = str_enum_value(["one", "two"], Some("not-valid"))
+  expect(ev_fallback.get()) == "one"
+
+  let iso = task.isolate(fn() -> EnumValue[Str] {
+    str_enum_value([])
+  })
+  expect(iso is Err(_))
+}
+
+test "custom FlagValue integrates via FlagSet value_flag" {
+  var fs = new_flag_set("custom")
+  let _ = fs.add_flag(FlagConfig{
+    long_name: "roots",
+    usage: "Search path",
+    storage: FlagStorage.CustomVal(v: CustomCsvSlice{}),
+  })?
+  fs.parse(["--roots=.,/home/me,/opt"])?
+  let f = fs.get_flag("roots").or_fault("missing roots")
+  expect(f.get_value()) == ".,/home/me,/opt"
+  fs.reset()?
+  let f2 = fs.get_flag("roots").or_fault("missing roots")
+  expect(f2.get_value()) == ""
+  expect(!f2.is_set())
+}

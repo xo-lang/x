@@ -1,0 +1,447 @@
+// SQL expressions and predicates: Expr, ConcatExpr, AliasExpr, Eq, NotEq,
+// Lt, LtOrEq, Gt, GtOrEq, Like, NotLike, ILike, NotILike, And, and Or.
+
+const SQL_TRUE: Str = "(1=1)"
+const SQL_FALSE: Str = "(1=0)"
+
+/// Arbitrary SQL fragment with bound arguments. Nested `SqlVal.Sql` or
+/// `SqlVal.Subquery` arguments are expanded inline at their unquoted `?`
+/// placeholder positions.
+pub struct Expr {
+  pub sql: Str
+  pub args: List[SqlVal]
+}
+
+/// Creates an `Expr` from a SQL fragment and optional bound arguments.
+pub fn expr(sql: Str, args: List[SqlVal] = []) -> Expr {
+  Expr{sql: sql, args: args}
+}
+
+fn has_sqlizer_arg(args: List[SqlVal]) -> Bool {
+  for arg in args {
+    match arg {
+      Sql(_) | Subquery(_) => return true
+      Null | Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | List(_) => ()
+    }
+  }
+  false
+}
+
+/// Renders the expression, expanding any `SqlVal.Sql` / `SqlVal.Subquery` arguments
+/// at unquoted `?` positions while leaving `??` and quoted string literals untouched.
+pub fn (e: Expr) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  if !has_sqlizer_arg(e.args) {
+    return Ok((e.sql, e.args))
+  }
+
+  let bytes = e.sql.bytes()
+  let n = bytes.len()
+  var out = BytesBuilder.with_capacity(n)
+  var out_args: List[SqlVal] = []
+  var arg_idx = 0
+  let num_args = e.args.len()
+  var i = 0
+  var run_start = 0
+
+  while i < n && arg_idx < num_args {
+    if let Some(end) = skip_non_sql_span(bytes, i) {
+      i = end
+      continue
+    }
+    if bytes[i] == '?' {
+      if i + 1 < n && bytes[i + 1] == '?' {
+        i += 2
+        continue
+      }
+      if i > run_start {
+        out.write(bytes[run_start..i])
+      }
+      let arg = e.args[arg_idx]
+      arg_idx += 1
+      match arg {
+        Sql(sub) => {
+          let (isql, iargs) = sub.to_sql()?
+          out.write_str(isql)
+          for a in iargs {
+            out_args.push(a)
+          }
+        }
+        Subquery(sub) => {
+          let (isql, iargs) = sub.to_sql()?
+          out.write_str("(${isql})")
+          for a in iargs {
+            out_args.push(a)
+          }
+        }
+        Null | Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | List(_) => {
+          out.write_byte('?')
+          out_args.push(arg)
+        }
+      }
+      i += 1
+      run_start = i
+      continue
+    }
+    i += 1
+  }
+
+  if n > run_start {
+    out.write(bytes[run_start..n])
+  }
+  while arg_idx < num_args {
+    out_args.push(e.args[arg_idx])
+    arg_idx += 1
+  }
+  Ok((out.freeze().to_str_lossy(), out_args))
+}
+
+/// Concatenates literal SQL strings (`SqlVal.Str`) and `Sqlizer`s (`SqlVal.Sql`).
+/// Any other `SqlVal` variant fails with `BuilderErr.InvalidPart`.
+pub struct ConcatExpr {
+  pub parts: List[SqlVal]
+}
+
+/// Creates a `ConcatExpr` from a list of `SqlVal.Str` and `SqlVal.Sql` parts.
+pub fn concat_expr(parts: List[SqlVal]) -> ConcatExpr {
+  ConcatExpr{parts: parts}
+}
+
+/// Renders all concatenated parts into SQL and combined arguments.
+pub fn (ce: ConcatExpr) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+  for part in ce.parts {
+    match part {
+      Str(s) => buf.write(s)
+      Sql(sub) => {
+        let (psql, pargs) = sub.to_sql()?
+        buf.write(psql)
+        for a in pargs {
+          args.push(a)
+        }
+      }
+      Subquery(sub) => {
+        let (psql, pargs) = sub.to_sql()?
+        buf.write("(${psql})")
+        for a in pargs {
+          args.push(a)
+        }
+      }
+      Null | Bool(_) | Int(_) | Float(_) | Bytes(_) | Time(_) | Duration(_) | List(_) => {
+        return Err(BuilderErr.InvalidPart("${part} is not a string or Sqlizer"))
+      }
+    }
+  }
+  Ok((buf.freeze(), args))
+}
+
+/// Aliases a `Sqlizer` expression as `(<expr>) AS <alias>`.
+pub struct AliasExpr {
+  pub expr: Sqlizer
+  pub alias_name: Str
+}
+
+/// Creates an `AliasExpr` rendering `(<expr>) AS <alias_name>`.
+pub fn alias(expr: Sqlizer, alias_name: Str) -> AliasExpr {
+  AliasExpr{expr: expr, alias_name: alias_name}
+}
+
+/// Renders the aliased expression.
+pub fn (e: AliasExpr) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  let (sql, args) = e.expr.to_sql()?
+  Ok(("(${sql}) AS ${e.alias_name}", args))
+}
+
+fn eq_map_to_sql(map: Map[Str, SqlVal], use_not: Bool) -> (Str, List[SqlVal]) ! BuilderErr {
+  if map.is_empty() {
+    return Ok((SQL_TRUE, []))
+  }
+  let equal_opr = if use_not { "<>" } else { "=" }
+  let in_opr = if use_not { "NOT IN" } else { "IN" }
+  let null_opr = if use_not { "IS NOT" } else { "IS" }
+  let in_empty_expr = if use_not { SQL_TRUE } else { SQL_FALSE }
+
+  var keys = map.keys()
+  keys.sort_in_place()
+  var exprs: List[Str] = List[Str].with_capacity(keys.len())
+  var args: List[SqlVal] = []
+
+  for key in keys {
+    let val = map.get_or_fault(key, "key from map.keys() must exist")
+    match val {
+      Null => exprs.push("${key} ${null_opr} NULL")
+      List(items) => {
+        if items.is_empty() {
+          exprs.push(in_empty_expr)
+        } else {
+          for item in items {
+            args.push(item)
+          }
+          exprs.push("${key} ${in_opr} (${placeholders(items.len())})")
+        }
+      }
+      Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | Sql(_) | Subquery(_) => {
+        exprs.push("${key} ${equal_opr} ?")
+        args.push(val)
+      }
+    }
+  }
+  Ok((exprs.join(" AND "), args))
+}
+
+/// Equality predicate map (`col = ?`, `col IS NULL`, `col IN (?,?,...)`).
+/// Empty map renders `(1=1)`.
+/// (Named `SqlEq` because `Eq` is a predeclared prelude interface in Xo.)
+pub struct SqlEq {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `SqlEq` predicate from a column-to-value map.
+pub fn eq(m: Map[Str, SqlVal]) -> SqlEq {
+  SqlEq{map: m}
+}
+
+/// Renders `SqlEq` to SQL and bound arguments.
+pub fn (e: SqlEq) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  eq_map_to_sql(e.map, false)
+}
+
+/// Inequality predicate map (`col <> ?`, `col IS NOT NULL`, `col NOT IN (?,?,...)`).
+pub struct NotEq {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `NotEq` predicate from a column-to-value map.
+pub fn not_eq(m: Map[Str, SqlVal]) -> NotEq {
+  NotEq{map: m}
+}
+
+/// Renders `NotEq` to SQL and bound arguments.
+pub fn (e: NotEq) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  eq_map_to_sql(e.map, true)
+}
+
+fn like_map_to_sql(map: Map[Str, SqlVal], opr: Str) -> (Str, List[SqlVal]) ! BuilderErr {
+  var keys = map.keys()
+  keys.sort_in_place()
+  var exprs: List[Str] = List[Str].with_capacity(keys.len())
+  var args: List[SqlVal] = []
+
+  for key in keys {
+    let val = map.get_or_fault(key, "key from map.keys() must exist")
+    match val {
+      Null => return Err(BuilderErr.InvalidOpValue("cannot use null with like operators"))
+      List(_) => return Err(BuilderErr.InvalidOpValue("cannot use array or slice with like operators"))
+      Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | Sql(_) | Subquery(_) => {
+        exprs.push("${key} ${opr} ?")
+        args.push(val)
+      }
+    }
+  }
+  Ok((exprs.join(" AND "), args))
+}
+
+/// `LIKE` predicate map (`col LIKE ?`).
+pub struct Like {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `Like` predicate.
+pub fn like(m: Map[Str, SqlVal]) -> Like {
+  Like{map: m}
+}
+
+/// Renders `Like` to SQL and bound arguments.
+pub fn (l: Like) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  like_map_to_sql(l.map, "LIKE")
+}
+
+/// `NOT LIKE` predicate map (`col NOT LIKE ?`).
+pub struct NotLike {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `NotLike` predicate.
+pub fn not_like(m: Map[Str, SqlVal]) -> NotLike {
+  NotLike{map: m}
+}
+
+/// Renders `NotLike` to SQL and bound arguments.
+pub fn (l: NotLike) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  like_map_to_sql(l.map, "NOT LIKE")
+}
+
+/// `ILIKE` predicate map (`col ILIKE ?`).
+pub struct ILike {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates an `ILike` predicate.
+pub fn i_like(m: Map[Str, SqlVal]) -> ILike {
+  ILike{map: m}
+}
+
+/// Renders `ILike` to SQL and bound arguments.
+pub fn (l: ILike) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  like_map_to_sql(l.map, "ILIKE")
+}
+
+/// `NOT ILIKE` predicate map (`col NOT ILIKE ?`).
+pub struct NotILike {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `NotILike` predicate.
+pub fn not_i_like(m: Map[Str, SqlVal]) -> NotILike {
+  NotILike{map: m}
+}
+
+/// Renders `NotILike` to SQL and bound arguments.
+pub fn (l: NotILike) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  like_map_to_sql(l.map, "NOT ILIKE")
+}
+
+fn cmp_map_to_sql(map: Map[Str, SqlVal], opposite: Bool, or_eq: Bool) -> (Str, List[SqlVal]) ! BuilderErr {
+  var opr = if opposite { ">" } else { "<" }
+  if or_eq {
+    opr = "${opr}="
+  }
+  var keys = map.keys()
+  keys.sort_in_place()
+  var exprs: List[Str] = List[Str].with_capacity(keys.len())
+  var args: List[SqlVal] = []
+
+  for key in keys {
+    let val = map.get_or_fault(key, "key from map.keys() must exist")
+    match val {
+      Null => return Err(BuilderErr.InvalidOpValue("cannot use null with less than or greater than operators"))
+      List(_) => return Err(BuilderErr.InvalidOpValue("cannot use array or slice with less than or greater than operators"))
+      Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | Sql(_) | Subquery(_) => {
+        exprs.push("${key} ${opr} ?")
+        args.push(val)
+      }
+    }
+  }
+  Ok((exprs.join(" AND "), args))
+}
+
+/// Less-than predicate map (`col < ?`).
+pub struct Lt {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `Lt` predicate.
+pub fn lt(m: Map[Str, SqlVal]) -> Lt {
+  Lt{map: m}
+}
+
+/// Renders `Lt` to SQL and bound arguments.
+pub fn (l: Lt) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  cmp_map_to_sql(l.map, false, false)
+}
+
+/// Less-than-or-equal predicate map (`col <= ?`).
+pub struct LtOrEq {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `LtOrEq` predicate.
+pub fn lt_or_eq(m: Map[Str, SqlVal]) -> LtOrEq {
+  LtOrEq{map: m}
+}
+
+/// Renders `LtOrEq` to SQL and bound arguments.
+pub fn (l: LtOrEq) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  cmp_map_to_sql(l.map, false, true)
+}
+
+/// Greater-than predicate map (`col > ?`).
+pub struct Gt {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `Gt` predicate.
+pub fn gt(m: Map[Str, SqlVal]) -> Gt {
+  Gt{map: m}
+}
+
+/// Renders `Gt` to SQL and bound arguments.
+pub fn (g: Gt) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  cmp_map_to_sql(g.map, true, false)
+}
+
+/// Greater-than-or-equal predicate map (`col >= ?`).
+pub struct GtOrEq {
+  pub map: Map[Str, SqlVal]
+}
+
+/// Creates a `GtOrEq` predicate.
+pub fn gt_or_eq(m: Map[Str, SqlVal]) -> GtOrEq {
+  GtOrEq{map: m}
+}
+
+/// Renders `GtOrEq` to SQL and bound arguments.
+pub fn (g: GtOrEq) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  cmp_map_to_sql(g.map, true, true)
+}
+
+fn conj_to_sql(parts: List[Part], sep: Str, default_expr: Str) -> (Str, List[SqlVal]) ! BuilderErr {
+  if parts.is_empty() {
+    return Ok((default_expr, []))
+  }
+  var sql_parts: List[Str] = []
+  var args: List[SqlVal] = []
+  for p in parts {
+    let (psql, pargs) = part_to_sql(p)?
+    if !psql.is_empty() {
+      sql_parts.push(psql)
+      for a in pargs {
+        args.push(a)
+      }
+    }
+  }
+  if sql_parts.is_empty() {
+    return Ok(("", args))
+  }
+  Ok(("(${sql_parts.join(sep)})", args))
+}
+
+/// Conjunction (`AND`) over a list of `Sqlizer` predicates. Empty `And` renders `(1=1)`.
+pub struct And {
+  pub parts: List[Part]
+}
+
+/// Creates an `And` conjunction from `Sqlizer` predicates.
+pub fn and(exprs: List[Sqlizer]) -> And {
+  And{parts: exprs.map(fn(s) { Part.Sql(s) })}
+}
+
+/// Creates an `And` conjunction from `Part` items (preserving raw subqueries).
+pub fn and_parts(parts: List[Part]) -> And {
+  And{parts: parts}
+}
+
+/// Renders `And` to SQL and bound arguments.
+pub fn (a: And) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  conj_to_sql(a.parts, " AND ", SQL_TRUE)
+}
+
+/// Disjunction (`OR`) over a list of `Sqlizer` predicates. Empty `Or` renders `(1=0)`.
+pub struct Or {
+  pub parts: List[Part]
+}
+
+/// Creates an `Or` disjunction from `Sqlizer` predicates.
+pub fn or(exprs: List[Sqlizer]) -> Or {
+  Or{parts: exprs.map(fn(s) { Part.Sql(s) })}
+}
+
+/// Creates an `Or` disjunction from `Part` items (preserving raw subqueries).
+pub fn or_parts(parts: List[Part]) -> Or {
+  Or{parts: parts}
+}
+
+/// Renders `Or` to SQL and bound arguments.
+pub fn (o: Or) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  conj_to_sql(o.parts, " OR ", SQL_FALSE)
+}

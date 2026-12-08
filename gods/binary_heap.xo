@@ -1,0 +1,241 @@
+// Binary heap (`BinaryHeap[T]`) backed by `ArrayList[T]`, with Floyd O(n) build,
+// level-sorted bidirectional iterator matching `gods`, and JSON codecs.
+
+use std/json
+
+/// Binary heap ordered by a caller-supplied or derived `Ord` comparator.
+/// By default (`binary_heap[T]`), smallest element is at the root (min-heap).
+pub struct BinaryHeap[T: Eq] {
+  list: ArrayList[T]
+  cmp: fn(T, T) -> Ordering
+}
+
+/// Bidirectional iterator over a `BinaryHeap[T]` yielding elements sorted within each heap level.
+pub struct BinaryHeapIterator[T: Eq] {
+  heap: BinaryHeap[T]
+  idx: Int
+}
+
+/// Creates an empty min-heap using the natural `Ord` comparator for `T`.
+pub fn binary_heap[T: Ord]() -> BinaryHeap[T] {
+  BinaryHeap[T]{list: array_list[T](), cmp: fn(a: T, b: T) -> Ordering { a.cmp(b) }}
+}
+
+/// Creates an empty heap ordered by a custom `cmp` comparator.
+pub fn binary_heap_with[T: Eq](cmp: fn(T, T) -> Ordering) -> BinaryHeap[T] {
+  BinaryHeap[T]{list: array_list[T](), cmp: cmp}
+}
+
+/// Pushes a single value onto the heap.
+pub fn (var self: BinaryHeap[T]) push(value: T) {
+  self.list.push(value)
+  self.bubble_up()
+}
+
+/// Pushes one or more values onto the heap (uses O(n) Floyd heapify for multiple items).
+pub fn (var self: BinaryHeap[T]) push_all(values: List[T]) {
+  if values.is_empty() {
+    return ()
+  }
+  if values.len() == 1 {
+    self.push(values[0])
+    return ()
+  }
+  self.list.add(values)
+  var i = self.list.size() / 2
+  while i >= 0 {
+    self.bubble_down_index(i)
+    if i == 0 {
+      break
+    }
+    i -= 1
+  }
+}
+
+/// Removes and returns the top (minimum per comparator) element, or `None` if empty.
+pub fn (var self: BinaryHeap[T]) pop() -> T? {
+  if self.list.empty() {
+    return None
+  }
+  let top = self.list.get(0)
+  let last_idx = self.list.size() - 1
+  self.list.swap(0, last_idx)
+  self.list.remove(last_idx)
+  self.bubble_down_index(0)
+  top
+}
+
+/// Returns the top element without removing it, or `None` if empty.
+pub fn (self: BinaryHeap[T]) peek() -> T? {
+  self.list.get(0)
+}
+
+/// Returns `true` if empty.
+pub fn (self: BinaryHeap[T]) empty() -> Bool { self.list.empty() }
+
+/// Returns the number of elements.
+pub fn (self: BinaryHeap[T]) size() -> Int { self.list.size() }
+
+/// Removes all elements.
+pub fn (var self: BinaryHeap[T]) clear() { self.list.clear() }
+
+/// Returns all elements in level-sorted order matching `gods` `BinaryHeap.Values()`.
+pub fn (self: BinaryHeap[T]) values() -> List[T] {
+  var out = List[T].with_capacity(self.list.size())
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.value())
+  }
+  out
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: BinaryHeap[T]) display() -> Str {
+  "BinaryHeap\n" + join_display_values(self.values())
+}
+
+fn (var self: BinaryHeap[T]) bubble_down_index(start: Int) {
+  var index = start
+  let n = self.list.size()
+  while true {
+    let left_idx = index * 2 + 1
+    if left_idx >= n {
+      break
+    }
+    let right_idx = index * 2 + 2
+    var smaller_idx = left_idx
+    if right_idx < n {
+      let lv = self.list.elements[left_idx]
+      let rv = self.list.elements[right_idx]
+      if self.cmp(lv, rv) == Ordering.Greater {
+        smaller_idx = right_idx
+      }
+    }
+    if self.cmp(self.list.elements[index], self.list.elements[smaller_idx]) == Ordering.Greater {
+      self.list.swap(index, smaller_idx)
+      index = smaller_idx
+    } else {
+      break
+    }
+  }
+}
+
+fn (var self: BinaryHeap[T]) bubble_up() {
+  var index = self.list.size() - 1
+  while index > 0 {
+    let parent_idx = (index - 1) / 2
+    if self.cmp(self.list.elements[parent_idx], self.list.elements[index]) != Ordering.Greater {
+      break
+    }
+    self.list.swap(index, parent_idx)
+    index = parent_idx
+  }
+}
+
+/// Evaluates `[start, end)` of the heap level containing `index`.
+fn evaluate_heap_level_range(index: Int) -> (Int, Int) {
+  var n = index + 1
+  var bits = 0
+  while n != 0 {
+    bits += 1
+    n = n / 2
+  }
+  let shift = bits - 1
+  let start = (1 << shift) - 1
+  let end = start + (1 << shift)
+  (start, end)
+}
+
+/// Encodes `BinaryHeap[T]` as a JSON array.
+pub fn binary_heap_to_json[T: Json](h: BinaryHeap[T]) -> Bytes {
+  json.encode(h.values())
+}
+
+/// Decodes a JSON array into a `BinaryHeap[T]` ordered by `cmp`.
+pub fn binary_heap_from_json[T: Json](data: Bytes, cmp: fn(T, T) -> Ordering) -> BinaryHeap[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var h = binary_heap_with[T](cmp)
+  h.push_all(items)
+  h
+}
+
+/// Returns a stateful bidirectional iterator starting before index 0.
+pub fn (self: BinaryHeap[T]) iterator() -> BinaryHeapIterator[T] {
+  BinaryHeapIterator[T]{heap: self, idx: -1}
+}
+
+/// Advances to the next element.
+pub fn (var it: BinaryHeapIterator[T]) next() -> Bool {
+  if it.idx < it.heap.size() {
+    it.idx += 1
+  }
+  it.idx >= 0 && it.idx < it.heap.size()
+}
+
+/// Moves backward to the previous element.
+pub fn (var it: BinaryHeapIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.idx >= 0 && it.idx < it.heap.size()
+}
+
+/// Returns current element ordered within its heap level.
+pub fn (it: BinaryHeapIterator[T]) value() -> T {
+  let (start, raw_end) = evaluate_heap_level_range(it.idx)
+  let n = it.heap.size()
+  let end = if raw_end > n { n } else { raw_end }
+  var tmp = binary_heap_with[T](it.heap.cmp)
+  var i = start
+  while i < end {
+    tmp.push(it.heap.list.elements[i])
+    i += 1
+  }
+  var k = 0
+  while k < it.idx - start {
+    let _ = tmp.pop()
+    k += 1
+  }
+  tmp.pop().or_fault("BinaryHeapIterator out of bounds")
+}
+
+/// Returns current zero-based index.
+pub fn (it: BinaryHeapIterator[T]) index() -> Int { it.idx }
+
+/// Resets iterator to one-before-first.
+pub fn (var it: BinaryHeapIterator[T]) begin() { it.idx = -1 }
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: BinaryHeapIterator[T]) end() { it.idx = it.heap.size() }
+
+/// Moves to first element.
+pub fn (var it: BinaryHeapIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element.
+pub fn (var it: BinaryHeapIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: BinaryHeapIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: BinaryHeapIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}

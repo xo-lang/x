@@ -1,0 +1,752 @@
+// Compressed radix tree implementation ported from Julien Schmidt's httprouter (tree.go).
+
+/// Error returned when adding a conflicting or malformed route pattern.
+pub struct RouteErr {
+  pub msg: Str
+}
+
+/// Returns the human-readable route error message.
+pub fn (e: RouteErr) display() -> Str { e.msg }
+
+/// Classification of a radix tree node.
+pub enum NodeType {
+  Static
+  Root
+  Param
+  CatchAll
+}
+
+/// A single URL parameter extracted from a `:param` or `*catchall` segment.
+pub struct Param {
+  pub key: Str
+  pub value: Str
+}
+
+/// Ordered list of URL parameters matched for a request.
+pub struct Params {
+  pub items: List[Param]
+}
+
+/// Name of the special parameter holding the matched route pattern when
+/// `Router.save_matched_route_path` is enabled.
+pub const MATCHED_ROUTE_PATH_PARAM: Str = "$matchedRoutePath"
+
+/// Creates an empty `Params`.
+pub fn empty_params() -> Params { Params{items: []} }
+
+/// Returns the number of parameters.
+pub fn (ps: Params) len() -> Int { ps.items.len() }
+
+/// Returns true if no parameters were captured.
+pub fn (ps: Params) is_empty() -> Bool { ps.items.is_empty() }
+
+/// Returns the value of the first `Param` whose key matches `name`, or `""` if missing.
+pub fn (ps: Params) by_name(name: Str) -> Str {
+  for p in ps.items {
+    if p.key == name {
+      return p.value
+    }
+  }
+  ""
+}
+
+/// Returns the value of the first `Param` whose key matches `name`, or `None`.
+pub fn (ps: Params) get(name: Str) -> Str? {
+  for p in ps.items {
+    if p.key == name {
+      return Some(p.value)
+    }
+  }
+  None
+}
+
+/// Returns the matched route path when `Router.save_matched_route_path` was enabled.
+pub fn (ps: Params) matched_route_path() -> Str { ps.by_name(MATCHED_ROUTE_PATH_PARAM) }
+
+/// A node in the compressed radix tree.
+///
+/// Paths and child index bytes are stored as `Bytes` so edge splits inside
+/// multi-byte UTF-8 sequences behave identically to byte-indexed Go strings.
+pub struct Node[H] {
+  pub path: Bytes
+  pub indices: Bytes
+  pub wild_child: Bool
+  pub node_type: NodeType
+  pub priority: Int
+  pub children: List[Int]
+  pub handle: H?
+}
+
+/// Result of a radix tree lookup.
+pub struct Lookup[H] {
+  pub handle: H?
+  pub params: Params
+  pub tsr: Bool
+}
+
+/// Compressed radix tree mapping URL route patterns to handlers of type `H`.
+pub struct Tree[H] {
+  pub nodes: List[Node[H]]
+}
+
+/// Creates a new empty radix tree.
+pub fn new_tree[H]() -> Tree[H] {
+  Tree[H]{
+    nodes: [
+      Node[H]{
+        path: b"",
+        indices: b"",
+        wild_child: false,
+        node_type: NodeType.Static,
+        priority: 0,
+        children: [],
+        handle: None,
+      },
+    ],
+  }
+}
+
+/// Counts the number of `:param` and `*catchall` segments in `path`.
+pub fn count_params(path: Str) -> Int {
+  var n = 0
+  for c in path.bytes() {
+    if c == ':' || c == '*' {
+      n += 1
+    }
+  }
+  n
+}
+
+/// Searches `path` for a wildcard segment (`:name` or `*name`).
+/// Returns `(wildcard, index, valid)` where `index` is `-1` when none is found.
+pub fn find_wildcard(path: Bytes) -> (Bytes, Int, Bool) {
+  let n = path.len()
+  var start = 0
+  while start < n {
+    let c = path[start]
+    if c != ':' && c != '*' {
+      start += 1
+      continue
+    }
+    var valid = true
+    var end = start + 1
+    while end < n {
+      let ch = path[end]
+      if ch == '/' {
+        return (path[start..end], start, valid)
+      }
+      if ch == ':' || ch == '*' {
+        valid = false
+      }
+      end += 1
+    }
+    return (path[start..n], start, valid)
+  }
+  (b"", -1, false)
+}
+
+fn longest_common_prefix(a: Bytes, b: Bytes) -> Int {
+  let limit = a.len().min(b.len())
+  var i = 0
+  while i < limit && a[i] == b[i] {
+    i += 1
+  }
+  i
+}
+
+/// Adds a route to the radix tree, returning `RouteErr` if the pattern is invalid
+/// or conflicts with an existing route. On error, the tree is left unchanged.
+pub fn (var t: Tree[H]) try_add_route(path: Str, handle: H) -> () ! RouteErr {
+  var next = t
+  next.add_route_mut(path, handle)?
+  t = next
+  ()
+}
+
+/// Adds a route to the radix tree, faulting on conflicts or malformed wildcards.
+pub fn (var t: Tree[H]) add_route(path: Str, handle: H) {
+  t.add_route_mut(path, handle).or_fault("httprouter: add_route failed")
+}
+
+fn (var t: Tree[H]) new_node(node: Node[H]) -> Int {
+  let idx = t.nodes.len()
+  t.nodes.push(node)
+  idx
+}
+
+fn (var t: Tree[H]) increment_child_prio(cur: Int, pos: Int) -> Int {
+  let child_idx = t.nodes[cur].children[pos]
+  t.nodes[child_idx].priority += 1
+  let prio = t.nodes[child_idx].priority
+
+  var new_pos = pos
+  while new_pos > 0 && t.nodes[t.nodes[cur].children[new_pos - 1]].priority < prio {
+    let prev = t.nodes[cur].children[new_pos - 1]
+    let curr = t.nodes[cur].children[new_pos]
+    t.nodes[cur].children.set(new_pos - 1, curr)
+    t.nodes[cur].children.set(new_pos, prev)
+    new_pos -= 1
+  }
+
+  if new_pos != pos {
+    let idx = t.nodes[cur].indices
+    t.nodes[cur].indices = idx[0..new_pos] + idx[pos..pos + 1] + idx[new_pos..pos] + idx[pos + 1..idx.len()]
+  }
+
+  new_pos
+}
+
+fn (var t: Tree[H]) add_route_mut(full_path: Str, handle: H) -> () ! RouteErr {
+  if t.nodes.is_empty() {
+    t = new_tree()
+  }
+  var path = full_path.bytes()
+  let full_bytes = path
+  var cur = 0
+  t.nodes[cur].priority += 1
+
+  if t.nodes[cur].path.is_empty() && t.nodes[cur].indices.is_empty() {
+    t.insert_child(cur, path, full_path, handle)?
+    t.nodes[cur].node_type = NodeType.Root
+    return ()
+  }
+
+  while true {
+    let i = longest_common_prefix(path, t.nodes[cur].path)
+
+    // Split edge
+    if i < t.nodes[cur].path.len() {
+      let cur_node = t.nodes[cur]
+      let child_id = t.new_node(Node[H]{
+        path: cur_node.path[i..cur_node.path.len()],
+        indices: cur_node.indices,
+        wild_child: cur_node.wild_child,
+        node_type: NodeType.Static,
+        priority: cur_node.priority - 1,
+        children: cur_node.children,
+        handle: cur_node.handle,
+      })
+
+      t.nodes[cur].children = [child_id]
+      t.nodes[cur].indices = cur_node.path[i..i + 1]
+      t.nodes[cur].path = path[0..i]
+      t.nodes[cur].handle = None
+      t.nodes[cur].wild_child = false
+    }
+
+    // Make new node a child of this node
+    if i < path.len() {
+      path = path[i..path.len()]
+
+      if t.nodes[cur].wild_child {
+        cur = t.nodes[cur].children[0]
+        t.nodes[cur].priority += 1
+
+        let np = t.nodes[cur].path
+        let nt = t.nodes[cur].node_type
+        let is_catch_all = nt is NodeType.CatchAll
+        if path.len() >= np.len() && np == path[0..np.len()] && !is_catch_all && (np.len() >= path.len() || path[np.len()] == '/') {
+          continue
+        }
+
+        let path_seg = if is_catch_all {
+          path
+        } else {
+          match path.cut(b"/") {
+            Some((seg, _)) => seg
+            None => path
+          }
+        }
+        let seg_pos = full_bytes.find(path_seg) ?? 0
+        let prefix = full_bytes[0..seg_pos].to_str_lossy() + np.to_str_lossy()
+        return Err(RouteErr{
+          msg: "'${path_seg.to_str_lossy()}' in new path '${full_path}' conflicts with existing wildcard '${np.to_str_lossy()}' in existing prefix '${prefix}'",
+        })
+      }
+
+      let idxc = path[0]
+
+      // '/' after param
+      if t.nodes[cur].node_type is NodeType.Param && idxc == '/' && t.nodes[cur].children.len() == 1 {
+        cur = t.nodes[cur].children[0]
+        t.nodes[cur].priority += 1
+        continue
+      }
+
+      // Check if a child with the next path byte exists
+      let indices = t.nodes[cur].indices
+      var matched_child = -1
+      for ci in 0..indices.len() {
+        if indices[ci] == idxc {
+          matched_child = ci
+          break
+        }
+      }
+      if matched_child >= 0 {
+        let new_pos = t.increment_child_prio(cur, matched_child)
+        cur = t.nodes[cur].children[new_pos]
+        continue
+      }
+
+      // Otherwise insert it
+      if idxc != ':' && idxc != '*' {
+        t.nodes[cur].indices = t.nodes[cur].indices + path[0..1]
+        let child_id = t.new_node(Node[H]{
+          path: b"",
+          indices: b"",
+          wild_child: false,
+          node_type: NodeType.Static,
+          priority: 0,
+          children: [],
+          handle: None,
+        })
+        t.nodes[cur].children.push(child_id)
+        let last_pos = t.nodes[cur].indices.len() - 1
+        let _ = t.increment_child_prio(cur, last_pos)
+        cur = child_id
+      }
+      t.insert_child(cur, path, full_path, handle)?
+      return ()
+    }
+
+    // Otherwise add handle to current node
+    if t.nodes[cur].handle.is_some() {
+      return Err(RouteErr{msg: "a handle is already registered for path '${full_path}'"})
+    }
+    t.nodes[cur].handle = Some(handle)
+    return ()
+  }
+  ()
+}
+
+fn (var t: Tree[H]) insert_child(start_cur: Int, start_path: Bytes, full_path: Str, handle: H) -> () ! RouteErr {
+  var cur = start_cur
+  var path = start_path
+
+  while true {
+    let (wildcard, i, valid) = find_wildcard(path)
+    if i < 0 {
+      break
+    }
+
+    if !valid {
+      return Err(RouteErr{
+        msg: "only one wildcard per path segment is allowed, has: '${wildcard.to_str_lossy()}' in path '${full_path}'",
+      })
+    }
+
+    if wildcard.len() < 2 {
+      return Err(RouteErr{
+        msg: "wildcards must be named with a non-empty name in path '${full_path}'",
+      })
+    }
+
+    if !t.nodes[cur].children.is_empty() {
+      return Err(RouteErr{
+        msg: "wildcard segment '${wildcard.to_str_lossy()}' conflicts with existing children in path '${full_path}'",
+      })
+    }
+
+    if wildcard[0] == ':' {
+      if i > 0 {
+        t.nodes[cur].path = path[0..i]
+        path = path[i..path.len()]
+      }
+
+      t.nodes[cur].wild_child = true
+      let child_id = t.new_node(Node[H]{
+        path: wildcard,
+        indices: b"",
+        wild_child: false,
+        node_type: NodeType.Param,
+        priority: 1,
+        children: [],
+        handle: None,
+      })
+      t.nodes[cur].children = [child_id]
+      cur = child_id
+
+      if wildcard.len() < path.len() {
+        path = path[wildcard.len()..path.len()]
+        let sub_id = t.new_node(Node[H]{
+          path: b"",
+          indices: b"",
+          wild_child: false,
+          node_type: NodeType.Static,
+          priority: 1,
+          children: [],
+          handle: None,
+        })
+        t.nodes[cur].children = [sub_id]
+        cur = sub_id
+        continue
+      }
+
+      t.nodes[cur].handle = Some(handle)
+      return ()
+    }
+
+    // catchAll
+    if i + wildcard.len() != path.len() {
+      return Err(RouteErr{
+        msg: "catch-all routes are only allowed at the end of the path in path '${full_path}'",
+      })
+    }
+
+    let cur_path = t.nodes[cur].path
+    if !cur_path.is_empty() && cur_path[cur_path.len() - 1] == '/' {
+      return Err(RouteErr{
+        msg: "catch-all conflicts with existing handle for the path segment root in path '${full_path}'",
+      })
+    }
+
+    let slash_idx = i - 1
+    if slash_idx < 0 || path[slash_idx] != '/' {
+      return Err(RouteErr{msg: "no / before catch-all in path '${full_path}'"})
+    }
+
+    t.nodes[cur].path = path[0..slash_idx]
+
+    let catch_id = t.new_node(Node[H]{
+      path: b"",
+      indices: b"",
+      wild_child: true,
+      node_type: NodeType.CatchAll,
+      priority: 1,
+      children: [],
+      handle: None,
+    })
+    t.nodes[cur].children = [catch_id]
+    t.nodes[cur].indices = b"/"
+    cur = catch_id
+
+    let leaf_id = t.new_node(Node[H]{
+      path: path[slash_idx..path.len()],
+      indices: b"",
+      wild_child: false,
+      node_type: NodeType.CatchAll,
+      priority: 1,
+      children: [],
+      handle: Some(handle),
+    })
+    t.nodes[cur].children = [leaf_id]
+    return ()
+  }
+
+  t.nodes[cur].path = path
+  t.nodes[cur].handle = Some(handle)
+  ()
+}
+
+/// Looks up `path` in the radix tree.
+///
+/// Returns a `Lookup` holding the matched handle (if any), captured `Params`,
+/// and `tsr` indicating whether a trailing-slash redirect is recommended.
+pub fn (t: Tree[H]) get_value(raw_path: Str, collect_params: Bool = true) -> Lookup[H] {
+  if t.nodes.is_empty() {
+    return Lookup[H]{handle: None, params: empty_params(), tsr: false}
+  }
+  var path = raw_path.bytes()
+  var cur = 0
+  var params_list: List[Param] = []
+
+  while true {
+    let n = t.nodes[cur]
+    let prefix = n.path
+    if path.len() > prefix.len() {
+      if path[0..prefix.len()] == prefix {
+        path = path[prefix.len()..path.len()]
+
+        if !n.wild_child {
+          let idxc = path[0]
+          var found_idx = -1
+          for ci in 0..n.indices.len() {
+            if n.indices[ci] == idxc {
+              found_idx = ci
+              break
+            }
+          }
+          if found_idx >= 0 {
+            cur = n.children[found_idx]
+            continue
+          }
+          let tsr = path == b"/" && n.handle.is_some()
+          return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: tsr}
+        }
+
+        cur = n.children[0]
+        let child = t.nodes[cur]
+        match child.node_type {
+          NodeType.Param => {
+            var end = 0
+            while end < path.len() && path[end] != '/' {
+              end += 1
+            }
+
+            if collect_params {
+              params_list.push(Param{
+                key: child.path[1..child.path.len()].to_str_lossy(),
+                value: path[0..end].to_str_lossy(),
+              })
+            }
+
+            if end < path.len() {
+              if !child.children.is_empty() {
+                path = path[end..path.len()]
+                cur = child.children[0]
+                continue
+              }
+              let tsr = path.len() == end + 1
+              return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: tsr}
+            }
+
+            if child.handle.is_some() {
+              return Lookup[H]{handle: child.handle, params: Params{items: params_list}, tsr: false}
+            }
+            if child.children.len() == 1 {
+              let next = t.nodes[child.children[0]]
+              let tsr = (next.path == b"/" && next.handle.is_some()) || (next.path.is_empty() && next.indices == b"/")
+              return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: tsr}
+            }
+            return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: false}
+          }
+          NodeType.CatchAll => {
+            if collect_params {
+              params_list.push(Param{
+                key: child.path[2..child.path.len()].to_str_lossy(),
+                value: path.to_str_lossy(),
+              })
+            }
+            return Lookup[H]{handle: child.handle, params: Params{items: params_list}, tsr: false}
+          }
+          NodeType.Static | NodeType.Root => fault("invalid node type")
+        }
+      }
+    } else if path == prefix {
+      if n.handle.is_some() {
+        return Lookup[H]{handle: n.handle, params: Params{items: params_list}, tsr: false}
+      }
+
+      if path == b"/" && n.wild_child && !(n.node_type is NodeType.Root) {
+        return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: true}
+      }
+
+      if path == b"/" && n.node_type is NodeType.Static {
+        return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: true}
+      }
+
+      for ci in 0..n.indices.len() {
+        if n.indices[ci] == '/' {
+          let next = t.nodes[n.children[ci]]
+          let tsr = (next.path.len() == 1 && next.handle.is_some()) || (next.node_type is NodeType.CatchAll && t.nodes[next.children[0]].handle.is_some())
+          return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: tsr}
+        }
+      }
+      return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: false}
+    }
+
+    let tsr = path == b"/" || (prefix.len() == path.len() + 1 && prefix[path.len()] == '/' && path == prefix[0..prefix.len() - 1] && n.handle.is_some())
+    return Lookup[H]{handle: None, params: Params{items: params_list}, tsr: tsr}
+  }
+  Lookup[H]{handle: None, params: Params{items: params_list}, tsr: false}
+}
+
+/// Performs a case-insensitive lookup of `raw_path`, optionally adding or removing
+/// a trailing slash (`fix_trailing_slash`). Returns the corrected path if found.
+pub fn (t: Tree[H]) find_case_insensitive_path(raw_path: Str, fix_trailing_slash: Bool) -> Str? {
+  if t.nodes.is_empty() || raw_path.is_empty() {
+    return None
+  }
+  let path = raw_path.bytes()
+  var ci_path = BytesBuilder.with_capacity(path.len() + 1)
+  match t.find_ci_rec(0, path, ci_path, [UInt8(0), UInt8(0), UInt8(0), UInt8(0)], fix_trailing_slash) {
+    Some(out) => Some(out.to_str_lossy())
+    None => None
+  }
+}
+
+fn shift_n_rune_bytes(rb: List[UInt8], n: Int) -> List[UInt8] {
+  match n {
+    0 => rb
+    1 => [rb[1], rb[2], rb[3], UInt8(0)]
+    2 => [rb[2], rb[3], UInt8(0), UInt8(0)]
+    3 => [rb[3], UInt8(0), UInt8(0), UInt8(0)]
+    _ => [UInt8(0), UInt8(0), UInt8(0), UInt8(0)]
+  }
+}
+
+fn encode_rune_bytes(r: Rune) -> List[UInt8] {
+  var bb = BytesBuilder.with_capacity(4)
+  bb.write_rune(r)
+  let bs = bb.freeze()
+  [
+    if bs.len() > 0 { bs[0] } else { UInt8(0) },
+    if bs.len() > 1 { bs[1] } else { UInt8(0) },
+    if bs.len() > 2 { bs[2] } else { UInt8(0) },
+    if bs.len() > 3 { bs[3] } else { UInt8(0) },
+  ]
+}
+
+fn is_rune_start(b: UInt8) -> Bool { (Int(b) & 0xC0) != 0x80 }
+
+fn (t: Tree[H]) find_ci_rec(start_cur: Int, start_path: Bytes, start_ci: BytesBuilder, start_rb: List[UInt8], fix_trailing_slash: Bool) -> Bytes? {
+  var cur = start_cur
+  var path = start_path
+  var ci = start_ci
+  var rb = start_rb
+  var np_len = t.nodes[cur].path.len()
+
+  while path.len() >= np_len && (np_len == 0 || (path.len() >= 1 && path[1..np_len].equal_fold(t.nodes[cur].path[1..np_len]))) {
+    let old_path = path
+    path = path[np_len..path.len()]
+    ci.write(t.nodes[cur].path)
+
+    let n = t.nodes[cur]
+    if !path.is_empty() {
+      if !n.wild_child {
+        rb = shift_n_rune_bytes(rb, np_len)
+
+        if rb[0] != 0 {
+          let idxc = rb[0]
+          var matched = -1
+          for i in 0..n.indices.len() {
+            if n.indices[i] == idxc {
+              matched = i
+              break
+            }
+          }
+          if matched >= 0 {
+            cur = n.children[matched]
+            np_len = t.nodes[cur].path.len()
+            continue
+          }
+        } else {
+          var rv = ' '
+          var off = 0
+          let max_off = np_len.min(3)
+          while off < max_off {
+            let idx = np_len - off
+            if idx < old_path.len() && is_rune_start(old_path[idx]) {
+              let (decoded, _) = old_path.decode_rune(idx)
+              rv = decoded
+              break
+            }
+            off += 1
+          }
+
+          let lo = rv.to_lower()
+          rb = shift_n_rune_bytes(encode_rune_bytes(lo), off)
+          let idxc = rb[0]
+          for i in 0..n.indices.len() {
+            if n.indices[i] == idxc {
+              var branch = BytesBuilder.with_capacity(ci.len() + path.len() + 1)
+              let prefix_bytes = ci.freeze()
+              branch.write(prefix_bytes)
+              if let Some(out) = t.find_ci_rec(n.children[i], path, branch, rb, fix_trailing_slash) {
+                return Some(out)
+              }
+              var restored = BytesBuilder.with_capacity(prefix_bytes.len() + path.len() + 1)
+              restored.write(prefix_bytes)
+              ci = restored
+              break
+            }
+          }
+
+          let up = rv.to_upper()
+          if up != lo {
+            rb = shift_n_rune_bytes(encode_rune_bytes(up), off)
+            let upc = rb[0]
+            var matched = -1
+            for i in 0..n.indices.len() {
+              if n.indices[i] == upc {
+                matched = i
+                break
+              }
+            }
+            if matched >= 0 {
+              cur = n.children[matched]
+              np_len = t.nodes[cur].path.len()
+              continue
+            }
+          }
+        }
+
+        if fix_trailing_slash && path == b"/" && n.handle.is_some() {
+          return Some(ci.freeze())
+        }
+        return None
+      }
+
+      cur = n.children[0]
+      let child = t.nodes[cur]
+      match child.node_type {
+        NodeType.Param => {
+          var end = 0
+          while end < path.len() && path[end] != '/' {
+            end += 1
+          }
+          ci.write(path[0..end])
+
+          if end < path.len() {
+            if !child.children.is_empty() {
+              cur = child.children[0]
+              np_len = t.nodes[cur].path.len()
+              path = path[end..path.len()]
+              continue
+            }
+            if fix_trailing_slash && path.len() == end + 1 {
+              return Some(ci.freeze())
+            }
+            return None
+          }
+
+          if child.handle.is_some() {
+            return Some(ci.freeze())
+          } else if fix_trailing_slash && child.children.len() == 1 {
+            let next = t.nodes[child.children[0]]
+            if next.path == b"/" && next.handle.is_some() {
+              ci.write_byte('/')
+              return Some(ci.freeze())
+            }
+          }
+          return None
+        }
+        NodeType.CatchAll => {
+          ci.write(path)
+          return Some(ci.freeze())
+        }
+        NodeType.Static | NodeType.Root => fault("invalid node type")
+      }
+    } else {
+      if n.handle.is_some() {
+        return Some(ci.freeze())
+      }
+
+      if fix_trailing_slash {
+        for i in 0..n.indices.len() {
+          if n.indices[i] == '/' {
+            let next = t.nodes[n.children[i]]
+            if (next.path.len() == 1 && next.handle.is_some()) || (next.node_type is NodeType.CatchAll && t.nodes[next.children[0]].handle.is_some()) {
+              ci.write_byte('/')
+              return Some(ci.freeze())
+            }
+            return None
+          }
+        }
+      }
+      return None
+    }
+  }
+
+  let cur_path = t.nodes[cur].path
+  if fix_trailing_slash {
+    if path == b"/" {
+      return Some(ci.freeze())
+    }
+    if path.len() + 1 == np_len && cur_path[path.len()] == '/' && (path.len() <= 1 || path[1..path.len()].equal_fold(cur_path[1..path.len()])) && t.nodes[cur].handle.is_some() {
+      ci.write(cur_path)
+      return Some(ci.freeze())
+    }
+  }
+  None
+}

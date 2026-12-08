@@ -1,0 +1,917 @@
+// Tests for CORS middleware and request/response handling.
+// Ported from github.com/rs/cors/cors_test.go plus std/http.Router integration tests.
+
+use std/http
+use std/log
+use std/regexp
+
+fn test_handler(_req: http.Request) -> http.Response {
+  http.text(200, "bar")
+}
+
+fn resp_header_spec() -> List[(Str, Bool)] {
+  [
+    ("Vary", true),
+    ("Access-Control-Allow-Origin", false),
+    ("Access-Control-Allow-Credentials", false),
+    ("Access-Control-Allow-Methods", true),
+    ("Access-Control-Allow-Headers", true),
+    ("Access-Control-Max-Age", false),
+    ("Access-Control-Expose-Headers", true),
+    ("Access-Control-Allow-Private-Network", false),
+  ]
+}
+
+// Normalizes a list-based field value, preserving empty elements and order.
+fn normalize_list_field(values: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  for v in values {
+    for part in v.split(",") {
+      let bytes = part.bytes()
+      var lo = 0
+      while lo < bytes.len() && (bytes[lo] == ' ' || bytes[lo] == '\t') {
+        lo += 1
+      }
+      var hi = bytes.len()
+      while hi > lo && (bytes[hi - 1] == ' ' || bytes[hi - 1] == '\t') {
+        hi -= 1
+      }
+      out.push(part[lo..hi])
+    }
+  }
+  out
+}
+
+fn header_lookup(headers: List[(Str, List[Str])], name: Str) -> List[Str] {
+  for (k, v) in headers {
+    if k == name {
+      return v
+    }
+  }
+  []
+}
+
+fn assert_headers(label: Str, resp: http.Response, expected: List[(Str, List[Str])]) {
+  for (name, list_based) in resp_header_spec() {
+    let got = resp.header_values(name)
+    let want = header_lookup(expected, name)
+    if !list_based && got != want {
+      fault("${label}: header ${name.quote()} = ${got:?}, want ${want:?}")
+    }
+    if list_based && normalize_list_field(got) != normalize_list_field(want) {
+      fault("${label}: header ${name.quote()} = ${got:?}, want ${want:?}")
+    }
+  }
+}
+
+fn build_request(method: Str, url: Str, headers: List[(Str, List[Str])]) -> http.Request {
+  var req = http.new_request(method, url)
+  for (name, values) in headers {
+    for value in values {
+      req = req.add_header(name, value)
+    }
+  }
+  req
+}
+
+struct SpecCase {
+  name: Str
+  options: Options
+  method: Str
+  req_headers: List[(Str, List[Str])]
+  res_headers: List[(Str, List[Str])]
+  origin_allowed: Bool
+}
+
+test "CORS specification cases (Handler, HandlerFunc, Router)" {
+  let foo_re = regexp.must("^http://foo")
+  let cases = [
+    SpecCase{
+      name: "NoConfig",
+      options: Options{},
+      method: "GET",
+      req_headers: [],
+      res_headers: [("Vary", ["Origin"])],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "NoOriginHeader",
+      options: Options{allowed_origins: ["http://foobar.com"]},
+      method: "GET",
+      req_headers: [],
+      res_headers: [("Vary", ["Origin"])],
+      origin_allowed: false,
+    },
+    SpecCase{
+      name: "MatchAllOrigin",
+      options: Options{allowed_origins: ["*"]},
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["*"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "MatchAllOriginWithCredentials",
+      options: Options{allowed_origins: ["*"], allow_credentials: true},
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["*"]),
+        ("Access-Control-Allow-Credentials", ["true"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedOrigin",
+      options: Options{allowed_origins: ["http://foobar.com"]},
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "WildcardOrigin",
+      options: Options{allowed_origins: ["http://*.bar.com"]},
+      method: "GET",
+      req_headers: [("Origin", ["http://foo.bar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foo.bar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "DisallowedOrigin",
+      options: Options{allowed_origins: ["http://foobar.com"]},
+      method: "GET",
+      req_headers: [("Origin", ["http://barbaz.com"])],
+      res_headers: [("Vary", ["Origin"])],
+      origin_allowed: false,
+    },
+    SpecCase{
+      name: "DisallowedWildcardOrigin",
+      options: Options{allowed_origins: ["http://*.bar.com"]},
+      method: "GET",
+      req_headers: [("Origin", ["http://foo.baz.com"])],
+      res_headers: [("Vary", ["Origin"])],
+      origin_allowed: false,
+    },
+    SpecCase{
+      name: "AllowedOriginFuncMatch",
+      options: Options{
+        allow_origin_func: fn(o: Str) -> Bool { foo_re.is_match(o) },
+      },
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowOriginRequestFuncMatch",
+      options: Options{
+        allow_origin_request_func: fn(r: http.Request, o: Str) -> Bool {
+          foo_re.is_match(o) && r.header("Authorization") == Some("secret")
+        },
+      },
+      method: "GET",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Authorization", ["secret"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowOriginVaryRequestFuncMatch",
+      options: Options{
+        allow_origin_vary_request_func: fn(r: http.Request, o: Str) -> (Bool, List[Str]) {
+          (foo_re.is_match(o) && r.header("Authorization") == Some("secret"), ["Authorization"])
+        },
+      },
+      method: "GET",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Authorization", ["secret"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Authorization"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowOriginRequestFuncNotMatch",
+      options: Options{
+        allow_origin_request_func: fn(r: http.Request, o: Str) -> Bool {
+          foo_re.is_match(o) && r.header("Authorization") == Some("secret")
+        },
+      },
+      method: "GET",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Authorization", ["not-secret"]),
+      ],
+      res_headers: [("Vary", ["Origin"])],
+      origin_allowed: false,
+    },
+    SpecCase{
+      name: "MaxAge",
+      options: Options{
+        allowed_origins: ["http://example.com"],
+        allowed_methods: ["GET"],
+        max_age: 10,
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://example.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://example.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Max-Age", ["10"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "MaxAgeNegative",
+      options: Options{
+        allowed_origins: ["http://example.com"],
+        allowed_methods: ["GET"],
+        max_age: -1,
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://example.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://example.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Max-Age", ["0"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedMethod",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_methods: ["PUT", "DELETE"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["PUT"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["PUT"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "DisallowedMethod",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_methods: ["PUT", "DELETE"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["PATCH"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedHeaders",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: ["X-Header-1", "x-header-2", "X-HEADER-3"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["x-header-1,x-header-2"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Headers", ["x-header-1,x-header-2"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "DefaultAllowedHeaders",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: [],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["x-requested-with"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Headers", ["x-requested-with"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedWildcardHeader",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: ["*"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["x-header-1,x-header-2"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Headers", ["x-header-1,x-header-2"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "DisallowedHeader",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: ["X-Header-1", "x-header-2"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["x-header-1,x-header-3"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "ExposedHeader",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        exposed_headers: ["X-Header-1", "x-header-2"],
+      },
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Expose-Headers", ["X-Header-1, X-Header-2"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedCredentials",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allow_credentials: true,
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Credentials", ["true"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedPrivateNetwork",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allow_private_network: true,
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Private-Network", ["true"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Private-Network", ["true"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "DisallowedPrivateNetwork",
+      options: Options{allowed_origins: ["http://foobar.com"]},
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-PrivateNetwork", ["true"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "OptionPassthrough",
+      options: Options{options_passthrough: true},
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["*"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "NonPreflightOptions",
+      options: Options{allowed_origins: ["http://foobar.com"]},
+      method: "OPTIONS",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "AllowedOriginsPlusAllowOriginFunc",
+      options: Options{
+        allowed_origins: ["*"],
+        allow_origin_func: fn(_origin: Str) -> Bool { true },
+      },
+      method: "GET",
+      req_headers: [("Origin", ["http://foobar.com"])],
+      res_headers: [
+        ("Vary", ["Origin"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "MultipleACRHHeaders",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: ["Content-Type", "Authorization"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["authorization", "content-type"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Headers", ["authorization", "content-type"]),
+      ],
+      origin_allowed: true,
+    },
+    SpecCase{
+      name: "MultipleACRHHeadersWithOWSAndEmptyElements",
+      options: Options{
+        allowed_origins: ["http://foobar.com"],
+        allowed_headers: ["Content-Type", "Authorization"],
+      },
+      method: "OPTIONS",
+      req_headers: [
+        ("Origin", ["http://foobar.com"]),
+        ("Access-Control-Request-Method", ["GET"]),
+        ("Access-Control-Request-Headers", ["authorization\t", " ", " content-type"]),
+      ],
+      res_headers: [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+        ("Access-Control-Allow-Origin", ["http://foobar.com"]),
+        ("Access-Control-Allow-Methods", ["GET"]),
+        ("Access-Control-Allow-Headers", ["authorization\t", " ", " content-type"]),
+      ],
+      origin_allowed: true,
+    },
+  ]
+
+  for tc in cases {
+    let c = new(tc.options)
+    let req = build_request(tc.method, "http://example.com/foo", tc.req_headers)
+
+    if c.origin_allowed(req) != tc.origin_allowed {
+      fault("${tc.name}: origin_allowed got ${c.origin_allowed(req)}, want ${tc.origin_allowed}")
+    }
+
+    let r_serve = c.serve_cors(req, test_handler)
+    assert_headers("${tc.name}/serve_cors", r_serve, tc.res_headers)
+
+    let r_func = c.handler_func(req)
+    assert_headers("${tc.name}/handler_func", r_func, tc.res_headers)
+
+    var router = http.router()
+    router.wrap(c.middleware())
+    router.handle("/foo", test_handler)
+    let r_router = router.call(req)
+    assert_headers("${tc.name}/router", r_router, tc.res_headers)
+  }
+}
+
+test "Debug mode logs via std/log when enabled" {
+  log.configure(os.stdio, level: log.Level.Debug)
+  let c = new(Options{debug: true})
+  expect(c.is_debug()) == true
+  expect(c.logger().is_none()) == true
+
+  let req = http.new_request("GET", "http://example.com/foo", {"Origin": "http://foobar.com"})
+  let _resp = c.serve_cors(req, test_handler)
+  let recs = testing.logs()
+  expect(recs.len() >= 2) == true
+  expect(recs[0].level) == log.Level.Debug
+  expect(recs[0].msg) == "[cors] Handler: Actual request"
+}
+
+struct PreflightFieldCase {
+  name: Str
+  values: List[Str]
+  want: List[Str]
+  present: Bool
+  denied: Bool
+}
+
+test "Preflight Access-Control-Request-Headers field handling" {
+  let cases = [
+    PreflightFieldCase{
+      name: "leading_empty",
+      values: ["", "authorization", "content-type"],
+      want: ["", "authorization", "content-type"],
+      present: true,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "leading_empties",
+      values: ["", "", "authorization"],
+      want: ["", "", "authorization"],
+      present: true,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "nonempty",
+      values: ["authorization"],
+      want: ["authorization"],
+      present: true,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "empty",
+      values: [""],
+      want: [],
+      present: true,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "all_empty",
+      values: ["", ""],
+      want: [],
+      present: true,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "absent",
+      values: [],
+      want: [],
+      present: false,
+      denied: false,
+    },
+    PreflightFieldCase{
+      name: "denied_later",
+      values: ["", "x-denied"],
+      want: ["", "x-denied"],
+      present: true,
+      denied: true,
+    },
+  ]
+
+  for wildcard in [false, true] {
+    let mode = if wildcard { "wildcard" } else { "explicit" }
+    let allowed_headers = if wildcard { ["*"] } else { ["Authorization", "Content-Type"] }
+    let s = new(Options{allowed_headers: allowed_headers})
+    expect(s.are_headers_allowed([])) == true
+    for tc in cases {
+      var req = http.new_request("OPTIONS", "http://example.com/")
+        .with_header("Origin", "http://foobar.com")
+        .with_header("Access-Control-Request-Method", "GET")
+      if tc.present {
+        for v in tc.values {
+          req = req.add_header("Access-Control-Request-Headers", v)
+        }
+      }
+      let resp = s.serve_cors(req, test_handler)
+      expect(resp.status) == 204
+      var want: List[(Str, List[Str])] = [
+        ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+      ]
+      if !tc.denied || wildcard {
+        want.push(("Access-Control-Allow-Origin", ["*"]))
+        want.push(("Access-Control-Allow-Methods", ["GET"]))
+        if !tc.want.is_empty() {
+          want.push(("Access-Control-Allow-Headers", tc.want))
+        }
+      }
+      assert_headers("${mode}/${tc.name}", resp, want)
+    }
+  }
+}
+
+test "Preflight empty leading header preserved via Router" {
+  for allowed in [["Authorization"], ["*"]] {
+    var router = http.router()
+    let c = new(Options{allowed_headers: allowed})
+    router.wrap(c.handler())
+    router.handle("/", test_handler)
+
+    let req = http.new_request("OPTIONS", "http://example.com/")
+      .with_header("Origin", "http://foobar.com")
+      .with_header("Access-Control-Request-Method", "GET")
+      .add_header("Access-Control-Request-Headers", "")
+      .add_header("Access-Control-Request-Headers", "authorization")
+    let resp = router.call(req)
+    expect(resp.status) == 204
+    expect(resp.header_values("Access-Control-Allow-Headers")) == ["", "authorization"]
+  }
+}
+
+struct TestLogger {
+  lines: Mutex[List[Str]]
+}
+
+fn (l: TestLogger) log(msg: Str) {
+  l.lines.with(fn(var xs) { xs.push(msg) })
+}
+
+test "Custom Logger interface receives messages" {
+  let logger = TestLogger{lines: Mutex[List[Str]].new([])}
+  let s = new(Options{logger: logger})
+  expect(s.is_debug()) == true
+  expect(s.logger().is_some()) == true
+  s.log_if_debug("test")
+  let recorded = logger.lines.with(fn(var xs) { xs })
+  expect(recorded) == ["test"]
+}
+
+test "Default configuration" {
+  let s = default()
+  expect(s.is_debug()) == false
+  expect(s.logger().is_none()) == true
+  expect(s.allowed_origins_all) == true
+  expect(s.allowed_headers.size() > 0) == true
+  expect(s.allowed_methods) == ["GET", "POST", "HEAD"]
+}
+
+test "AllowAll configuration" {
+  let s = allow_all()
+  let req = http.new_request("OPTIONS", "http://example.com/res")
+    .with_header("Origin", "https://app.example.com")
+    .with_header("Access-Control-Request-Method", "DELETE")
+    .with_header("Access-Control-Request-Headers", "x-custom,authorization")
+  let resp = s.serve_cors(req, test_handler)
+  expect(resp.status) == 204
+  expect(resp.header("Access-Control-Allow-Origin")) == Some("*")
+  expect(resp.header("Access-Control-Allow-Methods")) == Some("DELETE")
+  expect(resp.header("Access-Control-Allow-Headers")) == Some("x-custom,authorization")
+  expect(resp.header("Access-Control-Allow-Credentials")) == None
+}
+
+test "HandlePreflight invalid origin abortion" {
+  let s = new(Options{allowed_origins: ["http://foo.com"]})
+  let req = http.new_request("OPTIONS", "http://example.com/foo").with_header("Origin", "http://example.com")
+  let resp = s.handle_preflight(http.empty(204), req)
+  assert_headers("preflight invalid origin", resp, [
+    ("Vary", ["Origin, Access-Control-Request-Method, Access-Control-Request-Headers"]),
+  ])
+}
+
+test "HandleActualRequest invalid origin abortion" {
+  let s = new(Options{allowed_origins: ["http://foo.com"]})
+  let req = http.new_request("GET", "http://example.com/foo").with_header("Origin", "http://example.com")
+  let resp = s.handle_actual_request(http.empty(200), req)
+  assert_headers("actual invalid origin", resp, [("Vary", ["Origin"])])
+}
+
+test "HandleActualRequest invalid method abortion" {
+  let s = new(Options{allowed_methods: ["POST"], allow_credentials: true})
+  let req = http.new_request("GET", "http://example.com/foo").with_header("Origin", "http://example.com")
+  let resp = s.handle_actual_request(http.empty(200), req)
+  assert_headers("actual invalid method", resp, [("Vary", ["Origin"])])
+}
+
+test "is_method_allowed behavior" {
+  let empty_methods = new(Options{}) with {allowed_methods: []}
+  expect(empty_methods.is_method_allowed("")) == false
+  expect(empty_methods.is_method_allowed("OPTIONS")) == false
+
+  let s = default()
+  expect(s.is_method_allowed("OPTIONS")) == true
+  expect(s.is_method_allowed("GET")) == true
+  expect(s.is_method_allowed("DELETE")) == false
+}
+
+test "Options success status code default and override" {
+  let s_default = default()
+  let req = http.new_request("OPTIONS", "http://example.com/foo")
+    .with_header("Access-Control-Request-Method", "GET")
+
+  expect(s_default.serve_cors(req, test_handler).status) == 204
+  expect(s_default.handler_func(req).status) == 204
+
+  let s_ok = new(Options{options_success_status: 200})
+  expect(s_ok.serve_cors(req, test_handler).status) == 200
+  expect(s_ok.handler_func(req).status) == 200
+}
+
+test "Access-Control-Expose-Headers presence" {
+  let req = http.new_request("GET", "http://example.com/foo").with_header("Origin", "http://foobar.com")
+
+  let omit = default()
+  expect(omit.serve_cors(req, test_handler).header("Access-Control-Expose-Headers")) == None
+  expect(omit.handler_func(req).header("Access-Control-Expose-Headers")) == None
+
+  let include = new(Options{exposed_headers: ["X-Something"]})
+  expect(include.serve_cors(req, test_handler).header("Access-Control-Expose-Headers")) == Some("X-Something")
+  expect(include.handler_func(req).header("Access-Control-Expose-Headers")) == Some("X-Something")
+}
+
+test "CorsErr display, equality, and validate_preflight" {
+  let s = new(Options{
+    allowed_origins: ["https://app.example.com"],
+    allowed_methods: ["GET", "POST"],
+    allowed_headers: ["Content-Type"],
+  })
+
+  let missing_origin = http.new_request("OPTIONS", "http://example.com/").with_header("Access-Control-Request-Method", "GET")
+  expect(s.validate_preflight(missing_origin)) == Err(CorsErr.EmptyOrigin)
+  expect(CorsErr.EmptyOrigin.display()) == "empty origin"
+
+  let bad_origin = missing_origin.with_header("Origin", "https://evil.example")
+  expect(s.validate_preflight(bad_origin)) == Err(CorsErr.OriginNotAllowed(origin: "https://evil.example"))
+  expect(CorsErr.OriginNotAllowed(origin: "https://evil.example").display()) == "origin 'https://evil.example' not allowed"
+
+  let bad_method = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "https://app.example.com")
+    .with_header("Access-Control-Request-Method", "DELETE")
+  expect(s.validate_preflight(bad_method)) == Err(CorsErr.MethodNotAllowed(method: "DELETE"))
+  expect(CorsErr.MethodNotAllowed(method: "DELETE").display()) == "method 'DELETE' not allowed"
+
+  let bad_headers = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "https://app.example.com")
+    .with_header("Access-Control-Request-Method", "GET")
+    .with_header("Access-Control-Request-Headers", "x-secret")
+  expect(s.validate_preflight(bad_headers)) == Err(CorsErr.HeadersNotAllowed(headers: ["x-secret"]))
+  expect(CorsErr.HeadersNotAllowed(headers: ["x-secret"]).display()) == "headers [\"x-secret\"] not allowed"
+
+  let valid = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "https://app.example.com")
+    .with_header("Access-Control-Request-Method", "POST")
+    .with_header("Access-Control-Request-Headers", "content-type")
+  expect(s.validate_preflight(valid)) == Ok(())
+}
+
+test "Router integration with method routes, Vary preservation, and sync callback" {
+  let dynamic_origins = Mutex[List[Str]].new(["https://trusted.example"])
+  let c = new(Options{
+    allow_origin_func: fn(origin: Str) -> Bool uses sync {
+      dynamic_origins.with(fn(var xs) { xs.contains(origin) })
+    },
+    allowed_methods: ["GET", "POST"],
+    allowed_headers: ["Authorization"],
+    allow_credentials: true,
+  })
+
+  var r = http.router()
+  r.wrap(c.middleware())
+  r.handle("GET /items", fn(_req) {
+    http.text(200, "items").with_header("Vary", "Accept-Encoding")
+  })
+
+  // Preflight succeeds with 204 even though only GET /items is registered.
+  let preflight = http.new_request("OPTIONS", "http://example.com/items")
+    .with_header("Origin", "https://trusted.example")
+    .with_header("Access-Control-Request-Method", "GET")
+    .with_header("Access-Control-Request-Headers", "authorization")
+  let pre_resp = r.call(preflight)
+  expect(pre_resp.status) == 204
+  expect(pre_resp.body) == b""
+  expect(pre_resp.header("Access-Control-Allow-Origin")) == Some("https://trusted.example")
+  expect(pre_resp.header("Access-Control-Allow-Credentials")) == Some("true")
+
+  // Actual request preserves downstream Vary and adds Origin.
+  let actual = http.new_request("GET", "http://example.com/items").with_header("Origin", "https://trusted.example")
+  let get_resp = r.call(actual)
+  expect(get_resp.status) == 200
+  expect(get_resp.body) == b"items"
+  expect(get_resp.header_values("Vary")) == ["Accept-Encoding", "Origin"]
+  expect(get_resp.header("Access-Control-Allow-Origin")) == Some("https://trusted.example")
+
+  // OptionPassthrough forwards preflight to downstream handler.
+  var r_pass = http.router()
+  let c_pass = new(Options{options_passthrough: true, allowed_headers: ["Authorization"]})
+  r_pass.wrap(c_pass.middleware())
+  r_pass.handle("/items", test_handler)
+  let pass_resp = r_pass.call(preflight)
+  expect(pass_resp.status) == 200
+  expect(pass_resp.body) == b"bar"
+  expect(pass_resp.header("Access-Control-Allow-Origin")) == Some("*")
+
+  // OptionPassthrough still forwards to downstream even when preflight is aborted.
+  var r_pass_abort = http.router()
+  let c_pass_abort = new(Options{options_passthrough: true})
+  r_pass_abort.wrap(c_pass_abort.handler())
+  r_pass_abort.handle("/items", test_handler)
+  let abort_resp = r_pass_abort.call(preflight)
+  expect(abort_resp.status) == 200
+  expect(abort_resp.body) == b"bar"
+  expect(abort_resp.header("Access-Control-Allow-Origin")) == None
+  expect(abort_resp.header("Vary")) == Some("Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+}
+
+test "Additional CORS edge cases: case folding, wildcard collapsing, preflight vary, PNA disabled" {
+  // Case-insensitive origin matching preserves request Origin casing in response.
+  let c_case = new(Options{allowed_origins: ["https://Example.COM"]})
+  let req_case = http.new_request("GET", "http://example.com/")
+    .with_header("Origin", "HTTPS://example.com")
+  let resp_case = c_case.serve_cors(req_case, test_handler)
+  expect(resp_case.header("Access-Control-Allow-Origin")) == Some("HTTPS://example.com")
+
+  // "*" mixed with specific/wildcard origins collapses to allow-all.
+  let c_star = new(Options{
+    allowed_origins: ["https://*.example.com", "*"],
+    allowed_headers: ["X-Custom", "*"],
+  })
+  let req_star = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "https://anything.invalid")
+    .with_header("Access-Control-Request-Method", "POST")
+    .with_header("Access-Control-Request-Headers", "x-unlisted")
+    .with_header("Access-Control-Request-Private-Network", "true")
+  let resp_star = c_star.serve_cors(req_star, test_handler)
+  expect(resp_star.status) == 204
+  expect(resp_star.header("Access-Control-Allow-Origin")) == Some("*")
+  expect(resp_star.header("Access-Control-Allow-Private-Network")) == None
+
+  // allow_origin_vary_request_func adds canonicalized Vary headers on preflight too.
+  let c_vary = new(Options{
+    allow_origin_vary_request_func: fn(_r: http.Request, o: Str) -> (Bool, List[Str]) {
+      (o == "https://a.example", ["x-tenant-id", "authorization"])
+    },
+  })
+  let req_vary = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "https://a.example")
+    .with_header("Access-Control-Request-Method", "GET")
+  let resp_vary = c_vary.serve_cors(req_vary, test_handler)
+  expect(resp_vary.header_values("Vary")) == [
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+    "X-Tenant-Id, Authorization",
+  ]
+  expect(resp_vary.header("Access-Control-Allow-Origin")) == Some("https://a.example")
+
+  // Explicit empty Origin header aborts preflight.
+  let req_empty_origin = http.new_request("OPTIONS", "http://example.com/")
+    .with_header("Origin", "")
+    .with_header("Access-Control-Request-Method", "GET")
+  let resp_empty_origin = c_case.serve_cors(req_empty_origin, test_handler)
+  expect(resp_empty_origin.header("Access-Control-Allow-Origin")) == None
+}

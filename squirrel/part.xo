@@ -1,0 +1,93 @@
+// Internal query part representation and joining utilities.
+
+/// A clause fragment that can be empty, raw SQL with bound args, a `Sqlizer`,
+/// or a `RawSqlizer` (nested builder preserving `?` until outer formatting).
+pub enum Part {
+  Empty
+  Raw(sql: Str, args: List[SqlVal])
+  Sql(expr: Sqlizer)
+  RawSql(expr: RawSqlizer)
+}
+
+/// Constructs a raw SQL `Part`.
+pub fn raw_part(sql: Str, args: List[SqlVal] = []) -> Part {
+  Part.Raw(sql: sql, args: args)
+}
+
+/// Wraps a `RawSqlizer` as a `Sqlizer` that invokes `to_sql_raw()` so nested
+/// builders retain `?` placeholders when composed inside `And`, `Or`, `Expr`, etc.
+pub struct RawSqlAdapter {
+  pub inner: RawSqlizer
+}
+
+/// Calls `to_sql_raw()` on the wrapped `RawSqlizer`.
+pub fn (r: RawSqlAdapter) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  r.inner.to_sql_raw()
+}
+
+/// Wraps a `RawSqlizer` into a `RawSqlAdapter` implementing `Sqlizer`.
+pub fn as_raw(inner: RawSqlizer) -> RawSqlAdapter {
+  RawSqlAdapter{inner: inner}
+}
+
+/// Renders `parts` joined by `sep` and appends `<keyword><rendered>` to `buf`
+/// only when the rendered SQL is non-empty.
+pub fn append_clause_if_nonempty(
+  keyword: Str,
+  parts: List[Part],
+  sep: Str,
+  var buf: StrBuilder,
+  var args: List[SqlVal],
+) -> () ! BuilderErr {
+  if parts.is_empty() {
+    return Ok(())
+  }
+  var sub_buf = StrBuilder.new()
+  var sub_args: List[SqlVal] = []
+  append_parts_to_sql(parts, sub_buf, sep, sub_args)?
+  let rendered = sub_buf.freeze()
+  if !rendered.is_empty() {
+    buf.write(keyword)
+    buf.write(rendered)
+    for a in sub_args {
+      args.push(a)
+    }
+  }
+  Ok(())
+}
+
+/// Evaluates a single `Part` into its SQL text and bound arguments.
+pub fn part_to_sql(p: Part) -> (Str, List[SqlVal]) ! BuilderErr {
+  match p {
+    Empty => Ok(("", []))
+    Raw(sql, args) => Ok((sql, args))
+    Sql(expr) => expr.to_sql()
+    RawSql(expr) => expr.to_sql_raw()
+  }
+}
+
+/// Appends non-empty rendered `parts` to `buf` separated by `sep` and appends
+/// their arguments to `args`.
+pub fn append_parts_to_sql(
+  parts: List[Part],
+  var buf: StrBuilder,
+  sep: Str,
+  var args: List[SqlVal],
+) -> () ! BuilderErr {
+  var wrote = false
+  for p in parts {
+    let (psql, pargs) = part_to_sql(p)?
+    if psql.is_empty() {
+      continue
+    }
+    if wrote {
+      buf.write(sep)
+    }
+    buf.write(psql)
+    for a in pargs {
+      args.push(a)
+    }
+    wrote = true
+  }
+  Ok(())
+}

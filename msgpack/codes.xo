@@ -1,0 +1,186 @@
+// MessagePack wire format constants and tag classification helpers,
+// ported from vmihailenco/msgpack/v5/msgpcode.
+
+/// Maximum positive fixint value (0x00..0x7f encodes 0..127).
+pub const POS_FIX_NUM_HIGH: UInt8 = 0x7f
+
+/// Minimum negative fixint tag (0xe0..0xff encodes -32..-1).
+pub const NEG_FIX_NUM_LOW: UInt8 = 0xe0
+
+/// Wire tag for Nil.
+pub const NIL: UInt8 = 0xc0
+
+/// Wire tag for Boolean false.
+pub const FALSE: UInt8 = 0xc2
+
+/// Wire tag for Boolean true.
+pub const TRUE: UInt8 = 0xc3
+
+/// Wire tag for bin 8 (1-byte unsigned length prefix).
+pub const BIN8: UInt8 = 0xc4
+
+/// Wire tag for bin 16 (2-byte big-endian length prefix).
+pub const BIN16: UInt8 = 0xc5
+
+/// Wire tag for bin 32 (4-byte big-endian length prefix).
+pub const BIN32: UInt8 = 0xc6
+
+/// Wire tag for ext 8 (1-byte unsigned length prefix + 1-byte signed type).
+pub const EXT8: UInt8 = 0xc7
+
+/// Wire tag for ext 16 (2-byte big-endian length prefix + 1-byte signed type).
+pub const EXT16: UInt8 = 0xc8
+
+/// Wire tag for ext 32 (4-byte big-endian length prefix + 1-byte signed type).
+pub const EXT32: UInt8 = 0xc9
+
+/// Wire tag for IEEE 754 binary32 float.
+pub const FLOAT32: UInt8 = 0xca
+
+/// Wire tag for IEEE 754 binary64 float.
+pub const FLOAT64: UInt8 = 0xcb
+
+/// Wire tag for 8-bit unsigned integer.
+pub const UINT8: UInt8 = 0xcc
+
+/// Wire tag for 16-bit big-endian unsigned integer.
+pub const UINT16: UInt8 = 0xcd
+
+/// Wire tag for 32-bit big-endian unsigned integer.
+pub const UINT32: UInt8 = 0xce
+
+/// Wire tag for 64-bit big-endian unsigned integer.
+pub const UINT64: UInt8 = 0xcf
+
+/// Wire tag for 8-bit signed integer.
+pub const INT8: UInt8 = 0xd0
+
+/// Wire tag for 16-bit big-endian signed integer.
+pub const INT16: UInt8 = 0xd1
+
+/// Wire tag for 32-bit big-endian signed integer.
+pub const INT32: UInt8 = 0xd2
+
+/// Wire tag for 64-bit big-endian signed integer.
+pub const INT64: UInt8 = 0xd3
+
+/// Wire tag for 1-byte fixed extension.
+pub const FIX_EXT1: UInt8 = 0xd4
+
+/// Wire tag for 2-byte fixed extension.
+pub const FIX_EXT2: UInt8 = 0xd5
+
+/// Wire tag for 4-byte fixed extension.
+pub const FIX_EXT4: UInt8 = 0xd6
+
+/// Wire tag for 8-bit fixed extension.
+pub const FIX_EXT8: UInt8 = 0xd7
+
+/// Wire tag for 16-byte fixed extension.
+pub const FIX_EXT16: UInt8 = 0xd8
+
+/// Wire tag for str 8 (1-byte unsigned length prefix).
+pub const STR8: UInt8 = 0xd9
+
+/// Wire tag for str 16 (2-byte big-endian length prefix).
+pub const STR16: UInt8 = 0xda
+
+/// Wire tag for str 32 (4-byte big-endian length prefix).
+pub const STR32: UInt8 = 0xdb
+
+/// Wire tag for array 16 (2-byte big-endian element count).
+pub const ARRAY16: UInt8 = 0xdc
+
+/// Wire tag for array 32 (4-byte big-endian element count).
+pub const ARRAY32: UInt8 = 0xdd
+
+/// Wire tag for map 16 (2-byte big-endian pair count).
+pub const MAP16: UInt8 = 0xde
+
+/// Wire tag for map 32 (4-byte big-endian pair count).
+pub const MAP32: UInt8 = 0xdf
+
+/// Lowest wire tag for fixmap (0..15 pairs).
+pub const FIX_MAP_LOW: UInt8 = 0x80
+
+/// Highest wire tag for fixmap (0..15 pairs).
+pub const FIX_MAP_HIGH: UInt8 = 0x8f
+
+/// Bitmask extracting pair count from a fixmap tag.
+pub const FIX_MAP_MASK: UInt8 = 0x0f
+
+/// Lowest wire tag for fixarray (0..15 elements).
+pub const FIX_ARRAY_LOW: UInt8 = 0x90
+
+/// Highest wire tag for fixarray (0..15 elements).
+pub const FIX_ARRAY_HIGH: UInt8 = 0x9f
+
+/// Bitmask extracting element count from a fixarray tag.
+pub const FIX_ARRAY_MASK: UInt8 = 0x0f
+
+/// Lowest wire tag for fixstr (0..31 bytes).
+pub const FIX_STR_LOW: UInt8 = 0xa0
+
+/// Highest wire tag for fixstr (0..31 bytes).
+pub const FIX_STR_HIGH: UInt8 = 0xbf
+
+/// Bitmask extracting byte length from a fixstr tag.
+pub const FIX_STR_MASK: UInt8 = 0x1f
+
+/// Reserved MessagePack extension type ID for Timestamp (-1).
+pub const TIME_EXT_ID: Int8 = -1
+
+/// Reports whether wire tag `c` is a positive or negative fixint.
+pub fn is_fixed_num(c: UInt8) -> Bool {
+  c <= POS_FIX_NUM_HIGH || c >= NEG_FIX_NUM_LOW
+}
+
+/// Reports whether wire tag `c` is a fixmap (0x80..0x8f).
+pub fn is_fixed_map(c: UInt8) -> Bool {
+  c >= FIX_MAP_LOW && c <= FIX_MAP_HIGH
+}
+
+/// Reports whether wire tag `c` is a fixarray (0x90..0x9f).
+pub fn is_fixed_array(c: UInt8) -> Bool {
+  c >= FIX_ARRAY_LOW && c <= FIX_ARRAY_HIGH
+}
+
+/// Reports whether wire tag `c` is a fixstr (0xa0..0xbf).
+pub fn is_fixed_str(c: UInt8) -> Bool {
+  c >= FIX_STR_LOW && c <= FIX_STR_HIGH
+}
+
+/// Reports whether wire tag `c` begins a MessagePack string value.
+pub fn is_str(c: UInt8) -> Bool {
+  is_fixed_str(c) || c == STR8 || c == STR16 || c == STR32
+}
+
+/// Reports whether wire tag `c` begins a MessagePack binary byte array.
+pub fn is_bin(c: UInt8) -> Bool {
+  c == BIN8 || c == BIN16 || c == BIN32
+}
+
+/// Reports whether wire tag `c` begins a MessagePack array container.
+pub fn is_array(c: UInt8) -> Bool {
+  is_fixed_array(c) || c == ARRAY16 || c == ARRAY32
+}
+
+/// Reports whether wire tag `c` begins a MessagePack map container.
+pub fn is_map(c: UInt8) -> Bool {
+  is_fixed_map(c) || c == MAP16 || c == MAP32
+}
+
+/// Reports whether wire tag `c` is a fixed-size extension (fixext1..16).
+pub fn is_fixed_ext(c: UInt8) -> Bool {
+  c >= FIX_EXT1 && c <= FIX_EXT16
+}
+
+/// Reports whether wire tag `c` begins any MessagePack extension value.
+pub fn is_ext(c: UInt8) -> Bool {
+  is_fixed_ext(c) || c == EXT8 || c == EXT16 || c == EXT32
+}
+
+/// Decodes a positive or negative fixnum byte (`0x00..0x7f` or `0xe0..0xff`) as `Int8`.
+pub fn decode_fix_num(c: UInt8) -> Int8 {
+  Int8.wrapping_from(Int(c))
+}

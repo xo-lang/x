@@ -1,0 +1,225 @@
+// Tests for dotenv lexer, parser, variable expansion, and error diagnostics.
+
+fn assert_parse_key(raw_env_line: Str, expected_key: Str, expected_value: Str) {
+  let result = unmarshal(raw_env_line) ?? e => fault("expected ${raw_env_line.quote()} to parse, got error: ${e}")
+  let got = result.get(expected_key) ?? fault("expected key ${expected_key.quote()} in ${result}")
+  expect(got) == expected_value
+}
+
+test "parsing unquoted, quoted, yaml, and export formats" {
+  // unquoted values
+  assert_parse_key("FOO=bar", "FOO", "bar")
+
+  // values with spaces around equal sign
+  assert_parse_key("FOO =bar", "FOO", "bar")
+  assert_parse_key("FOO= bar", "FOO", "bar")
+
+  // double quoted values
+  assert_parse_key(r#"FOO="bar""#, "FOO", "bar")
+
+  // single quoted values
+  assert_parse_key("FOO='bar'", "FOO", "bar")
+
+  // escaped double quotes
+  assert_parse_key(r#"FOO="escaped\"bar""#, "FOO", "escaped\"bar")
+
+  // trailing escaped backslash does not escape the closing quote
+  assert_parse_key(r#"FOO="bar\\""#, "FOO", "bar\\")
+
+  // single quotes inside double quotes
+  assert_parse_key(r#"FOO="'d'""#, "FOO", "'d'")
+
+  // yaml style options
+  assert_parse_key("OPTION_A: 1", "OPTION_A", "1")
+  assert_parse_key("OPTION_A: Foo=bar", "OPTION_A", "Foo=bar")
+  assert_parse_key("OPTION_A=1:B", "OPTION_A", "1:B")
+
+  // export keyword handling
+  assert_parse_key("export OPTION_A=2", "OPTION_A", "2")
+  assert_parse_key(r"export OPTION_B='\n'", "OPTION_B", "\\n")
+  assert_parse_key("export exportFoo=2", "exportFoo", "2")
+  assert_parse_key("exportFOO=2", "exportFOO", "2")
+  assert_parse_key("export_FOO =2", "export_FOO", "2")
+  assert_parse_key("export.FOO= 2", "export.FOO", "2")
+  assert_parse_key("export\tOPTION_A=2", "OPTION_A", "2")
+  assert_parse_key("  export OPTION_A=2", "OPTION_A", "2")
+  assert_parse_key("\texport OPTION_A=2", "OPTION_A", "2")
+
+  // newline expansion in double-quoted strings
+  assert_parse_key(r#"FOO="bar\nbaz""#, "FOO", "bar\nbaz")
+
+  // dots and repeated '='
+  assert_parse_key("FOO.BAR=foobar", "FOO.BAR", "foobar")
+  assert_parse_key("FOO=foobar=", "FOO", "foobar=")
+
+  // unquoted whitespace stripping and internal whitespace
+  assert_parse_key("FOO=bar ", "FOO", "bar")
+  assert_parse_key("KEY=value value", "KEY", "value value")
+
+  // inline comments
+  assert_parse_key("FOO=bar # this is foo", "FOO", "bar")
+  assert_parse_key(r#"FOO="bar#baz" # comment"#, "FOO", "bar#baz")
+  assert_parse_key("FOO='bar#baz' # comment", "FOO", "bar#baz")
+  assert_parse_key(r#"FOO="bar#baz#bang" # comment"#, "FOO", "bar#baz#bang")
+  assert_parse_key(r#"FOO="ba#r""#, "FOO", "ba#r")
+  assert_parse_key("FOO='ba#r'", "FOO", "ba#r")
+  assert_parse_key("FOO=#bar", "FOO", "#bar")
+
+  // newlines and backslashes unescaping
+  assert_parse_key(r#"FOO="bar\n\ b\az""#, "FOO", "bar\n baz")
+  assert_parse_key(r#"FOO="bar\\\n\ b\az""#, "FOO", "bar\\\n baz")
+  assert_parse_key(r#"FOO="bar\\r\ b\az""#, "FOO", "bar\\r baz")
+
+  // empty key and surrounding key whitespace
+  assert_parse_key(r#"="value""#, "", "value")
+  assert_parse_key(" KEY =value", "KEY", "value")
+  assert_parse_key("   KEY=value", "KEY", "value")
+  assert_parse_key("\tKEY=value", "KEY", "value")
+
+  // badly formatted line returns error
+  expect(unmarshal("lol$wut").is_err()) == true
+}
+
+test "key name charset rejects disallowed characters" {
+  let disallowed = ["FOO+BAR=baz", "FOO@BAR=baz", "FOO/BAR=baz"]
+  for input in disallowed {
+    match unmarshal(input) {
+      Ok(m) => fault("expected error parsing ${input.quote()}, got ${m}")
+      Err(DotenvErr.UnexpectedChar(line, _, _)) => expect(line) == 1
+      Err(e) => fault("expected UnexpectedChar, got ${e}")
+    }
+  }
+}
+
+test "variable expansion rules" {
+  let cases: List[(Str, Str, Map[Str, Str])] = [
+    ("expands variables found in values", "FOO=test\nBAR=$FOO", {"FOO": "test", "BAR": "test"}),
+    ("parses variables wrapped in brackets", "FOO=test\nBAR=\${FOO}bar", {"FOO": "test", "BAR": "testbar"}),
+    ("expands undefined variables to an empty string", "BAR=$FOO", {"BAR": ""}),
+    ("expands variables in double quoted strings", "FOO=test\nBAR=\"quote $FOO\"", {"FOO": "test", "BAR": "quote test"}),
+    ("does not expand variables in single quoted strings", "BAR='quote $FOO'", {"BAR": "quote $FOO"}),
+    ("does not expand escaped variables ($BAR)", r#"FOO="foo\$BAR""#, {"FOO": "foo$BAR"}),
+    (r"does not expand escaped variables (${BAR})", r#"FOO="foo\${BAR}""#, {"FOO": r"foo${BAR}"}),
+    ("mixes escaped and unescaped variables", "FOO=test\nBAR=\"foo\\\${FOO} \${FOO}\"", {"FOO": "test", "BAR": r"foo${FOO} test"}),
+  ]
+  for (_, input, expected) in cases {
+    let env = unmarshal(input) ?? e => fault("parse failed: ${e}")
+    for (k, want) in expected {
+      expect(env.get(k)) == Some(want)
+    }
+  }
+}
+
+test "in-file variable overrides earlier env fallback during expansion" {
+  let preset = mem_env_store_from_map({"FOO": "global", "ONLY_GLOBAL": "from_env"})
+  let env = unmarshal_with("FOO=local\nBAR=\${FOO}\nBAZ=\${ONLY_GLOBAL}", preset)?
+  expect(env.get("FOO")) == Some("local")
+  expect(env.get("BAR")) == Some("local")
+  expect(env.get("BAZ")) == Some("from_env")
+}
+
+test "multiline double-quoted string with URLs" {
+  let input = "TEST_URLS=\"stratum+tcp://stratum.antpool.com:3333\nstratum+tcp://stratum.antpool.com:443\""
+  let got = unmarshal(input)?
+  expect(got) == {"TEST_URLS": "stratum+tcp://stratum.antpool.com:3333\nstratum+tcp://stratum.antpool.com:443"}
+}
+
+test "lines to ignore via get_statement_start" {
+  let cases: List[(Str, Str)] = [
+    ("\n", ""),
+    ("\r\n", ""),
+    ("\t\t ", ""),
+    ("# Comment", ""),
+    ("\t # comment", ""),
+    ("# one\n# two\n# three\nFOO=bar", "FOO=bar"),
+    (r"export OPTION_B='\n'", r"export OPTION_B='\n'"),
+  ]
+  for (input, want) in cases {
+    let got = match get_statement_start(input.bytes()) {
+      Some(b) => b.to_str_lossy()
+      None => ""
+    }
+    expect(got) == want
+  }
+}
+
+test "trailing newlines and EOF handling" {
+  let cases: List[(Str, Str, Str)] = [
+    ("KEY=value", "KEY", "value"),
+    ("KEY=value value", "KEY", "value value"),
+    ("KEY=value value\n", "KEY", "value value"),
+    ("KEY: value value", "KEY", "value value"),
+    ("KEY: value value\n", "KEY", "value value"),
+  ]
+  for (input, key, want) in cases {
+    let result = unmarshal(input)?
+    expect(result.get(key)) == Some(want)
+  }
+}
+
+test "leading and trailing whitespace variations" {
+  let cases: List[(Str, Str, Str)] = [
+    (" A=a\n", "A", "a"),
+    ("\tA=a\n", "A", "a"),
+    (" \t \t\n\t \t A=a\n", "A", "a"),
+    (" \t\t export    A=a\n", "A", "a"),
+    ("A=a \t \t\n", "A", "a"),
+    ("export A=a\t \t \n", "A", "a"),
+    ("A=a", "A", "a"),
+    ("A=a ", "A", "a"),
+  ]
+  for (input, key, want) in cases {
+    let result = unmarshal(input)?
+    expect(result.get(key)) == Some(want)
+  }
+}
+
+test "crlf normalization across lines and values" {
+  let result = unmarshal("A=1\r\nB=\"two\"\r\nC='line1\r\nline2'\r\n")?
+  expect(result) == {"A": "1", "B": "two", "C": "line1\nline2"}
+}
+
+test "parser errors report variants and line numbers" {
+  match unmarshal("foo=\"bar") {
+    Err(DotenvErr.UnterminatedQuote(line, near)) => {
+      expect(line) == 1
+      expect(near) == "\"bar"
+    }
+    other => fault("expected UnterminatedQuote, got ${other:?}")
+  }
+
+  match unmarshal("A=1\n\nfoo='unclosed\nnext") {
+    Err(DotenvErr.UnterminatedQuote(line, near)) => {
+      expect(line) == 3
+      expect(near) == "'unclosed"
+    }
+    other => fault("expected UnterminatedQuote on line 3, got ${other:?}")
+  }
+
+  match unmarshal("A=1\nINVALID LINE\nfoo=bar") {
+    Err(DotenvErr.UnexpectedChar(line, ch, _)) => {
+      expect(line) == 2
+      expect(ch) == "\n"
+    }
+    other => fault("expected UnexpectedChar on line 2, got ${other:?}")
+  }
+
+  match unmarshal("export   ") {
+    Err(DotenvErr.ZeroLengthString(line)) => expect(line) == 1
+    other => fault("expected ZeroLengthString, got ${other:?}")
+  }
+
+  let e1 = DotenvErr.ZeroLengthString(line: 2)
+  expect(e1.display()) == "line 2: zero length string"
+  let e2 = DotenvErr.UnterminatedQuote(line: 1, near: "\"abc")
+  expect(e2.display()) == "line 1: unterminated quoted value \"abc"
+}
+
+test "parse_bytes and parse_bytes_env" {
+  let parsed = parse_bytes(b"X=10\nY=${X}0\n")?
+  expect(parsed) == {"X": "10", "Y": "100"}
+
+  os.env.set("BASE_URL", "https://example.com")
+  let parsed_env = parse_bytes_env(b"URL=${BASE_URL}/api\n", os.env)?
+  expect(parsed_env) == {"URL": "https://example.com/api"}
+}

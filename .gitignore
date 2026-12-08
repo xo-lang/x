@@ -1,0 +1,4 @@
+.xo/
+bin/
+*.out
+.DS_Store

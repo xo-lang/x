@@ -1,0 +1,119 @@
+// Tests for ExponentialBackOff ported from exponential_test.go.
+use std/random
+use std/time
+
+test "exponential backoff interval progression and jitter bounds" {
+  let test_initial_interval = 500ms
+  let test_randomization_factor = 0.1
+  let test_multiplier = 2.0
+  let test_max_interval = 5s
+
+  var exp = new_exponential_back_off(
+    os.clock,
+    os.rand,
+    initial_interval: test_initial_interval,
+    randomization_factor: test_randomization_factor,
+    multiplier: test_multiplier,
+    max_interval: test_max_interval,
+  )
+  exp.reset()
+
+  let expected_results = [
+    500ms,
+    1000ms,
+    2000ms,
+    4000ms,
+    5000ms,
+    5000ms,
+    5000ms,
+    5000ms,
+    5000ms,
+    5000ms,
+  ]
+
+  for expected in expected_results {
+    expect(exp.current_interval) == expected
+    let min_interval = expected - Duration.from_nanos(Int(test_randomization_factor * Float(expected.nanos())))
+    let max_interval = expected + Duration.from_nanos(Int(test_randomization_factor * Float(expected.nanos())))
+    let actual_interval = exp.next_back_off()
+    expect(actual_interval >= min_interval)
+    expect(actual_interval <= max_interval)
+  }
+}
+
+test "get_random_value_from_interval discrete buckets" {
+  let two_ns = Duration.from_nanos(2)
+  // 33% chance of being 1ns
+  expect(get_random_value_from_interval(0.5, 0.0, two_ns)) == Duration.from_nanos(1)
+  expect(get_random_value_from_interval(0.5, 0.33, two_ns)) == Duration.from_nanos(1)
+  // 33% chance of being 2ns
+  expect(get_random_value_from_interval(0.5, 0.34, two_ns)) == Duration.from_nanos(2)
+  expect(get_random_value_from_interval(0.5, 0.66, two_ns)) == Duration.from_nanos(2)
+  // 33% chance of being 3ns
+  expect(get_random_value_from_interval(0.5, 0.67, two_ns)) == Duration.from_nanos(3)
+  expect(get_random_value_from_interval(0.5, 0.99, two_ns)) == Duration.from_nanos(3)
+  // Zero randomization factor keeps exact interval
+  expect(get_random_value_from_interval(0.0, 0.99, 500ms)) == 500ms
+}
+
+test "exponential backoff interval overflow caps at max_interval" {
+  let test_initial_interval = Duration.from_nanos(Int.max / 2)
+  let test_max_interval = Duration.from_nanos(Int.max)
+  let test_multiplier = 2.1
+
+  var exp = new_exponential_back_off(
+    os.clock,
+    os.rand,
+    initial_interval: test_initial_interval,
+    multiplier: test_multiplier,
+    max_interval: test_max_interval,
+    max_elapsed_time: 0s,
+  )
+  exp.reset()
+  let _ = exp.next_back_off()
+  expect(exp.current_interval) == test_max_interval
+}
+
+test "exponential backoff randomized overflow stays non-negative" {
+  var exp = new_exponential_back_off(
+    os.clock,
+    os.rand,
+    initial_interval: Duration.from_nanos(Int.max),
+    max_interval: Duration.from_nanos(Int.max),
+    randomization_factor: 0.5,
+    max_elapsed_time: 0s,
+  )
+  exp.reset()
+
+  for _ in 0..100 {
+    let next = exp.next_back_off()
+    expect(next >= 0s)
+  }
+}
+
+test "exponential backoff max_elapsed_time stops with pure virtual clock and seeded rand" {
+  let vc = time.virtual(Time.UNIX_EPOCH)
+  let sr = random.seeded(Bytes.zeroed(32))
+  var exp = new_exponential_back_off(
+    vc,
+    sr,
+    initial_interval: 500ms,
+    randomization_factor: 0.0,
+    multiplier: 2.0,
+    max_interval: 10s,
+    max_elapsed_time: 2s,
+  )
+  expect(exp.get_elapsed_time()) == 0s
+  let d1 = exp.next_back_off()
+  expect(d1) == 500ms
+  vc.advance(500ms)
+  expect(exp.get_elapsed_time()) == 500ms
+  let d2 = exp.next_back_off()
+  expect(d2) == 1000ms
+  vc.advance(1000ms)
+  // elapsed = 1500ms, next = 2000ms => 1500 + 2000 > 2000 => STOP
+  expect(exp.next_back_off()) == STOP
+  exp.reset()
+  expect(exp.get_elapsed_time()) == 0s
+  expect(exp.next_back_off()) == 500ms
+}

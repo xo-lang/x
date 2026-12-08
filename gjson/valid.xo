@@ -1,0 +1,313 @@
+// Strict RFC 8259 JSON validation matching tidwall/gjson's Valid / ValidBytes.
+
+/// Reports whether `json` is valid JSON.
+pub fn valid(json: Str) -> Bool {
+  let (_, ok) = valid_payload(json.bytes(), 0)
+  ok
+}
+
+/// Reports whether `json` bytes form valid JSON.
+pub fn valid_bytes(json: Bytes) -> Bool {
+  let (_, ok) = valid_payload(json, 0)
+  ok
+}
+
+fn valid_payload(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    let (next_i, ok) = valid_any(data, i)
+    if !ok {
+      return (next_i, false)
+    }
+    i = next_i
+    while i < n {
+      let wc = data[i]
+      if wc != ' ' && wc != '\t' && wc != '\n' && wc != '\r' {
+        return (i, false)
+      }
+      i += 1
+    }
+    return (i, true)
+  }
+  (i, false)
+}
+
+fn valid_any(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    if c == '{' {
+      return valid_object(data, i + 1)
+    }
+    if c == '[' {
+      return valid_array(data, i + 1)
+    }
+    if c == '"' {
+      return valid_string(data, i + 1)
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+      return valid_number(data, i + 1)
+    }
+    if c == 't' {
+      return valid_true(data, i + 1)
+    }
+    if c == 'f' {
+      return valid_false(data, i + 1)
+    }
+    if c == 'n' {
+      return valid_null(data, i + 1)
+    }
+    return (i, false)
+  }
+  (i, false)
+}
+
+fn valid_object(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    if c == '}' {
+      return (i + 1, true)
+    }
+    if c == '"' {
+      while true {
+        let (i1, ok1) = valid_string(data, i + 1)
+        if !ok1 {
+          return (i1, false)
+        }
+        let (i2, ok2) = valid_colon(data, i1)
+        if !ok2 {
+          return (i2, false)
+        }
+        let (i3, ok3) = valid_any(data, i2)
+        if !ok3 {
+          return (i3, false)
+        }
+        let (i4, ok4) = valid_comma(data, i3, '}')
+        if !ok4 {
+          return (i4, false)
+        }
+        if data[i4] == '}' {
+          return (i4 + 1, true)
+        }
+        var j = i4 + 1
+        var found_key = false
+        while j < n {
+          let kc = data[j]
+          if kc == ' ' || kc == '\t' || kc == '\n' || kc == '\r' {
+            j += 1
+            continue
+          }
+          if kc == '"' {
+            i = j
+            found_key = true
+            break
+          }
+          return (j, false)
+        }
+        if !found_key {
+          return (j, false)
+        }
+      }
+    }
+    return (i, false)
+  }
+  (i, false)
+}
+
+fn valid_colon(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    if c == ':' {
+      return (i + 1, true)
+    }
+    return (i, false)
+  }
+  (i, false)
+}
+
+fn valid_comma(data: Bytes, start: Int, end: UInt8) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    if c == ',' || c == end {
+      return (i, true)
+    }
+    return (i, false)
+  }
+  (i, false)
+}
+
+fn valid_array(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      i += 1
+      continue
+    }
+    if c == ']' {
+      return (i + 1, true)
+    }
+    while i < n {
+      let (i1, ok1) = valid_any(data, i)
+      if !ok1 {
+        return (i1, false)
+      }
+      let (i2, ok2) = valid_comma(data, i1, ']')
+      if !ok2 {
+        return (i2, false)
+      }
+      if data[i2] == ']' {
+        return (i2 + 1, true)
+      }
+      i = i2 + 1
+    }
+  }
+  (i, false)
+}
+
+fn is_hex(c: UInt8) -> Bool {
+  (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn valid_string(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start
+  while i < n {
+    let c = data[i]
+    if c < ' ' {
+      return (i, false)
+    }
+    if c == '\\' {
+      i += 1
+      if i == n {
+        return (i, false)
+      }
+      let esc = data[i]
+      if esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't' {
+        i += 1
+        continue
+      }
+      if esc == 'u' {
+        for _ in 0..4 {
+          i += 1
+          if i >= n || !is_hex(data[i]) {
+            return (i, false)
+          }
+        }
+        i += 1
+        continue
+      }
+      return (i, false)
+    }
+    if c == '"' {
+      return (i + 1, true)
+    }
+    i += 1
+  }
+  (i, false)
+}
+
+fn valid_number(data: Bytes, start: Int) -> (Int, Bool) {
+  let n = data.len()
+  var i = start - 1
+  if data[i] == '-' {
+    i += 1
+    if i == n || data[i] < '0' || data[i] > '9' {
+      return (i, false)
+    }
+  }
+  if i == n {
+    return (i, false)
+  }
+  if data[i] == '0' {
+    i += 1
+  } else {
+    while i < n && data[i] >= '0' && data[i] <= '9' {
+      i += 1
+    }
+  }
+  if i == n {
+    return (i, true)
+  }
+  if data[i] == '.' {
+    i += 1
+    if i == n || data[i] < '0' || data[i] > '9' {
+      return (i, false)
+    }
+    i += 1
+    while i < n && data[i] >= '0' && data[i] <= '9' {
+      i += 1
+    }
+  }
+  if i == n {
+    return (i, true)
+  }
+  if data[i] == 'e' || data[i] == 'E' {
+    i += 1
+    if i == n {
+      return (i, false)
+    }
+    if data[i] == '+' || data[i] == '-' {
+      i += 1
+    }
+    if i == n || data[i] < '0' || data[i] > '9' {
+      return (i, false)
+    }
+    i += 1
+    while i < n && data[i] >= '0' && data[i] <= '9' {
+      i += 1
+    }
+  }
+  (i, true)
+}
+
+fn valid_true(data: Bytes, i: Int) -> (Int, Bool) {
+  if i + 3 <= data.len() && data[i] == 'r' && data[i + 1] == 'u' && data[i + 2] == 'e' {
+    return (i + 3, true)
+  }
+  (i, false)
+}
+
+fn valid_false(data: Bytes, i: Int) -> (Int, Bool) {
+  if i + 4 <= data.len() && data[i] == 'a' && data[i + 1] == 'l' && data[i + 2] == 's' && data[i + 3] == 'e' {
+    return (i + 4, true)
+  }
+  (i, false)
+}
+
+fn valid_null(data: Bytes, i: Int) -> (Int, Bool) {
+  if i + 3 <= data.len() && data[i] == 'u' && data[i + 1] == 'l' && data[i + 2] == 'l' {
+    return (i + 3, true)
+  }
+  (i, false)
+}

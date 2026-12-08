@@ -1,0 +1,53 @@
+// DCE Security (Version 2) UUIDs.
+
+/// A Version 2 DCE Security domain.
+pub type UuidDomain struct(UInt8) derive Ord
+
+/// POSIX UID domain for DCE Security UUIDs.
+pub const PERSON: UuidDomain = UuidDomain(0)
+
+/// POSIX GID domain for DCE Security UUIDs.
+pub const GROUP: UuidDomain = UuidDomain(1)
+
+/// Site-defined organization domain for DCE Security UUIDs.
+pub const ORG: UuidDomain = UuidDomain(2)
+
+/// Formats `d` as `"Person"`, `"Group"`, `"Org"`, or `"DomainN"`.
+pub fn (d: UuidDomain) display() -> Str {
+  let n = Int(d.0)
+  if n == 0 {
+    "Person"
+  } else if n == 1 {
+    "Group"
+  } else if n == 2 {
+    "Org"
+  } else {
+    "Domain${n}"
+  }
+}
+
+/// Generates a DCE Security (Version 2) UUID using `g` and `clock`.
+pub fn (g: Generator[fx]) new_dce_security[cx: Effects](clock: Clock[cx], domain: UuidDomain, id: UInt32) -> Uuid uses (fx, cx) {
+  let base = g.new_v1(clock)
+  let raw = base.to_bytes()
+  var out = BytesBuilder.with_capacity(16)
+  out.write_be(Int(id), 4)
+  out.write(raw[4..6])
+  out.write_byte(UInt8((Int(raw[6]) & 0x0f) | 0x20))
+  out.write_byte(raw[7])
+  out.write_byte(raw[8])
+  out.write_byte(domain.0)
+  out.write(raw[10..16])
+  uuid_from_16_bytes(out.freeze(), 0)
+}
+
+/// Returns the DCE Security domain encoded in `u` (defined for Version 2 UUIDs).
+pub fn (u: Uuid) domain() -> UuidDomain {
+  UuidDomain(u.byte(9))
+}
+
+/// Returns the DCE Security ID encoded in `u` (defined for Version 2 UUIDs).
+pub fn (u: Uuid) id() -> UInt32 {
+  let v = (Int(u.byte(0)) << 24) | (Int(u.byte(1)) << 16) | (Int(u.byte(2)) << 8) | Int(u.byte(3))
+  UInt32.wrapping_from(v)
+}

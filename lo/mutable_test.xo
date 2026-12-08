@@ -1,0 +1,39 @@
+// Unit tests for in-place mutable collection helpers.
+
+use std/random
+
+test "mut_filter and mut_filter_i update slice in place" {
+  var xs = [1, 2, 3, 4, 5, 6]
+  let kept = mut_filter(xs, fn(x) { x % 2 == 0 })
+  expect(kept) == [2, 4, 6]
+  expect(xs) == [2, 4, 6]
+
+  var strs = ["a", "b", "c", "d"]
+  let kept_i = mut_filter_i(strs, fn(_s, i) { i >= 2 })
+  expect(kept_i) == ["c", "d"]
+  expect(strs) == ["c", "d"]
+}
+
+test "mut_map, mut_map_i, mut_shuffle, mut_reverse, mut_fill" {
+  var nums = [1, 2, 3]
+  mut_map(nums, fn(x) { x * 10 })
+  expect(nums) == [10, 20, 30]
+
+  mut_map_i(nums, fn(x, i) { x + i })
+  expect(nums) == [10, 21, 32]
+
+  mut_reverse(nums)
+  expect(nums) == [32, 21, 10]
+
+  var odd_len = [1, 2, 3, 4, 5]
+  mut_reverse(odd_len)
+  expect(odd_len) == [5, 4, 3, 2, 1]
+
+  let rng = random.seeded(Bytes.zeroed(32))
+  var items = [1, 2, 3, 4, 5, 6]
+  mut_shuffle(items, rng)
+  expect(elements_match(items, [1, 2, 3, 4, 5, 6])) == true
+
+  mut_fill(items, 0)
+  expect(items) == [0, 0, 0, 0, 0, 0]
+}

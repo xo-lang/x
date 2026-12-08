@@ -1,0 +1,31 @@
+// Automatic HEAD -> GET fallback routing middleware matching get_head.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Routes undefined `HEAD` requests through matching `GET` handlers automatically.
+pub fn get_head(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    if req.method == "HEAD" {
+      if let Some(rctx) = routectx.route_context(req) {
+        var route_path = rctx.route_path()
+        if route_path.is_empty() {
+          route_path = req.value(routectx.raw_path_key()) ?? ""
+          if route_path.is_empty() {
+            let ep = req.escaped_path()
+            route_path = if !ep.is_empty() { ep } else { req.url.path }
+          }
+        }
+
+        if let Some(routes) = rctx.routes() {
+          let tctx = routectx.new_route_context()
+          if !routes.matches(tctx, "HEAD", route_path) {
+            rctx.set_route_method("GET")
+            rctx.set_route_path(route_path)
+          }
+        }
+      }
+    }
+    next(req)
+  }
+}

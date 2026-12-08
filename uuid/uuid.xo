@@ -1,0 +1,398 @@
+// RFC 4122 and RFC 9562 UUID representation, parsing, formatting, and codecs.
+
+/// The canonical all-zero Nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub const NIL: Uuid = Uuid{hi: UInt64(0), lo: UInt64(0)}
+
+/// The Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`, RFC 9562 section 5.10).
+pub const MAX: Uuid = Uuid{hi: UInt64.max, lo: UInt64.max}
+
+/// The variant specified in RFC 9562 (obsoletes RFC 4122).
+pub const STANDARD: UuidVariant = UuidVariant.Rfc4122
+
+/// Errors returned when parsing, validating, or constructing a `Uuid`.
+pub enum UuidErr {
+  /// Input string or byte length does not match any accepted UUID format.
+  InvalidLength(len: Int)
+  /// 45-byte input does not begin with `urn:uuid:` (case-insensitive).
+  InvalidUrnPrefix(prefix: Str)
+  /// 38-byte input in `validate` is not enclosed in `{...}`.
+  InvalidBracketedFormat
+  /// Input contains non-hex characters or misplaced hyphens.
+  InvalidFormat
+  /// Binary input does not have length 16 (or >= 16 where required).
+  InvalidBinaryLength(len: Int)
+  /// Random source did not supply enough bytes.
+  RandErr(msg: Str)
+} derive Eq, Hash
+
+/// Returns a human-readable message matching `google/uuid` error strings.
+pub fn (e: UuidErr) display() -> Str {
+  match e {
+    InvalidLength(len) => "invalid UUID length: ${len}"
+    InvalidUrnPrefix(prefix) => "invalid urn prefix: ${prefix.quote()}"
+    InvalidBracketedFormat => "invalid bracketed UUID format"
+    InvalidFormat => "invalid UUID format"
+    InvalidBinaryLength(len) => "invalid UUID (got ${len} bytes)"
+    RandErr(msg) => msg
+  }
+}
+
+/// A UUID version (0 to 15).
+pub type UuidVersion struct(UInt8) derive Ord
+
+/// Formats the version as `VERSION_N` (or `BAD_VERSION_N` if > 15).
+pub fn (v: UuidVersion) display() -> Str {
+  let n = Int(v.0)
+  if n > 15 {
+    "BAD_VERSION_${n}"
+  } else {
+    "VERSION_${n}"
+  }
+}
+
+/// A UUID variant as defined by RFC 4122 / RFC 9562.
+pub enum UuidVariant {
+  Invalid
+  Rfc4122
+  Reserved
+  Microsoft
+  Future
+} derive Eq, Hash, Ord
+
+/// Formats the variant name (`RFC4122`, `Reserved`, `Microsoft`, `Future`, `Invalid`).
+pub fn (v: UuidVariant) display() -> Str {
+  match v {
+    Invalid => "Invalid"
+    Rfc4122 => "RFC4122"
+    Reserved => "Reserved"
+    Microsoft => "Microsoft"
+    Future => "Future"
+  }
+}
+
+/// A 128-bit (16-byte) Universal Unique Identifier as defined in RFC 4122 and RFC 9562.
+pub struct Uuid {
+  hi: UInt64 = UInt64(0)
+  lo: UInt64 = UInt64(0)
+} derive Ord, Json(via: Str, to: uuid_to_str, from: parse)
+
+fn uuid_to_str(u: Uuid) -> Str {
+  u.string()
+}
+
+/// Formats `u` as its canonical 36-character lowercase hyphenated string.
+pub fn (u: Uuid) display() -> Str {
+  u.string()
+}
+
+/// Formats `u` as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn (u: Uuid) string() -> Str {
+  let raw = u.to_bytes()
+  encode_hex_hyphenated(raw, b"")
+}
+
+/// Formats `u` as RFC 2141 URN form `urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn (u: Uuid) urn() -> Str {
+  let raw = u.to_bytes()
+  encode_hex_hyphenated(raw, b"urn:uuid:")
+}
+
+/// Returns the 16 raw bytes of `u` in big-endian (network) order.
+pub fn (u: Uuid) to_bytes() -> Bytes {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_be(u.hi.to_bits(), 8)
+  b.write_be(u.lo.to_bits(), 8)
+  b.freeze()
+}
+
+/// Returns byte `i` (`0..16`) of `u`; faults if out of range.
+pub fn (u: Uuid) byte(i: Int) -> UInt8
+  requires i >= 0 && i < 16
+{
+  if i < 8 {
+    UInt8(u.hi.to_bits().shr_logical((7 - i) * 8) & 0xff)
+  } else {
+    UInt8(u.lo.to_bits().shr_logical((15 - i) * 8) & 0xff)
+  }
+}
+
+/// Returns the version number encoded in `u`.
+pub fn (u: Uuid) version() -> UuidVersion {
+  UuidVersion(UInt8(Int(u.byte(6)) >> 4))
+}
+
+/// Returns the variant encoded in `u`.
+pub fn (u: Uuid) variant() -> UuidVariant {
+  let b8 = Int(u.byte(8))
+  if (b8 & 0xc0) == 0x80 {
+    UuidVariant.Rfc4122
+  } else if (b8 & 0xe0) == 0xc0 {
+    UuidVariant.Microsoft
+  } else if (b8 & 0xe0) == 0xe0 {
+    UuidVariant.Future
+  } else {
+    UuidVariant.Reserved
+  }
+}
+
+/// Returns the 16-byte binary encoding of `u`.
+pub fn (u: Uuid) marshal_binary() -> Bytes {
+  u.to_bytes()
+}
+
+/// Decodes a 16-byte binary slice into a `Uuid`.
+pub fn unmarshal_binary(data: Bytes) -> Uuid ! UuidErr {
+  if data.len() != 16 {
+    return Err(UuidErr.InvalidBinaryLength(len: data.len()))
+  }
+  Ok(uuid_from_16_bytes(data, 0))
+}
+
+/// Returns the 36-byte ASCII canonical text representation of `u`.
+pub fn (u: Uuid) marshal_text() -> Bytes {
+  u.string().bytes()
+}
+
+/// Decodes a text slice into a `Uuid` via `parse_bytes`.
+pub fn unmarshal_text(data: Bytes) -> Uuid ! UuidErr {
+  parse_bytes(data)
+}
+
+/// Creates a `Uuid` from a 16-byte slice. Returns an error if `b.len() != 16`.
+pub fn from_bytes(b: Bytes) -> Uuid ! UuidErr {
+  unmarshal_binary(b)
+}
+
+/// Compares two `Uuid` values lexicographically: `-1` if `a < b`, `0` if `a == b`, `+1` if `a > b`.
+pub fn compare(a: Uuid, b: Uuid) -> Int {
+  match a.cmp(b) {
+    Less => -1
+    Equal => 0
+    Greater => 1
+  }
+}
+
+/// Formats a list of `Uuid` values as their canonical string forms.
+pub fn strings(uuids: List[Uuid]) -> List[Str] {
+  var out = List[Str].with_capacity(uuids.len())
+  for u in uuids {
+    out.push(u.string())
+  }
+  out
+}
+
+/// Decodes `s` into a `Uuid`.
+///
+/// Accepts canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (36 bytes),
+/// URN `urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` (45 bytes, case-insensitive prefix),
+/// braced/Microsoft `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` (38 bytes, middle 36 examined),
+/// and raw 32-hex `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`.
+pub fn parse(s: Str) -> Uuid ! UuidErr {
+  parse_bytes(s.bytes())
+}
+
+/// Decodes `b` into a `Uuid`, supporting the same formats as `parse`.
+pub fn parse_bytes(b: Bytes) -> Uuid ! UuidErr {
+  let n = b.len()
+  var slice = b
+  if n == 36 {
+    // canonical
+  } else if n == 45 {
+    if !has_urn_prefix(b) {
+      return Err(UuidErr.InvalidUrnPrefix(prefix: b[0..9].to_str_lossy()))
+    }
+    slice = b[9..45]
+  } else if n == 38 {
+    slice = b[1..37]
+  } else if n == 32 {
+    return parse_raw_hex(b)
+  } else {
+    return Err(UuidErr.InvalidLength(len: n))
+  }
+  parse_hyphenated(slice)
+}
+
+/// Like `parse`, but faults if `s` cannot be parsed.
+pub fn must_parse(s: Str) -> Uuid {
+  match parse(s) {
+    Ok(u) => u
+    Err(e) => fault("uuid: parse(${s}): ${e}")
+  }
+}
+
+/// Validates that `s` is properly formatted in canonical, URN, strict `{...}` braced, or 32-hex form.
+pub fn validate(s: Str) -> () ! UuidErr {
+  let b = s.bytes()
+  let n = b.len()
+  var slice = b
+  if n == 36 {
+    // canonical
+  } else if n == 45 {
+    if !has_urn_prefix(b) {
+      return Err(UuidErr.InvalidUrnPrefix(prefix: b[0..9].to_str_lossy()))
+    }
+    slice = b[9..45]
+  } else if n == 38 {
+    if b[0] != '{' || b[37] != '}' {
+      return Err(UuidErr.InvalidBracketedFormat)
+    }
+    slice = b[1..37]
+  } else if n == 32 {
+    let _ = parse_raw_hex(b)?
+    return Ok(())
+  } else {
+    return Err(UuidErr.InvalidLength(len: n))
+  }
+  let _ = parse_hyphenated(slice)?
+  Ok(())
+}
+
+// ---- internal helpers ----
+
+fn has_urn_prefix(b: Bytes) -> Bool {
+  if b.len() < 9 {
+    return false
+  }
+  let p = b"urn:uuid:"
+  for i in 0..9 {
+    var c = b[i]
+    if c >= 'A' && c <= 'Z' {
+      c = UInt8(Int(c) + 32)
+    }
+    if c != p[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn hex_nibble(c: UInt8) -> Int {
+  if c >= '0' && c <= '9' {
+    Int(c) - Int('0')
+  } else if c >= 'a' && c <= 'f' {
+    Int(c) - Int('a') + 10
+  } else if c >= 'A' && c <= 'F' {
+    Int(c) - Int('A') + 10
+  } else {
+    -1
+  }
+}
+
+fn xtob(c1: UInt8, c2: UInt8) -> Int {
+  let hi = hex_nibble(c1)
+  let lo = hex_nibble(c2)
+  if hi < 0 || lo < 0 {
+    return -1
+  }
+  (hi << 4) | lo
+}
+
+fn parse_raw_hex(b: Bytes) -> Uuid ! UuidErr {
+  var hi = 0
+  var lo = 0
+  for i in 0..8 {
+    let v = xtob(b[i * 2], b[i * 2 + 1])
+    if v < 0 {
+      return Err(UuidErr.InvalidFormat)
+    }
+    hi = hi.wrapping_shl(8) | v
+  }
+  for i in 8..16 {
+    let v = xtob(b[i * 2], b[i * 2 + 1])
+    if v < 0 {
+      return Err(UuidErr.InvalidFormat)
+    }
+    lo = lo.wrapping_shl(8) | v
+  }
+  Ok(Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)})
+}
+
+const HYPHEN_OFFSETS: List[Int] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
+
+fn parse_hyphenated(b: Bytes) -> Uuid ! UuidErr {
+  if b[8] != '-' || b[13] != '-' || b[18] != '-' || b[23] != '-' {
+    return Err(UuidErr.InvalidFormat)
+  }
+  var hi = 0
+  var lo = 0
+  for i in 0..8 {
+    let off = HYPHEN_OFFSETS[i]
+    let v = xtob(b[off], b[off + 1])
+    if v < 0 {
+      return Err(UuidErr.InvalidFormat)
+    }
+    hi = hi.wrapping_shl(8) | v
+  }
+  for i in 8..16 {
+    let off = HYPHEN_OFFSETS[i]
+    let v = xtob(b[off], b[off + 1])
+    if v < 0 {
+      return Err(UuidErr.InvalidFormat)
+    }
+    lo = lo.wrapping_shl(8) | v
+  }
+  Ok(Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)})
+}
+
+fn uuid_from_16_bytes(b: Bytes, offset: Int) -> Uuid {
+  var hi = 0
+  var lo = 0
+  for i in 0..8 {
+    hi = hi.wrapping_shl(8) | Int(b[offset + i])
+  }
+  for i in 8..16 {
+    lo = lo.wrapping_shl(8) | Int(b[offset + i])
+  }
+  Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)}
+}
+
+fn uuid_from_16_bytes_with_ver(b: Bytes, offset: Int, version: Int) -> Uuid {
+  var b6 = (Int(b[offset + 6]) & 0x0f) | ((version & 0x0f) << 4)
+  var b8 = (Int(b[offset + 8]) & 0x3f) | 0x80
+  var hi = 0
+  for i in 0..8 {
+    let v = if i == 6 { b6 } else { Int(b[offset + i]) }
+    hi = hi.wrapping_shl(8) | v
+  }
+  var lo = 0
+  for i in 8..16 {
+    let v = if i == 8 { b8 } else { Int(b[offset + i]) }
+    lo = lo.wrapping_shl(8) | v
+  }
+  Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)}
+}
+
+const HEX_DIGITS: Bytes = b"0123456789abcdef"
+
+fn write_hex_byte(var out: BytesBuilder, v: UInt8) {
+  let n = Int(v)
+  out.write_byte(HEX_DIGITS[n >> 4])
+  out.write_byte(HEX_DIGITS[n & 0x0f])
+}
+
+fn encode_hex_hyphenated(raw: Bytes, prefix: Bytes) -> Str {
+  var out = BytesBuilder.with_capacity(prefix.len() + 36)
+  if !prefix.is_empty() {
+    out.write(prefix)
+  }
+  for i in 0..4 {
+    write_hex_byte(out, raw[i])
+  }
+  out.write_byte('-')
+  for i in 4..6 {
+    write_hex_byte(out, raw[i])
+  }
+  out.write_byte('-')
+  for i in 6..8 {
+    write_hex_byte(out, raw[i])
+  }
+  out.write_byte('-')
+  for i in 8..10 {
+    write_hex_byte(out, raw[i])
+  }
+  out.write_byte('-')
+  for i in 10..16 {
+    write_hex_byte(out, raw[i])
+  }
+  out.freeze().to_str_lossy()
+}

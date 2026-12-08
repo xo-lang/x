@@ -1,0 +1,187 @@
+/// Built-in config file parsers: plain space-delimited (`PlainParser`), `.env` (`ffenv`), and JSON (`ffjson`).
+use std/json
+
+/// Parses plain whitespace-delimited config files (`flag value`, `#` full-line and `" #"` end-of-line comments,
+/// and flag-only boolean lines interpreted as `true`).
+pub fn plain_parser(content: Str, var target: ConfigTarget) -> () ! FfErr {
+  for raw_line in content.lines() {
+    let line = raw_line.trim()
+    if line == "" {
+      continue
+    }
+    if line.starts_with("#") {
+      continue
+    }
+
+    var name = line
+    var value = "true"
+    if let Some(idx) = line.find(" ") {
+      name = line[0..idx]
+      value = line[idx..line.len()].trim()
+    }
+
+    if let Some(comment_idx) = value.find(" #") {
+      value = value[0..comment_idx].trim()
+    }
+
+    target.set(name, value)?
+  }
+  Ok(())
+}
+
+/// Parses `.env` config files (`KEY=VALUE` lines, comments starting with `#`, double-quoted Go-style unescaping).
+pub fn env_parser(content: Str, var target: ConfigTarget) -> () ! FfErr {
+  for raw_line in content.lines() {
+    let line = raw_line.trim()
+    if line == "" {
+      continue
+    }
+    if line.starts_with("#") {
+      continue
+    }
+
+    let (raw_name, raw_value) = line.cut("=") ?? return Err(FfErr.InvalidLine(line))
+    let name = raw_name.trim()
+    if name.is_empty() {
+      return Err(FfErr.InvalidLine(line))
+    }
+
+    var value = raw_value.trim()
+    if let Some(unquoted) = try_unquote_double(value) {
+      value = unquoted
+    }
+
+    target.set(name, value)?
+  }
+  Ok(())
+}
+
+fn try_unquote_double(s: Str) -> Str? {
+  if s.len() < 2 || !s.starts_with("\"") || !s.ends_with("\"") {
+    return None
+  }
+  let inner = s[1..s.len() - 1]
+  // Reject newlines inside double-quoted literal to mirror Go strconv.Unquote.
+  if inner.contains("\n") || inner.contains("\r") {
+    return None
+  }
+  let bytes = inner.bytes()
+  var out = BytesBuilder.new()
+  var i = 0
+  while i < bytes.len() {
+    let b = bytes[i]
+    if b == 0x22 {
+      // Unescaped quote inside literal -> not a single quoted string.
+      return None
+    }
+    if b == 0x5C {
+      i += 1
+      if i >= bytes.len() {
+        return None
+      }
+      let esc = bytes[i]
+      if esc == 0x6E {
+        out.write_byte(0x0A)
+      } else if esc == 0x72 {
+        out.write_byte(0x0D)
+      } else if esc == 0x74 {
+        out.write_byte(0x09)
+      } else if esc == 0x5C {
+        out.write_byte(0x5C)
+      } else if esc == 0x22 {
+        out.write_byte(0x22)
+      } else if esc == 0x61 {
+        out.write_byte(0x07)
+      } else if esc == 0x62 {
+        out.write_byte(0x08)
+      } else if esc == 0x66 {
+        out.write_byte(0x0C)
+      } else if esc == 0x76 {
+        out.write_byte(0x0B)
+      } else if esc == 0x78 {
+        if i + 2 >= bytes.len() {
+          return None
+        }
+        let hex = inner[i + 1..i + 3]
+        let cp = Int.parse_base(hex, 16) ?? return None
+        out.write_byte(UInt8.wrapping_from(cp))
+        i += 2
+      } else if esc == 0x75 {
+        if i + 4 >= bytes.len() {
+          return None
+        }
+        let hex = inner[i + 1..i + 5]
+        let cp = Int.parse_base(hex, 16) ?? return None
+        let r = Rune.try(cp) ?? return None
+        out.write_rune(r)
+        i += 4
+      } else if esc == 0x55 {
+        if i + 8 >= bytes.len() {
+          return None
+        }
+        let hex = inner[i + 1..i + 9]
+        let cp = Int.parse_base(hex, 16) ?? return None
+        let r = Rune.try(cp) ?? return None
+        out.write_rune(r)
+        i += 8
+      } else {
+        return None
+      }
+      i += 1
+    } else {
+      // Preserve raw UTF-8 byte sequence safely.
+      out.write_byte(b)
+      i += 1
+    }
+  }
+  out.freeze().to_str()
+}
+
+/// Configurable JSON config file parser mirroring `ffjson.Parser`.
+pub struct JsonParser {
+  /// Delimiter placed between nested JSON object keys (defaults to `"."`).
+  pub delimiter: Str = "."
+}
+
+/// Parses JSON config text using `p.delimiter` for nested objects.
+pub fn (p: JsonParser) parse(content: Str, var target: ConfigTarget) -> () ! FfErr {
+  let delim = if p.delimiter == "" { "." } else { p.delimiter }
+  let val = json.parse_value(content) ?? err => {
+    return Err(FfErr.JsonErr(err.go_text()))
+  }
+  match val {
+    json.Value.Object(fields) => traverse_json_fields("", fields, delim, target)
+    json.Value.Null | json.Value.Bool(_) | json.Value.Int(_) | json.Value.Num(_) | json.Value.Str(_) | json.Value.List(_) | json.Value.Trusted(_, _) => Err(FfErr.JsonErr("json config root must be an object"))
+  }
+}
+
+/// Default JSON config file parser using `"."` to join nested object keys (`ffjson.Parse`).
+pub fn json_parser(content: Str, var target: ConfigTarget) -> () ! FfErr {
+  JsonParser{}.parse(content, target)
+}
+
+fn traverse_json_fields(prefix: Str, fields: List[(Str, json.Value)], delimiter: Str, var target: ConfigTarget) -> () ! FfErr {
+  for (k, v) in fields {
+    let full_key = if prefix == "" { k } else { "${prefix}${delimiter}${k}" }
+    traverse_json_value(full_key, v, delimiter, target)?
+  }
+  Ok(())
+}
+
+fn traverse_json_value(key: Str, val: json.Value, delimiter: Str, var target: ConfigTarget) -> () ! FfErr {
+  match val {
+    json.Value.Str(s) => target.set(key, s)
+    json.Value.Int(n) => target.set(key, "${n}")
+    json.Value.Num(f) => target.set(key, f.to_general(-1))
+    json.Value.Bool(b) => target.set(key, if b { "true" } else { "false" })
+    json.Value.Null => target.set(key, "")
+    json.Value.Trusted(_, s) => target.set(key, s)
+    json.Value.List(items) => {
+      for item in items {
+        traverse_json_value(key, item, delimiter, target)?
+      }
+      Ok(())
+    }
+    json.Value.Object(fields) => traverse_json_fields(key, fields, delimiter, target)
+  }
+}

@@ -1,0 +1,412 @@
+// Comprehensive middleware tests ported from go_refs/chi/middleware/*_test.go.
+
+use std/compress
+use std/http
+use std/time
+use github.com/xo-lang/x/chi/middleware
+
+test "middleware request_id generates and respects header" {
+  let r = new_router()
+  r.use_mw(middleware.request_id())
+  r.get("/", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, middleware.get_req_id(rq))
+  })
+
+  let resp1 = r.serve_http(new_request("GET", "/"))
+  let resp2 = r.serve_http(new_request("GET", "/"))
+  expect(resp1.text()) == Some("localhost/xorepro000-000001")
+  expect(resp2.text()) == Some("localhost/xorepro000-000002")
+
+  let resp3 = r.serve_http(new_request("GET", "/", {"X-Request-Id": "req-abc"}))
+  expect(resp3.text()) == Some("req-abc")
+}
+
+test "middleware request_id random generator" {
+  let gen = middleware.new_request_id_gen_rand(os.rand, "api.local")
+  let id1 = gen.next_req_id()
+  let id2 = gen.next_req_id()
+  expect(id1.starts_with("api.local/")) == true
+  expect(id1.ends_with("-000001")) == true
+  expect(id2.ends_with("-000002")) == true
+}
+
+test "middleware strip_slashes and redirect_slashes" {
+  let r = new_router()
+  r.use_mw(middleware.strip_slashes)
+  r.get("/accounts/{id}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, url_param(rq, "id"))
+  })
+  expect(r.serve_http(new_request("GET", "/accounts/42/")).text()) == Some("42")
+  expect(r.serve_http(new_request("GET", "/accounts/42")).text()) == Some("42")
+
+  let r2 = new_router()
+  r2.use_mw(middleware.redirect_slashes)
+  r2.get("/users", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "users") })
+  let redir = r2.serve_http(new_request("GET", "/users/?page=2"))
+  expect(redir.status) == 301
+  expect(redir.header("Location")) == Some("/users?page=2")
+
+  // Prevent backslash open-redirect normalization ("/\evil.com/").
+  let evil = r2.serve_http(new_request("GET", "/\\evil.com/"))
+  expect(evil.status) == 301
+  expect(evil.header("Location")) == Some("/evil.com")
+}
+
+test "middleware strip_prefix path_rewrite page_route clean_path" {
+  let r = new_router()
+  r.use_mw(middleware.clean_path)
+  r.get("/users/{id}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, url_param(rq, "id"))
+  })
+  expect(r.serve_http(new_request("GET", "//users///99")).text()) == Some("99")
+
+  let rw = middleware.path_rewrite("/old", "/new")(fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, rq.url.path)
+  })
+  expect(rw(new_request("GET", "/old/path")).text()) == Some("/new/path")
+
+  let sp = middleware.strip_prefix("/api/v1")(fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, rq.url.path)
+  })
+  expect(sp(new_request("GET", "/api/v1/items")).text()) == Some("/items")
+  expect(sp(new_request("GET", "/other")).status) == 404
+
+  let pr = middleware.page_route("/healthz", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "static page")
+  })(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "next")
+  })
+  expect(pr(new_request("GET", "/HEALTHZ")).text()) == Some("static page")
+  expect(pr(new_request("POST", "/healthz")).text()) == Some("next")
+}
+
+test "middleware set_header nocache sunset deprecation heartbeat" {
+  let sunset_at = Time.parse_rfc3339("2030-01-02T03:04:05Z").or_fault("valid time")
+  let dep_at = Time.parse_rfc3339("2028-06-01T00:00:00Z").or_fault("valid time")
+
+  let r = new_router()
+  r.use_mw(middleware.set_header("X-Custom", "yes"))
+  r.use_mw(middleware.nocache)
+  r.use_mw(middleware.heartbeat("/ping"))
+  r.use_mw(middleware.sunset(sunset_at, ["<https://example.com/v2>; rel=\"sunset\""]))
+  r.use_mw(middleware.deprecation(dep_at, ["<https://example.com/docs>; rel=\"deprecation\""]))
+  r.get("/data", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "ok") })
+
+  let ping = r.serve_http(new_request("GET", "/PING"))
+  expect(ping.status) == 200
+  expect(ping.text()) == Some(".")
+  expect(ping.header("Content-Type")) == Some("text/plain")
+  expect(ping.header("Cache-Control").is_some()) == true
+
+  let data = r.serve_http(new_request("GET", "/data"))
+  expect(data.status) == 200
+  expect(data.header("X-Custom")) == Some("yes")
+  expect(data.header("Pragma")) == Some("no-cache")
+  expect(data.header("Expires")) == Some(middleware.EPOCH_HTTP_DATE)
+  expect(data.header("Sunset")) == Some("Wed, 02 Jan 2030 03:04:05 GMT")
+  expect(data.header("Deprecation")) == Some("@${dep_at.unix()}")
+  expect(data.header_values("Link").len()) == 2
+}
+
+test "middleware allow_content_type charset and encoding" {
+  let r = new_router()
+  r.use_mw(middleware.allow_content_type(["application/json", "text/plain"]))
+  r.use_mw(middleware.content_charset(["utf-8", ""]))
+  r.use_mw(middleware.allow_content_encoding(["gzip", "identity"]))
+  r.post("/submit", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "accepted") })
+
+  // Empty body allowed regardless of Content-Type.
+  expect(r.serve_http(new_request("POST", "/submit")).status) == 200
+
+  let ok_req = new_request(
+    "POST",
+    "/submit",
+    {"Content-Type": "application/json; charset=\"UTF-8\"", "Content-Encoding": "gzip"},
+    b"{}",
+  )
+  expect(r.serve_http(ok_req).status) == 200
+
+  let bad_ct = new_request("POST", "/submit", {"Content-Type": "application/xml"}, b"<a/>")
+  expect(r.serve_http(bad_ct).status) == 415
+
+  let bad_cs = new_request("POST", "/submit", {"Content-Type": "text/plain; charset=latin1"}, b"hi")
+  expect(r.serve_http(bad_cs).status) == 415
+
+  let bad_enc = new_request(
+    "POST",
+    "/submit",
+    {"Content-Type": "application/json", "Content-Encoding": "br"},
+    b"{}",
+  )
+  expect(r.serve_http(bad_enc).status) == 415
+}
+
+test "middleware get_head and suppress_not_found" {
+  let r = new_router()
+  let ran_after = Mutex.new(false)
+  r.use_mw(middleware.get_head)
+  r.use_mw(middleware.suppress_not_found(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(404, "early 404")
+  }))
+  r.use_mw(fn(next: Handler) -> Handler uses sync {
+    fn(rq: http.Request) -> http.Response uses sync {
+      ran_after.with(fn(var b: Bool) { b = true })
+      next(rq)
+    }
+  })
+
+  r.get("/hello", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "hello body")
+  })
+  r.head("/explicit", fn(_rq: http.Request) -> http.Response uses sync {
+    http.empty(200).with_header("X-Explicit", "true")
+  })
+
+  let missing = r.serve_http(new_request("GET", "/nope"))
+  expect(missing.status) == 404
+  expect(missing.text()) == Some("early 404")
+  expect(ran_after.with_read(fn(b: Bool) -> Bool { b })) == false
+
+  let head_fallback = r.serve_http(new_request("HEAD", "/hello"))
+  expect(head_fallback.status) == 200
+  expect(ran_after.with_read(fn(b: Bool) -> Bool { b })) == true
+
+  let head_explicit = r.serve_http(new_request("HEAD", "/explicit"))
+  expect(head_explicit.status) == 200
+  expect(head_explicit.header("X-Explicit")) == Some("true")
+}
+
+test "middleware basic_auth url_format value maybe request_size" {
+  let role_key: http.Key[Str] = http.key("test.role")
+  let r = new_router()
+  r.use_mw(middleware.basic_auth("Restricted", {"alice": "s3cr3t"}))
+  r.use_mw(middleware.with_value(role_key, "admin"))
+  r.use_mw(middleware.request_size(8))
+  r.use_mw(middleware.url_format)
+  r.use_mw(middleware.maybe(middleware.set_header("X-Maybe", "applied"), fn(rq: http.Request) -> Bool uses sync {
+    rq.header("X-Enable") == Some("1")
+  }))
+  r.get("/articles/{id}", fn(rq: http.Request) -> http.Response uses sync {
+    let role = rq.value(role_key) ?? ""
+    let fmt = middleware.get_url_format(rq)
+    http.text(200, "${url_param(rq, "id")}:${fmt}:${role}")
+  })
+  r.post("/upload", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "len=${rq.body.len()}")
+  })
+
+  // Missing / invalid auth -> 401
+  let unauth = r.serve_http(new_request("GET", "/articles/7.json"))
+  expect(unauth.status) == 401
+  expect(unauth.header("WWW-Authenticate")) == Some("Basic realm=\"Restricted\"")
+
+  let bad_auth = new_request("GET", "/articles/7.json").with_basic_auth("alice", "wrong")
+  expect(r.serve_http(bad_auth).status) == 401
+
+  let ok_auth = new_request("GET", "/articles/7.json", {"X-Enable": "1"}).with_basic_auth("alice", "s3cr3t")
+  let ok_resp = r.serve_http(ok_auth)
+  expect(ok_resp.status) == 200
+  expect(ok_resp.text()) == Some("7:json:admin")
+  expect(ok_resp.header("X-Maybe")) == Some("applied")
+
+  let no_maybe = new_request("GET", "/articles/7.xml").with_basic_auth("alice", "s3cr3t")
+  let no_maybe_resp = r.serve_http(no_maybe)
+  expect(no_maybe_resp.text()) == Some("7:xml:admin")
+  expect(no_maybe_resp.header("X-Maybe")) == None
+
+  let small_post = new_request("POST", "/upload", {}, b"1234").with_basic_auth("alice", "s3cr3t")
+  expect(r.serve_http(small_post).status) == 200
+
+  let large_post = new_request("POST", "/upload", {}, b"123456789").with_basic_auth("alice", "s3cr3t")
+  expect(r.serve_http(large_post).status) == 413
+}
+
+test "middleware real_ip and client_ip extraction" {
+  let h_real = middleware.real_ip(fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, rq.remote_ip)
+  })
+  expect(h_real(new_request("GET", "/", {"True-Client-IP": "198.51.100.1"})).text()) == Some("198.51.100.1")
+  expect(h_real(new_request("GET", "/", {"X-Forwarded-For": "203.0.113.9, 10.0.0.1"})).text()) == Some("203.0.113.9")
+
+  // ClientIPFromXFF walks right-to-left skipping trusted proxies and unmapping v4-in-v6.
+  let h_xff = middleware.client_ip_from_xff(["10.0.0.0/8", "127.0.0.1/32"])(
+    fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, middleware.get_client_ip(rq))
+    },
+  )
+  let base_trusted = new_request("GET", "/", {"X-Forwarded-For": "198.51.100.42, ::ffff:10.0.1.5"}) with {remote_ip: "127.0.0.1:4444"}
+  expect(h_xff(base_trusted).text()) == Some("198.51.100.42")
+
+  // Untrusted peer ignores spoofed XFF.
+  let spoof = new_request("GET", "/", {"X-Forwarded-For": "198.51.100.42"}) with {remote_ip: "203.0.113.7:9000"}
+  expect(h_xff(spoof).text()) == Some("203.0.113.7")
+
+  // Trusted proxy hop count.
+  let h_hops = middleware.client_ip_from_xff_trusted_proxies(2)(
+    fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, middleware.get_client_ip(rq))
+    },
+  )
+  expect(h_hops(new_request("GET", "/", {"X-Forwarded-For": "1.1.1.1, 2.2.2.2, 3.3.3.3"})).text()) == Some("2.2.2.2")
+
+  let h_remote = middleware.client_ip_from_remote_addr(
+    fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, middleware.get_client_ip(rq))
+    },
+  )
+  expect(h_remote(new_request("GET", "/") with {remote_ip: "[::ffff:192.0.2.10]:8080"}).text()) == Some("192.0.2.10")
+}
+
+test "middleware route_headers pattern and lexicographical priority" {
+  let hr = middleware.route_headers()
+    .route("Host", "*.example.com", middleware.set_header("X-Route", "sub"))
+    .route_any("Accept", ["application/json", "application/*"], middleware.set_header("X-Route", "json"))
+    .route_default(middleware.set_header("X-Route", "default"))
+
+  let h = hr.handler()(fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "ok") })
+
+  // Lexicographically, "accept" < "host", so Accept rule wins when both match.
+  let r_both = new_request("GET", "http://api.example.com/", {"Host": "api.example.com", "Accept": "application/json"})
+  expect(h(r_both).header("X-Route")) == Some("json")
+
+  let r_host = new_request("GET", "http://api.example.com/", {"Host": "api.example.com", "Accept": "text/html"})
+  expect(h(r_host).header("X-Route")) == Some("sub")
+
+  let r_def = new_request("GET", "http://other.org/", {"Host": "other.org", "Accept": "text/html"})
+  expect(h(r_def).header("X-Route")) == Some("default")
+}
+
+test "middleware compress gzip deflate q=0 and non-compressible" {
+  let payload = "hello compressed world repeated! hello compressed world repeated! hello compressed world repeated!"
+  let r = new_router()
+  r.use_mw(middleware.compress(5, ["text/plain", "text/*"]))
+  r.get("/text", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, payload).with_header("Content-Type", "text/plain; charset=utf-8")
+  })
+  r.get("/bin", fn(_rq: http.Request) -> http.Response uses sync {
+    http.Response{status: 200, headers: {"Content-Type": "image/png"}, body: payload.bytes()}
+  })
+
+  // Prefers gzip over deflate when both accepted.
+  let gz_resp = r.serve_http(new_request("GET", "/text", {"Accept-Encoding": "deflate, gzip"}))
+  expect(gz_resp.header("Content-Encoding")) == Some("gzip")
+  expect(gz_resp.header("Vary")) == Some("Accept-Encoding")
+  expect(compress.gunzip(gz_resp.body).or_fault("valid gzip").to_str()) == Some(payload)
+
+  // Refuses gzip with q=0 and selects deflate.
+  let df_resp = r.serve_http(new_request("GET", "/text", {"Accept-Encoding": "gzip;q=0, deflate;q=0.8"}))
+  expect(df_resp.header("Content-Encoding")) == Some("deflate")
+  expect(compress.inflate(df_resp.body).or_fault("valid deflate").to_str()) == Some(payload)
+
+  // Legacy x-gzip alias accepted when gzip is not refused.
+  let xgz_resp = r.serve_http(new_request("GET", "/text", {"Accept-Encoding": "x-gzip"}))
+  expect(xgz_resp.header("Content-Encoding")) == Some("gzip")
+
+  // Skips non-compressible image/png.
+  let bin_resp = r.serve_http(new_request("GET", "/bin", {"Accept-Encoding": "gzip"}))
+  expect(bin_resp.header("Content-Encoding")) == None
+  expect(bin_resp.body) == payload.bytes()
+}
+
+test "middleware logger and recoverer isolation" {
+  let mem = middleware.new_memory_logger()
+  let vc = time.virtual(Time.parse_rfc3339("2026-01-01T00:00:00Z").or_fault("valid time"))
+
+  let r = new_router()
+  r.use_mw(middleware.request_id())
+  r.use_mw(middleware.logger_to(mem, true, Some(vc)))
+  r.use_mw(middleware.recoverer)
+  r.get("/ok", fn(_rq: http.Request) -> http.Response uses sync {
+    vc.advance(12ms)
+    http.text(200, "fine")
+  })
+  r.get("/boom", fn(_rq: http.Request) -> http.Response uses sync {
+    fault("something exploded")
+  })
+
+  let ok_resp = r.serve_http(new_request("GET", "/ok"))
+  expect(ok_resp.status) == 200
+  let boom_resp = r.serve_http(new_request("GET", "/boom"))
+  expect(boom_resp.status) == 500
+
+  let entries = mem.entries()
+  expect(entries.len()) == 2
+  expect(entries[0].contains("200 4B in 12ms")) == true
+  expect(entries[1].contains("500 0B")) == true
+
+  let faults = mem.recorded_faults()
+  expect(faults.len()) == 1
+  expect(faults[0].contains("something exploded")) == true
+}
+
+test "middleware throttle capacity retry_after and cancellation" {
+  let gate_start = Chan[()].new(1)
+  let gate_release = Chan[()].new(1)
+
+  let opts = middleware.throttle_opts(
+    1,
+    0,
+    100ms,
+    429,
+    Some(fn(ctx_done: Bool) -> Duration uses sync {
+      if ctx_done { 0s } else { 1500ms }
+    }),
+  )
+  let mw = middleware.throttle_with_opts(opts)
+  let h = mw(fn(rq: http.Request) -> http.Response uses sync {
+    if rq.url.path == "/hold" {
+      gate_start.send(())
+      let _ = gate_release.recv()
+    }
+    http.text(200, "ok")
+  })
+
+  scope s {
+    let t1 = s.spawn(fn() -> http.Response { h(new_request("GET", "/hold")) })
+    let _ = gate_start.recv()
+
+    // Concurrent second request exceeds capacity (limit=1, backlog=0) and rounds 1500ms -> Retry-After: 2.
+    let rejected = h(new_request("GET", "/fast"))
+    expect(rejected.status) == 429
+    expect(rejected.header("Retry-After")) == Some("2")
+    expect(rejected.text().or_fault("text").contains("Server capacity exceeded.")) == true
+
+    gate_release.send(())
+    expect(t1.await.status) == 200
+  }
+
+  // Subsequent request after permit release succeeds cleanly.
+  expect(h(new_request("GET", "/after")).status) == 200
+}
+
+test "middleware suppress_not_found with mounted tenant routes" {
+  let r = new_router()
+  r.use_mw(middleware.suppress_not_found(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(404, "404 page not found\n")
+  }))
+  let _ = r.route("/{tenant}", fn(sr: Mux) uses sync {
+    sr.use_mw(fn(next: Handler) -> Handler uses sync {
+      fn(rq: http.Request) -> http.Response uses sync {
+        if rq.header("X-Auth") != Some("ok") {
+          return http.error_page(401, "unauthorized")
+        }
+        next(rq)
+      }
+    })
+    sr.get("/data/{id}", fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, "mounted tenant=" + url_param(rq, "tenant"))
+    })
+    sr.get("/settings", fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, "settings tenant=" + url_param(rq, "tenant"))
+    })
+  })
+  r.get("/data/{id}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "root tenant=" + url_param(rq, "tenant"))
+  })
+
+  expect(r.serve_http(new_request("GET", "/acme/data/42")).status) == 401
+  expect(r.serve_http(new_request("GET", "/acme/data/42", {"X-Auth": "ok"})).text()) == Some("mounted tenant=acme")
+  expect(r.serve_http(new_request("GET", "/acme/settings", {"X-Auth": "ok"})).text()) == Some("settings tenant=acme")
+  expect(r.serve_http(new_request("GET", "/data/42")).text()) == Some("root tenant=")
+  expect(r.serve_http(new_request("GET", "/nope", {"X-Auth": "ok"})).status) == 404
+}

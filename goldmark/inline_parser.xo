@@ -1,0 +1,1396 @@
+// CommonMark + GFM inline parser: code spans, links/images, emphasis/strikethrough delimiters,
+// autolinks, raw HTML, backslash escapes, and hard/soft line breaks.
+
+struct BracketEntry {
+  opener_node_id: Int
+  is_image: Bool
+  active: Bool
+  delim_bottom: Int
+  label_start_pos: ReaderPos
+}
+
+struct InlineState {
+  delim_head: Int
+  delim_tail: Int
+  brackets: List[BracketEntry]
+}
+
+fn new_inline_state() -> InlineState {
+  InlineState{
+    delim_head: -1,
+    delim_tail: -1,
+    brackets: [],
+  }
+}
+
+/// Parses inline elements for every Paragraph, Heading, TextBlock, and TableCell in `doc`.
+pub fn parse_inlines_tree(var doc: Document, config: ParserConfig) {
+  let n = doc.nodes.len()
+  var id = 0
+  while id < n {
+    let kind = doc.nodes[id].kind
+    if kind == NodeKind.Paragraph ||
+      kind == NodeKind.Heading ||
+      kind == NodeKind.TextBlock ||
+      kind == NodeKind.TableCell {
+      if doc.nodes[id].parent >= 0 {
+        parse_block_inlines(doc, id, config)
+      }
+    }
+    id += 1
+  }
+}
+
+fn parse_block_inlines(var doc: Document, block_id: Int, config: ParserConfig) {
+  let lines = doc.nodes[block_id].lines
+  if lines.is_empty() {
+    return
+  }
+  var reader = new_block_reader(doc.source, lines)
+  var state = new_inline_state()
+
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    let c = line[0]
+
+    // GFM Linkify (priority 999, triggers at line/word boundaries or punctuation triggers before fallback text)
+    if config.enable_linkify && !has_active_link_bracket(state.brackets) {
+      if should_try_linkify_here(reader, c) {
+        if try_parse_linkify(doc, block_id, reader, config) {
+          continue
+        }
+      }
+    }
+
+    // 100: CodeSpan (`)
+    if c == '`' {
+      if try_parse_code_span(doc, block_id, reader) {
+        continue
+      }
+    }
+
+    // 0: GFM TaskList checkbox at start of first paragraph/textblock in ListItem
+    if c == '[' && config.enable_tasklist {
+      if maybe_parse_task_checkbox(doc, block_id, reader) {
+        continue
+      }
+    }
+
+    // 200: Link / Image ([, ![, ])
+    if c == '[' {
+      let opener = doc.alloc_node(NodeKind.Text, NodeDetail.TextData(TextNodeData{
+        segment: segment_with_padding(seg.start, seg.start + 1 - seg.padding, 0),
+        soft_line_break: false,
+        hard_line_break: false,
+        raw: false,
+        escaped: false,
+        merge: false,
+      }))
+      doc.append_child(block_id, opener)
+      reader.advance(1)
+      let start_pos = reader.save_pos()
+      state.brackets.push(BracketEntry{
+        opener_node_id: opener,
+        is_image: false,
+        active: true,
+        delim_bottom: state.delim_tail,
+        label_start_pos: start_pos,
+      })
+      continue
+    }
+    if c == '!' && line.len() > 1 && line[1] == '[' {
+      let opener = doc.alloc_node(NodeKind.Text, NodeDetail.TextData(TextNodeData{
+        segment: new_segment(seg.start, seg.start + 2),
+        soft_line_break: false,
+        hard_line_break: false,
+        raw: false,
+        escaped: false,
+        merge: false,
+      }))
+      doc.append_child(block_id, opener)
+      reader.advance(2)
+      let start_pos = reader.save_pos()
+      state.brackets.push(BracketEntry{
+        opener_node_id: opener,
+        is_image: true,
+        active: true,
+        delim_bottom: state.delim_tail,
+        label_start_pos: start_pos,
+      })
+      continue
+    }
+    if c == ']' {
+      if handle_close_bracket(doc, block_id, state, reader) {
+        continue
+      }
+      // Fall through or already handled literal `]`: `handle_close_bracket` always consumes `]`.
+      continue
+    }
+
+    // 500: Emphasis (*, _) & 600: Strikethrough (~)
+    if c == '*' || c == '_' || (config.enable_strikethrough && c == '~') {
+      parse_delimiter_run(doc, block_id, state, reader, c)
+      continue
+    }
+
+    // 700: AutoLink (<) & 800: RawHtml (<)
+    if c == '<' {
+      if try_parse_autolink(doc, block_id, reader) {
+        continue
+      }
+      if try_parse_raw_html(doc, block_id, reader) {
+        continue
+      }
+    }
+
+    // GFM TaskCheckBox (`[ ] ` / `[x] ` / `[X] `) -> handled right after `[`?
+    // Wait: TaskList checks at start of first Paragraph of ListItem BEFORE `[` creates a link bracket!
+    // Check TaskList BEFORE `[`! Wait: check `c == '['` above! Let's handle TaskList right at line top or inside `[` check.
+
+    // Escape & Hard/Soft LineBreaks
+    if c == '\\' {
+      if (line.len() >= 2 && line[1] == '\n') || (line.len() >= 3 && line[1] == '\r' && line[2] == '\n') {
+        if reader.line_idx < reader.lines.len() - 1 {
+          append_line_break_node(doc, block_id, true)
+        } else {
+          // Trailing backslash at end of paragraph renders literally as `\`.
+          let tseg = new_segment(seg.start, seg.start + 1)
+          doc.merge_or_append_text(block_id, tseg)
+        }
+        reader.advance_line()
+        let (_, _) = reader.skip_spaces()
+        continue
+      }
+      if line.len() == 1 {
+        let tseg = new_segment(seg.start, seg.start + 1)
+        doc.merge_or_append_text(block_id, tseg)
+        reader.advance_line()
+        continue
+      }
+      if is_punct(line[1]) {
+        let esc_seg = new_segment(seg.start + 1, seg.start + 2)
+        let eid = doc.new_escaped_text(esc_seg)
+        doc.append_child(block_id, eid)
+        reader.advance(2)
+        continue
+      }
+      let bseg = new_segment(seg.start, seg.start + 1)
+      doc.merge_or_append_text(block_id, bseg)
+      reader.advance(1)
+      continue
+    }
+
+    if c == '\n' || (c == '\r' && line.len() >= 2 && line[1] == '\n') {
+      handle_newline(doc, block_id, reader)
+      continue
+    }
+
+    // Default plain text scan up to next trigger character!
+    var i = 1
+    if config.enable_linkify && is_linkify_stop_byte(c) {
+      if c == ' ' || c == '\t' {
+        while i < line.len() && (line[i] == ' ' || line[i] == '\t') {
+          i += 1
+        }
+      }
+    } else {
+      while i < line.len() {
+        let ch = line[i]
+        if ch == '\\' ||
+          ch == '\n' ||
+          (ch == '\r' && i + 1 < line.len() && line[i + 1] == '\n') ||
+          ch == '`' ||
+          ch == '[' ||
+          ch == ']' ||
+          ch == '<' ||
+          ch == '*' ||
+          ch == '_' ||
+          (ch == '!' && i + 1 < line.len() && line[i + 1] == '[') ||
+          (config.enable_strikethrough && ch == '~') ||
+          (config.enable_linkify && is_linkify_stop_byte(ch)) {
+          break
+        }
+        i += 1
+      }
+    }
+
+    let tseg = consume_segment_for_bytes(seg, i)
+    doc.merge_or_append_text(block_id, tseg)
+    reader.advance(i)
+  }
+
+  // Strip trailing horizontal spaces on the last line of Paragraph/TextBlock (if any).
+  if doc.nodes[block_id].kind == NodeKind.Paragraph || doc.nodes[block_id].kind == NodeKind.TextBlock {
+    trim_trailing_paragraph_spaces(doc, block_id)
+  }
+
+  // Process all remaining emphasis/strikethrough delimiters across the entire block.
+  process_delimiters(doc, block_id, state, -1)
+}
+
+fn consume_segment_for_bytes(seg: Segment, n: Int) -> Segment {
+  if seg.padding <= 0 {
+    return new_segment(seg.start, seg.start + n)
+  }
+  if n <= seg.padding {
+    return segment_with_padding(seg.start, seg.start, n)
+  }
+  segment_with_padding(seg.start, seg.start + (n - seg.padding), seg.padding)
+}
+
+fn is_linkify_stop_byte(c: UInt8) -> Bool {
+  c == ' ' || c == '\t' || c == '*' || c == '_' || c == '~' || c == '('
+}
+
+fn has_active_link_bracket(brackets: List[BracketEntry]) -> Bool {
+  for b in brackets {
+    if !b.is_image && b.active {
+      return true
+    }
+  }
+  false
+}
+
+fn append_line_break_node(var doc: Document, parent: Int, is_hard: Bool) {
+  let tid = doc.alloc_node(NodeKind.Text, NodeDetail.TextData(TextNodeData{
+    segment: empty_segment(),
+    soft_line_break: !is_hard,
+    hard_line_break: is_hard,
+    raw: false,
+    escaped: false,
+    merge: false,
+  }))
+  doc.append_child(parent, tid)
+}
+
+fn handle_newline(var doc: Document, block_id: Int, var reader: Reader) {
+  let has_next_line = reader.line_idx < reader.lines.len() - 1
+  // Inspect previous child to see if trailing ASCII spaces (' ') preceded `\n`.
+  var spaces_trimmed = 0
+  let last = doc.nodes[block_id].last_child
+  var updated_last = false
+  if last >= 0 && doc.nodes[last].kind == NodeKind.Text {
+    match doc.nodes[last].detail {
+      NodeDetail.TextData(td) => {
+        if !td.raw && !td.escaped && !td.soft_line_break && !td.hard_line_break {
+          let val = td.segment.value(doc.source)
+          var k = val.len()
+          while k > 0 && val[k - 1] == ' ' {
+            spaces_trimmed += 1
+            k -= 1
+          }
+          if spaces_trimmed > 0 {
+            var new_seg = td.segment
+            if k <= td.segment.padding {
+              new_seg = segment_with_padding(td.segment.start, td.segment.start, k)
+            } else {
+              let real_trimmed = val.len() - k
+              new_seg = segment_with_padding(td.segment.start, td.segment.stop - real_trimmed, td.segment.padding)
+            }
+            doc.nodes[last].detail = NodeDetail.TextData(TextNodeData{
+              segment: new_seg,
+              soft_line_break: has_next_line && spaces_trimmed < 2,
+              hard_line_break: has_next_line && spaces_trimmed >= 2,
+              raw: false,
+              escaped: false,
+              merge: false,
+            })
+            updated_last = true
+          } else if has_next_line {
+            doc.nodes[last].detail = NodeDetail.TextData(TextNodeData{
+              segment: td.segment,
+              soft_line_break: true,
+              hard_line_break: false,
+              raw: false,
+              escaped: false,
+              merge: false,
+            })
+            updated_last = true
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  if !updated_last && has_next_line {
+    append_line_break_node(doc, block_id, false)
+  }
+  reader.advance_line()
+  if !reader.is_eof() {
+    let (_, _) = reader.skip_spaces()
+  }
+}
+
+fn trim_trailing_paragraph_spaces(var doc: Document, block_id: Int) {
+  let last = doc.nodes[block_id].last_child
+  if last < 0 || doc.nodes[last].kind != NodeKind.Text {
+    return
+  }
+  match doc.nodes[last].detail {
+    NodeDetail.TextData(td) => {
+      if td.raw || td.escaped || td.soft_line_break || td.hard_line_break {
+        return
+      }
+      let val = td.segment.value(doc.source)
+      var k = val.len()
+      while k > 0 && val[k - 1] == ' ' {
+        k -= 1
+      }
+      if k < val.len() {
+        var new_seg = td.segment
+        if k <= td.segment.padding {
+          new_seg = segment_with_padding(td.segment.start, td.segment.start, k)
+        } else {
+          new_seg = segment_with_padding(td.segment.start, td.segment.stop - (val.len() - k), td.segment.padding)
+        }
+        doc.nodes[last].detail = NodeDetail.TextData(TextNodeData{
+          segment: new_seg,
+          soft_line_break: false,
+          hard_line_break: false,
+          raw: false,
+          escaped: false,
+          merge: td.merge,
+        })
+      }
+    }
+    _ => ()
+  }
+}
+
+// --- 100: Code Span ---
+
+fn try_parse_code_span(var doc: Document, parent: Int, var reader: Reader) -> Bool {
+  let (line0, seg0) = reader.peek_line()
+  var opener_len = 0
+  while opener_len < line0.len() && line0[opener_len] == '`' {
+    opener_len += 1
+  }
+  if opener_len == 0 {
+    return false
+  }
+  let opener_start_pos = reader.save_pos()
+  reader.advance(opener_len)
+
+  var bb = BytesBuilder.new()
+  var found = false
+
+  while !reader.is_eof() {
+    let (line, _) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    var i = 0
+    while i < line.len() {
+      if line[i] == '`' {
+        let run_start = i
+        while i < line.len() && line[i] == '`' {
+          i += 1
+        }
+        if i - run_start == opener_len {
+          bb.write(line[..run_start])
+          reader.advance(i)
+          found = true
+          break
+        }
+      } else {
+        i += 1
+      }
+    }
+    if found {
+      break
+    }
+    // Line ended without matching closer; convert trailing `\n` or `\r\n` to space per CommonMark 6.1.
+    if line.len() >= 2 && line[line.len() - 2] == '\r' && line[line.len() - 1] == '\n' {
+      bb.write(line[..line.len() - 2])
+      bb.write_byte(' ')
+    } else if line[line.len() - 1] == '\n' {
+      bb.write(line[..line.len() - 1])
+      bb.write_byte(' ')
+    } else {
+      bb.write(line)
+    }
+    reader.advance_line()
+  }
+
+  if !found {
+    reader.restore_pos(opener_start_pos)
+    let raw_seg = consume_segment_for_bytes(seg0, opener_len)
+    doc.merge_or_append_text(parent, raw_seg)
+    reader.advance(opener_len)
+    return true
+  }
+
+  var content = bb.freeze()
+  // Strip single leading and trailing space if non-empty, both ends are `' '`, and not all spaces.
+  if content.len() >= 2 && content[0] == ' ' && content[content.len() - 1] == ' ' {
+    var all_space = true
+    for ch in content {
+      if ch != ' ' {
+        all_space = false
+        break
+      }
+    }
+    if !all_space {
+      content = content[1..content.len() - 1]
+    }
+  }
+  let cs_id = doc.alloc_node(NodeKind.CodeSpan, NodeDetail.None)
+  let str_id = doc.alloc_node(
+    NodeKind.String,
+    NodeDetail.StringData(value: content.to_str_lossy(), is_raw: false, is_code: true),
+  )
+  doc.append_child(cs_id, str_id)
+  doc.append_child(parent, cs_id)
+  true
+}
+
+// --- 200: Links & Images ---
+
+fn handle_close_bracket(
+  var doc: Document,
+  block_id: Int,
+  var state: InlineState,
+  var reader: Reader,
+) -> Bool {
+  let (_, seg) = reader.peek_line()
+  if state.brackets.is_empty() {
+    doc.merge_or_append_text(block_id, consume_segment_for_bytes(seg, 1))
+    reader.advance(1)
+    return false
+  }
+  let top = state.brackets[state.brackets.len() - 1]
+  let _ = state.brackets.pop()
+
+  if !top.active {
+    // Inner link already matched and deactivated outer non-image `[`.
+    doc.merge_or_append_text(block_id, consume_segment_for_bytes(seg, 1))
+    reader.advance(1)
+    return false
+  }
+
+  let before_close_bracket = reader.save_pos()
+  let inner_label = collect_bytes_between(reader, top.label_start_pos, before_close_bracket)
+  reader.advance(1) // consume ']'
+  let after_close_bracket = reader.save_pos()
+
+  var dest = ""
+  var title = ""
+  var matched = false
+
+  // 1. Inline link: [text](url "title")
+  if reader.peek() == Int('(') {
+    match try_parse_inline_link_tail(reader) {
+      Some((d, t)) => {
+        dest = d
+        title = t
+        matched = true
+      }
+      None => reader.restore_pos(after_close_bracket)
+    }
+  }
+
+  // 2. Reference link: full [text][ref], collapsed [text][], or shortcut [text]
+  if !matched {
+    if reader.peek() == Int('[') {
+      let before_ref = reader.save_pos()
+      // Check collapsed `[]` first
+      let (rline, _) = reader.peek_line()
+      if rline.len() >= 2 && rline[1] == ']' {
+        if inner_label.len() <= 999 {
+          let key = to_link_reference(inner_label)
+          match doc.find_link_ref(key) {
+            Some(ref_def) => {
+              dest = ref_def.destination
+              title = ref_def.title
+              matched = true
+              reader.advance(2)
+            }
+            None => ()
+          }
+        }
+      } else {
+        // Full ref link `[ref]`
+        match scan_link_label_bytes(reader) {
+          Some(ref_label) => {
+            let key = to_link_reference(ref_label)
+            match doc.find_link_ref(key) {
+              Some(ref_def) => {
+                dest = ref_def.destination
+                title = ref_def.title
+                matched = true
+              }
+              None => reader.restore_pos(before_ref)
+            }
+          }
+          None => reader.restore_pos(before_ref)
+        }
+      }
+    }
+    if !matched {
+      // Shortcut ref link `[text]` ONLY if NOT immediately followed by `[`!
+      // Wait: if `[foo][bar]` failed above because `bar` wasn't defined, CommonMark 6.6:
+      // does NOT check shortcut `[foo]` if immediately followed by `[]` or valid `[ref]` syntax?
+      // CommonMark: full/collapsed ref link `[text][ref]` has higher precedence only if `[ref]` is a valid label.
+      let after_ws_check = reader.peek()
+      let followed_by_valid_label = if after_ws_check == Int('[') {
+        let s = reader.save_pos()
+        let ok = scan_link_label_bytes(reader).is_some()
+        reader.restore_pos(s)
+        ok
+      } else {
+        false
+      }
+      if !followed_by_valid_label && inner_label.len() <= 999 {
+        let key = to_link_reference(inner_label)
+        match doc.find_link_ref(key) {
+          Some(ref_def) => {
+            dest = ref_def.destination
+            title = ref_def.title
+            matched = true
+          }
+          None => ()
+        }
+      }
+    }
+  }
+
+  if !matched {
+    reader.restore_pos(after_close_bracket)
+    doc.merge_or_append_text(block_id, consume_segment_for_bytes(seg, 1))
+    return false
+  }
+
+  // Success! Build Link or Image node wrapping everything after `top.opener_node_id`.
+  let kind = if top.is_image { NodeKind.Image } else { NodeKind.Link }
+  let link_id = doc.alloc_node(kind, NodeDetail.LinkData(
+    destination: dest,
+    title: title,
+    is_image: top.is_image,
+  ))
+
+  var cur = doc.nodes[top.opener_node_id].next_sibling
+  while cur >= 0 {
+    let nxt = doc.nodes[cur].next_sibling
+    doc.append_child(link_id, cur)
+    cur = nxt
+  }
+  doc.replace_child(block_id, top.opener_node_id, link_id)
+
+  // Process emphasis/strikethrough delimiters STRICTLY inside the link/image.
+  process_delimiters(doc, link_id, state, top.delim_bottom)
+
+  // Links cannot contain other links: deactivate all non-image brackets remaining on the stack.
+  if !top.is_image {
+    var bi = 0
+    while bi < state.brackets.len() {
+      if !state.brackets[bi].is_image {
+        state.brackets[bi].active = false
+      }
+      bi += 1
+    }
+  }
+  true
+}
+
+fn collect_bytes_between(reader: Reader, start: ReaderPos, stop: ReaderPos) -> Bytes {
+  if start.line_idx > stop.line_idx ||
+    (start.line_idx == stop.line_idx && start.byte_pos >= stop.byte_pos && start.pad_rem <= stop.pad_rem) {
+    return b""
+  }
+  var bb = BytesBuilder.new()
+  var li = start.line_idx
+  while li <= stop.line_idx && li < reader.lines.len() {
+    let seg = reader.lines[li]
+    let from = if li == start.line_idx { start.byte_pos } else { seg.start }
+    let to = if li == stop.line_idx { stop.byte_pos } else { seg.stop }
+    if to > from {
+      bb.write(reader.source[from..to])
+    }
+    li += 1
+  }
+  bb.freeze()
+}
+
+fn skip_link_ws(var reader: Reader) {
+  while !reader.is_eof() {
+    let (_, _) = reader.skip_spaces()
+    let (line, _) = reader.peek_line()
+    if !line.is_empty() && line[0] == '\n' {
+      reader.advance_line()
+    } else {
+      break
+    }
+  }
+}
+
+fn try_parse_inline_link_tail(var reader: Reader) -> (Str, Str)? {
+  if reader.peek() != Int('(') {
+    return None
+  }
+  reader.advance(1)
+  skip_link_ws(reader)
+  if reader.peek() == Int(')') {
+    reader.advance(1)
+    return Some(("", ""))
+  }
+  let dest = scan_link_destination(reader) ?? return None
+  let after_dest = reader.save_pos()
+  skip_link_ws(reader)
+  let after_ws = reader.save_pos()
+  if reader.peek() == Int(')') {
+    reader.advance(1)
+    return Some((dest, ""))
+  }
+  // Title requires at least 1 whitespace character after destination!
+  if after_ws.line_idx == after_dest.line_idx &&
+    after_ws.byte_pos == after_dest.byte_pos &&
+    after_ws.pad_rem == after_dest.pad_rem {
+    return None
+  }
+  let title = scan_link_title(reader) ?? return None
+  skip_link_ws(reader)
+  if reader.peek() != Int(')') {
+    return None
+  }
+  reader.advance(1)
+  Some((dest, title))
+}
+
+// --- 500 / 600: Emphasis & Strikethrough Delimiters ---
+
+fn parse_delimiter_run(
+  var doc: Document,
+  block_id: Int,
+  var state: InlineState,
+  var reader: Reader,
+  ch: UInt8,
+) {
+  let (line, seg) = reader.peek_line()
+  var count = 0
+  while count < line.len() && line[count] == ch {
+    count += 1
+  }
+  let before = reader.preceding_character()
+  reader.advance(count)
+  let after = peek_next_rune(reader)
+
+  // GFM Strikethrough: 3+ tildes are NOT delimiters, emit plain text directly.
+  if ch == '~' && count > 2 {
+    doc.merge_or_append_text(block_id, consume_segment_for_bytes(seg, count))
+    return
+  }
+
+  let before_ws = match before {
+    None => true
+    Some(r) => is_space_rune(r)
+  }
+  let before_punct = match before {
+    None => false
+    Some(r) => is_punct_rune(r)
+  }
+  let after_ws = match after {
+    None => true
+    Some(r) => is_space_rune(r)
+  }
+  let after_punct = match after {
+    None => false
+    Some(r) => is_punct_rune(r)
+  }
+
+  let left_flanking = !after_ws && (!after_punct || before_ws || before_punct)
+  let right_flanking = !before_ws && (!before_punct || after_ws || after_punct)
+
+  var can_open = false
+  var can_close = false
+  if ch == '*' || ch == '~' {
+    can_open = left_flanking
+    can_close = right_flanking
+  } else {
+    can_open = left_flanking && (!right_flanking || before_punct)
+    can_close = right_flanking && (!left_flanking || after_punct)
+  }
+
+  let dseg = consume_segment_for_bytes(seg, count)
+  let did = doc.alloc_node(NodeKind.Delimiter, NodeDetail.Delimiter(DelimiterData{
+    char: ch,
+    length: count,
+    original_length: count,
+    can_open: can_open,
+    can_close: can_close,
+    prev_delim: state.delim_tail,
+    next_delim: -1,
+    segment: dseg,
+  }))
+  if state.delim_tail >= 0 {
+    set_delim_next(doc, state.delim_tail, did)
+  } else {
+    state.delim_head = did
+  }
+  state.delim_tail = did
+  doc.append_child(block_id, did)
+}
+
+fn peek_next_rune(r: Reader) -> Rune? {
+  let (line, _) = r.peek_line()
+  if line.is_empty() {
+    return None
+  }
+  let (ru, _) = line.decode_rune(0)
+  Some(ru)
+}
+
+fn get_delim_data(doc: Document, did: Int) -> DelimiterData {
+  match doc.nodes[did].detail {
+    NodeDetail.Delimiter(dd) => dd
+    _ => DelimiterData{
+      char: 0,
+      length: 0,
+      original_length: 0,
+      can_open: false,
+      can_close: false,
+      prev_delim: -1,
+      next_delim: -1,
+      segment: empty_segment(),
+    }
+  }
+}
+
+fn set_delim_next(var doc: Document, did: Int, nxt: Int) {
+  var dd = get_delim_data(doc, did)
+  dd.next_delim = nxt
+  doc.nodes[did].detail = NodeDetail.Delimiter(dd)
+}
+
+fn remove_delim_node(var doc: Document, var state: InlineState, did: Int) {
+  let dd = get_delim_data(doc, did)
+  let p = dd.prev_delim
+  let n = dd.next_delim
+  if p >= 0 {
+    var pd = get_delim_data(doc, p)
+    pd.next_delim = n
+    doc.nodes[p].detail = NodeDetail.Delimiter(pd)
+  } else {
+    state.delim_head = n
+  }
+  if n >= 0 {
+    var nd = get_delim_data(doc, n)
+    nd.prev_delim = p
+    doc.nodes[n].detail = NodeDetail.Delimiter(nd)
+  } else {
+    state.delim_tail = p
+  }
+  let ast_parent = doc.nodes[did].parent
+  if ast_parent >= 0 {
+    doc.remove_child(ast_parent, did)
+  }
+}
+
+fn detach_delim_from_stack_only(var doc: Document, var state: InlineState, did: Int) {
+  let dd = get_delim_data(doc, did)
+  let p = dd.prev_delim
+  let n = dd.next_delim
+  if p >= 0 {
+    var pd = get_delim_data(doc, p)
+    pd.next_delim = n
+    doc.nodes[p].detail = NodeDetail.Delimiter(pd)
+  } else {
+    state.delim_head = n
+  }
+  if n >= 0 {
+    var nd = get_delim_data(doc, n)
+    nd.prev_delim = p
+    doc.nodes[n].detail = NodeDetail.Delimiter(nd)
+  } else {
+    state.delim_tail = p
+  }
+}
+
+fn delim_bucket(ch: UInt8, closer: DelimiterData) -> Int {
+  let ci = if ch == '*' { 0 } else if ch == '_' { 1 } else { 2 }
+  let mod3 = closer.original_length % 3
+  let can_o = if closer.can_open { 3 } else { 0 }
+  ci * 6 + can_o + mod3
+}
+
+fn process_delimiters(var doc: Document, parent: Int, var state: InlineState, stack_bottom: Int) {
+  var openers_bottom: List[Int] = List.filled(18, stack_bottom)
+
+  var closer = if stack_bottom >= 0 {
+    get_delim_data(doc, stack_bottom).next_delim
+  } else {
+    state.delim_head
+  }
+
+  while closer >= 0 {
+    let cd = get_delim_data(doc, closer)
+    if !cd.can_close {
+      closer = cd.next_delim
+      continue
+    }
+
+    let bucket = delim_bucket(cd.char, cd)
+    let bottom = openers_bottom[bucket]
+    var opener = cd.prev_delim
+    var matched_opener = -1
+
+    while opener >= 0 && opener != bottom && opener != stack_bottom {
+      let od = get_delim_data(doc, opener)
+      if od.can_open && od.char == cd.char {
+        if cd.char == '~' {
+          if od.length == cd.length && od.length <= 2 {
+            matched_opener = opener
+            break
+          }
+        } else {
+          // CommonMark 6.2 Rule of 3:
+          let odd_rule = (od.can_close || cd.can_open) &&
+            (cd.original_length % 3 != 0) &&
+            ((od.original_length + cd.original_length) % 3 == 0)
+          if !odd_rule {
+            matched_opener = opener
+            break
+          }
+        }
+      }
+      opener = od.prev_delim
+    }
+
+    if matched_opener < 0 {
+      openers_bottom[bucket] = cd.prev_delim
+      let nxt = cd.next_delim
+      if !cd.can_open {
+        // Cannot open or close anything -> convert to Text now!
+        convert_delim_to_text(doc, state, closer)
+      }
+      closer = nxt
+      continue
+    }
+
+    // Match found between `matched_opener` and `closer`!
+    var od = get_delim_data(doc, matched_opener)
+    var cur_cd = get_delim_data(doc, closer)
+
+    let use_len = if cur_cd.char == '~' {
+      cur_cd.length
+    } else if od.length >= 2 && cur_cd.length >= 2 {
+      2
+    } else {
+      1
+    }
+    let wrap_kind = if cur_cd.char == '~' {
+      NodeKind.Strikethrough
+    } else if use_len == 2 {
+      NodeKind.Strong
+    } else {
+      NodeKind.Emphasis
+    }
+
+    // Shrink lengths & segments of opener and closer.
+    od.length -= use_len
+    od.segment = segment_with_padding(od.segment.start, od.segment.stop - use_len, od.segment.padding)
+    doc.nodes[matched_opener].detail = NodeDetail.Delimiter(od)
+
+    cur_cd.length -= use_len
+    cur_cd.segment = new_segment(cur_cd.segment.start + use_len, cur_cd.segment.stop)
+    doc.nodes[closer].detail = NodeDetail.Delimiter(cur_cd)
+
+    // Remove any unmatched delimiters strictly between `matched_opener` and `closer` from delimiter stack.
+    var mid = od.next_delim
+    while mid >= 0 && mid != closer {
+      let mnxt = get_delim_data(doc, mid).next_delim
+      convert_delim_to_text(doc, state, mid)
+      mid = mnxt
+    }
+
+    // Move AST children strictly between `matched_opener` and `closer` into `emph_id`.
+    let emph_id = doc.alloc_node(wrap_kind, NodeDetail.None)
+    doc.insert_after(parent, matched_opener, emph_id)
+    var child = doc.nodes[emph_id].next_sibling
+    while child >= 0 && child != closer {
+      let cnxt = doc.nodes[child].next_sibling
+      doc.append_child(emph_id, child)
+      child = cnxt
+    }
+
+    if od.length == 0 {
+      remove_delim_node(doc, state, matched_opener)
+    }
+    let next_after_closer = cur_cd.next_delim
+    if cur_cd.length == 0 {
+      remove_delim_node(doc, state, closer)
+      closer = next_after_closer
+    }
+  }
+
+  // Convert remaining delimiters above `stack_bottom` to Text nodes.
+  var rem = if stack_bottom >= 0 {
+    get_delim_data(doc, stack_bottom).next_delim
+  } else {
+    state.delim_head
+  }
+  while rem >= 0 {
+    let nxt = get_delim_data(doc, rem).next_delim
+    convert_delim_to_text(doc, state, rem)
+    rem = nxt
+  }
+}
+
+fn convert_delim_to_text(var doc: Document, var state: InlineState, did: Int) {
+  let dd = get_delim_data(doc, did)
+  detach_delim_from_stack_only(doc, state, did)
+  let ast_parent = doc.nodes[did].parent
+  if ast_parent < 0 {
+    return
+  }
+  if dd.segment.len() == 0 {
+    doc.remove_child(ast_parent, did)
+    return
+  }
+  doc.nodes[did].kind = NodeKind.Text
+  doc.nodes[did].detail = NodeDetail.TextData(TextNodeData{
+    segment: dd.segment,
+    soft_line_break: false,
+    hard_line_break: false,
+    raw: false,
+    escaped: false,
+    merge: false,
+  })
+}
+
+// --- 700: AutoLink (<url> and <email>) ---
+
+fn try_parse_autolink(var doc: Document, parent: Int, var reader: Reader) -> Bool {
+  let (line, seg) = reader.peek_line()
+  if line.len() < 4 || line[0] != '<' {
+    return false
+  }
+  if let Some(end_idx) = scan_autolink_url_end(line) {
+    let raw_bytes = line[1..end_idx]
+    let raw_str = raw_bytes.to_str_lossy()
+    let lseg = new_segment(seg.start + 1 - seg.padding, seg.start + end_idx - seg.padding)
+    let aid = doc.alloc_node(NodeKind.AutoLink, NodeDetail.AutoLinkData(
+      link_type: AutoLinkType.Url,
+      label: lseg,
+      protocol: "",
+      url_str: raw_str,
+      label_str: raw_str,
+    ))
+    doc.append_child(parent, aid)
+    reader.advance(end_idx + 1)
+    return true
+  }
+  if let Some(end_idx) = scan_autolink_email_end(line) {
+    let raw_bytes = line[1..end_idx]
+    let raw_str = raw_bytes.to_str_lossy()
+    let lseg = new_segment(seg.start + 1 - seg.padding, seg.start + end_idx - seg.padding)
+    let aid = doc.alloc_node(NodeKind.AutoLink, NodeDetail.AutoLinkData(
+      link_type: AutoLinkType.Email,
+      label: lseg,
+      protocol: "mailto",
+      url_str: "mailto:${raw_str}",
+      label_str: raw_str,
+    ))
+    doc.append_child(parent, aid)
+    reader.advance(end_idx + 1)
+    return true
+  }
+  false
+}
+
+/// Scans `<scheme:...>`: scheme starts with ASCII letter followed by 1..31 `[A-Za-z0-9+.-]`, `:`,
+/// then zero or more non-whitespace, non-control, non-`<`/`>` bytes, terminated by `>`.
+/// Returns index of `>` inside `line` or `None`.
+pub fn scan_autolink_url_end(line: Bytes) -> Int? {
+  let n = line.len()
+  if n < 4 || line[0] != '<' || !is_alpha(line[1]) {
+    return None
+  }
+  var i = 2
+  while i < n && (is_alpha_numeric(line[i]) || line[i] == '+' || line[i] == '.' || line[i] == '-') {
+    i += 1
+  }
+  let scheme_len = i - 1
+  if scheme_len < 2 || scheme_len > 32 || i >= n || line[i] != ':' {
+    return None
+  }
+  i += 1
+  while i < n {
+    let c = line[i]
+    if c == '>' {
+      return Some(i)
+    }
+    if c == '<' || Int(c) <= 0x20 || Int(c) == 0x7F {
+      return None
+    }
+    i += 1
+  }
+  None
+}
+
+fn is_email_local_char(c: UInt8) -> Bool {
+  is_alpha_numeric(c) ||
+    c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' ||
+    c == '\'' || c == '*' || c == '+' || c == '/' || c == '=' || c == '?' ||
+    c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' ||
+    c == '~' || c == '-'
+}
+
+/// Scans `<local@domain>` per CommonMark 6.4 HTML5 email grammar, returning index of `>`.
+pub fn scan_autolink_email_end(line: Bytes) -> Int? {
+  let n = line.len()
+  if n < 5 || line[0] != '<' {
+    return None
+  }
+  var i = 1
+  while i < n && is_email_local_char(line[i]) {
+    i += 1
+  }
+  if i == 1 || i >= n || line[i] != '@' {
+    return None
+  }
+  i += 1
+  let domain_end = scan_email_domain_labels(line, i)
+  if domain_end <= i || domain_end >= n || line[domain_end] != '>' {
+    return None
+  }
+  Some(domain_end)
+}
+
+fn scan_email_domain_labels(b: Bytes, start: Int) -> Int {
+  let n = b.len()
+  var i = start
+  while true {
+    if i >= n || !is_alpha_numeric(b[i]) {
+      return -1
+    }
+    let label_start = i
+    var last_alnum = i
+    i += 1
+    while i < n && (is_alpha_numeric(b[i]) || b[i] == '-') {
+      if b[i] != '-' {
+        last_alnum = i
+      }
+      if i - label_start + 1 > 63 {
+        return -1
+      }
+      i += 1
+    }
+    // Domain label cannot end with `-`.
+    if last_alnum != i - 1 {
+      return -1
+    }
+    if i < n && b[i] == '.' {
+      i += 1
+      continue
+    }
+    break
+  }
+  i
+}
+
+// --- 800: Raw HTML (<tag ...>, </tag>, <!-- ... -->, <?...?>, <!...>, <![CDATA[...]]>) ---
+
+fn try_parse_raw_html(var doc: Document, parent: Int, var reader: Reader) -> Bool {
+  let saved = reader.save_pos()
+  let segs = scan_inline_raw_html(reader)
+  if segs.is_empty() {
+    reader.restore_pos(saved)
+    return false
+  }
+  let rid = doc.alloc_node(NodeKind.RawHtml, NodeDetail.RawHtmlData(segments: segs))
+  doc.append_child(parent, rid)
+  true
+}
+
+fn scan_inline_raw_html(var reader: Reader) -> List[Segment] {
+  let (line, _) = reader.peek_line()
+  if line.len() < 3 || line[0] != '<' {
+    return []
+  }
+  let c1 = line[1]
+  if line.starts_with(b"<!--") {
+    return scan_raw_html_until_comment(reader)
+  }
+  if c1 == '?' {
+    return scan_raw_html_until(reader, 2, b"?>")
+  }
+  if line.starts_with(b"<![CDATA[") {
+    return scan_raw_html_until(reader, 9, b"]]>")
+  }
+  if c1 == '!' && line.len() >= 3 && is_alpha(line[2]) {
+    return scan_raw_html_declaration(reader)
+  }
+  if c1 == '/' {
+    return scan_raw_html_closing_tag(reader)
+  }
+  if is_alpha(c1) {
+    return scan_raw_html_open_tag(reader)
+  }
+  []
+}
+
+fn scan_raw_html_until_comment(var reader: Reader) -> List[Segment] {
+  // CommonMark 0.31.2 HTML comment:
+  // Begins with `<!--`; also recognizes `<!-->` and `<!--->`,
+  // otherwise ends at the first occurrence of `-->`.
+  let (line0, seg0) = reader.peek_line()
+  if line0.starts_with(b"<!-->") {
+    reader.advance(5)
+    return [consume_segment_for_bytes(seg0, 5)]
+  }
+  if line0.starts_with(b"<!--->") {
+    reader.advance(6)
+    return [consume_segment_for_bytes(seg0, 6)]
+  }
+  scan_raw_html_until(reader, 4, b"-->")
+}
+
+fn scan_raw_html_until(var reader: Reader, skip_first: Int, needle: Bytes) -> List[Segment] {
+  var segs: List[Segment] = []
+  var first = true
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    let st = if first { skip_first } else { 0 }
+    first = false
+    if let Some(pos) = line[st..].find(needle) {
+      let end = st + pos + needle.len()
+      segs.push(consume_segment_for_bytes(seg, end))
+      reader.advance(end)
+      return segs
+    }
+    segs.push(seg)
+    reader.advance_line()
+  }
+  []
+}
+
+fn scan_raw_html_declaration(var reader: Reader) -> List[Segment] {
+  let (line0, _) = reader.peek_line()
+  var i = 2
+  while i < line0.len() && is_alpha(line0[i]) {
+    i += 1
+  }
+  if i == 2 || i >= line0.len() || !is_space(line0[i]) {
+    return []
+  }
+  var segs: List[Segment] = []
+  var first = true
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    let st = if first { i + 1 } else { 0 }
+    first = false
+    var k = st
+    while k < line.len() {
+      if line[k] == '>' {
+        let end = k + 1
+        segs.push(consume_segment_for_bytes(seg, end))
+        reader.advance(end)
+        return segs
+      }
+      k += 1
+    }
+    segs.push(seg)
+    reader.advance_line()
+  }
+  []
+}
+
+fn scan_raw_html_closing_tag(var reader: Reader) -> List[Segment] {
+  let (line0, _) = reader.peek_line()
+  if line0.len() < 4 || !is_alpha(line0[2]) {
+    return []
+  }
+  var i = 3
+  while i < line0.len() && (is_alpha_numeric(line0[i]) || line0[i] == '-') {
+    i += 1
+  }
+  if i == 2 {
+    return []
+  }
+  // Allow optional whitespace (including newlines across lines inside block!) before `>`.
+  var segs: List[Segment] = []
+  var first = true
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    var k = if first { i } else { 0 }
+    first = false
+    while k < line.len() && is_space(line[k]) {
+      k += 1
+    }
+    if k < line.len() {
+      if line[k] == '>' {
+        segs.push(consume_segment_for_bytes(seg, k + 1))
+        reader.advance(k + 1)
+        return segs
+      }
+      return []
+    }
+    segs.push(seg)
+    reader.advance_line()
+  }
+  []
+}
+
+fn scan_raw_html_open_tag(var reader: Reader) -> List[Segment] {
+  let (line0, _) = reader.peek_line()
+  if line0.len() < 3 || !is_alpha(line0[1]) {
+    return []
+  }
+  var i = 2
+  while i < line0.len() && (is_alpha_numeric(line0[i]) || line0[i] == '-') {
+    i += 1
+  }
+  var segs: List[Segment] = []
+  var k = i
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    // Count whitespace (and allow spanning across lines!)
+    var ws = 0
+    while k < line.len() && is_space(line[k]) {
+      ws += 1
+      k += 1
+    }
+    if k >= line.len() {
+      segs.push(seg)
+      reader.advance_line()
+      k = 0
+      continue
+    }
+    if line[k] == '>' {
+      segs.push(consume_segment_for_bytes(seg, k + 1))
+      reader.advance(k + 1)
+      return segs
+    }
+    if line[k] == '/' {
+      if k + 1 < line.len() && line[k + 1] == '>' {
+        segs.push(consume_segment_for_bytes(seg, k + 2))
+        reader.advance(k + 2)
+        return segs
+      }
+      return []
+    }
+    // Attribute requires >= 1 whitespace before it (or preceded by whitespace across line break!).
+    let had_ws_or_prev_line = ws > 0 || !segs.is_empty()
+    if !had_ws_or_prev_line {
+      return []
+    }
+    // Attribute name: [A-Za-z_:][A-Za-z0-9_.:-]*
+    let ac = line[k]
+    if !(is_alpha(ac) || ac == '_' || ac == ':') {
+      return []
+    }
+    k += 1
+    while k < line.len() && (is_alpha_numeric(line[k]) || line[k] == '_' || line[k] == '.' || line[k] == ':' || line[k] == '-') {
+      k += 1
+    }
+    // Optional attribute value spec: ws* = ws* (quoted or unquoted), potentially spanning lines!
+    let (eq_found, next_segs, next_k) = advance_past_attr_eq(reader, segs, k)
+    segs = next_segs
+    k = next_k
+    if !eq_found {
+      continue
+    }
+    let (val_ok, val_segs, val_k) = scan_raw_html_attr_value(reader, segs, k)
+    if !val_ok {
+      return []
+    }
+    segs = val_segs
+    k = val_k
+  }
+  []
+}
+
+fn advance_past_attr_eq(var reader: Reader, cur_segs: List[Segment], start_k: Int) -> (Bool, List[Segment], Int) {
+  let saved = reader.save_pos()
+  var segs = cur_segs
+  var k = start_k
+  while !reader.is_eof() {
+    let (line, seg) = reader.peek_line()
+    if line.is_empty() {
+      break
+    }
+    while k < line.len() && is_space(line[k]) {
+      k += 1
+    }
+    if k < line.len() {
+      if line[k] == '=' {
+        k += 1
+        while !reader.is_eof() {
+          let (l2, s2) = reader.peek_line()
+          while k < l2.len() && is_space(l2[k]) {
+            k += 1
+          }
+          if k < l2.len() {
+            return (true, segs, k)
+          }
+          segs.push(s2)
+          reader.advance_line()
+          k = 0
+        }
+        return (false, segs, 0)
+      }
+      reader.restore_pos(saved)
+      return (false, cur_segs, start_k)
+    }
+    segs.push(seg)
+    reader.advance_line()
+    k = 0
+  }
+  reader.restore_pos(saved)
+  (false, cur_segs, start_k)
+}
+
+fn scan_raw_html_attr_value(var reader: Reader, cur_segs: List[Segment], start_k: Int) -> (Bool, List[Segment], Int) {
+  var segs = cur_segs
+  let (line0, _) = reader.peek_line()
+  if start_k >= line0.len() {
+    return (false, segs, 0)
+  }
+  let c = line0[start_k]
+  if c == '\'' || c == '"' {
+    var k = start_k + 1
+    while !reader.is_eof() {
+      let (line, seg) = reader.peek_line()
+      if line.is_empty() {
+        return (false, segs, 0)
+      }
+      while k < line.len() {
+        if line[k] == c {
+          return (true, segs, k + 1)
+        }
+        k += 1
+      }
+      segs.push(seg)
+      reader.advance_line()
+      k = 0
+    }
+    return (false, segs, 0)
+  }
+  var k = start_k
+  while k < line0.len() {
+    let uc = line0[k]
+    if is_space(uc) || uc == '"' || uc == '\'' || uc == '=' || uc == '<' || uc == '>' || uc == '`' {
+      break
+    }
+    k += 1
+  }
+  if k == start_k {
+    return (false, segs, 0)
+  }
+  (true, segs, k)
+}

@@ -1,0 +1,840 @@
+use std/random
+
+// Helper struct with a key and payload to verify custom comparators preserve payload.
+struct KeyVal {
+  key: Int
+  tag: Int
+}
+
+// Helper struct containing Mutex to confirm BTree[T] handles non-pure-copy payload types.
+struct LockedItem {
+  id: Int
+  box: Mutex[Int]
+}
+
+fn less_int(a: Int, b: Int) -> Bool {
+  a < b
+}
+
+fn desc_int(a: Int, b: Int) -> Bool {
+  a > b
+}
+
+fn less_key_val(a: KeyVal, b: KeyVal) -> Bool {
+  a.key < b.key
+}
+
+fn less_locked(a: LockedItem, b: LockedItem) -> Bool {
+  a.id < b.id
+}
+
+fn list_eq_int(a: List[Int], b: List[Int]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  var i = 0
+  while i < a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn model_insert_sorted(var xs: List[Int], v: Int) -> Int? {
+  var i = 0
+  while i < xs.len() {
+    if xs[i] == v {
+      let prev = xs[i]
+      xs[i] = v
+      return Some(prev)
+    }
+    if v < xs[i] {
+      xs.insert(i, v)
+      return None
+    }
+    i += 1
+  }
+  xs.push(v)
+  None
+}
+
+fn model_delete_sorted(var xs: List[Int], v: Int) -> Int? {
+  var i = 0
+  while i < xs.len() {
+    if xs[i] == v {
+      return xs.remove_at(i)
+    }
+    if v < xs[i] {
+      return None
+    }
+    i += 1
+  }
+  None
+}
+
+fn model_contains(xs: List[Int], v: Int) -> Bool {
+  var i = 0
+  while i < xs.len() {
+    if xs[i] == v {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+test "constructors and error handling" {
+  match try_new[Int](less_int, 1) {
+    Err(BTreeErr.InvalidOrder(order: o)) => {
+      expect(o) == 1
+      let msg = BTreeErr.InvalidOrder(order: o).display()
+      expect(msg.len() > 0) == true
+    }
+    _ => expect(false) == true
+  }
+
+  match try_with_max_items[Int](1, less_int) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 1
+    _ => expect(false) == true
+  }
+
+  match try_ordered[Int](0) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 0
+    _ => expect(false) == true
+  }
+
+  var t = try_ordered[Int](3).or_fault("degree 3 is valid")
+  expect(t.max_items()) == 5
+  expect(t.min_items()) == 2
+  expect(t.is_empty()) == true
+  expect(t.len()) == 0
+  expect(t.height()) == 0
+  expect(t.sane()) == true
+
+  let _ = t.set(10)
+  let _ = t.set(30)
+  let _ = t.set(20)
+
+  match t.try_get_at(3) {
+    Err(BTreeErr.OutOfBounds(index: idx, len: n)) => {
+      expect(idx) == 3
+      expect(n) == 3
+      let msg = BTreeErr.OutOfBounds(index: idx, len: n).display()
+      expect(msg.len() > 0) == true
+    }
+    _ => expect(false) == true
+  }
+
+  match t.try_delete_at(-1) {
+    Err(BTreeErr.OutOfBounds(index: idx, len: n)) => {
+      expect(idx) == -1
+      expect(n) == 3
+    }
+    _ => expect(false) == true
+  }
+
+  match t.try_replace_at(1, 5) {
+    Err(BTreeErr.OutOfOrder) => {
+      let msg = BTreeErr.OutOfOrder.display()
+      expect(msg.len() > 0) == true
+    }
+    _ => expect(false) == true
+  }
+
+  match t.try_insert_at(1, 5) {
+    Err(BTreeErr.OutOfOrder) => expect(t.len()) == 3
+    _ => expect(false) == true
+  }
+
+  match t.try_insert_at(1, 15) {
+    Ok(_) => expect(list_eq_int(t.items(), [10, 15, 20, 30])) == true
+    Err(_) => expect(false) == true
+  }
+
+  match t.try_replace_at(1, 17) {
+    Ok(prev) => expect(prev) == 15
+    Err(_) => expect(false) == true
+  }
+
+  match t.try_get_at(1) {
+    Ok(val) => expect(val) == 17
+    Err(_) => expect(false) == true
+  }
+
+  match t.try_delete_at(1) {
+    Ok(val) => expect(val) == 17
+    Err(_) => expect(false) == true
+  }
+  expect(list_eq_int(t.items(), [10, 20, 30])) == true
+  expect(t.sane()) == true
+}
+
+test "ordered constructors, custom comparators, and non-trivial payload" {
+  var si = ordered[Int](2)
+  let _ = si.set(3)
+  let _ = si.set(1)
+  let _ = si.set(2)
+  expect(list_eq_int(si.items(), [1, 2, 3])) == true
+
+  var ss = ordered[Str](2)
+  let _ = ss.set("charlie")
+  let _ = ss.set("alpha")
+  let _ = ss.set("bravo")
+  expect(ss.min()) == Some("alpha")
+  expect(ss.max()) == Some("charlie")
+  expect(ss.get("bravo")) == Some("bravo")
+  expect(ss.sane()) == true
+
+  var rev = new[Int](desc_int, 2)
+  let _ = rev.set(10)
+  let _ = rev.set(30)
+  let _ = rev.set(20)
+  expect(list_eq_int(rev.items(), [30, 20, 10])) == true
+
+  var kv = new[KeyVal](less_key_val, 3)
+  expect(kv.replace(KeyVal{key: 5, tag: 99})) == None
+  expect(kv.len()) == 0
+  expect(kv.insert(KeyVal{key: 5, tag: 100})) == (None, true)
+  let (existing, inserted_new) = kv.insert(KeyVal{key: 5, tag: 200})
+  expect(inserted_new) == false
+  if let Some(item) = existing {
+    expect(item.tag) == 100
+  } else {
+    expect(false) == true
+  }
+  expect(kv.get(KeyVal{key: 5, tag: 0}).map(fn(x: KeyVal) -> Int { x.tag })) == Some(100)
+  let prev = kv.replace(KeyVal{key: 5, tag: 300})
+  if let Some(p) = prev {
+    expect(p.tag) == 100
+  } else {
+    expect(false) == true
+  }
+  expect(kv.get(KeyVal{key: 5, tag: 0}).map(fn(x: KeyVal) -> Int { x.tag })) == Some(300)
+
+  // Payload containing Mutex must compile and operate cleanly in BTree[T].
+  var lt = with_max_items[LockedItem](2, less_locked)
+  var k = 0
+  while k < 10 {
+    let _ = lt.set(LockedItem{id: 9 - k, box: Mutex.new(k * 10)})
+    k += 1
+  }
+  expect(lt.len()) == 10
+  expect(lt.sane()) == true
+  if let Some(found_item) = lt.get(LockedItem{id: 4, box: Mutex.new(0)}) {
+    found_item.box.with(fn(v: Int) {
+      expect(v) == 50
+    })
+  } else {
+    expect(false) == true
+  }
+}
+
+fn check_perm_roundtrip(var t: BTree[Int], count: Int, seed: Bytes) {
+  let rng = random.seeded(seed)
+  var p1 = random.perm(rng, count)
+  var i = 0
+  while i < count {
+    let val = p1[i]
+    expect(t.set(val)) == None
+    if i % 37 == 0 {
+      expect(t.sane()) == true
+    }
+    i += 1
+  }
+  expect(t.len()) == count
+  expect(t.sane()) == true
+
+  // Overwrite every element via set/replace and verify old value.
+  var p2 = random.perm(rng, count)
+  i = 0
+  while i < count {
+    let val = p2[i]
+    expect(t.get(val)) == Some(val)
+    expect(t.contains(val)) == true
+    expect(t.set(val)) == Some(val)
+    expect(t.replace(val)) == Some(val)
+    let (prev, inserted) = t.insert(val)
+    expect(prev) == Some(val)
+    expect(inserted) == false
+    i += 1
+  }
+  expect(t.len()) == count
+  expect(t.sane()) == true
+
+  // Delete half, verify remaining, then delete the rest.
+  var p3 = random.perm(rng, count)
+  let half = count / 2
+  i = 0
+  while i < half {
+    let val = p3[i]
+    expect(t.delete(val)) == Some(val)
+    expect(t.delete(val)) == None
+    expect(t.get(val)) == None
+    if i % 31 == 0 {
+      expect(t.sane()) == true
+    }
+    i += 1
+  }
+  expect(t.len()) == count - half
+  expect(t.sane()) == true
+
+  // Re-insert half, verify full sequence via items().
+  i = 0
+  while i < half {
+    expect(t.set(p3[i])) == None
+    i += 1
+  }
+  expect(t.len()) == count
+  expect(t.sane()) == true
+
+  let all = t.items()
+  expect(all.len()) == count
+  i = 0
+  while i < count {
+    expect(all[i]) == i
+    i += 1
+  }
+
+  // Delete all in another random order.
+  var p4 = random.perm(rng, count)
+  i = 0
+  while i < count {
+    expect(t.delete(p4[i])) == Some(p4[i])
+    if i % 43 == 0 {
+      expect(t.sane()) == true
+    }
+    i += 1
+  }
+  expect(t.len()) == 0
+  expect(t.is_empty()) == true
+  expect(t.height()) == 0
+  expect(t.sane()) == true
+}
+
+test "degrees 2, 3, 4, 32, 128 and max_items 2, 3, 4, 32, 128" {
+  let degrees = [2, 3, 4, 32, 128]
+  var di = 0
+  while di < degrees.len() {
+    let deg = degrees[di]
+    let n = if deg <= 4 {
+      300
+    } else {
+      600
+    }
+    var t = new[Int](less_int, deg)
+    expect(t.max_items()) == 2 * deg - 1
+    expect(t.min_items()) == deg - 1
+    check_perm_roundtrip(t, n, b"btree-deg-seed-00000000000000001")
+    di += 1
+  }
+
+  let max_caps = [2, 3, 4, 32, 128]
+  var mi = 0
+  while mi < max_caps.len() {
+    let cap = max_caps[mi]
+    let n = if cap <= 4 {
+      320
+    } else {
+      600
+    }
+    var t = with_max_items[Int](cap, less_int)
+    expect(t.max_items()) == cap
+    check_perm_roundtrip(t, n, b"btree-max-seed-00000000000000002")
+    mi += 1
+  }
+
+  // Deep multi-level check on 2-3 tree (max_items = 2).
+  var t23 = with_max_items[Int](2, less_int)
+  check_perm_roundtrip(t23, 1200, b"btree-23-deep-000000000000000003")
+}
+
+test "randomized interleaved operations match sorted reference model" {
+  let seeds = [
+    b"btree-fuzz-seed-0000000000000001",
+    b"btree-fuzz-seed-0000000000000002",
+    b"btree-fuzz-seed-0000000000000003",
+  ]
+  var si = 0
+  while si < seeds.len() {
+    let rng = random.seeded(seeds[si])
+    let cap = if si == 0 {
+      2
+    } else if si == 1 {
+      3
+    } else {
+      8
+    }
+    var t = with_max_items[Int](cap, less_int)
+    var model: List[Int] = []
+
+    var step = 0
+    while step < 700 {
+      let op = rng.int(0, 6)
+      let key = rng.int(0, 120)
+      if op <= 2 {
+        let got = t.set(key)
+        let exp = model_insert_sorted(model, key)
+        expect(got) == exp
+      } else if op == 3 {
+        let got = t.delete(key)
+        let exp = model_delete_sorted(model, key)
+        expect(got) == exp
+      } else if op == 4 {
+        expect(t.get(key)) == if model_contains(model, key) {
+          Some(key)
+        } else {
+          None
+        }
+      } else {
+        let prev = t.replace(key)
+        let exp = if model_contains(model, key) {
+          Some(key)
+        } else {
+          None
+        }
+        expect(prev) == exp
+      }
+      if step % 25 == 0 {
+        expect(t.sane()) == true
+        expect(list_eq_int(t.items(), model)) == true
+      }
+      step += 1
+    }
+    expect(t.sane()) == true
+    expect(list_eq_int(t.items(), model)) == true
+    si += 1
+  }
+}
+
+test "indexed operations, push, pop, seek, and drain" {
+  var t = with_max_items[Int](3, less_int)
+  expect(t.min()) == None
+  expect(t.max()) == None
+  expect(t.front()) == None
+  expect(t.back()) == None
+  expect(t.pop_min()) == None
+  expect(t.pop_max()) == None
+  expect(t.pop_front()) == None
+  expect(t.pop_back()) == None
+  expect(t.get_at(0)) == None
+  expect(t.delete_at(0)) == None
+  expect(t.index_of(10)) == (0, false)
+  expect(t.seek(10)) == None
+  expect(t.seek_next(10)) == None
+  expect(t.seek_prev(10)) == None
+
+  var i = 0
+  while i < 40 {
+    expect(t.push_back(i * 10)) == true
+    i += 1
+  }
+  expect(t.push_back(390)) == false
+  expect(t.push_back(385)) == false
+  expect(t.push_front(0)) == false
+  expect(t.push_front(5)) == false
+  expect(t.push_front(-10)) == true
+  expect(t.len()) == 41
+  expect(t.min()) == Some(-10)
+  expect(t.front()) == Some(-10)
+  expect(t.max()) == Some(390)
+  expect(t.back()) == Some(390)
+  expect(t.sane()) == true
+
+  expect(t.pop_front()) == Some(-10)
+  expect(t.pop_back()) == Some(390)
+  expect(t.len()) == 39
+
+  // Now contains 0, 10, 20, ..., 380.
+  i = 0
+  while i < 39 {
+    let expected = i * 10
+    expect(t.get_at(i)) == Some(expected)
+    expect(t.index_of(expected)) == (i, true)
+    expect(t.index_of(expected + 5)) == (i + 1, false)
+    i += 1
+  }
+  expect(t.index_of(-5)) == (0, false)
+  expect(t.get_at(-1)) == None
+  expect(t.get_at(39)) == None
+
+  // insert_at / replace_at edge checks
+  expect(t.insert_at(-1, -5)) == false
+  expect(t.insert_at(40, 999)) == false
+  expect(t.insert_at(5, 50)) == false
+  expect(t.insert_at(5, 45)) == true
+  expect(t.get_at(5)) == Some(45)
+  expect(t.replace_at(5, 47)) == Some(45)
+  expect(t.replace_at(5, 40)) == None
+  expect(t.replace_at(5, 50)) == None
+  expect(t.delete_at(5)) == Some(47)
+  expect(t.sane()) == true
+
+  // seek / seek_next / seek_prev
+  expect(t.seek(-1)) == Some(0)
+  expect(t.seek(50)) == Some(50)
+  expect(t.seek(55)) == Some(60)
+  expect(t.seek(385)) == None
+
+  expect(t.seek_next(50)) == Some(60)
+  expect(t.seek_next(55)) == Some(60)
+  expect(t.seek_next(380)) == None
+
+  expect(t.seek_prev(0)) == None
+  expect(t.seek_prev(50)) == Some(40)
+  expect(t.seek_prev(55)) == Some(50)
+  expect(t.seek_prev(999)) == Some(380)
+
+  // drain_at
+  let d1 = t.drain_at(5, 4)
+  expect(list_eq_int(d1, [50, 60, 70, 80])) == true
+  expect(t.len()) == 35
+  expect(t.sane()) == true
+  expect(t.drain_at(100, 3).len()) == 0
+  expect(t.drain_at(5, 0).len()) == 0
+
+  // drain with combinations of min_exclusive / max_inclusive
+  let d2 = t.drain(100, 130)
+  expect(list_eq_int(d2, [100, 110, 120])) == true
+  let d3 = t.drain(130, 160, true, true)
+  expect(list_eq_int(d3, [140, 150, 160])) == true
+  expect(t.get(130)) == Some(130)
+  expect(t.get(160)) == None
+  let d4 = t.drain(200, 150)
+  expect(d4.len()) == 0
+  expect(t.sane()) == true
+
+  // pop_min / pop_max down to empty
+  while !t.is_empty() {
+    let mn = t.pop_min()
+    let mx = t.pop_max()
+    expect(mn.is_some()) == true
+    if let (Some(a), Some(b)) = (mn, mx) {
+      expect(a < b) == true
+    }
+    expect(t.sane()) == true
+  }
+  expect(t.height()) == 0
+}
+
+test "ascend, descend, ascend_range, descend_range, ascend_at, descend_at" {
+  var t = with_max_items[Int](4, less_int)
+  var i = 0
+  while i < 50 {
+    let _ = t.set(i * 2)
+    i += 1
+  }
+
+  let acc_asc = Mutex.new([])
+  t.ascend(Some(88), fn(v: Int) -> Bool uses sync {
+    acc_asc.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    v < 94
+  })
+  acc_asc.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [88, 90, 92, 94])) == true
+  })
+
+  let acc_desc = Mutex.new([])
+  t.descend(Some(9), fn(v: Int) -> Bool uses sync {
+    acc_desc.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    v > 4
+  })
+  acc_desc.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [8, 6, 4])) == true
+  })
+
+  let acc_range_a = Mutex.new([])
+  t.ascend_range(21, 30, fn(v: Int) -> Bool uses sync {
+    acc_range_a.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    true
+  })
+  acc_range_a.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [22, 24, 26, 28])) == true
+  })
+
+  let acc_range_d = Mutex.new([])
+  t.descend_range(30, 21, fn(v: Int) -> Bool uses sync {
+    acc_range_d.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    true
+  })
+  acc_range_d.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [30, 28, 26, 24, 22])) == true
+  })
+
+  // Empty reversed ranges should invoke visitor zero times.
+  let empty_calls = Mutex.new(0)
+  t.ascend_range(30, 30, fn(_v: Int) -> Bool uses sync {
+    empty_calls.with(fn(var c: Int) {
+      c += 1
+    })
+    true
+  })
+  t.descend_range(20, 20, fn(_v: Int) -> Bool uses sync {
+    empty_calls.with(fn(var c: Int) {
+      c += 1
+    })
+    true
+  })
+  empty_calls.with(fn(c: Int) {
+    expect(c) == 0
+  })
+
+  let acc_at_a = Mutex.new([])
+  t.ascend_at(47, fn(v: Int) -> Bool uses sync {
+    acc_at_a.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    true
+  })
+  acc_at_a.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [94, 96, 98])) == true
+  })
+
+  let acc_at_d = Mutex.new([])
+  t.descend_at(2, fn(v: Int) -> Bool uses sync {
+    acc_at_d.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    true
+  })
+  acc_at_d.with(fn(xs: List[Int]) {
+    expect(list_eq_int(xs, [4, 2, 0])) == true
+  })
+}
+
+test "iter cursor on empty, single, multi-level, and after tree mutation" {
+  // Empty tree
+  let empty_tree = ordered[Int](3)
+  var eit = empty_tree.iter()
+  expect(eit.valid()) == false
+  expect(eit.item()) == None
+  expect(eit.index()) == -1
+  expect(eit.first()) == false
+  expect(eit.last()) == false
+  expect(eit.seek(10)) == false
+  expect(eit.next()) == false
+  expect(eit.prev()) == false
+
+  // Single item tree
+  var one = ordered[Int](3)
+  let _ = one.set(42)
+  var oit = one.iter()
+  expect(oit.first()) == true
+  expect(oit.item()) == Some(42)
+  expect(oit.index()) == 0
+  expect(oit.next()) == false
+  expect(oit.valid()) == false
+  expect(oit.last()) == true
+  expect(oit.prev()) == false
+  expect(oit.seek(10)) == true
+  expect(oit.item()) == Some(42)
+  expect(oit.seek(50)) == false
+
+  // Multi-level tree cursor traversal
+  var t = with_max_items[Int](3, less_int)
+  var i = 0
+  while i < 120 {
+    let _ = t.set(i * 2)
+    i += 1
+  }
+  var it = t.iter()
+  expect(it.first()) == true
+  var expected_idx = 0
+  while true {
+    expect(it.valid()) == true
+    expect(it.index()) == expected_idx
+    expect(it.item()) == Some(expected_idx * 2)
+    if !it.next() {
+      break
+    }
+    expected_idx += 1
+  }
+  expect(expected_idx) == 119
+  expect(it.valid()) == false
+
+  expect(it.last()) == true
+  expected_idx = 119
+  while true {
+    expect(it.valid()) == true
+    expect(it.index()) == expected_idx
+    expect(it.item()) == Some(expected_idx * 2)
+    if !it.prev() {
+      break
+    }
+    expected_idx -= 1
+  }
+  expect(expected_idx) == 0
+
+  // seek and zig-zag next/prev
+  expect(it.seek(55)) == true
+  expect(it.item()) == Some(56)
+  expect(it.index()) == 28
+  expect(it.prev()) == true
+  expect(it.item()) == Some(54)
+  expect(it.index()) == 27
+  expect(it.next()) == true
+  expect(it.item()) == Some(56)
+  expect(it.seek(999)) == false
+  expect(it.valid()) == false
+
+  // Snapshot isolation: mutating tree does not affect existing Iter.
+  var snap = t.iter()
+  expect(snap.first()) == true
+  t.clear()
+  expect(t.len()) == 0
+  var snap_count = 0
+  while true {
+    expect(snap.item()) == Some(snap_count * 2)
+    snap_count += 1
+    if !snap.next() {
+      break
+    }
+  }
+  expect(snap_count) == 120
+}
+
+test "PathHint sequential, reverse, stale, split, delete, and clone" {
+  var t = with_max_items[Int](4, less_int)
+  var hint = new_path_hint()
+
+  // Sequential ascending inserts & lookups
+  var i = 0
+  while i < 200 {
+    expect(t.set_hint(i, hint)) == None
+    i += 1
+  }
+  expect(t.len()) == 200
+  expect(t.sane()) == true
+
+  i = 0
+  while i < 200 {
+    expect(t.get_hint(i, hint)) == Some(i)
+    i += 1
+  }
+
+  // Descending inserts (overwriting) & deletes using the same hint
+  i = 199
+  while i >= 0 {
+    expect(t.set_hint(i, hint)) == Some(i)
+    i -= 1
+  }
+  i = 199
+  while i >= 100 {
+    expect(t.delete_hint(i, hint)) == Some(i)
+    expect(t.delete_hint(i, hint)) == None
+    i -= 1
+  }
+  expect(t.len()) == 100
+  expect(t.sane()) == true
+
+  // Re-use stale hint after direct non-hint structural mutations and clear()
+  var clone_t = t.clone()
+  let _ = t.drain(20, 60)
+  expect(t.get_hint(70, hint)) == Some(70)
+  expect(t.get_hint(30, hint)) == None
+  expect(clone_t.get_hint(30, hint)) == Some(30)
+  expect(clone_t.delete_hint(30, hint)) == Some(30)
+  expect(clone_t.len()) == 99
+
+  t.clear()
+  expect(t.get_hint(10, hint)) == None
+  expect(t.delete_hint(10, hint)) == None
+  expect(t.set_hint(42, hint)) == None
+  expect(t.get_hint(42, hint)) == Some(42)
+  hint.clear()
+  expect(t.get_hint(42, hint)) == Some(42)
+  expect(t.sane()) == true
+}
+
+test "CoW clone isolation and concurrent scope reads and independent mutations" {
+  var base = with_max_items[Int](3, less_int)
+  var i = 0
+  while i < 300 {
+    let _ = base.set(i)
+    i += 1
+  }
+
+  var c1 = base.clone()
+  var c2 = base.clone()
+
+  // Mutate base, c1, c2 independently across splits and merges.
+  i = 0
+  while i < 150 {
+    expect(base.delete(i)) == Some(i)
+    i += 1
+  }
+  i = 300
+  while i < 400 {
+    expect(c1.set(i)) == None
+    i += 1
+  }
+  c2.clear()
+
+  expect(base.len()) == 150
+  expect(base.min()) == Some(150)
+  expect(base.sane()) == true
+
+  expect(c1.len()) == 400
+  expect(c1.min()) == Some(0)
+  expect(c1.max()) == Some(399)
+  expect(c1.sane()) == true
+
+  expect(c2.len()) == 0
+  expect(c2.is_empty()) == true
+  expect(c2.sane()) == true
+
+  // Concurrent clone tasks in scope
+  var shared_snap = c1.clone()
+  var even_res = (0, 0, false)
+  var odd_sum = 0
+  scope s {
+    let t_even = s.spawn(fn() -> (Int, Int, Bool) {
+      var snap = shared_snap.clone()
+      var sum = 0
+      var j = 0
+      while j < 400 {
+        if j % 2 == 0 {
+          if let Some(v) = snap.get(j) {
+            sum += v
+          }
+        } else {
+          let _ = snap.delete(j)
+        }
+        j += 1
+      }
+      (sum, snap.len(), snap.sane())
+    })
+    let t_odd = s.spawn(fn() -> Int {
+      var snap = shared_snap.clone()
+      var sum = 0
+      var j = 0
+      while j < 400 {
+        if j % 2 == 1 {
+          if let Some(v) = snap.get(j) {
+            sum += v
+          }
+        }
+        j += 1
+      }
+      sum
+    })
+    even_res = t_even.await
+    odd_sum = t_odd.await
+  }
+  let (even_sum, even_len, even_sane) = even_res
+  expect(even_len) == 200
+  expect(even_sane) == true
+  // Sum of 0..399 = 399 * 400 / 2 = 79800
+  expect(even_sum + odd_sum) == 79800
+  expect(shared_snap.len()) == 400
+  expect(shared_snap.sane()) == true
+}

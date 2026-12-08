@@ -1,0 +1,586 @@
+use std/binary
+use std/crypto
+
+// 477-byte reference LZ4 frame for pg_control.tar (SHA-256 of uncompressed 9728 bytes:
+// 2d791dd638cfa8cac575c2da49dbe7de155a9ad89b9943cd02afab6ca0fffbe0).
+const PG_CONTROL_TAR_LZ4_HEX: Str = "04224d186470b985000000ff042f676c6f62616c2f70675f636f6e74726f6c0001003e80303030303630300008004131353300080041363000300100ff0c3230303030003133343436303032303734003031323635340020308a003e4b0000000001007f757374617200306c002e4030303030c900403030303008004f00000000010085b000000000000000000000000f010000f203abd854cdacc8885cea030000cbce050c06000100403c04985c0a00406802009414004058f3009308004028000094080044010000000400a20000000051650f00c9601400620000000025020c0040010000000400403b04985c1800400000000001004051650f0001004f0100000001001540020000003000536400000008350040400000000100440800000001006087d6324100200e004002000020080042000140000b0040cc0700003d0040010100004c00f115f9bff9f28cdff06982e6dfbfd30b0f8493b7f11ce1b830b5f92390574b82f98124203edb42004f000000000100ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3b00000000000000000000000150000004f000000000100ffdfb00000000000000000000000150000004f000000000100ffdfb00000000000000000000000000000000a1bd9db"
+
+// Real-world tricky block sample from fuzz/corpus/upperbound.data (583 bytes).
+const UPPERBOUND_DATA_HEX: Str = "0ac28480000801153a7a8ad0189e022291808000089e02109f0218a002a001a302f001a2020801151a6a594c189f022285808000089f021a000801155b9ba88518a002229580800008a00212030000001a0b0893e49aa80d15a59792f008011570e2e29e18a302228680800008a3028a01000801157d85831b18a20222c683800008a202120e088696b970117c5321705f59e23f121408e6b2da8afaffffffff01119980671c6812ea3f220d08bd84b6a2fdffffffff011002320d08e7d1c8a4fbffffffff011001320408001001320408011001320808afd68a9b0610013a2b0882a0d7c1feffffffff01121e70392b332154255a4a714a476a25314e3959774b447a2a746d6973756b4b7a0b0801114d52950b38079e0992010e08c3adddcd081206485c5aa1f2789a01080888dfa398041200aa01220a1754685870564e49756a2940614b306179755225662650761108b9ef3ef8d2ed3fba01200a1c6b707839296546596c322840416b415a552468205f39456c6e6f24501002c2011e0a1321624d4155676a31755625654a6f5e376d676511c5471641554d6611c201180a0d3737544425466854316a79282911f2d63de039bb8259ca01130a0f2a306e48734e695a2650624369716e1001ca011e0a1a36555448266e33743746496a5f4c40694a5e576a3644574d38401000ca011a0a1667722a7a6a427846782b50544e4765546d4c6b70654c1001d201380a1d504c554e23394144564f754b48335f623466386f316f7057785e5620491217374f2a243731734c6b4f42754e20464a21483156714871"
+
+fn test_pattern(n: Int, seed: Int) -> Bytes {
+  var b: List[UInt8] = List[UInt8].with_capacity(n)
+  for i in 0..n {
+    b.push(UInt8.wrapping_from((i * 7) ^ seed))
+  }
+  Bytes.from_list(b)
+}
+
+fn test_prng_bytes(n: Int, seed0: Int) -> Bytes {
+  var s = (seed0 & 0xffffffff) | 1
+  var b: List[UInt8] = List[UInt8].with_capacity(n)
+  for _ in 0..n {
+    s = s.wrapping_mul(1664525).wrapping_add(1013904223) & 0xffffffff
+    b.push(UInt8.wrapping_from((s >> 16) & 0xff))
+  }
+  Bytes.from_list(b)
+}
+
+fn append_len_ext(var b: BytesBuilder, rem0: Int) {
+  var rem = rem0
+  while rem >= 255 {
+    b.write_byte(UInt8(255))
+    rem -= 255
+  }
+  b.write_byte(UInt8(rem))
+}
+
+fn append_seq(var b: BytesBuilder, lits: Bytes, off: Int, mlen: Int) {
+  let ln = lits.len()
+  var tok = if ln >= 15 { 0xf0 } else { ln << 4 }
+  let ml = mlen - 4
+  if mlen > 0 {
+    tok = tok | (if ml >= 15 { 0x0f } else { ml })
+  }
+  b.write_byte(UInt8(tok))
+  if ln >= 15 {
+    append_len_ext(b, ln - 15)
+  }
+  if ln > 0 {
+    b.write(lits)
+  }
+  if mlen == 0 {
+    return
+  }
+  b.write_byte(UInt8(off & 0xff))
+  b.write_byte(UInt8((off >> 8) & 0xff))
+  if ml >= 15 {
+    append_len_ext(b, ml - 15)
+  }
+}
+
+fn ref_decode_seq(out0: Bytes, dict: Bytes, lits: Bytes, off: Int, mlen: Int) -> Bytes? {
+  var list: List[UInt8] = List[UInt8].with_capacity(out0.len() + lits.len() + mlen)
+  for b in out0 {
+    list.push(b)
+  }
+  for b in lits {
+    list.push(b)
+  }
+  if mlen == 0 {
+    return Some(Bytes.from_list(list))
+  }
+  if off == 0 || off > list.len() + dict.len() {
+    return None
+  }
+  for _ in 0..mlen {
+    let pos = dict.len() + list.len() - off
+    if pos < dict.len() {
+      list.push(dict[pos])
+    } else {
+      list.push(list[pos - dict.len()])
+    }
+  }
+  Some(Bytes.from_list(list))
+}
+
+fn build_single_match_block(prefix: Int, off: Int, mlen: Int) -> (Bytes, Bytes) {
+  var dec: List[UInt8] = List[UInt8].with_capacity(prefix + mlen)
+  for i in 0..prefix {
+    dec.push(UInt8.wrapping_from((i % 253) + 1))
+  }
+  for i in 0..mlen {
+    dec.push(dec[prefix + i - off])
+  }
+  let want = Bytes.from_list(dec)
+  var b = BytesBuilder.new()
+  append_seq(b, want[0..prefix], off, mlen)
+  (b.freeze(), want)
+}
+
+fn decode_pg_control_tar() -> Bytes ! Lz4Err {
+  let frame = Bytes.from_hex(PG_CONTROL_TAR_LZ4_HEX).or_fault("valid hex")
+  var pos = 7
+  var out = BytesBuilder.new()
+  while pos + 4 <= frame.len() {
+    let sz = binary.get_u32_le(frame, pos)
+    pos += 4
+    if sz == 0 {
+      break
+    }
+    let blk = frame[pos..pos + sz]
+    pos += sz
+    out.write(uncompress_block(blk, 4194304)?)
+  }
+  Ok(out.freeze())
+}
+
+test "block size and compression level helpers" {
+  expect(BlockSize.Block64Kb.bytes()) == 65536
+  expect(BlockSize.Block256Kb.bytes()) == 262144
+  expect(BlockSize.Block1Mb.bytes()) == 1048576
+  expect(BlockSize.Block4Mb.bytes()) == 4194304
+  expect(BlockSize.Block8Mb.bytes()) == 8388608
+
+  expect(BlockSize.Block64Kb.index().raw) == 4
+  expect(BlockSize.Block256Kb.index().raw) == 5
+  expect(BlockSize.Block1Mb.index().raw) == 6
+  expect(BlockSize.Block4Mb.index().raw) == 7
+  expect(BlockSize.Block8Mb.index().raw) == 3
+
+  expect(BlockSize.Block64Kb.index().is_valid()) == true
+  expect(BlockSize.Block8Mb.index().is_valid()) == false
+  expect(block_size_index(0).is_valid()) == false
+
+  expect(block_size_from_bytes(65536)?) == BlockSize.Block64Kb
+  expect(block_size_from_bytes(123).err()?) == Lz4Err.OptionInvalidBlockSize
+
+  expect(CompressionLevel.Fast.display()) == "Fast"
+  expect(CompressionLevel.CCompatFast.display()) == "CCompatFast"
+  expect(CompressionLevel.CCompatLevel2.display()) == "CCompatLevel2"
+  expect(CompressionLevel.CCompatLevel12.display()) == "CCompatLevel12"
+  expect(CompressionLevel.Level1.display()) == "Level1"
+  expect(CompressionLevel.Level9.display()) == "Level9"
+  expect(CompressionLevel.Of(13).display()) == "CompressionLevel(13)"
+
+  expect(CompressionLevel.Fast.dict_ok()) == true
+  expect(CompressionLevel.Level5.dict_ok()) == true
+  expect(CompressionLevel.CCompatFast.dict_ok()) == false
+  expect(CompressionLevel.CCompatLevel9.dict_ok()) == false
+
+  expect(compress_block_bound(0)) == 16
+  expect(compress_block_bound(255)) == 272
+  expect(compress_block_bound(65536)) == 65536 + 257 + 16
+}
+
+test "decode_block official valid vectors" {
+  // empty token
+  expect(decode_block(b"\x00", 0)?) == b""
+  expect(uncompress_block(b"", 0)?) == b""
+
+  // literal_only_short
+  var b1 = BytesBuilder.new()
+  append_seq(b1, b"hello", 0, 0)
+  expect(decode_block(b1.freeze(), 5)?) == b"hello"
+
+  // literal_only_long (15, 16, 15+255+255+1)
+  for n in [15, 16, 15 + 255 + 255 + 1] {
+    let want = b"A".repeat(n)
+    var b = BytesBuilder.new()
+    append_seq(b, want, 0, 0)
+    expect(decode_block(b.freeze(), n)?) == want
+  }
+
+  // repeat_match_len & chained sequences
+  var b2 = BytesBuilder.new()
+  append_seq(b2, b"a", 1, 4)
+  expect(decode_block(b2.freeze(), 5)?) == b"aaaaa"
+
+  var b3 = BytesBuilder.new()
+  append_seq(b3, b"a", 1, 4)
+  append_seq(b3, b"B", 1, 4)
+  expect(decode_block(b3.freeze(), 10)?) == b"aaaaaBBBBB"
+
+  var b4 = BytesBuilder.new()
+  append_seq(b4, b"A", 1, 16)
+  expect(decode_block(b4.freeze(), 17)?) == b"A".repeat(17)
+
+  var b5 = BytesBuilder.new()
+  append_seq(b5, b"ABCD".repeat(20), 80, 60)
+  expect(decode_block(b5.freeze(), 140)?) == b"ABCD".repeat(35)
+
+  var b6 = BytesBuilder.new()
+  append_seq(b6, b"a", 1, 15)
+  append_seq(b6, b"B", 1, 15)
+  append_seq(b6, b"end", 0, 0)
+  expect(decode_block(b6.freeze(), 35)?) == b"a".repeat(16) + b"B".repeat(16) + b"end"
+
+  // fuzz-3e4ce8cc0da392ca5a353b6ffef6d08f400ac5f9
+  expect(decode_block(b"0000\x01\x00", 7)?) == b"0000000"
+}
+
+test "decode_block rejects corrupt and short-dst inputs" {
+  let bad_cases: List[(Bytes, Int)] = [
+    (b"", 100),
+    (Bytes.zeroed(6), 100),
+    (Bytes.zeroed(100), 100),
+    (b"\x20a", 100),
+    (b"\x01", 10),
+    (b"\x1b0\x01\x00000000000000", 18),
+    (b"\x000000", 10),
+    (b"\xe1abcdefghijklmn\x00\x00\xe0abcdefghijklmn", 40),
+    (b"\xe300000000000000\t\x00\x00", 18),
+    (b"\xf0\xff\xff", 100),
+  ]
+  for (src, dst_len) in bad_cases {
+    let r = decode_block(src, dst_len)
+    expect(r.err()?) == Lz4Err.InvalidSourceShortBuffer
+  }
+  expect(uncompress_block(b"\x00", -1).err()?) == Lz4Err.InvalidSourceShortBuffer
+}
+
+test "decode_block with dictionary" {
+  let cases: List[(Bytes, Bytes, Bytes?)] = [
+    (b"\x11b\x0a\x00\x401234", b"barbazquux", Some(b"barbaz1234")),
+    (b"\x35foo\x09\x00\x401234", b"0barbaz", Some(b"foobarbazfoo1234")),
+    (b"\x08\x04\x00\x50abcde", b"---1234", Some(b"123412341234abcde")),
+    (b"\x1a1\x05\x00\x50abcde", b"---2345", Some(b"123451234512345abcde")),
+    (b"\x35abc\x09\x00\xf0\x0f0123456789abcdefghijklmnopqrst", b"012defghi", Some(b"abcdefghiabc0123456789abcdefghijklmnopqrst")),
+    (b"\x35foo\xff\xff\x401234", b"XYZ", None),
+  ]
+  for (src, dict, want_opt) in cases {
+    let got = uncompress_block(src, 100, dict)
+    match want_opt {
+      Some(want) => expect(got?) == want
+      None => expect(got.err()?) == Lz4Err.InvalidSourceShortBuffer
+    }
+  }
+}
+
+test "decode_block length and dictionary boundary sweeps" {
+  let tail = b"final"
+  for ll in [0, 1, 14, 15, 16, 270, 526] {
+    for ml in [4, 18, 19, 20, 274] {
+      for off in [1, 2, 4, 8, 16, 32] {
+        let lits = test_pattern(ll, 0x3c)
+        var sb = BytesBuilder.new()
+        append_seq(sb, lits, off, ml)
+        append_seq(sb, tail, 0, 0)
+        let src = sb.freeze()
+        let want_opt = ref_decode_seq(b"", b"", lits, off, ml)
+        match want_opt {
+          None => expect(uncompress_block(src, 2048).err()?) == Lz4Err.InvalidSourceShortBuffer
+          Some(base_want) => {
+            let want = base_want + tail
+            expect(uncompress_block(src, want.len())?) == want
+            expect(uncompress_block(src, want.len() + 32)?) == want
+            if want.len() > 0 {
+              expect(uncompress_block(src, want.len() - 1).err()?) == Lz4Err.InvalidSourceShortBuffer
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for dict_len in [0, 1, 4, 16, 65535, 65536, 70000] {
+    let dict = test_pattern(dict_len, 0x5a)
+    for ll in [0, 3, 20] {
+      let lits = test_pattern(ll, 0xc3)
+      for off in [1, 4, 16, dict_len, dict_len + ll, dict_len + ll + 1] {
+        if off < 1 || off > 65535 {
+          continue
+        }
+        var sb = BytesBuilder.new()
+        append_seq(sb, lits, off, 19)
+        append_seq(sb, tail, 0, 0)
+        let src = sb.freeze()
+        let want_opt = ref_decode_seq(b"", dict, lits, off, 19)
+        match want_opt {
+          None => expect(uncompress_block(src, ll + 19 + tail.len(), dict).err()?) == Lz4Err.InvalidSourceShortBuffer
+          Some(base_want) => {
+            let want = base_want + tail
+            expect(uncompress_block(src, want.len(), dict)?) == want
+          }
+        }
+      }
+    }
+  }
+}
+
+test "decode_block match copy overlapping, RLE, and prefix truncation" {
+  let offsets = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 64, 128, 1024]
+  let mlens = [4, 5, 8, 15, 16, 18, 19, 20, 31, 32, 33, 64, 100, 256, 1025, 4096]
+  for off in offsets {
+    for ml in mlens {
+      let prefix = if off > 16 { off } else { 16 }
+      let (src, want) = build_single_match_block(prefix, off, ml)
+      expect(uncompress_block(src, want.len())?) == want
+      expect(uncompress_block(src, want.len() + 33)?) == want
+    }
+  }
+
+  // Truncated prefixes and single-byte corruptions must never fault.
+  var cb = BytesBuilder.new()
+  append_seq(cb, test_pattern(20, 1), 3, 40)
+  append_seq(cb, test_pattern(300, 2), 17, 300)
+  append_seq(cb, b"", 1, 4)
+  append_seq(cb, test_pattern(7, 3), 0, 0)
+  let valid_blk = cb.freeze()
+  expect(decode_block(valid_blk, 1024)?.len()) == 671
+
+  for cut in 0..valid_blk.len() {
+    match decode_block(valid_blk[0..cut], 671) {
+      Ok(out) => expect(out.len() <= 671) == true
+      Err(e) => expect(e) == Lz4Err.InvalidSourceShortBuffer
+    }
+  }
+  for i in 0..valid_blk.len() {
+    var mut_b: List[UInt8] = List[UInt8].with_capacity(valid_blk.len())
+    for b in valid_blk {
+      mut_b.push(b)
+    }
+    for v in [0, 1, 0x0f, 0xf0, 0xff] {
+      mut_b.set(i, UInt8(v))
+      match decode_block(Bytes.from_list(mut_b), 671) {
+        Ok(out) => expect(out.len() <= 671) == true
+        Err(e) => expect(e) == Lz4Err.InvalidSourceShortBuffer
+      }
+    }
+  }
+}
+
+test "compress_block issue23, issue71, issue116, write_literal_len, and upperbound" {
+  // TestIssue23: periodic stride 1..15 in 64KiB buffer must compress to <= 300 bytes.
+  for stride in 1..16 {
+    var buf = List[UInt8].filled(65536, UInt8(0))
+    var i = 0
+    while i < buf.len() {
+      buf.set(i, UInt8(1))
+      i += stride
+    }
+    let src = Bytes.from_list(buf)
+    let comp = compress_block(src)
+    expect(comp.len() <= 300) == true
+    expect(uncompress_block(comp, src.len())?) == src
+  }
+
+  // TestIssue71: bound - 1 returns None (incompressible); bound returns Some.
+  for s in [b"abc", b"abcdefghijklmnopq"] {
+    let bound = compress_block_bound(s.len())
+    expect(compress_block_into(s, bound - 1)?) == None
+    let full = compress_block_into(s, bound)?
+    expect(full.is_some()) == true
+    expect(uncompress_block(full?, s.len())?) == s
+  }
+
+  // TestWriteLiteralLen
+  let lit_cases: List[(Int, Bytes)] = [
+    (41, b"00000\x08000\xa4000\xe6000\x0b000\xb7000\xb8000#000\x820\x00\x00\x00\x00\x00\x00\x00\x00\x0000\xff0000\x00000,000e000000000000000000000"),
+    (62, b"00000r000o000a000s000e000tion, 00000e000a0d0000t000p000tition, 0o000i000e0c0000o0 00000000000000000000000000000000000000000"),
+  ]
+  for (dst_len, src) in lit_cases {
+    match compress_block_into(src, dst_len) {
+      Ok(Some(out)) => expect(uncompress_block(out, src.len())?) == src
+      Ok(None) => {}
+      Err(e) => expect(e) == Lz4Err.InvalidSourceShortBuffer
+    }
+  }
+
+  // TestCompressCornerCase_CopyDstUpperBound on upperbound.data.gz (2x 583 bytes)
+  let upper = Bytes.from_hex(UPPERBOUND_DATA_HEX).or_fault("valid hex").repeat(2)
+  let short_dst = (upper.len() * 40) / 100
+  expect(compress_block_into(upper, short_dst).err()?) == Lz4Err.InvalidSourceShortBuffer
+  expect(compress_block_hc_into(upper, short_dst, CompressionLevel.Of(16)).err()?) == Lz4Err.InvalidSourceShortBuffer
+
+  // Compressible input with too-small dst returns Err(InvalidSourceShortBuffer) (Issue116).
+  let pg = decode_pg_control_tar()?
+  let rep_pg = pg.repeat(4)
+  expect(compress_block_into(rep_pg, 150).err()?) == Lz4Err.InvalidSourceShortBuffer
+}
+
+test "compress_block_hc runs, levels, and dict roundtrips" {
+  // Runs of zeros + trailing 200 KiB zero run (> 64 KiB window).
+  var sb = BytesBuilder.new()
+  var s = 1
+  while sb.len() < 100 * 1024 {
+    s = s.wrapping_mul(1664525).wrapping_add(1013904223) & 0xffffffff
+    sb.write(Bytes.zeroed(16 + (s % 64)))
+    sb.write_byte(UInt8(1))
+  }
+  sb.write(Bytes.zeroed(200 * 1024))
+  let runs = sb.freeze()
+
+  for n in [65536, runs.len()] {
+    let slice = runs[0..n]
+    let comp = compress_block_hc(slice, CompressionLevel.Of(1024))?
+    expect(comp.len() < n / 20) == true
+    expect(uncompress_block(comp, n)?) == slice
+  }
+
+  // Dictionary fast & HC compression across empty, short, 64K, and >64K dicts.
+  let base_text = b"{\"service\":\"checkout\",\"level\":\"info\",\"msg\":\"request served\",\"status\":200}".repeat(20)
+  for dict in [b"", b"short", base_text[0..300], test_prng_bytes(70000, 9) + base_text[0..200]] {
+    let msg = b"{\"service\":\"checkout\",\"level\":\"info\",\"msg\":\"request served\",\"status\":404}" + base_text[0..500]
+    let fast_c = compress_block_with_dict(msg, dict)
+    expect(uncompress_block(fast_c, msg.len(), dict)?) == msg
+
+    var hc = new_compressor_hc(CompressionLevel.Level5)
+    let hc_c = hc.compress_block_with_dict(msg, dict)?
+    expect(uncompress_block(hc_c, msg.len(), dict)?) == msg
+
+    var dc = new_dict_compressor()
+    for lv in [CompressionLevel.Fast, CompressionLevel.Level1, CompressionLevel.Level9] {
+      let c_out = dc.compress_block_into(msg, compress_block_bound(msg.len()), dict, lv)?
+      expect(c_out.is_some()) == true
+      expect(uncompress_block(c_out?, msg.len(), dict)?) == msg
+    }
+  }
+
+  // Incompressible short dst with dict returns Ok(None), matching CompressBlock.
+  let rnd = test_prng_bytes(1000, 4)
+  let prefix_match = b"abcdefghabcdefgh" + rnd[16..]
+  let small_dict = b"zzzzzzzzzzzzzzzzzzzz"
+  var comp_fast = new_compressor()
+  for dl in [999, 1000, 1001, 1005] {
+    let r0 = comp_fast.compress_block_into(prefix_match, dl)
+    let r1 = comp_fast.compress_block_with_dict_into(prefix_match, dl, small_dict)
+    expect(r0.is_ok()) == r1.is_ok()
+    if r0.is_ok() {
+      expect(r0.ok()?.is_some()) == r1.ok()?.is_some()
+    }
+  }
+}
+
+test "ccompat and ccompat_hc golden SHA-256 verification on pg_control.tar" {
+  let pg = decode_pg_control_tar()?
+  expect(pg.len()) == 9728
+  expect(crypto.sha256(pg).to_hex()) == "2d791dd638cfa8cac575c2da49dbe7de155a9ad89b9943cd02afab6ca0fffbe0"
+
+  // Verify Fast golden digest (compress.golden: fast/pgtar/4K and fast/pgtar/16K).
+  var fast = new_compressor()
+  for (bs, want_total, want_sha) in [
+    (4096, 420, "4f8035f615c144662d92cf5df7896ed62099d3a330319f8822f9aca382a2c8e1"),
+    (16384, 376, "b5d0dc2d7881caed601ef39292e1f0db0b54a0e6041e4e71a680614ea5bcb27a"),
+  ] {
+    var acc = BytesBuilder.new()
+    var total = 0
+    var off = 0
+    while off < pg.len() {
+      let end = if off + bs < pg.len() { off + bs } else { pg.len() }
+      let blk = pg[off..end]
+      let res = fast.compress_block_into(blk, compress_block_bound(blk.len()))?
+      let comp = res.or_fault("bound succeeds")
+      total += comp.len()
+      acc.write(comp)
+      expect(uncompress_block(comp, blk.len())?) == blk
+      off = end
+    }
+    expect(total) == want_total
+    expect(crypto.sha256(acc.freeze()).to_hex()) == want_sha
+  }
+
+  // Verify HC golden digest (compress.golden: hc1/pgtar and hc2/pgtar).
+  var hc_g = new_compressor_hc(CompressionLevel.Level1)
+  for lv in [CompressionLevel.Level1, CompressionLevel.Level2] {
+    hc_g.level = lv
+    for (bs, want_total, want_sha) in [
+      (4096, 375, "88c746504e1cf624d52f48772177e90ffbbafc75f4c24cdd2f53532cd95271bf"),
+      (16384, 335, "00ea604cbd1cb3f5b5c89271ce666b872baec2953b864bb493cb0eb1ddc84353"),
+    ] {
+      var acc = BytesBuilder.new()
+      var total = 0
+      var off = 0
+      while off < pg.len() {
+        let end = if off + bs < pg.len() { off + bs } else { pg.len() }
+        let blk = pg[off..end]
+        let res = hc_g.compress_block_into(blk, compress_block_bound(blk.len()))?
+        let comp = res.or_fault("bound succeeds")
+        total += comp.len()
+        acc.write(comp)
+        expect(uncompress_block(comp, blk.len())?) == blk
+        off = end
+      }
+      expect(total) == want_total
+      expect(crypto.sha256(acc.freeze()).to_hex()) == want_sha
+    }
+  }
+
+  // Verify CCompat golden digests (ccompat.golden: pg_control.tar).
+  var cc = new_compressor_ccompat()
+  for (bs, accel, want_total, want_sha) in [
+    (4096, 1, 360, "bb56b527e07bc32301fe67bf8b18a23ecbb4f157e884a50f9df71e1a370bbcff"),
+    (4096, 3, 388, "f0d605838cc3375e5ad35553b9397c403d7cca7dc83047c1733e9c1633dfd67e"),
+    (65546, 1, 340, "1efab5f88210a536e1b1d9fbc88b82b603f371f06edb01703fed6d585873cb9c"),
+    (65546, 3, 368, "d03534e906c115de3f828007037bf5c0ea3352741bbda415984bf9d98da07d28"),
+  ] {
+    cc.acceleration = accel
+    var acc = BytesBuilder.new()
+    var total = 0
+    var off = 0
+    while off < pg.len() {
+      let end = if off + bs < pg.len() { off + bs } else { pg.len() }
+      let blk = pg[off..end]
+      let res = cc.compress_block_into(blk, compress_block_bound(blk.len()))?
+      let comp = res.or_fault("bound succeeds")
+      total += comp.len()
+      acc.write_le(comp.len(), 4)
+      acc.write(comp)
+      expect(uncompress_block(comp, blk.len())?) == blk
+      off = end
+    }
+    expect(total) == want_total
+    expect(crypto.sha256(acc.freeze()).to_hex()) == want_sha
+  }
+
+  // Verify CCompatHC golden digests across ALL levels 2..=12 (ccompathc.golden: pg_control.tar/65536/bound/*).
+  var chc = new_compressor_ccompat_hc()
+  let chc_golden: List[(Int, Int, Str)] = [
+    (2, 333, "2be80bcfad8243134526702cd86e97ecc425175d9a6e9eb5cb941fbe6959cfbc"),
+    (3, 314, "68af1ae4de30df8889ac6b42c7d35972837b7469dd0d81bc30ea0106dc2e2dc1"),
+    (4, 313, "ab125bf0892e6aba809c06201ec21402f24c1c959caac6742422550e07b8db58"),
+    (5, 312, "76cc92635ecd0d3e3769445ebc3f785ade67d4a53c773d7e6692a033a985de86"),
+    (6, 312, "76cc92635ecd0d3e3769445ebc3f785ade67d4a53c773d7e6692a033a985de86"),
+    (7, 312, "f181e1b4304eadbf249b431249f634327637fdc4e703cf6a9162bdadc4b98f13"),
+    (8, 312, "f181e1b4304eadbf249b431249f634327637fdc4e703cf6a9162bdadc4b98f13"),
+    (9, 312, "f181e1b4304eadbf249b431249f634327637fdc4e703cf6a9162bdadc4b98f13"),
+    (10, 320, "8eba87910a933b2903f23d54709aeec2d0de1e75ca3f8ce04e2397b1b939dccf"),
+    (11, 315, "723b96e871276f5d0467e6af28a18cb86db2d9b00cbd6c4f8c0a31106413bd8b"),
+    (12, 312, "76cc92635ecd0d3e3769445ebc3f785ade67d4a53c773d7e6692a033a985de86"),
+  ]
+  for (lv, want_total, want_sha) in chc_golden {
+    chc.level = CompressionLevel.Of(lv)
+    let comp = chc.compress_block(pg)?
+    var acc = BytesBuilder.new()
+    acc.write_le(comp.len(), 4)
+    acc.write(comp)
+    expect(comp.len()) == want_total
+    expect(crypto.sha256(acc.freeze()).to_hex()) == want_sha
+    expect(uncompress_block(comp, pg.len())?) == pg
+  }
+
+  // Invalid levels on CompressorCCompatHC.
+  for bad_lv in [CompressionLevel.Of(13), CompressionLevel.Level1, CompressionLevel.Level9] {
+    chc.level = bad_lv
+    expect(chc.compress_block(pg).err()?) == Lz4Err.OptionInvalidCompressionLevel
+  }
+}
+
+test "ccompat 64K table transition and reuse" {
+  let small = test_pattern(65546, 0x11)
+  let large = test_pattern(65548, 0x22)
+  let big_rep = b"The quick brown fox jumps over the lazy dog. ".repeat(2000)
+
+  var c = new_compressor_ccompat()
+  for src in [b"", b"a", b"0123456789ab", b"0123456789abc", small, large, big_rep] {
+    let comp = c.compress_block(src)
+    expect(uncompress_block(comp, src.len())?) == src
+    let exact_fit = c.compress_block_into(src, src.len() - 1)
+    if exact_fit.is_ok() {
+      if let Some(out) = exact_fit.ok()? {
+        expect(uncompress_block(out, src.len())?) == src
+      }
+    }
+  }
+
+  // Reusing CompressorCCompat across u16 and u32 tables matches fresh compressor output.
+  var reused = new_compressor_ccompat()
+  for src in [small, big_rep, small, large, b"hello world hello world"] {
+    var fresh = new_compressor_ccompat()
+    expect(reused.compress_block(src)) == fresh.compress_block(src)
+  }
+
+  // CCompatHC reuse across levels (mid, chain, opt) matches fresh compressor output.
+  var reused_hc = new_compressor_ccompat_hc()
+  for (lv, src) in [
+    (2, big_rep[0..4000]),
+    (6, big_rep[0..70000]),
+    (12, big_rep[0..4000]),
+    (9, big_rep[0..70000]),
+    (10, big_rep[0..8000]),
+  ] {
+    reused_hc.level = CompressionLevel.Of(lv)
+    var fresh_hc = new_compressor_ccompat_hc(CompressionLevel.Of(lv))
+    expect(reused_hc.compress_block(src)?) == fresh_hc.compress_block(src)?
+  }
+}

@@ -1,0 +1,1132 @@
+// Static type checker and inference pass for expr ASTs.
+
+use std/regexp
+
+/// Configuration for type checking, compilation, and optimization.
+pub struct CheckConfig {
+  pub env: EnvType = ExprType.Any
+  pub strict: Bool = false
+  pub expect: ExpectType? = None
+  pub expect_any: Bool = true
+  pub functions: Map[Str, FuncSig] = {}
+  pub disabled: Map[Str, Bool] = {}
+  pub disable_if_operator: Bool = false
+  pub optimize: Bool = true
+  pub short_circuit: Bool = true
+  pub max_nodes: Int = DEFAULT_MAX_NODES
+  pub const_exprs: Map[Str, Bool] = {}
+  pub timezone: Str? = None
+}
+
+struct VarScope {
+  name: Str
+  typ: ExprType
+}
+
+struct PredicateScope {
+  collection: ExprType
+  vars: List[VarScope]
+}
+
+struct CheckerState {
+  config: CheckConfig
+  source: Source
+  pred_scopes: List[PredicateScope] = []
+  var_scopes: List[VarScope] = []
+  err: ExprError? = None
+}
+
+/// Type-checks `tree` against `config`, returning the type-annotated `Tree`
+/// and inferred root `ExprType`.
+pub fn check(tree: Tree, config: CheckConfig = CheckConfig{}) -> (Tree, ExprType) ! ExprError {
+  var c = CheckerState{
+    config: config,
+    source: tree.source,
+  }
+  let typed_root = c.visit(tree.node)
+  let root_t = typed_root.typ
+  if let Some(e) = c.err {
+    return Err(e)
+  }
+
+  if let Some(exp) = config.expect {
+    if config.expect_any && root_t.is_unknown() {
+      return (Tree{node: typed_root, source: tree.source}, root_t)
+    }
+    let ok = match exp {
+      ExpectType.Any => true
+      ExpectType.Bool => root_t.is_bool()
+      ExpectType.Int => root_t.is_number()
+      ExpectType.Float => root_t.is_number()
+      ExpectType.Str => root_t.is_str()
+      ExpectType.Array => root_t.is_array()
+      ExpectType.Map => root_t.is_map()
+    }
+    if !ok {
+      let exp_name = match exp {
+        ExpectType.Any => "any"
+        ExpectType.Bool => "bool"
+        ExpectType.Int => "int"
+        ExpectType.Float => "float64"
+        ExpectType.Str => "string"
+        ExpectType.Array => "array"
+        ExpectType.Map => "map"
+      }
+      return Err(check_error(typed_root.loc, "expected ${exp_name}, but got ${root_t.display()}", tree.source))
+    }
+  }
+
+  (Tree{node: typed_root, source: tree.source}, root_t)
+}
+
+fn (var c: CheckerState) set_error(node: Node, msg: Str) -> Node {
+  if c.err is None {
+    c.err = Some(check_error(node.loc, msg, c.source))
+  }
+  node with {typ: ExprType.Any}
+}
+
+fn (var c: CheckerState) visit(node: Node) -> Node {
+  match node.kind {
+    NodeKind.NilNode => node.with_typ(ExprType.Nil)
+    NodeKind.BoolNode(..) => node.with_typ(ExprType.Bool)
+    NodeKind.IntegerNode(..) => node.with_typ(ExprType.Int)
+    NodeKind.FloatNode(..) => node.with_typ(ExprType.Float)
+    NodeKind.StringNode(..) => node.with_typ(ExprType.Str)
+    NodeKind.BytesNode(..) => node.with_typ(ExprType.Bytes)
+    NodeKind.IdentifierNode(value: name) => c.visit_identifier(node, name)
+    NodeKind.UnaryNode(op: op, node: inner) => c.visit_unary(node, op, inner)
+    NodeKind.BinaryNode(op: op, left: l, right: r) => c.visit_binary(node, op, l, r)
+    NodeKind.ConditionalNode(ternary: t, cond: cond, exp1: e1, exp2: e2) => {
+      c.visit_conditional(node, t, cond, e1, e2)
+    }
+    NodeKind.ArrayNode(nodes: xs) => c.visit_array(node, xs)
+    NodeKind.MapNode(pairs: ps) => c.visit_map(node, ps)
+    NodeKind.ChainNode(node: inner) => {
+      let checked = c.visit(inner)
+      Node{kind: NodeKind.ChainNode(node: checked), loc: node.loc, typ: checked.typ}
+    }
+    NodeKind.MemberNode(node: base, property: prop, optional: opt, method: m) => {
+      c.visit_member(node, base, prop, opt, m)
+    }
+    NodeKind.SliceNode(node: base, from: f, to: t, optional: opt) => {
+      c.visit_slice(node, base, f, t, opt)
+    }
+    NodeKind.CallNode(callee: callee, arguments: args) => c.visit_call(node, callee, args)
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, threshold: tr) => {
+      c.visit_builtin(node, nm, args, th, mb, tr)
+    }
+    NodeKind.ClosureNode(body: b) => c.visit_closure(node, b)
+    NodeKind.PointerNode(name: nm) => c.visit_pointer(node, nm)
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      c.visit_pipe(node, l, nm, args, ib)
+    }
+    NodeKind.SequenceNode(nodes: ns) => c.visit_sequence(node, ns)
+    NodeKind.VariableDeclaratorNode(name: nm, value: val, expr: expr) => {
+      c.visit_var_decl(node, nm, val, expr)
+    }
+  }
+}
+
+fn (var c: CheckerState) lookup_var(name: Str) -> ExprType? {
+  var i = c.var_scopes.len() - 1
+  while i >= 0 {
+    if c.var_scopes[i].name == name {
+      return Some(c.var_scopes[i].typ)
+    }
+    i -= 1
+  }
+  None
+}
+
+fn (var c: CheckerState) ident_type(node: Node, name: Str, strict: Bool, allow_builtins: Bool) -> ExprType {
+  if let Some(t) = c.config.env.env_get(name) {
+    return t
+  }
+  if allow_builtins {
+    if let Some(fsig) = c.config.functions.get(name) {
+      return ExprType.Func(sig: fsig)
+    }
+    if is_builtin_name(name) {
+      if c.config.disabled.get(name) ?? false {
+        let _ = c.set_error(node, "builtin ${name} is disabled")
+        return ExprType.Any
+      }
+      return ExprType.Func(sig: FuncSig{params: [ExprType.Array(elem: ExprType.Any)], ret: ExprType.Any, variadic: true})
+    }
+  }
+  if c.config.strict && strict {
+    let _ = c.set_error(node, "unknown name ${name}")
+    return ExprType.Any
+  }
+  if let ExprType.Map(val: v, ..) = c.config.env.deref() {
+    return v
+  }
+  ExprType.Any
+}
+
+fn (var c: CheckerState) visit_identifier(node: Node, name: Str) -> Node {
+  if let Some(vt) = c.lookup_var(name) {
+    return node.with_typ(vt)
+  }
+  let disable_env = c.config.disabled.get("$env") ?? false
+  if name == "$env" && !disable_env {
+    return node.with_typ(ExprType.Any)
+  }
+  let t = c.ident_type(node, name, c.config.strict, true)
+  node.with_typ(t)
+}
+
+fn (var c: CheckerState) visit_unary(node: Node, op: Str, inner: Node) -> Node {
+  let ci = c.visit(inner)
+  let t = ci.typ.deref()
+  let out_node = Node{kind: NodeKind.UnaryNode(op: op, node: ci), loc: node.loc}
+  match op {
+    "!" | "not" => {
+      if t.is_bool() || t.is_unknown() {
+        return out_node.with_typ(ExprType.Bool)
+      }
+      c.set_error(out_node, "invalid operation: ${op} (mismatched type ${t.display()})")
+    }
+    "+" | "-" => {
+      if t.is_number() {
+        return out_node.with_typ(t)
+      }
+      if t.is_unknown() {
+        return out_node.with_typ(ExprType.Any)
+      }
+      c.set_error(out_node, "invalid operation: ${op} (mismatched type ${t.display()})")
+    }
+    _ => c.set_error(out_node, "unknown operator (${op})")
+  }
+}
+
+fn maybe_compatible(l: ExprType, r: ExprType, pred: fn(ExprType) -> Bool) -> Bool {
+  (l.is_unknown() && (pred(r) || r.is_unknown())) || (r.is_unknown() && pred(l))
+}
+
+fn (var c: CheckerState) visit_binary(node: Node, op: Str, left: Node, right: Node) -> Node {
+  let cl = c.visit(left)
+  let cr = c.visit(right)
+  let l = cl.typ.deref()
+  let r = cr.typ.deref()
+  let out_node = Node{kind: NodeKind.BinaryNode(op: op, left: cl, right: cr), loc: node.loc}
+
+  match op {
+    "==" | "!=" => {
+      if cl.typ.comparable_to(cr.typ) {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    "or" | "||" | "and" | "&&" => {
+      if (l.is_bool() && r.is_bool()) || maybe_compatible(l, r, fn(t) { t.is_bool() }) {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    "<" | ">" | ">=" | "<=" => {
+      if (l.is_number() && r.is_number()) ||
+        (l.is_str() && r.is_str()) ||
+        (l.is_time() && r.is_time()) ||
+        (l.is_duration() && r.is_duration()) ||
+        maybe_compatible(l, r, fn(t) { t.is_number() || t.is_str() || t.is_time() || t.is_duration() }) {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    "+" => {
+      if l.is_number() && r.is_number() {
+        return out_node.with_typ(l.promote_numeric(r))
+      }
+      if l.is_str() && r.is_str() {
+        return out_node.with_typ(ExprType.Str)
+      }
+      if (l.is_time() && r.is_duration()) || (l.is_duration() && r.is_time()) {
+        return out_node.with_typ(ExprType.Time)
+      }
+      if l.is_duration() && r.is_duration() {
+        return out_node.with_typ(ExprType.Duration)
+      }
+      if maybe_compatible(l, r, fn(t) { t.is_number() || t.is_str() || t.is_time() || t.is_duration() }) {
+        return out_node.with_typ(ExprType.Any)
+      }
+    }
+    "-" => {
+      if l.is_number() && r.is_number() {
+        return out_node.with_typ(l.promote_numeric(r))
+      }
+      if l.is_time() && r.is_time() {
+        return out_node.with_typ(ExprType.Duration)
+      }
+      if l.is_time() && r.is_duration() {
+        return out_node.with_typ(ExprType.Time)
+      }
+      if l.is_duration() && r.is_duration() {
+        return out_node.with_typ(ExprType.Duration)
+      }
+      if maybe_compatible(l, r, fn(t) { t.is_number() || t.is_time() || t.is_duration() }) {
+        return out_node.with_typ(ExprType.Any)
+      }
+    }
+    "*" => {
+      if l.is_number() && r.is_number() {
+        return out_node.with_typ(l.promote_numeric(r))
+      }
+      if (l.is_number() && r.is_duration()) || (l.is_duration() && r.is_number()) || (l.is_duration() && r.is_duration()) {
+        return out_node.with_typ(ExprType.Duration)
+      }
+      if maybe_compatible(l, r, fn(t) { t.is_number() || t.is_duration() }) {
+        return out_node.with_typ(ExprType.Any)
+      }
+    }
+    "/" | "**" | "^" => {
+      if (l.is_number() && r.is_number()) || maybe_compatible(l, r, fn(t) { t.is_number() }) {
+        return out_node.with_typ(ExprType.Float)
+      }
+    }
+    "%" => {
+      if (l.is_int() && r.is_int()) || maybe_compatible(l, r, fn(t) { t.is_int() }) {
+        return out_node.with_typ(ExprType.Int)
+      }
+    }
+    "in" => {
+      if (l.is_str() || l.is_unknown()) && r.is_struct() {
+        return out_node.with_typ(ExprType.Bool)
+      }
+      if r.is_map() {
+        let rkey = r.map_key()
+        if !l.is_unknown() && !l.assignable_to(rkey) {
+          return c.set_error(out_node, "cannot use ${l.display()} as type ${rkey.display()} in map key")
+        }
+        return out_node.with_typ(ExprType.Bool)
+      }
+      if r.is_array() {
+        let relem = r.elem()
+        if !cl.typ.comparable_to(relem) {
+          return c.set_error(out_node, "cannot use ${l.display()} as type ${relem.display()} in array")
+        }
+        return out_node.with_typ(ExprType.Bool)
+      }
+      if r.is_unknown() {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    "matches" => {
+      if let NodeKind.StringNode(value: pat) = cr.kind {
+        match regexp.compile(pat) {
+          Ok(_) => ()
+          Err(e) => return c.set_error(out_node, e.display())
+        }
+      }
+      if ((l.is_str() || l.is_bytes()) && r.is_str()) || maybe_compatible(l, r, fn(t) { t.is_str() || t.is_bytes() }) {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    "contains" | "startsWith" | "endsWith" => {
+      if (l.is_str() && r.is_str()) || maybe_compatible(l, r, fn(t) { t.is_str() }) {
+        return out_node.with_typ(ExprType.Bool)
+      }
+    }
+    ".." => {
+      if (l.is_int() && r.is_int()) || maybe_compatible(l, r, fn(t) { t.is_int() }) {
+        return out_node.with_typ(ExprType.Array(elem: ExprType.Int))
+      }
+    }
+    "??" => {
+      let lt = cl.typ
+      let rt = cr.typ
+      if lt.is_nil() && !rt.is_nil() {
+        return out_node.with_typ(rt)
+      }
+      if !lt.is_nil() && rt.is_nil() {
+        return out_node.with_typ(lt)
+      }
+      if lt.is_nil() && rt.is_nil() {
+        return out_node.with_typ(ExprType.Nil)
+      }
+      if let ExprType.Optional(inner: inner) = lt {
+        if rt.assignable_to(inner) {
+          return out_node.with_typ(inner)
+        }
+      }
+      if rt.assignable_to(lt) {
+        return out_node.with_typ(lt)
+      }
+      return out_node.with_typ(ExprType.Any)
+    }
+    _ => return c.set_error(out_node, "unknown operator (${op})")
+  }
+
+  c.set_error(out_node, "invalid operation: ${op} (mismatched types ${l.display()} and ${r.display()})")
+}
+
+fn (var c: CheckerState) visit_member(
+  node: Node,
+  base_in: Node,
+  prop_in: Node,
+  optional: Bool,
+  is_method: Bool,
+) -> Node {
+  let disable_env = c.config.disabled.get("$env") ?? false
+  if !disable_env {
+    if let NodeKind.IdentifierNode(value: bname) = base_in.kind {
+      if bname == "$env" {
+        if let NodeKind.StringNode(value: pname) = prop_in.kind {
+          let strict = if optional { false } else { c.config.strict }
+          let t = c.ident_type(node, pname, strict, false)
+          let mnode = Node{
+            kind: NodeKind.MemberNode(node: base_in, property: prop_in, optional: optional, method: is_method),
+            loc: node.loc,
+            typ: t,
+          }
+          return mnode
+        }
+        return Node{
+          kind: NodeKind.MemberNode(node: base_in, property: prop_in, optional: optional, method: is_method),
+          loc: node.loc,
+          typ: ExprType.Any,
+        }
+      }
+    }
+  }
+
+  let base = c.visit(base_in)
+  let prop = c.visit(prop_in)
+  let out_node = Node{
+    kind: NodeKind.MemberNode(node: base, property: prop, optional: optional, method: is_method),
+    loc: node.loc,
+  }
+
+  if base.typ.is_unknown() {
+    return out_node.with_typ(ExprType.Any)
+  }
+
+  if let NodeKind.StringNode(value: pname) = prop.kind {
+    if base.typ.is_nil() {
+      return c.set_error(out_node, "type nil has no field ${pname}")
+    }
+    if let Some(msig) = builtin_type_method(base.typ, pname) {
+      return out_node.with_typ(ExprType.Func(sig: msig))
+    }
+  }
+
+  let bd = base.typ.deref()
+  match bd {
+    ExprType.Map(key: ktype, val: vtype, fields: fs, strict: is_strict) => {
+      let pd = prop.typ.deref()
+      if !pd.is_unknown() && !prop.typ.assignable_to(ktype) && !pd.assignable_to(ktype) {
+        let _ = c.set_error(prop, "cannot use ${prop.typ.display()} to get an element from ${bd.display()}")
+        return out_node.with_typ(ExprType.Any)
+      }
+      if let NodeKind.StringNode(value: pname) = prop.kind {
+        if let Some(ft) = fs.get(pname) {
+          return out_node.with_typ(ft)
+        }
+        if is_strict {
+          let _ = c.set_error(prop, "unknown field ${pname}")
+          return out_node.with_typ(ExprType.Any)
+        }
+      }
+      out_node.with_typ(vtype)
+    }
+    ExprType.Array(elem: el) => {
+      let pd = prop.typ.deref()
+      if !pd.is_int() && !pd.is_unknown() {
+        let _ = c.set_error(prop, "array elements can only be selected using an integer (got ${pd.display()})")
+        return out_node.with_typ(ExprType.Any)
+      }
+      out_node.with_typ(el)
+    }
+    ExprType.Struct(name: sname, fields: fs, methods: ms) => {
+      if let NodeKind.StringNode(value: pname) = prop.kind {
+        if let Some(ft) = fs.get(pname) {
+          return out_node.with_typ(ft)
+        }
+        if let Some(msig) = ms.get(pname) {
+          return out_node.with_typ(ExprType.Func(sig: msig))
+        }
+        if is_method {
+          return c.set_error(out_node, "type ${sname} has no method ${pname}")
+        }
+        return c.set_error(out_node, "type ${sname} has no field ${pname}")
+      }
+      c.set_error(out_node, "type ${bd.display()}[${prop.typ.display()}] is undefined")
+    }
+    _ => {
+      if let NodeKind.StringNode(value: pname) = prop.kind {
+        if is_method {
+          return c.set_error(out_node, "type ${bd.display()} has no method ${pname}")
+        }
+        return c.set_error(out_node, "type ${bd.display()} has no field ${pname}")
+      }
+      c.set_error(out_node, "type ${bd.display()}[${prop.typ.display()}] is undefined")
+    }
+  }
+}
+
+fn (var c: CheckerState) visit_list(xs: List[Node]) -> List[Node] {
+  var out: List[Node] = []
+  for x in xs {
+    out.push(c.visit(x))
+  }
+  out
+}
+
+fn (var c: CheckerState) visit_opt(n: Node?) -> Node? {
+  match n {
+    Some(x) => Some(c.visit(x))
+    None => None
+  }
+}
+
+fn (var c: CheckerState) visit_slice(
+  node: Node,
+  base_in: Node,
+  from_in: Node?,
+  to_in: Node?,
+  optional: Bool,
+) -> Node {
+  let base = c.visit(base_in)
+  let checked_from = c.visit_opt(from_in)
+  let checked_to = c.visit_opt(to_in)
+  let out_node = Node{
+    kind: NodeKind.SliceNode(node: base, from: checked_from, to: checked_to, optional: optional),
+    loc: node.loc,
+  }
+
+  if !base.typ.is_unknown() {
+    let bd = base.typ.deref()
+    if !bd.is_str() && !bd.is_array() && !bd.is_bytes() {
+      if !(optional && base.typ.is_nil()) {
+        return c.set_error(out_node, "cannot slice ${base.typ.display()}")
+      }
+    }
+  }
+
+  if let Some(f) = checked_from {
+    let fd = f.typ.deref()
+    if !fd.is_int() && !fd.is_unknown() {
+      let _ = c.set_error(f, "non-integer slice index ${fd.display()}")
+      return out_node.with_typ(ExprType.Any)
+    }
+  }
+  if let Some(t) = checked_to {
+    let td = t.typ.deref()
+    if !td.is_int() && !td.is_unknown() {
+      let _ = c.set_error(t, "non-integer slice index ${td.display()}")
+      return out_node.with_typ(ExprType.Any)
+    }
+  }
+
+  out_node.with_typ(base.typ)
+}
+
+fn (var c: CheckerState) visit_call(node: Node, callee_in: Node, args_in: List[Node]) -> Node {
+  let disable_env = c.config.disabled.get("$env") ?? false
+  if !disable_env {
+    if let NodeKind.IdentifierNode(value: cname) = callee_in.kind {
+      if cname == "$env" {
+        return c.set_error(node, "${c.config.env.display()} is not callable")
+      }
+    }
+  }
+
+  let callee = c.visit(callee_in)
+  let checked_args = c.visit_list(args_in)
+  let out_node = Node{
+    kind: NodeKind.CallNode(callee: callee, arguments: checked_args),
+    loc: node.loc,
+  }
+
+  if callee.typ.is_unknown() {
+    return out_node.with_typ(ExprType.Any)
+  }
+
+  let fn_name = match callee.kind {
+    NodeKind.IdentifierNode(value: n) => n
+    NodeKind.MemberNode(property: prop, ..) => match prop.kind {
+      NodeKind.StringNode(value: n) => n
+      _ => "function"
+    }
+    _ => "function"
+  }
+
+  if callee.typ.is_nil() {
+    return c.set_error(out_node, "${fn_name} is nil; cannot call nil as function")
+  }
+
+  match callee.typ.deref() {
+    ExprType.Func(sig: sig) => {
+      if !sig.overloads.is_empty() {
+        var last_err = ""
+        for ov in sig.overloads {
+          match c.check_sig_args(fn_name, ov.params, ov.ret, ov.variadic, checked_args) {
+            Ok(ret_t) => return out_node.with_typ(ret_t)
+            Err(msg) => last_err = msg
+          }
+        }
+        return c.set_error(out_node, last_err)
+      }
+      match c.check_sig_args(fn_name, sig.params, sig.ret, sig.variadic, checked_args) {
+        Ok(ret_t) => out_node.with_typ(ret_t)
+        Err(msg) => c.set_error(out_node, msg)
+      }
+    }
+    _ => c.set_error(out_node, "${callee.typ.display()} is not callable")
+  }
+}
+
+fn (c: CheckerState) check_sig_args(
+  name: Str,
+  params: List[ExprType],
+  ret: ExprType,
+  variadic: Bool,
+  args: List[Node],
+) -> ExprType ! Str {
+  let argc = args.len()
+  let param_count = params.len()
+  if variadic {
+    if argc < param_count - 1 {
+      return Err("not enough arguments to call ${name}")
+    }
+  } else {
+    if argc > param_count {
+      return Err("too many arguments to call ${name}")
+    }
+    if argc < param_count {
+      return Err("not enough arguments to call ${name}")
+    }
+  }
+
+  for (i, arg) in args.indexed() {
+    let expected = if variadic && i >= param_count - 1 {
+      params[param_count - 1].elem()
+    } else {
+      params[i]
+    }
+    if expected.is_float() && arg.typ.deref().is_int() {
+      continue
+    }
+    if arg.typ.is_nil() {
+      if expected.is_optional() || expected.is_unknown() || expected.is_map() || expected.is_array() || expected.is_bytes() {
+        continue
+      }
+      return Err("cannot use nil as argument (type ${expected.display()}) to call ${name}")
+    }
+    if !arg.typ.assignable_to(expected) && !arg.typ.deref().assignable_to(expected) {
+      return Err("cannot use ${arg.typ.display()} as argument (type ${expected.display()}) to call ${name}")
+    }
+  }
+  ret
+}
+
+fn (var c: CheckerState) push_pred_scope(col: ExprType, vars: List[VarScope] = []) {
+  c.pred_scopes.push(PredicateScope{collection: col, vars: vars})
+}
+
+fn (var c: CheckerState) pop_pred_scope() {
+  let _ = c.pred_scopes.pop()
+}
+
+fn (var c: CheckerState) visit_builtin(
+  node: Node,
+  name: Str,
+  args_in: List[Node],
+  throws: Bool,
+  map_body: Node?,
+  threshold: Int?,
+) -> Node {
+  match name {
+    "all" | "none" | "any" | "one" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, args_in[1]], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      if !pred.typ.is_bool() && !pred.typ.is_unknown() {
+        return c.set_error(out_n, "predicate should return boolean (got ${pred.typ.display()})")
+      }
+      out_n.with_typ(ExprType.Bool)
+    }
+    "filter" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, args_in[1]], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      if !pred.typ.is_bool() && !pred.typ.is_unknown() {
+        return c.set_error(out_n, "predicate should return boolean (got ${pred.typ.display()})")
+      }
+      let ret_t = if cd.is_unknown() { ExprType.Array(elem: ExprType.Any) } else { ExprType.Array(elem: cd.elem()) }
+      out_n.with_typ(ret_t)
+    }
+    "map" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, args_in[1]], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd, [VarScope{name: "index", typ: ExprType.Int}])
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      out_n.with_typ(ExprType.Array(elem: pred.typ))
+    }
+    "count" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      if args_in.len() == 1 {
+        if !cd.is_unknown() && !cd.elem().is_bool() && !cd.elem().is_unknown() {
+          let out_n = Node{
+            kind: NodeKind.BuiltinNode(name: name, arguments: [col], throws: throws, map_body: map_body, threshold: threshold),
+            loc: node.loc,
+          }
+          return c.set_error(out_n, "predicate should return boolean (got ${cd.elem().display()})")
+        }
+        return Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+          typ: ExprType.Int,
+        }
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      if !pred.typ.is_bool() && !pred.typ.is_unknown() {
+        return c.set_error(out_n, "predicate should return boolean (got ${pred.typ.display()})")
+      }
+      out_n.with_typ(ExprType.Int)
+    }
+    "sum" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      if args_in.len() == 2 {
+        c.push_pred_scope(cd)
+        let pred = c.visit(args_in[1])
+        c.pop_pred_scope()
+        return Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+          typ: pred.typ,
+        }
+      }
+      let ret_t = if cd.is_unknown() { ExprType.Any } else { cd.elem() }
+      Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+        typ: ret_t,
+      }
+    }
+    "find" | "findLast" | "findIndex" | "findLastIndex" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, args_in[1]], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      if !pred.typ.is_bool() && !pred.typ.is_unknown() {
+        return c.set_error(out_n, "predicate should return boolean (got ${pred.typ.display()})")
+      }
+      let ret_t = if name == "findIndex" || name == "findLastIndex" {
+        ExprType.Int
+      } else if cd.is_unknown() {
+        ExprType.Any
+      } else {
+        cd.elem()
+      }
+      out_n.with_typ(ret_t)
+    }
+    "groupBy" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col, args_in[1]], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      let elem_arr = ExprType.Array(elem: if cd.is_unknown() { ExprType.Any } else { cd.elem() })
+      Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: [col, pred], throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+        typ: ExprType.Map(key: pred.typ, val: elem_arr, fields: {}, strict: false),
+      }
+    }
+    "sortBy" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col] + args_in[1..], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      c.push_pred_scope(cd)
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      var new_args = [col, pred]
+      if args_in.len() == 3 {
+        let ord = c.visit(args_in[2])
+        new_args.push(ord)
+        let od = ord.typ.deref()
+        if !od.is_str() && !od.is_unknown() {
+          let out_n = Node{
+            kind: NodeKind.BuiltinNode(name: name, arguments: new_args, throws: throws, map_body: map_body, threshold: threshold),
+            loc: node.loc,
+          }
+          return c.set_error(out_n, "sortBy order argument must be a string (got ${od.display()})")
+        }
+      }
+      Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: new_args, throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+        typ: cd,
+      }
+    }
+    "reduce" => {
+      let col = c.visit(args_in[0])
+      let cd = col.typ.deref()
+      if !cd.is_array() && !cd.is_unknown() {
+        let out_n = Node{
+          kind: NodeKind.BuiltinNode(name: name, arguments: [col] + args_in[1..], throws: throws, map_body: map_body, threshold: threshold),
+          loc: node.loc,
+        }
+        return c.set_error(out_n, "builtin ${name} takes only array (got ${cd.display()})")
+      }
+      var init_t = ExprType.Any
+      var checked_init: Node? = None
+      if args_in.len() == 3 {
+        let ci = c.visit(args_in[2])
+        checked_init = Some(ci)
+        init_t = ci.typ
+      }
+      c.push_pred_scope(cd, [VarScope{name: "index", typ: ExprType.Int}, VarScope{name: "acc", typ: init_t}])
+      let pred = c.visit(args_in[1])
+      c.pop_pred_scope()
+      var new_args = [col, pred]
+      if let Some(ci) = checked_init {
+        new_args.push(ci)
+      }
+      Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: new_args, throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+        typ: pred.typ,
+      }
+    }
+    "get" => c.check_builtin_get(node, args_in, throws, map_body, threshold)
+    _ => {
+      let checked_args = c.visit_list(args_in)
+      let out_n = Node{
+        kind: NodeKind.BuiltinNode(name: name, arguments: checked_args, throws: throws, map_body: map_body, threshold: threshold),
+        loc: node.loc,
+      }
+      let arg_types = checked_args.map(fn(a) { a.typ })
+      match check_builtin_call(name, arg_types) {
+        Ok(ret_t) => out_n.with_typ(ret_t)
+        Err(msg) => c.set_error(out_n, msg)
+      }
+    }
+  }
+}
+
+fn (var c: CheckerState) check_builtin_get(
+  node: Node,
+  args_in: List[Node],
+  throws: Bool,
+  map_body: Node?,
+  threshold: Int?,
+) -> Node {
+  if args_in.len() != 2 {
+    let checked = c.visit_list(args_in)
+    let out_n = Node{
+      kind: NodeKind.BuiltinNode(name: "get", arguments: checked, throws: throws, map_body: map_body, threshold: threshold),
+      loc: node.loc,
+    }
+    return c.set_error(out_n, "invalid number of arguments (expected 2, got ${args_in.len()})")
+  }
+  let base = c.visit(args_in[0])
+  let prop = c.visit(args_in[1])
+  let out_n = Node{
+    kind: NodeKind.BuiltinNode(name: "get", arguments: [base, prop], throws: throws, map_body: map_body, threshold: threshold),
+    loc: node.loc,
+  }
+  let disable_env = c.config.disabled.get("$env") ?? false
+  if !disable_env {
+    if let NodeKind.IdentifierNode(value: id) = base.kind {
+      if id == "$env" {
+        if let NodeKind.StringNode(value: key) = prop.kind {
+          return out_n.with_typ(c.config.env.env_get(key) ?? ExprType.Any)
+        }
+        return out_n.with_typ(ExprType.Any)
+      }
+    }
+  }
+  if base.typ.is_unknown() {
+    return out_n.with_typ(ExprType.Any)
+  }
+  let bd = base.typ.deref()
+  let pd = prop.typ.deref()
+  match bd {
+    ExprType.Array(elem: el) => {
+      if !pd.is_int() && !pd.is_unknown() {
+        return c.set_error(out_n, "non-integer slice index ${pd.display()}")
+      }
+      out_n.with_typ(el)
+    }
+    ExprType.Map(key: ktype, val: vtype, fields: fs, ..) => {
+      if !pd.is_unknown() && !prop.typ.assignable_to(ktype) && !pd.assignable_to(ktype) {
+        return c.set_error(out_n, "cannot use ${pd.display()} to get an element from ${bd.display()}")
+      }
+      if let NodeKind.StringNode(value: pname) = prop.kind {
+        if let Some(ft) = fs.get(pname) {
+          return out_n.with_typ(ft)
+        }
+      }
+      out_n.with_typ(vtype)
+    }
+    ExprType.Struct(fields: fs, ..) => {
+      if let NodeKind.StringNode(value: pname) = prop.kind {
+        if let Some(ft) = fs.get(pname) {
+          return out_n.with_typ(ft)
+        }
+      }
+      out_n.with_typ(ExprType.Any)
+    }
+    _ => c.set_error(out_n, "type ${bd.display()} does not support indexing")
+  }
+}
+
+fn (var c: CheckerState) visit_closure(node: Node, body: Node) -> Node {
+  let cb = c.visit(body)
+  Node{kind: NodeKind.ClosureNode(body: cb), loc: node.loc, typ: cb.typ}
+}
+
+fn (var c: CheckerState) visit_pointer(node: Node, name: Str) -> Node {
+  if c.pred_scopes.is_empty() {
+    return c.set_error(node, "cannot use pointer accessor outside predicate")
+  }
+  let scope = c.pred_scopes[c.pred_scopes.len() - 1]
+  if name.is_empty() {
+    if scope.collection.is_unknown() {
+      return node.with_typ(ExprType.Any)
+    }
+    if scope.collection.is_array() {
+      return node.with_typ(scope.collection.elem())
+    }
+    return c.set_error(node, "cannot use ${scope.collection.display()} as array")
+  }
+  for v in scope.vars {
+    if v.name == name {
+      return node.with_typ(v.typ)
+    }
+  }
+  c.set_error(node, "unknown pointer #${name}")
+}
+
+fn (var c: CheckerState) visit_pipe(
+  node: Node,
+  left_in: Node,
+  name: Str,
+  args_in: List[Node],
+  is_builtin: Bool,
+) -> Node {
+  if is_builtin {
+    let bn = c.visit_builtin(node, name, [left_in] + args_in, false, None, None)
+    if let NodeKind.BuiltinNode(arguments: checked_args, ..) = bn.kind {
+      return Node{
+        kind: NodeKind.PipeNode(left: checked_args[0], name: name, arguments: checked_args[1..], is_builtin: true),
+        loc: node.loc,
+        typ: bn.typ,
+      }
+    }
+    return bn
+  }
+  let callee = Node{kind: NodeKind.IdentifierNode(value: name), loc: node.loc}
+  let cn = c.visit_call(node, callee, [left_in] + args_in)
+  if let NodeKind.CallNode(arguments: checked_args, ..) = cn.kind {
+    return Node{
+      kind: NodeKind.PipeNode(left: checked_args[0], name: name, arguments: checked_args[1..], is_builtin: false),
+      loc: node.loc,
+      typ: cn.typ,
+    }
+  }
+  cn
+}
+
+fn (var c: CheckerState) visit_sequence(node: Node, ns: List[Node]) -> Node {
+  if ns.is_empty() {
+    return c.set_error(node, "empty sequence expression")
+  }
+  var checked: List[Node] = []
+  var last_t = ExprType.Any
+  for n in ns {
+    let cn = c.visit(n)
+    last_t = cn.typ
+    checked.push(cn)
+  }
+  Node{kind: NodeKind.SequenceNode(nodes: checked), loc: node.loc, typ: last_t}
+}
+
+fn (var c: CheckerState) visit_var_decl(node: Node, name: Str, val_in: Node, expr_in: Node) -> Node {
+  if c.config.env.env_get(name) is Some(_) {
+    return c.set_error(node, "cannot redeclare ${name}")
+  }
+  if c.config.functions.get(name) is Some(_) {
+    return c.set_error(node, "cannot redeclare function ${name}")
+  }
+  let is_disabled = c.config.disabled.get(name) ?? false
+  if is_builtin_name(name) && !is_disabled {
+    return c.set_error(node, "cannot redeclare builtin ${name}")
+  }
+  if c.lookup_var(name) is Some(_) {
+    return c.set_error(node, "cannot redeclare variable ${name}")
+  }
+  let val = c.visit(val_in)
+  c.var_scopes.push(VarScope{name: name, typ: val.typ})
+  let expr = c.visit(expr_in)
+  let _ = c.var_scopes.pop()
+  Node{
+    kind: NodeKind.VariableDeclaratorNode(name: name, value: val, expr: expr),
+    loc: node.loc,
+    typ: expr.typ,
+  }
+}
+
+fn (var c: CheckerState) visit_conditional(
+  node: Node,
+  ternary: Bool,
+  cond_in: Node,
+  e1_in: Node,
+  e2_in: Node,
+) -> Node {
+  let cond = c.visit(cond_in)
+  let cd = cond.typ.deref()
+  if !cd.is_bool() && !cd.is_unknown() {
+    let out_n = Node{kind: NodeKind.ConditionalNode(ternary: ternary, cond: cond, exp1: e1_in, exp2: e2_in), loc: node.loc}
+    return c.set_error(cond, "non-bool expression (type ${cd.display()}) used as condition") with {kind: out_n.kind}
+  }
+  let e1 = c.visit(e1_in)
+  let e2 = c.visit(e2_in)
+  let t1 = e1.typ
+  let t2 = e2.typ
+  let out_t = if t1.is_nil() && !t2.is_nil() {
+    t2
+  } else if !t1.is_nil() && t2.is_nil() {
+    t1
+  } else if t1.is_nil() && t2.is_nil() {
+    ExprType.Nil
+  } else if t1.assignable_to(t2) {
+    if t1.is_array() && t2.is_array() {
+      let el1 = t1.elem()
+      let el2 = t2.elem()
+      if !el1.assignable_to(el2) || !el2.assignable_to(el1) {
+        ExprType.Array(elem: ExprType.Any)
+      } else {
+        t1
+      }
+    } else {
+      t1
+    }
+  } else {
+    ExprType.Any
+  }
+  Node{kind: NodeKind.ConditionalNode(ternary: ternary, cond: cond, exp1: e1, exp2: e2), loc: node.loc, typ: out_t}
+}
+
+fn (var c: CheckerState) visit_array(node: Node, xs: List[Node]) -> Node {
+  if xs.is_empty() {
+    return Node{kind: NodeKind.ArrayNode(nodes: []), loc: node.loc, typ: ExprType.Array(elem: ExprType.Any)}
+  }
+  var checked: List[Node] = []
+  var same = true
+  var first_t = ExprType.Any
+  for (i, x) in xs.indexed() {
+    let cx = c.visit(x)
+    if i == 0 {
+      first_t = cx.typ
+    } else if cx.typ != first_t {
+      same = false
+    }
+    checked.push(cx)
+  }
+  let elem_t = if same { first_t } else { ExprType.Any }
+  Node{kind: NodeKind.ArrayNode(nodes: checked), loc: node.loc, typ: ExprType.Array(elem: elem_t)}
+}
+
+fn (var c: CheckerState) visit_map(node: Node, ps: List[PairNode]) -> Node {
+  var checked: List[PairNode] = []
+  var fields: Map[Str, ExprType] = {}
+  for p in ps {
+    let ck = c.visit(p.key)
+    let cv = c.visit(p.value)
+    if let NodeKind.StringNode(value: kname) = ck.kind {
+      fields.put(kname, cv.typ)
+    }
+    checked.push(PairNode{loc: p.loc, key: ck, value: cv})
+  }
+  Node{
+    kind: NodeKind.MapNode(pairs: checked),
+    loc: node.loc,
+    typ: ExprType.Map(key: ExprType.Str, val: ExprType.Any, fields: fields, strict: false),
+  }
+}

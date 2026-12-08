@@ -1,0 +1,29 @@
+// Ported Levenshtein distance tests from lithammer/fuzzysearch/fuzzy/levenshtein_test.go.
+
+test "levenshtein distance" {
+  let dbg_text = DE_BELLO_GALLICO.trim_end()
+  let cases: List[(Str, Str, Int)] = [
+    ("zazz", dbg_text + " zazz", 1544),
+    ("zazz", "zazz " + dbg_text, 1544),
+    ("a", "a", 0),
+    ("ab", "ab", 0),
+    ("ab", "aa", 1),
+    ("ab", "aaa", 2),
+    ("bbb", "a", 3),
+    ("kitten", "sitting", 3),
+    ("ёлка", "ёлочка", 2),
+    ("ветер", "ёлочка", 6),
+    ("中国", "中华人民共和国", 5),
+    ("日本", "中华人民共和国", 7),
+    ("", "", 0),
+    ("", "abc", 3),
+    ("abc", "", 3),
+  ]
+  for (s, t, wanted) in cases {
+    expect(levenshtein_distance(s, t)) == wanted
+  }
+}
+
+test "levenshtein symmetry property" for a: Str, b: Str {
+  expect(levenshtein_distance(a, b)) == levenshtein_distance(b, a)
+}

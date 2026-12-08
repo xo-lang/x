@@ -1,0 +1,530 @@
+// Core routing context, method registry, handler/middleware types, and route descriptors.
+
+use std/http
+
+/// Function type for chi HTTP handlers.
+///
+/// Accepts both pure closures and closures capturing shared synchronization
+/// handles (`Mutex`, `Chan`, `Atomic`).
+pub type Handler = fn(http.Request) -> http.Response uses sync
+
+/// Function type for chi HTTP middlewares.
+pub type Middleware = fn(Handler) -> Handler uses sync
+
+/// Errors produced by chi pattern validation, routing setup, and traversal.
+pub enum ChiErr {
+  InvalidPattern(msg: Str)
+  UnsupportedMethod(method: Str)
+  RouteConflict(msg: Str)
+  LateMiddleware(msg: Str)
+  SelfMount(msg: Str)
+  AlreadyMounted(pattern: Str)
+  WalkStopped(msg: Str)
+} derive Debug, Eq
+
+/// Formats a `ChiErr` into a human-readable error message.
+pub fn (e: ChiErr) display() -> Str {
+  match e {
+    ChiErr.InvalidPattern(msg) => "chi: invalid pattern: ${msg}"
+    ChiErr.UnsupportedMethod(method) => "chi: unsupported method: ${method}"
+    ChiErr.RouteConflict(msg) => "chi: route conflict: ${msg}"
+    ChiErr.LateMiddleware(msg) => "chi: ${msg}"
+    ChiErr.SelfMount(msg) => "chi: ${msg}"
+    ChiErr.AlreadyMounted(pattern) => "chi: attempting to Mount() a handler on an existing path, '${pattern}'"
+    ChiErr.WalkStopped(msg) => msg
+  }
+}
+
+/// Bitmask constants matching go-chi/chi/v5 HTTP method flags.
+pub const M_STUB: Int = 1
+pub const M_CONNECT: Int = 2
+pub const M_DELETE: Int = 4
+pub const M_GET: Int = 8
+pub const M_HEAD: Int = 16
+pub const M_OPTIONS: Int = 32
+pub const M_PATCH: Int = 64
+pub const M_POST: Int = 128
+pub const M_PUT: Int = 256
+pub const M_QUERY: Int = 512
+pub const M_TRACE: Int = 1024
+
+/// Default bitmask covering all built-in HTTP methods.
+pub const M_ALL: Int = M_CONNECT | M_DELETE | M_GET | M_HEAD | M_OPTIONS | M_PATCH | M_POST | M_PUT | M_QUERY | M_TRACE
+
+/// Built-in HTTP method names mapped to their bitmask flags.
+pub const STANDARD_METHODS: Map[Str, Int] = {
+  "CONNECT": M_CONNECT,
+  "DELETE": M_DELETE,
+  "GET": M_GET,
+  "HEAD": M_HEAD,
+  "OPTIONS": M_OPTIONS,
+  "PATCH": M_PATCH,
+  "POST": M_POST,
+  "PUT": M_PUT,
+  "QUERY": M_QUERY,
+  "TRACE": M_TRACE,
+}
+
+/// Built-in HTTP method bitmask flags mapped back to their names.
+pub const STANDARD_METHOD_NAMES: Map[Int, Str] = {
+  M_CONNECT: "CONNECT",
+  M_DELETE: "DELETE",
+  M_GET: "GET",
+  M_HEAD: "HEAD",
+  M_OPTIONS: "OPTIONS",
+  M_PATCH: "PATCH",
+  M_POST: "POST",
+  M_PUT: "PUT",
+  M_QUERY: "QUERY",
+  M_TRACE: "TRACE",
+}
+
+struct MethodTable {
+  methods: Map[Str, Int]
+  names: Map[Int, Str]
+  all_mask: Int
+  next_bit: Int
+}
+
+/// Thread-safe registry of standard and custom HTTP method bitmasks for a router tree.
+pub struct MethodRegistry {
+  state: Mutex[MethodTable]
+}
+
+/// Creates a `MethodRegistry` pre-populated with all standard HTTP methods.
+pub fn new_method_registry() -> MethodRegistry {
+  MethodRegistry{
+    state: Mutex.new(MethodTable{
+      methods: STANDARD_METHODS.clone(),
+      names: STANDARD_METHOD_NAMES.clone(),
+      all_mask: M_ALL,
+      next_bit: 11,
+    }),
+  }
+}
+
+/// Registers a custom HTTP method (normalized to uppercase) on this registry.
+pub fn (reg: MethodRegistry) register(method: Str) -> Int {
+  let upper = method.trim().to_upper()
+  if upper.is_empty() {
+    fault("chi: HTTP method cannot be empty")
+  }
+  reg.state.with(fn(var tbl: MethodTable) -> Int {
+    match tbl.methods.get(upper) {
+      Some(existing) => existing
+      None => {
+        if tbl.next_bit > 62 {
+          fault("chi: max number of methods reached (62)")
+        }
+        let bit = 1 << tbl.next_bit
+        tbl.next_bit += 1
+        tbl.methods[upper] = bit
+        tbl.names[bit] = upper
+        tbl.all_mask = tbl.all_mask | bit
+        bit
+      }
+    }
+  })
+}
+
+/// Looks up the bitmask for an HTTP method name, or `None` if unsupported.
+pub fn (reg: MethodRegistry) lookup(method: Str) -> Int? {
+  reg.state.with_read(fn(tbl: MethodTable) -> Int? {
+    tbl.methods.get(method)
+  })
+}
+
+/// Returns the HTTP method name for a bitmask flag, or `""` if unknown.
+pub fn (reg: MethodRegistry) name_of(bit: Int) -> Str {
+  reg.state.with_read(fn(tbl: MethodTable) -> Str {
+    tbl.names.get(bit) ?? ""
+  })
+}
+
+/// Returns the combined bitmask of all registered methods (standard + custom).
+pub fn (reg: MethodRegistry) all_mask() -> Int {
+  reg.state.with_read(fn(tbl: MethodTable) -> Int {
+    tbl.all_mask
+  })
+}
+
+/// Returns a deterministic list of all registered method bits in registration order.
+pub fn (reg: MethodRegistry) all_method_bits() -> List[Int] {
+  reg.state.with_read(fn(tbl: MethodTable) -> List[Int] {
+    var out: List[Int] = [
+      M_CONNECT,
+      M_DELETE,
+      M_GET,
+      M_HEAD,
+      M_OPTIONS,
+      M_PATCH,
+      M_POST,
+      M_PUT,
+      M_QUERY,
+      M_TRACE,
+    ]
+    var b = 11
+    while b < tbl.next_bit {
+      out.push(1 << b)
+      b += 1
+    }
+    out
+  })
+}
+
+/// Copies any custom methods from `other` into `self`.
+pub fn (reg: MethodRegistry) merge_from(other: MethodRegistry) {
+  let extra = other.state.with_read(fn(tbl: MethodTable) -> List[Str] {
+    var names: List[Str] = []
+    var b = 11
+    while b < tbl.next_bit {
+      match tbl.names.get(1 << b) {
+        Some(name) => names.push(name)
+        None => ()
+      }
+      b += 1
+    }
+    names
+  })
+  for name in extra {
+    reg.register(name)
+  }
+}
+
+/// Ordered key/value pairs tracking URL routing parameters.
+pub struct RouteParams {
+  pub keys: List[Str]
+  pub values: List[Str]
+} derive Debug, Eq
+
+/// Returns an empty `RouteParams`.
+pub fn new_route_params() -> RouteParams {
+  RouteParams{keys: [], values: []}
+}
+
+/// Appends a URL parameter key/value pair to the end of `self`.
+pub fn (var s: RouteParams) add(key: Str, value: Str) {
+  s.keys.push(key)
+  s.values.push(value)
+}
+
+/// Returns the most recently added parameter value for `key`, or `""` if absent.
+pub fn (s: RouteParams) get(key: Str) -> Str {
+  var i = s.keys.len() - 1
+  while i >= 0 {
+    if s.keys[i] == key {
+      return s.values[i]
+    }
+    i -= 1
+  }
+  ""
+}
+
+/// Clears all parameter keys and values in place.
+pub fn (var s: RouteParams) reset() {
+  s.keys = []
+  s.values = []
+}
+
+/// Returns an independent copy of `self`.
+pub fn (s: RouteParams) clone() -> RouteParams {
+  RouteParams{keys: s.keys.clone(), values: s.values.clone()}
+}
+
+/// Composed handler paired with its endpoint handler and middleware chain.
+pub struct ChainHandler {
+  pub endpoint: Handler
+  pub chain_fn: Handler
+  pub middlewares: List[Middleware]
+}
+
+/// Calls the composed middleware chain on `req`.
+pub fn (c: ChainHandler) call(req: http.Request) -> http.Response {
+  let f = c.chain_fn
+  f(req)
+}
+
+/// Returns `c` as a `Handler` closure.
+pub fn (c: ChainHandler) handler() -> Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    c.call(req)
+  }
+}
+
+/// Route entry returned by inspecting a router's routing tree.
+pub struct Route {
+  pub sub_routes: Routes?
+  pub handlers: Map[Str, Handler]
+  pub chains: Map[Str, ChainHandler]
+  pub pattern: Str
+}
+
+/// Read/inspection interface implemented by routers (`Mux`) so middlewares
+/// and `RouteContext` can traverse routes without circular dependencies.
+pub interface Routes {
+  fn routes(self) -> List[Route]
+  fn middlewares(self) -> List[Middleware]
+  fn matches(self, rctx: RouteContext, method: Str, path: Str) -> Bool
+  fn find(self, rctx: RouteContext, method: Str, path: Str) -> Str
+}
+
+/// Mutable routing state held inside a shared `RouteContext`.
+pub struct RouteContextState {
+  pub routes: Routes?
+  pub route_path: Str
+  pub route_method: Str
+  pub url_params: RouteParams
+  pub route_params: RouteParams
+  pub route_pattern: Str
+  pub route_patterns: List[Str]
+  pub methods_allowed: List[Int]
+  pub method_names_allowed: List[Str]
+  pub method_not_allowed: Bool
+}
+
+/// Shared request routing context, mirroring `*chi.Context` in Go.
+///
+/// Copies of a `RouteContext` share the same underlying synchronized state so
+/// middlewares, subrouters, and callers observe routing mutations consistently.
+pub struct RouteContext {
+  state: Mutex[RouteContextState]
+}
+
+fn empty_route_context_state() -> RouteContextState {
+  RouteContextState{
+    routes: None,
+    route_path: "",
+    route_method: "",
+    url_params: new_route_params(),
+    route_params: new_route_params(),
+    route_pattern: "",
+    route_patterns: [],
+    methods_allowed: [],
+    method_names_allowed: [],
+    method_not_allowed: false,
+  }
+}
+
+/// Allocates a fresh `RouteContext` for a request or `matches`/`find` probe.
+pub fn new_route_context() -> RouteContext {
+  RouteContext{state: Mutex.new(empty_route_context_state())}
+}
+
+/// Context key under which `RouteContext` is stored on `http.Request`.
+pub fn route_ctx_key() -> http.Key[RouteContext] {
+  http.key("chi.RouteContext")
+}
+
+/// Optional context key storing an explicit unescaped raw path on `http.Request`.
+pub fn raw_path_key() -> http.Key[Str] {
+  http.key("chi.RawPath")
+}
+
+/// Optional context key storing matched path parameters on `http.Request`.
+pub fn path_values_key() -> http.Key[Map[Str, Str]] {
+  http.key("chi.PathValues")
+}
+
+/// Optional context key storing the full matched route pattern on `http.Request`.
+pub fn pattern_key() -> http.Key[Str] {
+  http.key("chi.Pattern")
+}
+
+/// Retrieves the `RouteContext` stored on `req`, if present.
+pub fn route_context(req: http.Request) -> RouteContext? {
+  req.value(route_ctx_key())
+}
+
+/// Returns a copy of `req` carrying `rctx` under `route_ctx_key()`.
+pub fn with_route_context(req: http.Request, rctx: RouteContext) -> http.Request {
+  req.with_value(route_ctx_key(), rctx)
+}
+
+/// Returns a copy of `req` carrying an explicit raw path for routing percent-encoded segments.
+pub fn with_raw_path(req: http.Request, raw_path: Str) -> http.Request {
+  req.with_value(raw_path_key(), raw_path)
+}
+
+/// Returns the URL parameter named `key` from `req`'s `RouteContext`, or `""` if missing.
+pub fn url_param(req: http.Request, key: Str) -> Str {
+  match route_context(req) {
+    Some(rctx) => rctx.url_param(key)
+    None => ""
+  }
+}
+
+/// Returns the URL parameter named `key` from `rctx`, or `""` when `rctx` is `None`.
+pub fn url_param_from_ctx(rctx: RouteContext?, key: Str) -> Str {
+  match rctx {
+    Some(ctx) => ctx.url_param(key)
+    None => ""
+  }
+}
+
+/// Returns the matched full route pattern recorded on `req`, or `""` if none.
+pub fn request_pattern(req: http.Request) -> Str {
+  req.value(pattern_key()) ?? ""
+}
+
+/// Returns a matched path parameter stored via `set_path_values` on `req`.
+pub fn path_value(req: http.Request, key: Str) -> Str {
+  match req.value(path_values_key()) {
+    Some(m) => m.get(key) ?? ""
+    None => url_param(req, key)
+  }
+}
+
+/// Resets `self` to its initial empty routing state.
+pub fn (x: RouteContext) reset() {
+  x.state.with(fn(var s: RouteContextState) {
+    s.routes = None
+    s.route_path = ""
+    s.route_method = ""
+    s.route_patterns = []
+    s.url_params.reset()
+    s.route_pattern = ""
+    s.route_params.reset()
+    s.method_not_allowed = false
+    s.methods_allowed = []
+    s.method_names_allowed = []
+  })
+}
+
+/// Returns an independent `RouteContext` snapshot detached from `self`.
+pub fn (x: RouteContext) clone() -> RouteContext {
+  let snap = x.state.with_read(fn(s: RouteContextState) -> RouteContextState {
+    RouteContextState{
+      routes: s.routes,
+      route_path: s.route_path,
+      route_method: s.route_method,
+      url_params: s.url_params.clone(),
+      route_params: s.route_params.clone(),
+      route_pattern: s.route_pattern,
+      route_patterns: s.route_patterns.clone(),
+      methods_allowed: s.methods_allowed.clone(),
+      method_names_allowed: s.method_names_allowed.clone(),
+      method_not_allowed: s.method_not_allowed,
+    }
+  })
+  RouteContext{state: Mutex.new(snap)}
+}
+
+/// Runs `f` with read/write access to the underlying `RouteContextState`.
+pub fn (x: RouteContext) with_state[R, fx: Effects](f: fn(var RouteContextState) -> R uses fx) -> R uses fx {
+  x.state.with(f)
+}
+
+/// Runs `f` with read-only access to the underlying `RouteContextState`.
+pub fn (x: RouteContext) with_state_read[R, fx: Effects](f: fn(RouteContextState) -> R uses fx) -> R uses fx {
+  x.state.with_read(f)
+}
+
+/// Returns the URL parameter value for `key` from `self`, or `""`.
+pub fn (x: RouteContext) url_param(key: Str) -> Str {
+  x.state.with_read(fn(s: RouteContextState) -> Str {
+    s.url_params.get(key)
+  })
+}
+
+/// Appends a URL parameter `key`/`value` to `URLParams`.
+pub fn (x: RouteContext) add_url_param(key: Str, value: Str) {
+  x.state.with(fn(var s: RouteContextState) {
+    s.url_params.add(key, value)
+  })
+}
+
+/// Returns the current `route_path`.
+pub fn (x: RouteContext) route_path() -> Str {
+  x.state.with_read(fn(s: RouteContextState) -> Str { s.route_path })
+}
+
+/// Sets `route_path`.
+pub fn (x: RouteContext) set_route_path(path: Str) {
+  x.state.with(fn(var s: RouteContextState) { s.route_path = path })
+}
+
+/// Returns the current `route_method`.
+pub fn (x: RouteContext) route_method() -> Str {
+  x.state.with_read(fn(s: RouteContextState) -> Str { s.route_method })
+}
+
+/// Sets `route_method`.
+pub fn (x: RouteContext) set_route_method(method: Str) {
+  x.state.with(fn(var s: RouteContextState) { s.route_method = method })
+}
+
+/// Returns the active `Routes` tree attached to this context, if any.
+pub fn (x: RouteContext) routes() -> Routes? {
+  x.state.with_read(fn(s: RouteContextState) -> Routes? { s.routes })
+}
+
+/// Sets the active `Routes` tree on this context.
+pub fn (x: RouteContext) set_routes(routes: Routes?) {
+  x.state.with(fn(var s: RouteContextState) { s.routes = routes })
+}
+
+/// Returns a copy of the current `URLParams`.
+pub fn (x: RouteContext) url_params() -> RouteParams {
+  x.state.with_read(fn(s: RouteContextState) -> RouteParams { s.url_params.clone() })
+}
+
+/// Returns a copy of `route_patterns` accumulated so far.
+pub fn (x: RouteContext) route_patterns() -> List[Str] {
+  x.state.with_read(fn(s: RouteContextState) -> List[Str] { s.route_patterns.clone() })
+}
+
+/// Replaces all occurrences of `"/*/"` with `"/"`, handling consecutive wildcards.
+pub fn replace_wildcards(p: Str) -> Str {
+  var out = p
+  while out.contains("/*/") {
+    out = out.replace("/*/", "/")
+  }
+  out
+}
+
+/// Builds the full routing pattern string for the current point in routing.
+pub fn (x: RouteContext) route_pattern() -> Str {
+  let patterns = x.state.with_read(fn(s: RouteContextState) -> List[Str] {
+    s.route_patterns.clone()
+  })
+  var pattern = patterns.join("")
+  pattern = replace_wildcards(pattern)
+  if pattern != "/" {
+    if pattern.ends_with("//") {
+      pattern = pattern[0..pattern.len() - 2]
+    }
+    if pattern.ends_with("/") {
+      pattern = pattern[0..pattern.len() - 1]
+    }
+  }
+  pattern
+}
+
+/// Builds a fresh `http.Request` preserving the unescaped path segment if `%2f` or similar appears.
+pub fn new_request(method: Str, target: Str, headers: Map[Str, Str] = {}, body: Bytes = b"") -> http.Request {
+  let req = http.new_request(method, target, headers, body)
+  // Extract raw path portion (before '?' or '#') if target starts with '/' or has scheme.
+  let raw_p = extract_raw_path(target)
+  if raw_p != "" {
+    return req.with_value(raw_path_key(), raw_p)
+  }
+  req
+}
+
+fn extract_raw_path(target: Str) -> Str {
+  var p = target
+  if let Some(scheme_idx) = p.find("://") {
+    let rest = p[scheme_idx + 3..]
+    match rest.find("/") {
+      Some(slash_idx) => p = rest[slash_idx..]
+      None => return ""
+    }
+  }
+  if let Some(q_idx) = p.find("?") {
+    p = p[0..q_idx]
+  }
+  if let Some(f_idx) = p.find("#") {
+    p = p[0..f_idx]
+  }
+  p
+}

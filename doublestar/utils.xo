@@ -1,0 +1,316 @@
+// Pattern splitting, escaping, brace scanning, and merge helpers.
+
+const UT_SLASH: UInt8 = 47
+const UT_BACKSLASH: UInt8 = 92
+const UT_STAR: UInt8 = 42
+const UT_QMARK: UInt8 = 63
+const UT_LBRACK: UInt8 = 91
+const UT_RBRACK: UInt8 = 93
+const UT_LBRACE: UInt8 = 123
+const UT_RBRACE: UInt8 = 125
+const UT_COMMA: UInt8 = 44
+
+/// Splits `p` into `(base, pattern)` at the last `'/'` before any unescaped
+/// meta character (`*?[{`). Meta characters in `base` are unescaped.
+///
+/// Returns `(".", p)` when no slash appears before the first meta character,
+/// or `("/", p[1..])` when the pattern begins with `'/'`.
+pub fn split_pattern(p: Str) -> (Str, Str) {
+  let bytes = p.bytes()
+  let l = bytes.len()
+  var split_idx = -1
+  var i = 0
+  while i < l {
+    let c = bytes[i]
+    if c == UT_BACKSLASH {
+      i += 2
+    } else if c == UT_SLASH {
+      split_idx = i
+      i += 1
+    } else if c == UT_STAR || c == UT_QMARK || c == UT_LBRACK || c == UT_LBRACE {
+      break
+    } else {
+      i += 1
+    }
+  }
+
+  if split_idx == 0 {
+    return ("/", p[1..])
+  }
+  if split_idx > 0 {
+    return (unescape_meta(p[..split_idx]), p[(split_idx + 1)..])
+  }
+  (".", p)
+}
+
+/// Returns the static base directory prefix from `split_pattern(p)`.
+pub fn base_dir(p: Str) -> Str {
+  let (base, _) = split_pattern(p)
+  base
+}
+
+/// Escapes doublestar meta characters (`*`, `?`, `[`, `]`, `{`, `}`).
+pub fn escape_meta(path_str: Str) -> Str {
+  let r = Replacer.new([
+    ("*", "\\*"),
+    ("?", "\\?"),
+    ("[", "\\["),
+    ("]", "\\]"),
+    ("{", "\\{"),
+    ("}", "\\}"),
+  ])
+  r.replace(path_str)
+}
+
+/// Unescapes doublestar meta characters (`\*`, `\?`, `\[`, `\]`, `\{`, `\}`).
+pub fn unescape_meta(pattern: Str) -> Str {
+  let r = Replacer.new([
+    ("\\*", "*"),
+    ("\\?", "?"),
+    ("\\[", "["),
+    ("\\]", "]"),
+    ("\\{", "{"),
+    ("\\}", "}"),
+  ])
+  r.replace(pattern)
+}
+
+fn index_unescaped_byte(s: Str, c: UInt8, allow_escaping: Bool) -> Int {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  var i = 0
+  while i < l {
+    if allow_escaping && bytes[i] == UT_BACKSLASH {
+      i += 2
+    } else if bytes[i] == c {
+      return i
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+fn index_matched_closing_alt(s: Str, allow_escaping: Bool) -> Int {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  var alts = 1
+  var i = 0
+  while i < l {
+    let b = bytes[i]
+    if allow_escaping && b == UT_BACKSLASH {
+      i += 2
+    } else if b == UT_LBRACK {
+      i += 1
+      while i < l {
+        if allow_escaping && bytes[i] == UT_BACKSLASH {
+          i += 2
+        } else if bytes[i] == UT_RBRACK {
+          break
+        } else {
+          i += 1
+        }
+      }
+      i += 1
+    } else if b == UT_LBRACE {
+      alts += 1
+      i += 1
+    } else if b == UT_RBRACE {
+      alts -= 1
+      if alts == 0 {
+        return i
+      }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+fn index_next_alt(s: Str, allow_escaping: Bool) -> Int {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  var alts = 1
+  var i = 0
+  while i < l {
+    let b = bytes[i]
+    if allow_escaping && b == UT_BACKSLASH {
+      i += 2
+    } else if b == UT_LBRACK {
+      i += 1
+      while i < l {
+        if allow_escaping && bytes[i] == UT_BACKSLASH {
+          i += 2
+        } else if bytes[i] == UT_RBRACK {
+          break
+        } else {
+          i += 1
+        }
+      }
+      i += 1
+    } else if b == UT_LBRACE {
+      alts += 1
+      i += 1
+    } else if b == UT_RBRACE {
+      alts -= 1
+      i += 1
+    } else if b == UT_COMMA && alts == 1 {
+      return i
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+fn index_meta(s: Str) -> Int {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  var i = 0
+  while i < l {
+    let c = bytes[i]
+    if c == UT_STAR || c == UT_QMARK || c == UT_LBRACK || c == UT_LBRACE {
+      return i
+    }
+    if c == UT_BACKSLASH {
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+fn has_meta_except_alts(s: Str) -> Bool {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  var i = 0
+  while i < l {
+    let c = bytes[i]
+    if c == UT_STAR || c == UT_QMARK || c == UT_LBRACK {
+      return true
+    }
+    if c == UT_BACKSLASH {
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  false
+}
+
+fn has_mid_double_star(p: Str) -> Bool {
+  let bytes = p.bytes()
+  let limit = bytes.len() - 3
+  var i = 0
+  while i < limit {
+    if bytes[i] == UT_BACKSLASH {
+      i += 2
+    } else if bytes[i] == UT_STAR && bytes[i + 1] == UT_STAR {
+      return true
+    } else {
+      i += 1
+    }
+  }
+  false
+}
+
+fn last_index_slash_or_alt(s: Str) -> Int {
+  let bytes = s.bytes()
+  var i = bytes.len() - 1
+  while i >= 0 {
+    if (bytes[i] == UT_SLASH || bytes[i] == UT_RBRACE) &&
+      (i == 0 || bytes[i - 1] != UT_BACKSLASH) {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn last_index_slash(s: Str) -> Int {
+  let bytes = s.bytes()
+  var i = bytes.len() - 1
+  while i >= 0 {
+    if bytes[i] == UT_SLASH && (i == 0 || bytes[i - 1] != UT_BACKSLASH) {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn index_matched_opening_alt(s: Str) -> Int {
+  let bytes = s.bytes()
+  var alts = 1
+  var i = bytes.len() - 1
+  while i >= 0 {
+    if bytes[i] == UT_RBRACE && (i == 0 || bytes[i - 1] != UT_BACKSLASH) {
+      alts += 1
+    } else if bytes[i] == UT_LBRACE && (i == 0 || bytes[i - 1] != UT_BACKSLASH) {
+      alts -= 1
+      if alts == 0 {
+        return i
+      }
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn build_alt(
+  prefix: Str,
+  pattern: Str,
+  start_idx: Int,
+  opening_idx: Int,
+  current_idx: Int,
+  next_idx: Int,
+  after_idx: Int,
+) -> Str {
+  let pat_len = pattern.len()
+  var b = StrBuilder.new()
+  if prefix != "" && prefix != "." {
+    b.write(prefix)
+    b.write("/")
+  }
+  b.write(pattern[start_idx..opening_idx])
+  b.write(pattern[current_idx..next_idx])
+  if after_idx < pat_len {
+    b.write(pattern[after_idx..])
+  }
+  b.freeze()
+}
+
+fn sort_and_remove_dups(var matches: List[Str], idx1_init: Int, idx2: Int, total: Int) -> List[Str] {
+  var l = total
+  var idx1 = idx1_init
+  while idx1 < idx2 {
+    if matches[idx1] < matches[idx2] {
+      idx1 += 1
+      continue
+    }
+    if matches[idx1] > matches[idx2] {
+      let tmp = matches[idx1]
+      matches[idx1] = matches[idx2]
+      var shft = idx2 + 1
+      while shft < l && matches[shft] < tmp {
+        matches[shft - 1] = matches[shft]
+        shft += 1
+      }
+      matches[shft - 1] = tmp
+      idx1 += 1
+    } else {
+      var shft = idx2 + 1
+      while shft < l {
+        matches[shft - 1] = matches[shft]
+        shft += 1
+      }
+      l -= 1
+      if idx2 == l {
+        break
+      }
+    }
+  }
+  matches[..l]
+}

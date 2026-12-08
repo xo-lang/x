@@ -1,0 +1,1080 @@
+// INI File type, loading, section management, reload/append, subsections, and round-trip writer.
+
+struct KeyData {
+  id: Int
+  name: Str
+  comment: Str = ""
+  value: Str = ""
+  shadows: List[Str] = []
+  is_auto_increment: Bool = false
+  is_boolean_type: Bool = false
+  nested_values: List[Str] = []
+}
+
+struct SectionData {
+  id: Int
+  name: Str
+  comment: Str = ""
+  keys: List[KeyData] = []
+  by_name: Map[Str, Int] = {}
+  is_raw_section: Bool = false
+  raw_body: Str = ""
+  footer: Str = ""
+  added: Bool = false
+  added_index: Int = 0
+}
+
+struct FileData {
+  options: LoadOptions
+  sources: List[DataSource]
+  sections: List[SectionData] = []
+  by_name: Map[Str, List[Int]] = {}
+  next_id: Int = 1
+}
+
+/// An in-memory representation of one or more parsed INI sources.
+///
+/// `File` is thread-safe (`Mutex`-backed) and cheap to pass by value; handles obtained from
+/// `section` and `key` stay synchronized with edits and `reload`.
+pub struct File {
+  state: Mutex[FileData]
+}
+
+/// Creates an empty INI `File` initialized with its default section.
+pub fn empty(opts: LoadOptions = LoadOptions{}) -> File {
+  let norm_opts = normalize_load_options(opts)
+  var st = FileData{options: norm_opts, sources: []}
+  let _ = add_section_direct(st, norm_opts.default_section).or_fault("default section name is non-empty")
+  File{state: Mutex.new(st)}
+}
+
+/// Loads and parses an INI document from a `Str`.
+pub fn load_str(text: Str, opts: LoadOptions = LoadOptions{}) -> File ! IniErr {
+  load_bytes(text.bytes(), opts)
+}
+
+/// Loads and parses an INI document from raw `Bytes`.
+pub fn load_bytes(data: Bytes, opts: LoadOptions = LoadOptions{}) -> File ! IniErr {
+  load_sources_pure([DataSource.Bytes(data.clone())], opts)
+}
+
+/// Loads and parses an INI file from `fs` at `path`.
+pub fn load_file(fs: Fs, path: Str, opts: LoadOptions = LoadOptions{}) -> File ! IniErr
+  uses fs.read
+{
+  load_sources(fs, [DataSource.File(path)], opts)
+}
+
+/// Loads and merges multiple pure in-memory `DataSource` values (`Bytes` and `Text`) without requiring `Fs`.
+pub fn load_sources_pure(sources: List[DataSource], opts: LoadOptions = LoadOptions{}) -> File ! IniErr {
+  let norm_opts = normalize_load_options(opts)
+  var st = FileData{options: norm_opts, sources: clone_sources(sources)}
+  load_into_data_pure(st, st.sources)?
+  Ok(File{state: Mutex.new(st)})
+}
+
+/// Loads and merges multiple `DataSource` values (`File`, `Bytes`, `Text`) in order.
+pub fn load_sources(fs: Fs, sources: List[DataSource], opts: LoadOptions = LoadOptions{}) -> File ! IniErr
+  uses fs.read
+{
+  let norm_opts = normalize_load_options(opts)
+  var st = FileData{options: norm_opts, sources: clone_sources(sources)}
+  load_into_data(fs, st, st.sources)?
+  Ok(File{state: Mutex.new(st)})
+}
+
+/// Returns the section with `name` (or the default section for `""`).
+///
+/// If missing, returns a lazy `Section` handle that reads as empty without modifying the `File`
+/// until a mutation (`set_comment`, `new_key`, `key(...).set_value`, etc.) is performed.
+pub fn (f: File) section(name: Str) -> Section {
+  f.section_with_index(name, 0)
+}
+
+/// Returns the `index`-th section with `name` (used when `allow_non_unique_sections` is enabled).
+pub fn (f: File) section_with_index(name: Str, index: Int) -> Section {
+  f.state.with_read(fn(st) {
+    let norm = normalize_section_name(st.options, name)
+    match st.by_name.get(norm) {
+      Some(idxs) => {
+        if index >= 0 && index < idxs.len() {
+          let sec = st.sections[idxs[index]]
+          return Section{state: f.state, sec_name: norm, index: index, id: sec.id}
+        }
+        if !st.options.allow_non_unique_sections && !idxs.is_empty() {
+          let sec = st.sections[idxs[0]]
+          return Section{state: f.state, sec_name: norm, index: 0, id: sec.id}
+        }
+      }
+      None => ()
+    }
+    let idx = if st.options.allow_non_unique_sections { index } else { 0 }
+    Section{state: f.state, sec_name: norm, index: idx, id: -1}
+  })
+}
+
+/// Returns the existing section named `name` (or `""` for default section), failing if absent.
+pub fn (f: File) get_section(name: Str) -> Section ! IniErr {
+  f.get_section_with_index(name, 0)
+}
+
+/// Returns the existing `index`-th section named `name`, failing if absent or out of range.
+pub fn (f: File) get_section_with_index(name: Str, index: Int) -> Section ! IniErr {
+  let res: Result[Section, IniErr] = f.state.with_read(fn(st) {
+    let norm = normalize_section_name(st.options, name)
+    let idxs = st.by_name.get(norm) ?? return Err(IniErr.SectionNotFound(name: norm))
+    if index < 0 || index >= idxs.len() {
+      return Err(IniErr.SectionIndexOutOfRange(name: norm, index: index))
+    }
+    let sec = st.sections[idxs[index]]
+    Ok(Section{state: f.state, sec_name: norm, index: index, id: sec.id})
+  })
+  res
+}
+
+/// Reports whether `f` contains a section named `name`.
+pub fn (f: File) has_section(name: Str) -> Bool {
+  f.get_section(name).is_ok()
+}
+
+/// Creates a new section named `name` (or returns the existing one when unique sections are enforced).
+pub fn (f: File) new_section(name: Str) -> Section ! IniErr {
+  if name == "" {
+    return Err(IniErr.EmptySectionName)
+  }
+  f.state.with(fn(var st) {
+    let s_idx = add_section_unvalidated(st, name)
+    let sec = st.sections[s_idx]
+    let pos_in_name = (st.by_name.get(sec.name) ?? []).len() - 1
+    Section{state: f.state, sec_name: sec.name, index: pos_in_name.max(0), id: sec.id}
+  })
+}
+
+/// Creates a new section with an unparseable raw body.
+pub fn (f: File) new_raw_section(name: Str, body: Str) -> Section ! IniErr {
+  if name == "" {
+    return Err(IniErr.EmptySectionName)
+  }
+  f.state.with(fn(var st) {
+    let s_idx = add_section_unvalidated(st, name)
+    st.sections[s_idx].is_raw_section = true
+    st.sections[s_idx].raw_body = body
+    let sec = st.sections[s_idx]
+    let pos_in_name = (st.by_name.get(sec.name) ?? []).len() - 1
+    Section{state: f.state, sec_name: sec.name, index: pos_in_name.max(0), id: sec.id}
+  })
+}
+
+/// Creates multiple sections in order.
+pub fn (f: File) new_sections(names: List[Str]) -> () ! IniErr {
+  for name in names {
+    let _ = f.new_section(name)?
+  }
+  Ok(())
+}
+
+/// Returns all sections in `f` in declaration order.
+pub fn (f: File) sections() -> List[Section] {
+  f.state.with_read(fn(st) {
+    var out = List[Section].with_capacity(st.sections.len())
+    var seen: Map[Str, Int] = {}
+    for sec in st.sections {
+      let idx = seen.get(sec.name) ?? 0
+      seen.put(sec.name, idx + 1)
+      out.push(Section{state: f.state, sec_name: sec.name, index: idx, id: sec.id})
+    }
+    out
+  })
+}
+
+/// Returns all sections with `name`, failing if none exist.
+pub fn (f: File) sections_by_name(name: Str) -> List[Section] ! IniErr {
+  let res: Result[List[Section], IniErr] = f.state.with_read(fn(st) {
+    let norm = normalize_section_name(st.options, name)
+    let idxs = st.by_name.get(norm) ?? return Err(IniErr.SectionNotFound(name: norm))
+    var out = List[Section].with_capacity(idxs.len())
+    for (i, s_idx) in idxs.indexed() {
+      let sec = st.sections[s_idx]
+      out.push(Section{state: f.state, sec_name: sec.name, index: i, id: sec.id})
+    }
+    Ok(out)
+  })
+  res
+}
+
+/// Returns the ordered list of section names in `f`.
+pub fn (f: File) section_names() -> List[Str] {
+  f.state.with_read(fn(st) {
+    var out = List[Str].with_capacity(st.sections.len())
+    for sec in st.sections {
+      out.push(sec.name)
+    }
+    out
+  })
+}
+
+/// Returns child sections under `name` matching `ChildSectionDelimiter`.
+pub fn (f: File) child_sections(name: Str) -> List[Section] {
+  f.section(name).child_sections()
+}
+
+/// Returns `(sub_name, section)` pairs for Git-style `[name "sub"]` and `[name.sub]` subsections.
+pub fn (f: File) subsections(name: Str) -> List[(Str, Section)] {
+  var out: List[(Str, Section)] = []
+  for sec in f.sections() {
+    if let Some((n, sub)) = split_subsection(sec.name()) {
+      if n.equal_fold(name) {
+        out.push((sub, sec))
+      }
+    }
+  }
+  out
+}
+
+/// Returns the matching Git-style subsection `[name "sub"]` or `[name.sub]`, or a lazy handle `[name "sub"]` if absent.
+pub fn (f: File) subsection(name: Str, sub_in: Str) -> Section {
+  let quoted = "${name} \"${escape_subsection(sub_in)}\""
+  if let Ok(sec) = f.get_section(quoted) {
+    return sec
+  }
+  let target_sub = f.state.with_read(fn(st) {
+    if st.options.case_insensitive || st.options.case_insensitive_sections {
+      sub_in.to_lower()
+    } else {
+      sub_in
+    }
+  })
+  for (s, sec) in f.subsections(name) {
+    if s == target_sub {
+      return sec
+    }
+  }
+  f.section(quoted)
+}
+
+/// Deletes all sections matching `name`.
+pub fn (f: File) delete_section(name: Str) {
+  f.state.with(fn(var st) {
+    let norm = normalize_section_name(st.options, name)
+    var kept: List[SectionData] = []
+    for sec in st.sections {
+      if sec.name != norm {
+        kept.push(sec)
+      }
+    }
+    st.sections = kept
+    rebuild_file_by_name(st)
+  })
+}
+
+/// Deletes the `index`-th section named `name`.
+pub fn (f: File) delete_section_with_index(name: Str, index: Int) -> () ! IniErr {
+  if index < 0 {
+    return Err(IniErr.NegativeDeleteIndex(index: index))
+  }
+  let res: Result[(), IniErr] = f.state.with(fn(var st) {
+    if !st.options.allow_non_unique_sections && index != 0 {
+      return Err(IniErr.NonZeroDeleteIndexRequiresNonUnique)
+    }
+    let norm = normalize_section_name(st.options, name)
+    let idxs = st.by_name.get(norm) ?? return Ok(())
+    if index >= idxs.len() {
+      return Ok(())
+    }
+    let target_pos = idxs[index]
+    let _ = st.sections.remove_at(target_pos)
+    rebuild_file_by_name(st)
+    Ok(())
+  })
+  res
+}
+
+/// Reloads all in-memory sources without touching `Fs`. On error, `f` remains unchanged.
+pub fn (f: File) reload_pure() -> () ! IniErr {
+  let (opts, sources) = f.state.with_read(fn(st) { (st.options, st.sources) })
+  var next = FileData{options: opts, sources: clone_sources(sources)}
+  load_into_data_pure(next, next.sources)?
+  apply_reload(f.state, next)
+  Ok(())
+}
+
+/// Reloads all configured sources (including `File` sources via `fs`). On error, `f` remains unchanged.
+pub fn (f: File) reload(fs: Fs) -> () ! IniErr
+  uses fs.read
+{
+  let (opts, sources) = f.state.with_read(fn(st) { (st.options, st.sources) })
+  var next = FileData{options: opts, sources: clone_sources(sources)}
+  load_into_data(fs, next, next.sources)?
+  apply_reload(f.state, next)
+  Ok(())
+}
+
+/// Appends raw `Bytes` into `f`, preserving existing in-memory edits (unless `first_source_only` triggers reload).
+pub fn (f: File) append_bytes(data: Bytes) -> () ! IniErr {
+  f.append_sources_pure([DataSource.Bytes(data.clone())])
+}
+
+/// Appends INI text into `f`.
+pub fn (f: File) append_str(text: Str) -> () ! IniErr {
+  f.append_sources_pure([DataSource.Bytes(text.bytes())])
+}
+
+/// Appends a file from `fs` into `f`.
+pub fn (f: File) append_file(fs: Fs, path: Str) -> () ! IniErr
+  uses fs.read
+{
+  f.append_sources(fs, [DataSource.File(path)])
+}
+
+/// Appends pure in-memory sources into `f`.
+pub fn (f: File) append_sources_pure(sources: List[DataSource]) -> () ! IniErr {
+  let (opts, all_sources, cur_snapshot) = f.state.with_read(fn(st) {
+    (st.options, st.sources, st)
+  })
+  let cloned = clone_sources(sources)
+  if opts.first_source_only {
+    var combined = clone_sources(all_sources)
+    for s in cloned {
+      combined.push(s)
+    }
+    var next = FileData{options: opts, sources: combined}
+    load_into_data_pure(next, next.sources)?
+    apply_reload(f.state, next)
+    return Ok(())
+  }
+  var staged = clone_file_data(cur_snapshot)
+  for s in cloned {
+    staged.sources.push(s)
+  }
+  load_into_data_pure(staged, cloned)?
+  f.state.with(fn(var st) {
+    st = staged
+  })
+  Ok(())
+}
+
+/// Appends `DataSource` entries into `f`, reading `File` sources via `fs`.
+pub fn (f: File) append_sources(fs: Fs, sources: List[DataSource]) -> () ! IniErr
+  uses fs.read
+{
+  let (opts, all_sources, cur_snapshot) = f.state.with_read(fn(st) {
+    (st.options, st.sources, st)
+  })
+  let cloned = clone_sources(sources)
+  if opts.first_source_only {
+    var combined = clone_sources(all_sources)
+    for s in cloned {
+      combined.push(s)
+    }
+    var next = FileData{options: opts, sources: combined}
+    load_into_data(fs, next, next.sources)?
+    apply_reload(f.state, next)
+    return Ok(())
+  }
+  var staged = clone_file_data(cur_snapshot)
+  for s in cloned {
+    staged.sources.push(s)
+  }
+  load_into_data(fs, staged, cloned)?
+  f.state.with(fn(var st) {
+    st = staged
+  })
+  Ok(())
+}
+
+/// Formats `f` into an INI `Str` using `opts`, verifying every line reads back identically.
+pub fn (f: File) write_to_str(opts: WriteOptions = WriteOptions{}) -> Str ! IniErr {
+  let b = f.write_to_bytes(opts)?
+  Ok(b.to_str_lossy())
+}
+
+/// Formats `f` into INI `Bytes` using `opts`, verifying every line reads back identically.
+pub fn (f: File) write_to_bytes(opts: WriteOptions = WriteOptions{}) -> Bytes ! IniErr {
+  let snap = f.state.with_read(fn(st) { st })
+  write_file_data(snap, opts)
+}
+
+/// Writes `f` to `path` on `fs` using `opts`.
+pub fn (f: File) save_to(fs: Fs, path: Str, opts: WriteOptions = WriteOptions{}) -> () ! IniErr
+  uses fs.write
+{
+  let data = f.write_to_bytes(opts)?
+  fs.write(path, data)?
+  Ok(())
+}
+
+/// Reports whether two `Section` handles currently refer to the same section instance.
+pub fn same_section(a: Section, b: Section) -> Bool {
+  a.state.with_read(fn(st) {
+    let ia = find_section_idx(st, a.sec_name, a.index, a.id)
+    let ib = find_section_idx(st, b.sec_name, b.index, b.id)
+    ia >= 0 && ia == ib
+  })
+}
+
+/// Reports whether two `Key` handles currently refer to the same key instance.
+pub fn same_key(a: Key, b: Key) -> Bool {
+  a.state.with_read(fn(st) {
+    match (resolve_key_pos(st, a), resolve_key_pos(st, b)) {
+      (Some((sa, ka)), Some((sb, kb))) => sa == sb && ka == kb
+      _ => false
+    }
+  })
+}
+
+// ---- internal parsing, state synchronization, and serialization ----
+
+fn clone_sources(sources: List[DataSource]) -> List[DataSource] {
+  var out = List[DataSource].with_capacity(sources.len())
+  for s in sources {
+    match s {
+      Bytes(d) => out.push(DataSource.Bytes(d.clone()))
+      Text(t) => out.push(DataSource.Text(t))
+      File(p) => out.push(DataSource.File(p))
+    }
+  }
+  out
+}
+
+fn clone_file_data(st: FileData) -> FileData {
+  FileData{
+    options: st.options,
+    sources: clone_sources(st.sources),
+    sections: st.sections.clone(),
+    by_name: st.by_name.clone(),
+    next_id: st.next_id,
+  }
+}
+
+fn apply_reload(state: Mutex[FileData], next: FileData) {
+  state.with(fn(var st) {
+    var updated = next
+    let next_id = st.next_id.max(updated.next_id)
+    for (name, idxs) in updated.by_name.entries() {
+      let old_idxs = st.by_name.get(name) ?? []
+      for (i, n_idx) in idxs.indexed() {
+        if i >= old_idxs.len() {
+          continue
+        }
+        let o_sec = st.sections[old_idxs[i]]
+        updated.sections[n_idx].id = o_sec.id
+        updated.sections[n_idx].added = o_sec.added
+        updated.sections[n_idx].added_index = o_sec.added_index
+        for k_pos in 0..updated.sections[n_idx].keys.len() {
+          let k_name = updated.sections[n_idx].keys[k_pos].name
+          if let Some(old_k_pos) = o_sec.by_name.get(k_name) {
+            updated.sections[n_idx].keys[k_pos].id = o_sec.keys[old_k_pos].id
+          }
+        }
+      }
+    }
+    updated.next_id = next_id
+    st = updated
+  })
+}
+
+fn load_into_data_pure(var st: FileData, sources: List[DataSource]) -> () ! IniErr {
+  for s in sources {
+    let raw = match s {
+      Bytes(d) => d
+      Text(t) => t.bytes()
+      File(path) => {
+        if st.options.ignore_missing_files {
+          parse_bytes_into(st, b"")?
+          continue
+        }
+        return Err(IniErr.Fs(FsErr.NotFound(path: path)))
+      }
+    }
+    parse_bytes_into(st, raw)?
+    if st.options.first_source_only {
+      return Ok(())
+    }
+  }
+  Ok(())
+}
+
+fn load_into_data(fs: Fs, var st: FileData, sources: List[DataSource]) -> () ! IniErr
+  uses fs.read
+{
+  for s in sources {
+    match s {
+      Bytes(d) => parse_bytes_into(st, d)?
+      Text(t) => parse_bytes_into(st, t.bytes())?
+      File(path) => {
+        match fs.read(path) {
+          Ok(d) => parse_bytes_into(st, d)?
+          Err(e) => {
+            if (e is FsErr.NotFound(_)) && st.options.ignore_missing_files {
+              parse_bytes_into(st, b"")?
+              continue
+            }
+            return Err(IniErr.Fs(e))
+          }
+        }
+      }
+    }
+    if st.options.first_source_only {
+      return Ok(())
+    }
+  }
+  Ok(())
+}
+
+fn parse_bytes_into(var st: FileData, src: Bytes) -> () ! IniErr {
+  var l = new_lexer(src, st.options)
+  var sec_idx = add_section_direct(st, st.options.default_section)?
+  var last_key: (Int, Int)? = None
+  var auto_count = 1
+
+  while {
+    let tok = l.next()?
+    match tok.kind {
+      TokEof => {
+        if tok.comment != "" && !st.sections.is_empty() {
+          let last_pos = st.sections.len() - 1
+          let combined = st.sections[last_pos].footer + "\n" + tok.comment
+          st.sections[last_pos].footer = combined.trim()
+        }
+        return Ok(())
+      }
+      TokSection => {
+        sec_idx = add_section_direct(st, tok.name) ?? e => return Err(IniErr.Parse(line: tok.line, column: tok.column, kind: ParseErrKind.UnclosedSection(line: e.display())))
+        st.sections[sec_idx].comment = tok.comment
+        let is_raw = st.sections[sec_idx].is_raw_section || (tok.raw && st.sections[sec_idx].keys.is_empty())
+        st.sections[sec_idx].is_raw_section = is_raw
+        auto_count = 1
+      }
+      TokRawBody => {
+        st.sections[sec_idx].is_raw_section = true
+        st.sections[sec_idx].raw_body += tok.value
+      }
+      TokNestedValue => {
+        if let Some((ks, kk)) = last_key {
+          add_nested_to_key(st.sections[ks].keys[kk], tok.value)?
+        }
+      }
+      TokBooleanKey => {
+        let k_idx = add_boolean_key_direct(st, sec_idx, tok.name)?
+        st.sections[sec_idx].keys[k_idx].comment = tok.comment
+      }
+      TokKey => {
+        let is_auto = tok.name == "-"
+        let kname = if is_auto {
+          let s = "#${auto_count}"
+          auto_count += 1
+          s
+        } else {
+          tok.name
+        }
+        let k_idx = add_key_direct(st, sec_idx, kname, tok.value)?
+        st.sections[sec_idx].keys[k_idx].is_auto_increment = is_auto
+        st.sections[sec_idx].keys[k_idx].comment = tok.comment
+        last_key = Some((sec_idx, k_idx))
+      }
+    }
+  }
+}
+
+fn default_section_name_of(opts: LoadOptions) -> Str {
+  if opts.case_insensitive || opts.case_insensitive_sections {
+    opts.default_section.to_lower()
+  } else {
+    opts.default_section
+  }
+}
+
+fn is_default_section_name(opts: LoadOptions, name: Str) -> Bool {
+  name == default_section_name_of(opts)
+}
+
+fn normalize_section_name(opts: LoadOptions, name_in: Str) -> Str {
+  var name = if name_in == "" { opts.default_section } else { name_in }
+  if opts.case_insensitive || opts.case_insensitive_sections {
+    name = name.to_lower()
+  }
+  name
+}
+
+fn normalize_key_name(opts: LoadOptions, name: Str) -> Str {
+  if opts.case_insensitive || opts.case_insensitive_keys {
+    name.to_lower()
+  } else {
+    name
+  }
+}
+
+fn alloc_id(var st: FileData) -> Int {
+  let id = st.next_id
+  st.next_id += 1
+  id
+}
+
+fn rebuild_file_by_name(var st: FileData) {
+  var by: Map[Str, List[Int]] = {}
+  for (i, sec) in st.sections.indexed() {
+    by.update(sec.name, [], fn(var xs) { xs.push(i) })
+  }
+  st.by_name = by
+}
+
+fn find_section_idx(st: FileData, name: Str, index: Int, id: Int) -> Int {
+  if id >= 0 {
+    if let Some(idxs) = st.by_name.get(name) {
+      for s_idx in idxs {
+        if st.sections[s_idx].id == id {
+          return s_idx
+        }
+      }
+    }
+    for (i, sec) in st.sections.indexed() {
+      if sec.id == id {
+        return i
+      }
+    }
+    return -1
+  }
+  if let Some(idxs) = st.by_name.get(name) {
+    for s_idx in idxs {
+      if st.sections[s_idx].added && st.sections[s_idx].added_index == index {
+        return s_idx
+      }
+    }
+    if index >= 0 && index < idxs.len() {
+      let c_idx = idxs[index]
+      if !st.sections[c_idx].added || st.sections[c_idx].added_index == index {
+        return c_idx
+      }
+    }
+  }
+  -1
+}
+
+fn validate_section_attach(st: FileData, name: Str, index: Int, id: Int) -> Int ! IniErr {
+  if name == "" {
+    return Err(IniErr.EmptySectionName)
+  }
+  let existing = find_section_idx(st, name, index, id)
+  if existing < 0 && id >= 0 {
+    return Err(IniErr.SectionNotFound(name: name))
+  }
+  Ok(existing)
+}
+
+fn ensure_section_attached_unvalidated(var st: FileData, name: Str, index: Int, existing: Int) -> Int {
+  if existing >= 0 {
+    return existing
+  }
+  let new_id = alloc_id(st)
+  let sec = SectionData{id: new_id, name: name, added: true, added_index: index}
+  let pos = st.sections.len()
+  st.sections.push(sec)
+  st.by_name.update(name, [], fn(var xs) { xs.push(pos) })
+  pos
+}
+
+fn attach_section(var st: FileData, name: Str, index: Int, id: Int) -> Int ! IniErr {
+  let existing = validate_section_attach(st, name, index, id)?
+  Ok(ensure_section_attached_unvalidated(st, name, index, existing))
+}
+
+fn add_section_unvalidated(var st: FileData, raw_name: Str) -> Int {
+  let name = normalize_section_name(st.options, raw_name)
+  if !st.options.allow_non_unique_sections {
+    if let Some(idxs) = st.by_name.get(name) {
+      if !idxs.is_empty() {
+        return idxs[0]
+      }
+    }
+  }
+  let new_id = alloc_id(st)
+  let pos = st.sections.len()
+  st.sections.push(SectionData{id: new_id, name: name})
+  st.by_name.update(name, [], fn(var xs) { xs.push(pos) })
+  pos
+}
+
+fn add_section_direct(var st: FileData, raw_name: Str) -> Int ! IniErr {
+  if raw_name == "" {
+    return Err(IniErr.EmptySectionName)
+  }
+  Ok(add_section_unvalidated(st, raw_name))
+}
+
+fn escape_subsection(sub: Str) -> Str {
+  sub.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+fn split_subsection(s: Str) -> (Str, Str)? {
+  match s.find_any(" \t\"") {
+    None => s.to_lower().cut(".")
+    Some(i) => {
+      let rest_all = s[i..]
+      let rest = rest_all.trim_start_chars(" \t")
+      if rest.len() == rest_all.len() || rest.len() < 2 || !rest.starts_with("\"") || !rest.ends_with("\"") {
+        return None
+      }
+      let rb = rest.bytes()
+      var b = BytesBuilder.new()
+      var j = 1
+      while j < rb.len() - 1 {
+        let c = rb[j]
+        if c == '\\' {
+          j += 1
+          if j == rb.len() - 1 {
+            return None
+          }
+          b.write_byte(rb[j])
+        } else if c == '"' {
+          return None
+        } else {
+          b.write_byte(c)
+        }
+        j += 1
+      }
+      let combined = s[0..i].to_lower() + "." + b.freeze().to_str_lossy()
+      combined.cut(".")
+    }
+  }
+}
+
+// ---- serialization and round-trip verification ----
+
+fn write_file_data(st: FileData, o: WriteOptions) -> Bytes ! IniErr {
+  let indent = o.indent
+  let line_break = o.line_break
+  let equal_sign = if o.align_delimiters {
+    " ${o.key_value_delimiter} "
+  } else {
+    "${o.format_left}${o.key_value_delimiter}${o.format_right}"
+  }
+
+  let symbols = st.options.comment_symbols
+  var comment_prefix = ";"
+  if !symbols.contains(";") && symbols != "" {
+    let rs = symbols.runes()
+    comment_prefix = "${rs[0]}"
+  }
+
+  let verify = o.key_value_delimiter.contains_any(st.options.key_value_delimiters)
+  var out = BytesBuilder.new()
+  let last_sec_idx = st.sections.len() - 1
+
+  for (i, sec) in st.sections.indexed() {
+    let sname = sec.name
+    if sname.contains("\n") {
+      return Err(IniErr.WriteErr(msg: "cannot write section ${sname.quote()}: its name has a line break"))
+    }
+    write_comment_block(out, sec.comment, symbols, comment_prefix, line_break)?
+
+    if sec.is_raw_section && !sec.keys.is_empty() {
+      return Err(IniErr.WriteErr(msg: "cannot write section ${sname.quote()}: it is raw and has keys"))
+    }
+
+    let is_default = i == 0 && is_default_section_name(st.options, sec.name)
+    let empty_default = is_default && sec.keys.is_empty()
+    let write_header = !is_default || o.default_header || !sec.comment.is_empty() || sec.is_raw_section ||
+      (sec.name.to_upper() != st.options.default_section && !empty_default && !reads_as_raw(st.options, sname))
+
+    if write_header {
+      out.write_str("[${sname}]${line_break}")
+    } else if sec.keys.is_empty() {
+      write_comment_block(out, sec.footer, symbols, comment_prefix, line_break)?
+      continue
+    }
+
+    if write_header && !sec.is_raw_section && !sec.keys.is_empty() && reads_as_raw(st.options, sname) {
+      return Err(IniErr.WriteErr(msg: "cannot write the keys of section ${sname.quote()}: it is read as a raw section"))
+    }
+
+    let is_last_section = i == last_sec_idx
+    if sec.is_raw_section {
+      if !raw_body_reads_back(st.options, sname, sec.raw_body) {
+        return Err(IniErr.WriteErr(msg: "cannot write the body of section ${sname.quote()} so that it reads back: a line would start a section or be a comment"))
+      }
+      out.write_str(sec.raw_body)
+      if (!is_last_section || sec.footer != "") && sec.raw_body != "" && !sec.raw_body.ends_with("\n") {
+        out.write_str(line_break)
+      }
+      write_comment_block(out, sec.footer, symbols, comment_prefix, line_break)?
+      if o.blank_line_between_sections && !is_last_section {
+        out.write_str(line_break)
+      }
+      continue
+    }
+
+    var align_len = 0
+    if o.align_delimiters {
+      for key in sec.keys {
+        let kname = key.name
+        var kl = kname.len()
+        if kname.contains("\"") || kname.contains_any(st.options.key_value_delimiters) {
+          kl += 2
+        } else if kname.contains("`") {
+          kl += 6
+        }
+        if kl > align_len {
+          align_len = kl
+        }
+      }
+    }
+    let align_spaces = " ".repeat(align_len)
+    let key_indent = if is_default_section_name(st.options, sname) { "" } else { indent }
+    var swallows = false
+
+    for key in sec.keys {
+      let kname = key.name
+      var name = kname
+      var form = kname
+      if key.is_auto_increment {
+        name = "-"
+        form = "-"
+      } else if kname.contains("\"") || kname.contains_any(st.options.key_value_delimiters) {
+        form = "`${kname}`"
+      } else if kname.contains("`") {
+        form = "\"\"\"${kname}\"\"\""
+      }
+
+      let pad = if o.align_delimiters { align_spaces[0..(align_len - form.len()).max(0)] } else { "" }
+
+      var vals: List[Str] = [key.value]
+      for sv in key.shadows {
+        vals.push(sv)
+      }
+
+      var regular = vals
+      var bool_first = false
+      var use_regular = true
+      if key.is_boolean_type {
+        if !st.options.allow_boolean_keys {
+          use_regular = false
+        } else if !key.shadows.is_empty() {
+          if vals[vals.len() - 1] == "true" {
+            regular = vals[0..vals.len() - 1]
+          }
+        } else if key.value != "true" {
+          bool_first = true
+        } else {
+          use_regular = false
+        }
+      }
+      if !use_regular {
+        regular = []
+      }
+
+      var lines: List[Str] = []
+      var empties: List[Bool] = []
+      var nested = key.nested_values
+      if key.is_boolean_type && bool_first {
+        if !nested.is_empty() {
+          let line = format_key_line(st.options, o, verify, sname, key, false, name, form, pad + equal_sign, "", nested, indent, line_break)?
+          lines.push(line)
+          empties.push(true)
+          nested = []
+        }
+        let bline = format_key_line(st.options, o, verify, sname, key, true, name, form, "", "", [], indent, line_break)?
+        lines.push(bline)
+        empties.push(false)
+      }
+      if !nested.is_empty() && !regular.contains("") {
+        regular = [""] + regular
+      }
+      for val in regular {
+        if val != "" {
+          let line = format_key_line(st.options, o, verify, sname, key, false, name, form, pad + equal_sign, val, [], indent, line_break)?
+          lines.push(line)
+          empties.push(false)
+        } else {
+          let line = format_key_line(st.options, o, verify, sname, key, false, name, form, pad + equal_sign, val, nested, indent, line_break)?
+          lines.push(line)
+          empties.push(true)
+          nested = []
+        }
+      }
+      if key.is_boolean_type && !bool_first {
+        let bline = format_key_line(st.options, o, verify, sname, key, true, name, form, "", "", [], indent, line_break)?
+        lines.push(bline)
+        empties.push(false)
+      }
+
+      let last = lines.len() - 1
+      for idx in 0..last {
+        if key_indent != "" && swallows {
+          return Err(IniErr.WriteErr(msg: "cannot indent line ${lines[idx].quote()} in section ${sname.quote()}: it would be read as part of the value before it"))
+        }
+        out.write_str(key_indent + lines[idx])
+        swallows = st.options.allow_python_multiline_values || (st.options.allow_nested_values && empties[idx])
+      }
+      if key.comment != "" {
+        if key_indent != "" && swallows {
+          return Err(IniErr.WriteErr(msg: "cannot indent line \"\" in section ${sname.quote()}: it would be read as part of the value before it"))
+        }
+        out.write_str(key_indent)
+        for cline in split_lines_all(key.comment, line_break) {
+          let formatted = format_comment_line(cline, true, symbols, comment_prefix)?
+          out.write_str(formatted + line_break)
+        }
+      }
+      if key_indent != "" && swallows {
+        return Err(IniErr.WriteErr(msg: "cannot indent line ${lines[last].quote()} in section ${sname.quote()}: it would be read as part of the value before it"))
+      }
+      out.write_str(key_indent + lines[last])
+      swallows = st.options.allow_python_multiline_values || (st.options.allow_nested_values && empties[last])
+    }
+
+    write_comment_block(out, sec.footer, symbols, comment_prefix, line_break)?
+    if o.blank_line_between_sections && !is_last_section {
+      out.write_str(line_break)
+    }
+  }
+
+  Ok(out.freeze())
+}
+
+fn format_comment_line(line_in: Str, do_trim: Bool, symbols: Str, prefix: Str) -> Str ! IniErr {
+  if symbols == "" {
+    return Err(IniErr.WriteErr(msg: "cannot write comment: no comment symbols set"))
+  }
+  let line = if do_trim { line_in.trim() } else { line_in }
+  if line == "" || !starts_with_any_bytes(line.bytes(), symbols) {
+    return Ok("${prefix} ${line}")
+  }
+  let rs = line.runes()
+  let first = "${rs[0]}"
+  let rest = line[first.len()..].trim()
+  Ok("${first} ${rest}")
+}
+
+fn write_comment_block(var out: BytesBuilder, comment: Str, symbols: Str, prefix: Str, line_break: Str) -> () ! IniErr {
+  if comment == "" {
+    return Ok(())
+  }
+  for line in split_lines_all(comment, line_break) {
+    let formatted = format_comment_line(line, false, symbols, prefix)?
+    out.write_str(formatted + line_break)
+  }
+  Ok(())
+}
+
+fn split_lines_all(s: Str, line_break: Str) -> List[Str] {
+  var lines: List[Str] = []
+  for part in s.split(line_break) {
+    for sub in part.split("\n") {
+      lines.push(sub)
+    }
+  }
+  lines
+}
+
+fn format_key_line(
+  opts: LoadOptions,
+  wopts: WriteOptions,
+  verify: Bool,
+  sec_name: Str,
+  key: KeyData,
+  boolean: Bool,
+  name: Str,
+  form: Str,
+  eq: Str,
+  val: Str,
+  nested: List[Str],
+  indent: Str,
+  line_break: Str,
+) -> Str ! IniErr {
+  var after = ""
+  for nv in nested {
+    after += "${indent}  ${nv}${line_break}"
+  }
+  if !boolean && name == "-" && !key.is_auto_increment {
+    return Err(IniErr.WriteErr(msg: "cannot write key ${key.name.quote()} in section ${sec_name.quote()}: it would read back as an auto-increment key"))
+  }
+  var line = ""
+  if boolean {
+    line = form + line_break
+    if !opts.allow_boolean_keys {
+      return Ok(line)
+    }
+  } else if val.contains("\n") || (val != "" && val.starts_with("`")) {
+    line = "${form}${eq}\"\"\"${val}\"\"\"${line_break}"
+  } else if !opts.ignore_inline_comment && val.contains_any(opts.comment_symbols) {
+    if val.contains("`") {
+      line = "${form}${eq}\"\"\"${val}\"\"\"${line_break}"
+    } else {
+      line = "${form}${eq}`${val}`${line_break}"
+    }
+  } else if val.trim().len() != val.len() {
+    line = "${form}${eq}\"${val}\"${line_break}"
+  } else {
+    line = "${form}${eq}${val}${line_break}"
+  }
+
+  if !verify || reads_back(opts, line + after, boolean, name, val, nested) {
+    return Ok(line + after)
+  }
+
+  let forms = if key.is_auto_increment { ["-"] } else { quote_candidates(opts, name) }
+  if boolean {
+    for k in forms {
+      let cand = k + line_break
+      if reads_back(opts, cand, true, name, "", []) {
+        return Ok(cand)
+      }
+    }
+  } else {
+    for e in [eq, wopts.key_value_delimiter] {
+      for k in forms {
+        for v in quote_candidates(opts, val) {
+          let cand = "${k}${e}${v}${line_break}${after}"
+          if reads_back(opts, cand, false, name, val, nested) {
+            return Ok(cand)
+          }
+        }
+      }
+    }
+  }
+  Err(IniErr.WriteErr(msg: "cannot write key ${key.name.quote()} with value ${val.quote()} in section ${sec_name.quote()} so that it reads back"))
+}
+
+fn quote_candidates(opts: LoadOptions, s: Str) -> List[Str] {
+  var q = [s, "`${s}`", "\"\"\"${s}\"\"\"", "\"${s}\""]
+  if opts.unescape_value_double_quotes {
+    q.push("\"${s.replace("\"", "\\\"")}\"")
+  }
+  q
+}
+
+fn reads_back(opts: LoadOptions, text: Str, boolean: Bool, name: Str, val: Str, nested: List[Str]) -> Bool {
+  var l = new_lexer(text.bytes(), opts)
+  let tok = l.next() ?? _ => return false
+  let expected_kind_ok = if boolean { tok.kind is TokenKind.TokBooleanKey } else { tok.kind is TokenKind.TokKey }
+  if !expected_kind_ok || tok.name != name || tok.value != val || tok.comment != "" {
+    return false
+  }
+  for nv in nested {
+    let ntok = l.next() ?? _ => return false
+    if !(ntok.kind is TokenKind.TokNestedValue) || ntok.value != nv {
+      return false
+    }
+  }
+  let end_tok = l.next() ?? _ => return false
+  (end_tok.kind is TokenKind.TokEof) && end_tok.comment == ""
+}
+
+fn reads_as_raw(opts: LoadOptions, name: Str) -> Bool {
+  var l = new_lexer("[${name}]\n".bytes(), opts)
+  let tok = l.next() ?? _ => return false
+  (tok.kind is TokenKind.TokSection) && l.in_raw
+}
+
+fn raw_body_reads_back(opts: LoadOptions, name: Str, body: Str) -> Bool {
+  if !reads_as_raw(opts, name) {
+    return true
+  }
+  var l = new_lexer("[${name}]\n${body}".bytes(), opts)
+  let _ = l.next() ?? _ => return false
+  var tok = l.next() ?? _ => return false
+  if tok.kind is TokenKind.TokRawBody {
+    tok = l.next() ?? _ => return false
+  }
+  (tok.kind is TokenKind.TokEof) && tok.comment == ""
+}

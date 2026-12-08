@@ -1,0 +1,20 @@
+// Tests for StatementBuilder ported from statement_test.go.
+
+test "statement builder inherits placeholder format and where parts" {
+  let sb = statement_builder().placeholder_format(DOLLAR)
+  let (s1, _) = sb.select_stmt(["test"]).where("x = ?").to_sql()?
+  expect(s1) == "SELECT test WHERE x = $1"
+
+  let sb2 = statement_builder().where("x = ?", [sql_int(1)])
+  let (s2, a2) = sb2.select_stmt(["test"]).where("y = ?", [sql_int(2)]).to_sql()?
+  expect(s2) == "SELECT test WHERE x = ? AND y = ?"
+  expect(a2) == [sql_int(1), sql_int(2)]
+
+  let (s3, a3) = sb2.update("users").set("active", sql_bool(false)).to_sql()?
+  expect(s3) == "UPDATE users SET active = ? WHERE x = ?"
+  expect(a3) == [sql_bool(false), sql_int(1)]
+
+  let (s4, a4) = sb2.delete("users").to_sql()?
+  expect(s4) == "DELETE FROM users WHERE x = ?"
+  expect(a4) == [sql_int(1)]
+}

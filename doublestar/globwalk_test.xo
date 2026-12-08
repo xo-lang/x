@@ -1,0 +1,144 @@
+// Unit tests for glob_walk, glob_walk_err, and WalkAction.SkipDir / Stop
+// ported from Go's globwalk_test.go.
+
+fn collect_glob_walk(
+  fsys: MockFs,
+  pattern: Str,
+  opts: GlobOptions,
+) -> Result[List[Str], GlobErr] uses sync {
+  let matches: Mutex[List[Str]] = Mutex.new([])
+  let res = glob_walk(fsys, pattern, fn(p, _d) {
+    matches.with(fn(var xs) { xs.push(p) })
+    WalkAction.Continue
+  }, opts)
+  match res {
+    Ok(_) => Ok(matches.with_read(fn(xs) { xs }))
+    Err(e) => Err(e)
+  }
+}
+
+test "glob_walk default and option variants match glob" {
+  let fsys = new_testdata_fs()
+
+  let ci_opts = default_options().with_case_insensitive()
+  let ci_counts = compute_expected_for_options(fsys, ci_opts)
+
+  let io_opts = default_options().with_fail_on_io_errors()
+  let pne_opts = default_options().with_fail_on_pattern_not_exist()
+
+  let fo_opts = default_options().with_files_only()
+  let fo_counts = compute_expected_for_options(fsys, fo_opts)
+
+  let nf_opts = default_options().with_no_follow()
+  let nf_counts = compute_expected_for_options(fsys, nf_opts)
+
+  let nh_opts = default_options().with_no_hidden()
+  let nh_counts = compute_expected_for_options(fsys, nh_opts)
+
+  let all_opts = default_options()
+    .with_case_insensitive()
+    .with_fail_on_io_errors()
+    .with_fail_on_pattern_not_exist()
+    .with_files_only()
+    .with_no_follow()
+    .with_no_hidden()
+  let all_counts = compute_expected_for_options(fsys, all_opts)
+
+  let def_opts = default_options()
+  let cases = match_cases()
+  for (idx, tc) in cases.indexed() {
+    if !tc.test_on_disk {
+      continue
+    }
+    verify_glob_case("walk-def", tc, def_opts, tc.num_results, collect_glob_walk(fsys, tc.pattern, def_opts))
+    verify_glob_case("walk-ci", tc, ci_opts, ci_counts[idx], collect_glob_walk(fsys, tc.pattern, ci_opts))
+    verify_glob_case("walk-io", tc, io_opts, tc.num_results, collect_glob_walk(fsys, tc.pattern, io_opts))
+    verify_glob_case("walk-pne", tc, pne_opts, tc.num_results, collect_glob_walk(fsys, tc.pattern, pne_opts))
+    verify_glob_case("walk-fo", tc, fo_opts, fo_counts[idx], collect_glob_walk(fsys, tc.pattern, fo_opts))
+    verify_glob_case("walk-nf", tc, nf_opts, nf_counts[idx], collect_glob_walk(fsys, tc.pattern, nf_opts))
+    verify_glob_case("walk-nh", tc, nh_opts, nh_counts[idx], collect_glob_walk(fsys, tc.pattern, nh_opts))
+    verify_glob_case("walk-all", tc, all_opts, all_counts[idx], collect_glob_walk(fsys, tc.pattern, all_opts))
+  }
+}
+
+struct SkipCase {
+  pattern: Str
+  skip_on: Str
+  should_not_contain: Str
+  num_results: Int
+}
+
+fn run_skip_case(fsys: MockFs, sc: SkipCase, opts: GlobOptions) uses sync {
+  let matches: Mutex[List[Str]] = Mutex.new([])
+  let had_bad_match = Atomic.new(false)
+  let res = glob_walk(fsys, sc.pattern, fn(p, _d) {
+    if p == sc.skip_on {
+      return WalkAction.SkipDir
+    }
+    if p == sc.should_not_contain {
+      had_bad_match.set(true)
+    }
+    matches.with(fn(var xs) { xs.push(p) })
+    WalkAction.Continue
+  }, opts)
+  expect(res) == Ok(())
+  let out = matches.with_read(fn(xs) { xs })
+  expect(out.len()) == sc.num_results
+  expect(had_bad_match.get()) == false
+}
+
+test "skip_dir in glob_walk matches Go globwalk_test.go" {
+  let fsys = new_testdata_fs()
+  let opts = default_options()
+  let skip_cases = [
+    SkipCase{pattern: "a", skip_on: "a", should_not_contain: "a", num_results: 0},
+    SkipCase{pattern: "a/", skip_on: "a", should_not_contain: "a", num_results: 1},
+    SkipCase{pattern: "*", skip_on: "b", should_not_contain: "b/c", num_results: 24},
+    SkipCase{pattern: "a/**", skip_on: "a", should_not_contain: "a", num_results: 0},
+    SkipCase{pattern: "a/**", skip_on: "a/abc", should_not_contain: "a/b", num_results: 1},
+    SkipCase{pattern: "a/**", skip_on: "a/b/c", should_not_contain: "a/b/c/d", num_results: 5},
+    SkipCase{pattern: "a/{**,c/*}", skip_on: "a/b/c", should_not_contain: "a/b/c/d", num_results: 5},
+    SkipCase{pattern: "a/{**,c/*}", skip_on: "a/abc", should_not_contain: "a/b", num_results: 1},
+  ]
+  for sc in skip_cases {
+    run_skip_case(fsys, sc, opts)
+  }
+}
+
+test "symlink skip_dir in glob_walk" {
+  let fsys = new_testdata_fs()
+  run_skip_case(
+    fsys,
+    SkipCase{pattern: "symlinks/**", skip_on: "symlinks/symlink-dir", should_not_contain: "symlinks/symlink-dir/f", num_results: 3},
+    default_options(),
+  )
+  run_skip_case(
+    fsys,
+    SkipCase{pattern: "symlinks/**", skip_on: "symlinks/symlink-dir", should_not_contain: "symlinks/working-symlink", num_results: 2},
+    default_options().with_no_follow(),
+  )
+}
+
+test "glob_walk_err propagates callback errors and WalkAction.Stop halts immediately" {
+  let fsys = new_testdata_fs()
+  let seen: Mutex[List[Str]] = Mutex.new([])
+  let res = glob_walk_err(fsys, "a/**", fn(p, _d) -> WalkAction ! Str {
+    if p == "a/b/c" {
+      return Err("stop at c")
+    }
+    seen.with(fn(var xs) { xs.push(p) })
+    Ok(WalkAction.Continue)
+  })
+  expect(res) == Err(GlobWalkErr.Callback("stop at c"))
+  expect(seen.with_read(fn(xs) { xs })) == ["a", "a/abc", "a/b"]
+
+  let stopped: Mutex[List[Str]] = Mutex.new([])
+  glob_walk(fsys, "a/**", fn(p, _d) {
+    stopped.with(fn(var xs) { xs.push(p) })
+    if p == "a/b" {
+      return WalkAction.Stop
+    }
+    WalkAction.Continue
+  })?
+  expect(stopped.with_read(fn(xs) { xs })) == ["a", "a/abc", "a/b"]
+}

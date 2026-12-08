@@ -1,0 +1,443 @@
+// Time-based UUIDs (v1, v6, v7), random UUIDs (v4), clock sequence, and node ID management.
+
+const LILLIAN_JULIAN: Int = 2299160
+const UNIX_JULIAN: Int = 2440587
+const EPOCH_DAYS: Int = UNIX_JULIAN - LILLIAN_JULIAN
+const G1582_SECS: Int = EPOCH_DAYS * 86400
+const G1582_NS100: Int = G1582_SECS * 10000000
+const NANO_PER_MILLI: Int = 1000000
+const RAND_POOL_SIZE: Int = 16 * 16
+
+/// A timestamp encoded as the number of 100-nanosecond intervals since 15 October 1582 (Gregorian UUID epoch).
+pub type UuidTime struct(Int) derive Ord
+
+/// Converts `t` to `(seconds, nanoseconds)` relative to the Unix epoch (1 Jan 1970 UTC).
+pub fn (t: UuidTime) unix_time() -> (Int, Int) {
+  let diff = t.0 - G1582_NS100
+  let nsec = (diff % 10000000) * 100
+  let sec = diff / 10000000
+  (sec, nsec)
+}
+
+/// Converts `t` to a `Time` instant.
+pub fn (t: UuidTime) to_time() -> Time {
+  let (sec, nsec) = t.unix_time()
+  Time.from_unix(sec) + Duration.from_nanos(nsec)
+}
+
+/// Returns the timestamp encoded in `u` (defined for versions 1, 2, 6, and 7).
+pub fn (u: Uuid) time() -> UuidTime {
+  let ver = Int(u.version().0)
+  if ver == 6 {
+    let w0 = (Int(u.byte(0)) << 24) | (Int(u.byte(1)) << 16) | (Int(u.byte(2)) << 8) | Int(u.byte(3))
+    let w1 = (Int(u.byte(4)) << 8) | Int(u.byte(5))
+    let w2 = ((Int(u.byte(6)) & 0x0f) << 8) | Int(u.byte(7))
+    UuidTime((w0 << 28) | (w1 << 12) | w2)
+  } else if ver == 7 {
+    let ms = u.hi.to_bits().shr_logical(16)
+    UuidTime(ms * 10000 + G1582_NS100)
+  } else {
+    let t_low = (Int(u.byte(0)) << 24) | (Int(u.byte(1)) << 16) | (Int(u.byte(2)) << 8) | Int(u.byte(3))
+    let t_mid = (Int(u.byte(4)) << 8) | Int(u.byte(5))
+    let t_hi = ((Int(u.byte(6)) & 0x0f) << 8) | Int(u.byte(7))
+    UuidTime(t_low | (t_mid << 32) | (t_hi << 48))
+  }
+}
+
+/// Returns the 14-bit clock sequence encoded in `u` (defined for versions 1, 2, and 6).
+pub fn (u: Uuid) clock_sequence() -> Int {
+  (((Int(u.byte(8)) << 8) | Int(u.byte(9))) & 0x3fff)
+}
+
+/// Returns the 6-byte node ID encoded in `u` (defined for versions 1, 2, and 6).
+pub fn (u: Uuid) node_id() -> Bytes {
+  u.to_bytes()[10..16].clone()
+}
+
+// ---- stateless v4 & v7 & v1/v6 helpers ----
+
+/// Generates a random Version 4 UUID using `r`.
+pub fn new_random[fx: Effects](r: Rand[fx]) -> Uuid uses fx {
+  let raw = r.bytes(16)
+  uuid_from_16_bytes_with_ver(raw, 0, 4)
+}
+
+/// Generates a random Version 4 UUID using `r` (alias for `new_random`).
+pub fn new_v4[fx: Effects](r: Rand[fx]) -> Uuid uses fx {
+  new_random(r)
+}
+
+/// Generates a random Version 4 UUID and returns its canonical string.
+pub fn new_random_str[fx: Effects](r: Rand[fx]) -> Str uses fx {
+  new_random(r).string()
+}
+
+/// Constructs a Version 4 UUID from the first 16 bytes of `b`.
+pub fn new_random_from_bytes(b: Bytes) -> Uuid ! UuidErr {
+  if b.len() < 16 {
+    return Err(UuidErr.InvalidBinaryLength(len: b.len()))
+  }
+  Ok(uuid_from_16_bytes_with_ver(b, 0, 4))
+}
+
+/// Builds a Version 1 UUID from an explicit instant, 14-bit clock sequence, and 6-byte node ID.
+pub fn new_v1_at(now: Time, clock_seq: Int, node: Bytes) -> Uuid ! UuidErr {
+  if node.len() < 6 {
+    return Err(UuidErr.InvalidBinaryLength(len: node.len()))
+  }
+  let ticks = (now.unix_nanos() / 100) + G1582_NS100
+  let seq = (clock_seq & 0x3fff) | 0x8000
+  Ok(encode_v1(ticks, seq, node))
+}
+
+/// Builds a Version 6 UUID from an explicit instant, 14-bit clock sequence, and 6-byte node ID.
+pub fn new_v6_at(now: Time, clock_seq: Int, node: Bytes) -> Uuid ! UuidErr {
+  if node.len() < 6 {
+    return Err(UuidErr.InvalidBinaryLength(len: node.len()))
+  }
+  let ticks = (now.unix_nanos() / 100) + G1582_NS100
+  let seq = (clock_seq & 0x3fff) | 0x8000
+  Ok(encode_v6(ticks, seq, node))
+}
+
+/// Generates a stateless Version 7 UUID from `r` and `clock`.
+///
+/// For monotonic sub-millisecond ordering across many UUIDs within the same millisecond, use `Generator.new_v7`.
+pub fn new_v7[rx: Effects, cx: Effects](r: Rand[rx], clock: Clock[cx]) -> Uuid uses (rx, cx) {
+  let now = clock.now()
+  new_v7_at(r, now)
+}
+
+/// Generates a stateless Version 7 UUID at instant `now` using `r`.
+pub fn new_v7_at[rx: Effects](r: Rand[rx], now: Time) -> Uuid uses rx {
+  let raw = r.bytes(16)
+  let nano = now.unix_nanos()
+  let milli = nano / NANO_PER_MILLI
+  let seq = (nano - milli * NANO_PER_MILLI) >> 8
+  encode_v7(raw, milli, seq)
+}
+
+// ---- stateful thread-safe Generator ----
+
+struct GenState {
+  last_time: Int = 0
+  clock_seq: Int = 0
+  last_v7_time: Int = 0
+  node_id: Bytes = b""
+  ifname: Str = ""
+  pool_enabled: Bool = false
+  pool: Bytes = b""
+  pool_pos: Int = RAND_POOL_SIZE
+}
+
+/// A thread-safe UUID generator holding clock sequence, node ID, monotonic v7 state, and optional v4 random pool.
+pub struct Generator[fx: Effects] {
+  rand: Rand[fx]
+  state: Mutex[GenState]
+}
+
+/// Creates a new `Generator` backed by random source `r`.
+pub fn generator[fx: Effects](r: Rand[fx]) -> Generator[fx] {
+  Generator{rand: r, state: Mutex.new(GenState{})}
+}
+
+/// Enables the internal 256-byte randomness pool for Version 4 / Version 7 generation.
+pub fn (g: Generator[fx]) enable_rand_pool() {
+  g.state.with(fn(var st) {
+    st.pool_enabled = true
+  })
+}
+
+/// Disables and clears the internal randomness pool.
+pub fn (g: Generator[fx]) disable_rand_pool() {
+  g.state.with(fn(var st) {
+    st.pool_enabled = false
+    st.pool = b""
+    st.pool_pos = RAND_POOL_SIZE
+  })
+}
+
+/// Generates a Version 4 UUID, using the pool if enabled.
+pub fn (g: Generator[fx]) new_random() -> Uuid uses fx {
+  let raw = g.next_16_random_bytes()
+  uuid_from_16_bytes_with_ver(raw, 0, 4)
+}
+
+/// Generates a Version 4 UUID (alias for `new_random`).
+pub fn (g: Generator[fx]) new_v4() -> Uuid uses fx {
+  g.new_random()
+}
+
+/// Generates a Version 4 UUID and returns its canonical string.
+pub fn (g: Generator[fx]) new_random_str() -> Str uses fx {
+  g.new_random().string()
+}
+
+/// Returns the current interface name used for the Node ID (`"user"`, `"random"`, interface name, or `""` if unset).
+pub fn (g: Generator[fx]) node_interface() -> Str {
+  g.state.with_read(fn(st) { st.ifname })
+}
+
+/// Sets the 6-byte Node ID explicitly. Returns `false` if `id.len() < 6`.
+pub fn (g: Generator[fx]) set_node_id(id: Bytes) -> Bool {
+  if id.len() < 6 {
+    return false
+  }
+  let node = id[0..6].clone()
+  g.state.with(fn(var st) {
+    st.node_id = node
+    st.ifname = "user"
+  })
+  true
+}
+
+/// Returns the current 6-byte Node ID, initializing a random one if not yet set.
+pub fn (g: Generator[fx]) node_id() -> Bytes uses fx {
+  g.state.with(fn(var st) {
+    if st.node_id.len() != 6 || is_all_zero(st.node_id) {
+      st.node_id = g.rand.bytes(6)
+      st.ifname = "random"
+    }
+    st.node_id
+  })
+}
+
+/// Selects the Node ID from a host network interface (`""` selects the first interface with a 6+ byte MAC,
+/// falling back to a random 6-byte Node ID when none is available).
+pub fn (g: Generator[fx]) set_node_interface(net: Net, name: Str) -> Bool uses (fx, net.listen) {
+  var picked_name = ""
+  var picked_addr = b""
+  match net.interfaces() {
+    Ok(ifaces) => {
+      for iface in ifaces {
+        if name == "" || name == iface.name {
+          if let Some(mac) = parse_mac_addr(iface.hardware_addr) {
+            picked_name = iface.name
+            picked_addr = mac
+            break
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  if picked_name != "" && picked_addr.len() >= 6 {
+    let node = picked_addr[0..6].clone()
+    g.state.with(fn(var st) {
+      st.ifname = picked_name
+      st.node_id = node
+    })
+    return true
+  }
+  if name == "" {
+    let rnd = g.rand.bytes(6)
+    g.state.with(fn(var st) {
+      st.ifname = "random"
+      st.node_id = rnd
+    })
+    return true
+  }
+  false
+}
+
+/// Returns the current 14-bit clock sequence, initializing a random one if not yet set.
+pub fn (g: Generator[fx]) clock_sequence() -> Int uses fx {
+  let seed = g.rand.bytes(2)
+  g.state.with(fn(var st) {
+    if st.clock_seq == 0 {
+      set_clock_seq_state(st, -1, seed)
+    }
+    st.clock_seq & 0x3fff
+  })
+}
+
+/// Sets the 14-bit clock sequence; passing `-1` generates a fresh random sequence.
+pub fn (g: Generator[fx]) set_clock_sequence(seq: Int) uses fx {
+  let seed = if seq == -1 { g.rand.bytes(2) } else { b"" }
+  g.state.with(fn(var st) {
+    set_clock_seq_state(st, seq, seed)
+  })
+}
+
+/// Returns the current Gregorian timestamp and clock sequence from `clock`, advancing clock sequence on clock regression.
+pub fn (g: Generator[fx]) get_time[cx: Effects](clock: Clock[cx]) -> (UuidTime, Int) uses (fx, cx) {
+  let now = clock.now()
+  g.get_time_at(now)
+}
+
+/// Computes the Gregorian timestamp and adjusted clock sequence for an explicit `Time` instant.
+pub fn (g: Generator[fx]) get_time_at(now: Time) -> (UuidTime, Int) uses fx {
+  let seed = g.rand.bytes(2)
+  let ticks = (now.unix_nanos() / 100) + G1582_NS100
+  g.state.with(fn(var st) {
+    if st.clock_seq == 0 {
+      set_clock_seq_state(st, -1, seed)
+    }
+    if ticks <= st.last_time {
+      st.clock_seq = ((st.clock_seq + 1) & 0x3fff) | 0x8000
+    }
+    st.last_time = ticks
+    (UuidTime(ticks), st.clock_seq)
+  })
+}
+
+/// Generates a Version 1 UUID using `clock` and the generator's Node ID and clock sequence.
+pub fn (g: Generator[fx]) new_v1[cx: Effects](clock: Clock[cx]) -> Uuid uses (fx, cx) {
+  let (t, seq) = g.get_time(clock)
+  let node = g.node_id()
+  encode_v1(t.0, seq, node)
+}
+
+/// Generates a Version 1 UUID (alias for `new_v1`).
+pub fn (g: Generator[fx]) new_uuid[cx: Effects](clock: Clock[cx]) -> Uuid uses (fx, cx) {
+  g.new_v1(clock)
+}
+
+/// Generates a Version 6 (reordered Gregorian time) UUID using `clock`.
+pub fn (g: Generator[fx]) new_v6[cx: Effects](clock: Clock[cx]) -> Uuid uses (fx, cx) {
+  let (t, seq) = g.get_time(clock)
+  let node = g.node_id()
+  encode_v6(t.0, seq, node)
+}
+
+/// Generates a Version 6 UUID for an explicit `Time` instant (or `clock.now()` if `None`).
+pub fn (g: Generator[fx]) new_v6_with_time[cx: Effects](custom_time: Time?, clock: Clock[cx]) -> Uuid uses (fx, cx) {
+  let t_in = custom_time ?? clock.now()
+  let (t, seq) = g.get_time_at(t_in)
+  let node = g.node_id()
+  encode_v6(t.0, seq, node)
+}
+
+/// Generates a monotonic Version 7 UUID using `clock` and the generator's random source.
+pub fn (g: Generator[fx]) new_v7[cx: Effects](clock: Clock[cx]) -> Uuid uses (fx, cx) {
+  let now = clock.now()
+  g.new_v7_at(now)
+}
+
+/// Generates a monotonic Version 7 UUID at instant `now`.
+pub fn (g: Generator[fx]) new_v7_at(now: Time) -> Uuid uses fx {
+  let raw = g.next_16_random_bytes()
+  let (milli, seq) = g.next_v7_time(now)
+  encode_v7(raw, milli, seq)
+}
+
+/// Generates a monotonic Version 7 UUID using random bits from `b` (at least 16 bytes) and `clock`.
+pub fn (g: Generator[fx]) new_v7_from_bytes[cx: Effects](b: Bytes, clock: Clock[cx]) -> Uuid ! UuidErr uses cx {
+  if b.len() < 16 {
+    return Err(UuidErr.InvalidBinaryLength(len: b.len()))
+  }
+  let now = clock.now()
+  let (milli, seq) = g.next_v7_time(now)
+  Ok(encode_v7(b, milli, seq))
+}
+
+// ---- internal generation helpers ----
+
+fn (g: Generator[fx]) next_16_random_bytes() -> Bytes uses fx {
+  g.state.with(fn(var st) {
+    if !st.pool_enabled {
+      return g.rand.bytes(16)
+    }
+    if st.pool.len() < RAND_POOL_SIZE || st.pool_pos + 16 > st.pool.len() {
+      st.pool = g.rand.bytes(RAND_POOL_SIZE)
+      st.pool_pos = 0
+    }
+    let out = st.pool[st.pool_pos..st.pool_pos + 16].clone()
+    st.pool_pos += 16
+    out
+  })
+}
+
+fn (g: Generator[fx]) next_v7_time(now: Time) -> (Int, Int) {
+  let nano = now.unix_nanos()
+  g.state.with(fn(var st) {
+    var milli = nano / NANO_PER_MILLI
+    var seq = (nano - milli * NANO_PER_MILLI) >> 8
+    var cur = (milli << 12) + seq
+    if cur <= st.last_v7_time {
+      cur = st.last_v7_time + 1
+      milli = cur >> 12
+      seq = cur & 0xfff
+    }
+    st.last_v7_time = cur
+    (milli, seq)
+  })
+}
+
+fn set_clock_seq_state(var st: GenState, seq_in: Int, seed: Bytes) {
+  var seq = seq_in
+  if seq == -1 {
+    seq = (Int(seed[0]) << 8) | Int(seed[1])
+  }
+  let old_seq = st.clock_seq
+  st.clock_seq = (seq & 0x3fff) | 0x8000
+  if old_seq != st.clock_seq {
+    st.last_time = 0
+  }
+}
+
+fn encode_v1(ticks: Int, seq: Int, node: Bytes) -> Uuid {
+  let time_low = ticks & 0xffffffff
+  let time_mid = (ticks >> 32) & 0xffff
+  let time_hi = ((ticks >> 48) & 0x0fff) | 0x1000
+  let hi = time_low.wrapping_shl(32) | (time_mid << 16) | time_hi
+  var lo = (seq & 0xffff).wrapping_shl(48)
+  for i in 0..6 {
+    lo = lo | Int(node[i]).wrapping_shl((5 - i) * 8)
+  }
+  Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)}
+}
+
+fn encode_v6(ticks: Int, seq: Int, node: Bytes) -> Uuid {
+  let time_high = (ticks >> 28) & 0xffffffff
+  let time_mid = (ticks >> 12) & 0xffff
+  let time_low = (ticks & 0x0fff) | 0x6000
+  let hi = time_high.wrapping_shl(32) | (time_mid << 16) | time_low
+  var lo = (seq & 0xffff).wrapping_shl(48)
+  for i in 0..6 {
+    lo = lo | Int(node[i]).wrapping_shl((5 - i) * 8)
+  }
+  Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)}
+}
+
+fn encode_v7(raw: Bytes, milli: Int, seq: Int) -> Uuid {
+  let hi = (milli & 0xffffffffffff).wrapping_shl(16) | 0x7000 | (seq & 0x0fff)
+  let b8 = (Int(raw[8]) & 0x3f) | 0x80
+  var lo = b8.wrapping_shl(56)
+  for i in 9..16 {
+    lo = lo | Int(raw[i]).wrapping_shl((15 - i) * 8)
+  }
+  Uuid{hi: UInt64.from_bits(hi), lo: UInt64.from_bits(lo)}
+}
+
+fn is_all_zero(b: Bytes) -> Bool {
+  for byte in b {
+    if byte != 0 {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_mac_addr(addr: Str) -> Bytes? {
+  if addr == "" {
+    return None
+  }
+  let parts = addr.split(":")
+  if parts.len() < 6 {
+    return None
+  }
+  var out = BytesBuilder.with_capacity(parts.len())
+  for p in parts {
+    let b = p.bytes()
+    if b.len() != 2 {
+      return None
+    }
+    let v = xtob(b[0], b[1])
+    if v < 0 {
+      return None
+    }
+    out.write_byte(UInt8(v))
+  }
+  Some(out.freeze())
+}

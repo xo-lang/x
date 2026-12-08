@@ -1,0 +1,821 @@
+// Comprehensive unit and property tests ported from Go's doublestar_test.go.
+
+use std/path
+
+// ============================================================================
+// Deterministic in-memory MockFs modeling the complete Go testdata tree
+// (including symlinks, broken symlinks, case-sensitive entries, hidden files,
+// and permission-denied I/O errors) without needing host disk I/O.
+// ============================================================================
+
+struct MockNode {
+  is_dir: Bool
+  symlink_target: Str = ""
+  is_hidden: Bool = false
+  perm_error: Bool = false
+}
+
+struct MockFs {
+  nodes: Map[Str, MockNode]
+}
+
+fn new_testdata_fs() -> MockFs {
+  var nodes: Map[Str, MockNode] = {}
+  nodes["."] = MockNode{is_dir: true}
+
+  let dirs = [
+    "a",
+    "a/b",
+    "a/b/c",
+    "a/c",
+    "abc",
+    "axbxcxdxe",
+    "axbxcxdxe/xxx",
+    "axbxcxdxexxx",
+    "b",
+    "case-sensitive",
+    "e",
+    "e/[x]",
+    "e/[x]/[y]",
+    "f",
+    "f/*",
+    "f/?",
+    "f/{a,b}",
+    "hidden-tests",
+    "symlinks",
+  ]
+  for d in dirs {
+    nodes[d] = MockNode{is_dir: true}
+  }
+  nodes["hidden-tests/.hidden-dir"] = MockNode{is_dir: true, is_hidden: true}
+
+  let files = [
+    "1",
+    "a/abc",
+    "a/b/c/d",
+    "a/c/b",
+    "abc/b",
+    "abc/【test】.txt",
+    "abcd",
+    "abcde",
+    "abxbbxdbxebxczzx",
+    "abxbbxdbxebxczzy",
+    "axbxcxdxe/f",
+    "axbxcxdxe/xxx/f",
+    "axbxcxdxexxx/f",
+    "axbxcxdxexxx/fff",
+    "a☺b",
+    "b/c",
+    "c",
+    "x",
+    "xxx",
+    "z",
+    "α",
+    "}",
+    "-",
+    "]",
+    "case-sensitive/file",
+    "case-sensitive/FILE",
+    "case-sensitive/File",
+    "e/[",
+    "e/]",
+    "e/{",
+    "e/}",
+    "e/[]",
+    "e/[x]/[y]/z",
+    "e/*",
+    "e/**",
+    "e/****",
+    "e/?",
+    "e/\\",
+    "f/*/a",
+    "f/?/a",
+    "f/{a,b}/c",
+    "hidden-tests/.hidden-dir/visible-file",
+    "hidden-tests/visible-file",
+  ]
+  for f in files {
+    nodes[f] = MockNode{is_dir: false}
+  }
+  nodes["hidden-tests/.hidden-dir/.hidden-file"] = MockNode{is_dir: false, is_hidden: true}
+  nodes["hidden-tests/.hidden-file"] = MockNode{is_dir: false, is_hidden: true}
+
+  // Symlinks matching testdata/symlinks/*
+  nodes["symlinks/symlink-dir"] = MockNode{is_dir: false, symlink_target: "axbxcxdxe"}
+  nodes["symlinks/broken-symlink"] = MockNode{is_dir: false, symlink_target: "nonexistant-file-20160902155705"}
+  nodes["symlinks/working-symlink"] = MockNode{is_dir: false, symlink_target: "a/abc"}
+
+  // Permission-denied subtree matching testdata/nopermission/*
+  nodes["nopermission"] = MockNode{is_dir: true, perm_error: true}
+  nodes["nopermission/dir"] = MockNode{is_dir: true, perm_error: true}
+  nodes["nopermission/file"] = MockNode{is_dir: false, perm_error: true}
+
+  MockFs{nodes: nodes}
+}
+
+fn (m: MockFs) resolve_symlink(raw_path: Str) -> (Str, MockNode)? ! GlobErr {
+  let clean = if raw_path == "" { "" } else { path.clean(raw_path) }
+  if clean == "" {
+    return Err(GlobErr.Io("invalid path"))
+  }
+
+  // Direct hit or walking prefix for symlink traversal (e.g., symlinks/symlink-dir/xxx/f).
+  let parts = if clean == "." { [] } else { clean.split("/") }
+  var resolved = ""
+  for (idx, seg) in parts.indexed() {
+    if seg == "" || seg == "." {
+      continue
+    }
+    resolved = if resolved == "" { seg } else { resolved + "/" + seg }
+    if let Some(node) = m.nodes.get(resolved) {
+      if node.perm_error {
+        return Err(GlobErr.Io("permission denied"))
+      }
+      if node.symlink_target != "" {
+        resolved = node.symlink_target
+      }
+    } else if idx < parts.len() - 1 {
+      return Ok(None)
+    } else {
+      return Ok(None)
+    }
+  }
+
+  let lookup = if resolved == "" { "." } else { resolved }
+  match m.nodes.get(lookup) {
+    Some(node) => {
+      if node.perm_error {
+        return Err(GlobErr.Io("permission denied"))
+      }
+      Ok(Some((lookup, node)))
+    }
+    None => Ok(None)
+  }
+}
+
+fn (m: MockFs) read_dir(dir: Str) -> List[DirEntry]? ! GlobErr {
+  let resolved_dir = if dir == "." {
+    "."
+  } else {
+    match m.resolve_symlink(dir)? {
+      Some((p, node)) => {
+        if !node.is_dir {
+          return Err(GlobErr.Io("not a directory"))
+        }
+        p
+      }
+      None => return Ok(None)
+    }
+  }
+
+  var names: List[Str] = []
+  var entries_by_name: Map[Str, DirEntry] = {}
+  let want_prefix = if resolved_dir == "." { "" } else { resolved_dir + "/" }
+
+  for (k, node) in m.nodes {
+    if k == "." || k == resolved_dir {
+      continue
+    }
+    if want_prefix == "" {
+      if !k.contains("/") {
+        names.push(k)
+        entries_by_name[k] = DirEntry{
+          name: k,
+          path: k,
+          is_dir: node.is_dir,
+          is_symlink: node.symlink_target != "",
+          is_hidden: node.is_hidden || k.starts_with("."),
+        }
+      }
+    } else if k.starts_with(want_prefix) {
+      let rest = k[want_prefix.len()..]
+      if rest != "" && !rest.contains("/") {
+        let joined = if dir == "." { rest } else { dir + "/" + rest }
+        names.push(rest)
+        entries_by_name[rest] = DirEntry{
+          name: rest,
+          path: joined,
+          is_dir: node.is_dir,
+          is_symlink: node.symlink_target != "",
+          is_hidden: node.is_hidden || rest.starts_with("."),
+        }
+      }
+    }
+  }
+
+  names = names.sort()
+  var out: List[DirEntry] = []
+  for name in names {
+    if let Some(de) = entries_by_name.get(name) {
+      out.push(de)
+    }
+  }
+  Ok(Some(out))
+}
+
+fn (m: MockFs) stat(target_path: Str) -> DirEntry? ! GlobErr {
+  if target_path == "" {
+    return Err(GlobErr.Io("invalid path"))
+  }
+  let clean = path.clean(target_path)
+  if clean == "." {
+    return Ok(Some(DirEntry{name: ".", path: ".", is_dir: true}))
+  }
+  match m.resolve_symlink(clean)? {
+    Some((resolved, node)) => {
+      let base_name = path.base(clean)
+      let hidden = if clean.contains("/") {
+        node.is_hidden || base_name.starts_with(".")
+      } else {
+        node.is_hidden || clean.starts_with(".")
+      }
+      let _ = resolved
+      Ok(Some(DirEntry{
+        name: base_name,
+        path: clean,
+        is_dir: node.is_dir,
+        is_symlink: false,
+        is_hidden: hidden,
+      }))
+    }
+    None => Ok(None)
+  }
+}
+
+// ============================================================================
+// Ported MatchTest table from Go's doublestar_test.go
+// ============================================================================
+
+struct MatchCase {
+  pattern: Str
+  test_path: Str
+  should_match: Bool
+  should_match_glob: Bool
+  case_sensitive: Bool
+  expected_err: GlobErr?
+  expect_io_err: Bool
+  expect_pattern_not_exist: Bool
+  is_standard: Bool
+  test_on_disk: Bool
+  num_results: Int
+}
+
+fn match_cases() -> List[MatchCase] {
+  [
+    MatchCase{pattern: "", test_path: "", should_match: true, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "*", test_path: "", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "*", test_path: "/", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "/*", test_path: "/", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "/*", test_path: "/debug/", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "/*", test_path: "//", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "abc", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "*", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 25},
+    MatchCase{pattern: "*c", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "*/", test_path: "a/", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "a*", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 9},
+    MatchCase{pattern: "a*", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 9},
+    MatchCase{pattern: "a*", test_path: "ab/c", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 9},
+    MatchCase{pattern: "a*/b", test_path: "abc/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*/b", test_path: "a/c/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*/c/", test_path: "a/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a*b*c*d*e*", test_path: "axbxcxdxe", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "a*b*c*d*e*/f", test_path: "axbxcxdxe/f", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*b*c*d*e*/f", test_path: "axbxcxdxexxx/f", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*b*c*d*e*/f", test_path: "axbxcxdxe/xxx/f", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*b*c*d*e*/f", test_path: "axbxcxdxexxx/fff", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*b?c*x", test_path: "abxbbxdbxebxczzx", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a*b?c*x", test_path: "abxbbxdbxebxczzy", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "ab[c]", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "ab[b-d]", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "ab[e-g]", test_path: "abc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "ab[^c]", test_path: "abc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "ab[^b-d]", test_path: "abc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "ab[^e-g]", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a\\*b", test_path: "ab", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a?b", test_path: "a☺b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a[^a]b", test_path: "a☺b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a[!a]b", test_path: "a☺b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a???b", test_path: "a☺b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a[^a][^a][^a]b", test_path: "a☺b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "[a-ζ]*", test_path: "α", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 22},
+    MatchCase{pattern: "*[a-ζ]", test_path: "A", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 22},
+    MatchCase{pattern: "a?b", test_path: "a/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a*b", test_path: "a/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "[\\]a]", test_path: "]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[\\-]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "[x\\-]", test_path: "x", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[x\\-]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[x\\-]", test_path: "z", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[\\-x]", test_path: "x", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[\\-x]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[\\-x]", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[]a]", test_path: "]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[]]", test_path: "]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "[]", test_path: "]", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "e/[^]]", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 6},
+    MatchCase{pattern: "[-]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "[x-]", test_path: "x", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[x-]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[x-]", test_path: "z", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[-x]", test_path: "x", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[-x]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[-x]", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "[a-b-d]", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "[a-b-d]", test_path: "b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "[a-b-d]", test_path: "-", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "[a-b-d]", test_path: "c", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "[a-b-x]", test_path: "x", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 4},
+    MatchCase{pattern: "\\", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "[", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "[^", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "[^bc", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a[", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a[", test_path: "ab", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "ad[", test_path: "ab", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "*x", test_path: "xxx", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 4},
+    MatchCase{pattern: "[abc]", test_path: "b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "[abc123]", test_path: "1", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 4},
+    MatchCase{pattern: "[a-z0-9]", test_path: "1", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 8},
+    MatchCase{pattern: "**", test_path: "", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: false, num_results: 38},
+    MatchCase{pattern: "a/**", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "a/**/", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 4},
+    MatchCase{pattern: "a/**", test_path: "a/", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: false, num_results: 7},
+    MatchCase{pattern: "a/**/", test_path: "a/", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: false, num_results: 4},
+    MatchCase{pattern: "a/**", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "a/**", test_path: "a/b/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "**/c", test_path: "c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "**/c", test_path: "b/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "**/c", test_path: "a/b/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "**/c", test_path: "a/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "**/c", test_path: "abcd", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "**/c", test_path: "a/abc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "a/**/b", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/**/c", test_path: "a/b/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/**/d", test_path: "a/b/c/d", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a/\\**", test_path: "a/b/c", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a/\\[*\\]", test_path: "a/bc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a/b/c", test_path: "a/b//c", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a/", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 0},
+    MatchCase{pattern: "ab{c,d}", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "ab{c,d,*}", test_path: "abcde", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: false, test_on_disk: true, num_results: 5},
+    MatchCase{pattern: "ab{c,d}[", test_path: "abcd", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "a{,bc}", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{,bc}", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{bc,}", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{bc,}", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "abcd{e,}", test_path: "abcd", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "ab{c,}", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a{}", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a{}", test_path: "abc", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "a{bc,}/b", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{bc,}/b", test_path: "abc/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{bc{},}", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/{b/c,c/b}", test_path: "a/b/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/{b/c,c/b}", test_path: "a/c/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/a*{b,c}", test_path: "a/abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "{a/{b,c},abc}", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "{a/{b,c},abc}", test_path: "a/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "{a/{b,c},abc}", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "{a/{b,c},abc}", test_path: "a/b/c", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "{a/ab*}", test_path: "a/abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "{a/*}", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "{a/abc}", test_path: "a/abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "{a/b,a/c}", test_path: "a/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "abc/**", test_path: "abc/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "**/abc", test_path: "abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a{**/b,bcd}", test_path: "a/c/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "a{bcd,**/b}", test_path: "a/c/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "a/{**/b,abc}", test_path: "a/c/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "abc**", test_path: "abc/b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "**/*.txt", test_path: "abc/【test】.txt", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "**/【*", test_path: "abc/【test】.txt", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "**/{a,b}", test_path: "a/b", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "{[a,b]bcd,a/abc}", test_path: "abcd", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "{[a,b]bcd,a/abc}", test_path: "a/abc", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "{[a,b]bcd,a/abc}", test_path: "abcde", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "{[}],a}", test_path: "}", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "{[}],a}", test_path: "a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "{[}],a}", test_path: "b", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "a/*/*/d", test_path: "a/b/c/d", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "symlinks/broken-symlink", test_path: "symlinks/broken-symlink", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: false, num_results: 1},
+    MatchCase{pattern: "symlinks/broken-symlink/*", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "symlinks/broken*/*", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "symlinks/**/f", test_path: "symlinks/symlink-dir/f", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "symlinks/*/xxx/*", test_path: "symlinks/symlink-dir/xxx/f", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "*/symlink-dir/*", test_path: "symlinks/symlink-dir/f", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/\\[x\\]/*", test_path: "e/[x]/[y]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\[x\\]/*/z", test_path: "e/[x]/[y]/z", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/**/{z,other}", test_path: "e/[x]/[y]/z", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "f/\\{a,b\\}/{c,other*}", test_path: "f/{a,b}/c", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "f/\\*/{a,other*}", test_path: "f/*/a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "f/\\?/{a,other*}", test_path: "f/?/a", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/**", test_path: "e/**", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/[", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/[]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/{", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/}", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/**", test_path: "e/\\", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 14},
+    MatchCase{pattern: "e/*", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 11},
+    MatchCase{pattern: "e/?", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/?", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/?", test_path: "e/[", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/?", test_path: "e/]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/?", test_path: "e/{", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/?", test_path: "e/}", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 7},
+    MatchCase{pattern: "e/\\[", test_path: "e/[", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/[", test_path: "e/[", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: Some(GlobErr.BadPattern), expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "e/]", test_path: "e/]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\]", test_path: "e/]", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\{", test_path: "e/{", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\}", test_path: "e/}", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/[\\*\\?]", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/[\\*\\?]", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/[\\*\\?]", test_path: "e/**", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/[\\*\\?]?", test_path: "e/**", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/{\\*,\\?}", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/{\\*,\\?}", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "e/\\*", test_path: "e/*", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\?", test_path: "e/?", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "e/\\?", test_path: "e/**", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "*\\}", test_path: "}", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "case-sensitive/fi*", test_path: "case-sensitive/file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "case-sensitive/FI*", test_path: "case-sensitive/FILE", should_match: true, should_match_glob: true, case_sensitive: true, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "case-sensitive/Fi*", test_path: "case-sensitive/File", should_match: true, should_match_glob: true, case_sensitive: true, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "case-sensitive/[f]*", test_path: "case-sensitive/file", should_match: true, should_match_glob: true, case_sensitive: true, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "case-sensitive/[a-z]*", test_path: "case-sensitive/file", should_match: true, should_match_glob: true, case_sensitive: true, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 1},
+    MatchCase{pattern: "nonexistent-path", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nonexistent-path/", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nonexistent-path/file", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nonexistent-path/*", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nonexistent-path/**", test_path: "a", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: true, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nopermission/*", test_path: "nopermission/file", should_match: true, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nopermission/dir/", test_path: "nopermission/dir", should_match: false, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "nopermission/file", test_path: "nopermission/file", should_match: true, should_match_glob: false, case_sensitive: false, expected_err: None, expect_io_err: true, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 0},
+    MatchCase{pattern: "hidden-tests/.*", test_path: "hidden-tests/.hidden-file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "hidden-tests/?hidden*", test_path: "hidden-tests/.hidden-file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+    MatchCase{pattern: "hidden-tests/*", test_path: "hidden-tests/visible-file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 3},
+    MatchCase{pattern: "hidden-tests/**", test_path: "hidden-tests/.hidden-dir/.hidden-file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: false, test_on_disk: true, num_results: 6},
+    MatchCase{pattern: "hidden-tests/.hidden-dir/*", test_path: "hidden-tests/.hidden-dir/.hidden-file", should_match: true, should_match_glob: true, case_sensitive: false, expected_err: None, expect_io_err: false, expect_pattern_not_exist: false, is_standard: true, test_on_disk: true, num_results: 2},
+  ]
+}
+
+fn opt_expected_err(expected: GlobErr?, opts: GlobOptions, tc: MatchCase) -> GlobErr? {
+  if opts.fail_on_pattern_not_exist && tc.expect_pattern_not_exist {
+    return Some(GlobErr.PatternNotExist)
+  }
+  expected
+}
+
+fn contains_str(xs: List[Str], target: Str) -> Bool {
+  for x in xs {
+    if x == target {
+      return true
+    }
+  }
+  false
+}
+
+fn verify_glob_case(
+  label: Str,
+  tc: MatchCase,
+  opts: GlobOptions,
+  expected_num: Int,
+  res: Result[List[Str], GlobErr],
+) {
+  let _ = label
+  let exp_err = opt_expected_err(tc.expected_err, opts, tc)
+  if opts.fail_on_io_errors {
+    if tc.expect_io_err {
+      expect(res.is_err()) == true
+      return
+    }
+    if let Err(err) = res {
+      expect((label, tc.pattern, Some(err))) == (label, tc.pattern, exp_err)
+      return
+    }
+  }
+
+  match res {
+    Ok(matches) => {
+      expect(exp_err) == None
+      if !opts.fail_on_pattern_not_exist || !tc.expect_pattern_not_exist {
+        var want_num = expected_num
+        if tc.pattern.starts_with("case-sensitive") && opts.case_insensitive {
+          want_num = 3
+        }
+        expect((label, tc.pattern, matches.len())) == (label, tc.pattern, want_num)
+        if !opts.files_only && !opts.no_follow && !opts.no_hidden {
+          expect((label, tc.pattern, tc.test_path, contains_str(matches, tc.test_path))) ==
+            (label, tc.pattern, tc.test_path, tc.should_match_glob)
+        }
+      }
+    }
+    Err(e) => {
+      expect((label, tc.pattern, Some(e))) == (label, tc.pattern, exp_err)
+    }
+  }
+}
+
+fn compute_expected_for_options(fsys: MockFs, opts: GlobOptions) -> List[Int] {
+  var counts: List[Int] = []
+  let def_opts = default_options()
+  let cases = match_cases()
+  for tc in cases {
+    if !tc.test_on_disk {
+      counts.push(0)
+      continue
+    }
+    var n = 0
+    if let Ok(paths) = glob(fsys, tc.pattern, def_opts) {
+      for p in paths {
+        let is_dir_res = match fsys.nodes.get(p) {
+          Some(node) => {
+            if node.symlink_target != "" {
+              match fsys.stat(p) {
+                Ok(Some(de)) => de.is_dir
+                _ => false
+              }
+            } else {
+              node.is_dir
+            }
+          }
+          None => match fsys.stat(p) {
+            Ok(Some(de)) => de.is_dir
+            _ => false
+          }
+        }
+        let has_ci = tc.pattern.starts_with("case-sensitive/[")
+        let no_follow_ok = (tc.pattern.starts_with("symlinks/working-symlink") ||
+          !p.contains("symlinks/working-symlink/")) && !p.contains("/symlink-dir/")
+        let mut_hidden_ok = if tc.pattern.contains("hidden-tests") && !tc.pattern.contains(".*") {
+          (tc.pattern.contains("hidden-dir") || !p.contains("hidden-dir")) && !p.contains("hidden-file")
+        } else {
+          true
+        }
+
+        if opts.case_insensitive && !opts.files_only && !opts.no_follow && !opts.no_hidden {
+          n += if has_ci { 3 } else { 1 }
+        } else if opts.files_only && !opts.no_follow && !opts.no_hidden {
+          if !is_dir_res {
+            n += 1
+          }
+        } else if opts.no_follow && !opts.files_only && !opts.no_hidden {
+          if no_follow_ok {
+            n += 1
+          }
+        } else if opts.no_hidden && !opts.files_only && !opts.no_follow {
+          if mut_hidden_ok {
+            n += 1
+          }
+        } else {
+          // All options enabled
+          if no_follow_ok && mut_hidden_ok && (!is_dir_res || p == "symlinks/working-symlink") {
+            n += if has_ci { 3 } else { 1 }
+          }
+        }
+      }
+    }
+    counts.push(n)
+  }
+  counts
+}
+
+test "validate_pattern matches full matrix" {
+  for tc in match_cases() {
+    let ok = validate_pattern(tc.pattern)
+    expect(ok) == (tc.expected_err == None)
+  }
+  expect(validate_path_pattern("a/b/*")) == true
+  expect(do_validate_pattern("a\\b\\*", '\\')) == true
+  expect(do_validate_pattern("a[", '\\')) == false
+}
+
+test "is_match and match_unvalidated full matrix" {
+  for tc in match_cases() {
+    let res = is_match(tc.pattern, tc.test_path)
+    match res {
+      Ok(m) => {
+        expect((tc.pattern, tc.expected_err)) == (tc.pattern, None)
+        expect((tc.pattern, tc.test_path, m)) == (tc.pattern, tc.test_path, tc.should_match)
+      }
+      Err(e) => {
+        expect(Some(e)) == tc.expected_err
+        expect(tc.should_match) == false
+      }
+    }
+
+    let unval = match_unvalidated(tc.pattern, tc.test_path)
+    expect(unval) == tc.should_match
+
+    if tc.is_standard && tc.pattern != "" && !tc.pattern.contains("[]") && !tc.pattern.ends_with("-") {
+      // Check compatibility with std/path.is_match on standard single-segment patterns
+      // without bash trailing-dash quirks.
+      if let Ok(std_ok) = path.is_match(tc.pattern, tc.test_path) {
+        if tc.expected_err == None && !tc.pattern.contains("-") {
+          expect(unval) == std_ok
+        }
+      }
+    }
+  }
+}
+
+test "unvalidated skips trailing validation when possible" {
+  let r1 = match_with_separator("a[", "a", '/', true, false)
+  let r1_u = match_with_separator("a[", "a", '/', false, false)
+  expect(r1) == Err(GlobErr.BadPattern)
+  expect(r1_u) == Ok(false)
+
+  let r2 = match_with_separator("a[", "b", '/', true, false)
+  let r2_u = match_with_separator("a[", "b", '/', false, false)
+  expect(r2) == Err(GlobErr.BadPattern)
+  expect(r2_u) == Ok(false)
+
+  let r3 = match_with_separator("[", "a", '/', true, false)
+  let r3_u = match_with_separator("[", "a", '/', false, false)
+  expect(r3) == Err(GlobErr.BadPattern)
+  expect(r3_u) == Err(GlobErr.BadPattern)
+}
+
+test "path_match and windows separator mode" {
+  for tc in match_cases() {
+    if tc.test_on_disk {
+      let pat = path.from_slash(tc.pattern)
+      let target_str = path.from_slash(tc.test_path)
+      let res = path_match(pat, target_str)
+      match res {
+        Ok(m) => {
+          expect((tc.pattern, tc.expected_err)) == (tc.pattern, None)
+          expect((tc.pattern, tc.test_path, m)) == (tc.pattern, tc.test_path, tc.should_match)
+        }
+        Err(e) => expect(Some(e)) == tc.expected_err
+      }
+      expect(path_match_unvalidated(pat, target_str)) == tc.should_match
+
+      // Simulated Windows backslash separator matching
+      if !tc.pattern.contains("\\") {
+        let win_pat = tc.pattern.replace("/", "\\")
+        let win_target = tc.test_path.replace("/", "\\")
+        let wres = match_with_separator(win_pat, win_target, '\\', true, false)
+        match wres {
+          Ok(m) => {
+            expect(tc.expected_err) == None
+            expect(m) == tc.should_match
+          }
+          Err(e) => expect(Some(e)) == tc.expected_err
+        }
+      }
+    }
+  }
+}
+
+test "glob default options across match_cases" {
+  let fsys = new_testdata_fs()
+  let opts = default_options()
+  for tc in match_cases() {
+    if tc.test_on_disk {
+      let res = glob(fsys, tc.pattern, opts)
+      verify_glob_case("glob", tc, opts, tc.num_results, res)
+    }
+  }
+}
+
+test "glob with option variants across match_cases" {
+  let fsys = new_testdata_fs()
+
+  let ci_opts = default_options().with_case_insensitive()
+  let ci_counts = compute_expected_for_options(fsys, ci_opts)
+
+  let io_opts = default_options().with_fail_on_io_errors()
+  let pne_opts = default_options().with_fail_on_pattern_not_exist()
+
+  let fo_opts = default_options().with_files_only()
+  let fo_counts = compute_expected_for_options(fsys, fo_opts)
+
+  let nf_opts = default_options().with_no_follow()
+  let nf_counts = compute_expected_for_options(fsys, nf_opts)
+
+  let nh_opts = default_options().with_no_hidden()
+  let nh_counts = compute_expected_for_options(fsys, nh_opts)
+
+  let all_opts = default_options()
+    .with_case_insensitive()
+    .with_fail_on_io_errors()
+    .with_fail_on_pattern_not_exist()
+    .with_files_only()
+    .with_no_follow()
+    .with_no_hidden()
+  let all_counts = compute_expected_for_options(fsys, all_opts)
+
+  let cases = match_cases()
+  for (idx, tc) in cases.indexed() {
+    if !tc.test_on_disk {
+      continue
+    }
+    verify_glob_case("ci", tc, ci_opts, ci_counts[idx], glob(fsys, tc.pattern, ci_opts))
+    verify_glob_case("io", tc, io_opts, tc.num_results, glob(fsys, tc.pattern, io_opts))
+    verify_glob_case("pne", tc, pne_opts, tc.num_results, glob(fsys, tc.pattern, pne_opts))
+    verify_glob_case("fo", tc, fo_opts, fo_counts[idx], glob(fsys, tc.pattern, fo_opts))
+    verify_glob_case("nf", tc, nf_opts, nf_counts[idx], glob(fsys, tc.pattern, nf_opts))
+    verify_glob_case("nh", tc, nh_opts, nh_counts[idx], glob(fsys, tc.pattern, nh_opts))
+    verify_glob_case("all", tc, all_opts, all_counts[idx], glob(fsys, tc.pattern, all_opts))
+  }
+}
+
+test "glob returns sorted results" {
+  let fsys = new_testdata_fs()
+  let matches = glob(fsys, "a*")?
+  let expected = [
+    "a",
+    "abc",
+    "abcd",
+    "abcde",
+    "abxbbxdbxebxczzx",
+    "abxbbxdbxebxczzy",
+    "axbxcxdxe",
+    "axbxcxdxexxx",
+    "a☺b",
+  ]
+  expect(matches) == expected
+}
+
+test "split_pattern and base_dir" {
+  expect(split_pattern("../../path/to/meta*/**")) == ("../../path/to", "meta*/**")
+  expect(split_pattern("meta*/**")) == (".", "meta*/**")
+  expect(split_pattern("/a/b/*.go")) == ("/a/b", "*.go")
+  expect(split_pattern("/*.go")) == ("/", "*.go")
+  expect(split_pattern("a/\\[b\\]/c/*.txt")) == ("a/[b]/c", "*.txt")
+  expect(split_pattern("a/b/c")) == ("a/b", "c")
+  expect(split_pattern("/")) == ("/", "")
+  expect(split_pattern("")) == (".", "")
+  expect(split_pattern("a/{b,c}/*.txt")) == ("a", "{b,c}/*.txt")
+  expect(base_dir("../../path/to/meta*/**")) == "../../path/to"
+  expect(base_dir("meta*/**")) == "."
+}
+
+test "concurrent glob calls over shared MockFs" {
+  let fsys = new_testdata_fs()
+  let pats = ["a/**", "**/c", "e/\\[x\\]/*", "f/\\{a,b\\}/*", "{a/{b,c},abc}"]
+  let t0 = os.tasks.spawn(fn() { glob(fsys, pats[0]) })
+  let t1 = os.tasks.spawn(fn() { glob(fsys, pats[1]) })
+  let t2 = os.tasks.spawn(fn() { glob(fsys, pats[2]) })
+  let t3 = os.tasks.spawn(fn() { glob(fsys, pats[3]) })
+  let t4 = os.tasks.spawn(fn() { glob(fsys, pats[4]) })
+  let r0 = t0.await?
+  let r1 = t1.await?
+  let r2 = t2.await?
+  let r3 = t3.await?
+  let r4 = t4.await?
+  expect(r0.len()) == 7
+  expect(r1.len()) == 5
+  expect(r2) == ["e/[x]/[y]"]
+  expect(r3) == ["f/{a,b}/c"]
+  expect(r4) == ["a/b", "a/c", "abc"]
+}
+
+test "escape_meta and unescape_meta roundtrip" {
+  let raw = "f/{a,b}/[x]/?/*"
+  let esc = escape_meta(raw)
+  expect(esc) == "f/\\{a,b\\}/\\[x\\]/\\?/\\*"
+  expect(unescape_meta(esc)) == raw
+}
+
+test "GlobErr and GlobOptions display" {
+  expect(GlobErr.BadPattern.display()) == "syntax error in pattern"
+  expect(GlobErr.PatternNotExist.display()) == "pattern does not exist"
+  expect(GlobErr.Io("disk error").display()) == "disk error"
+  expect(default_options().display()) == "opts: none"
+  let opts = default_options().with_files_only().with_no_hidden()
+  expect(opts.display()) == "opts: WithFilesOnly, WithNoHidden"
+}
+
+test "fs_glob and fs_glob_walk work over MemFs via XoFs" {
+  os.fs.create_dir_all("src/pkg/sub")?
+  os.fs.write("src/main.xo", "fn main() {}".bytes())?
+  os.fs.write("src/pkg/lib.xo", "pub fn id() {}".bytes())?
+  os.fs.write("src/pkg/sub/deep.xo", "pub fn deep() {}".bytes())?
+  os.fs.write("src/pkg/.hidden.xo", "hidden".bytes())?
+
+  let hits = fs_glob(os.fs, "src/**/*.xo", default_options().with_no_hidden())?
+  expect(hits) == ["src/main.xo", "src/pkg/lib.xo", "src/pkg/sub/deep.xo"]
+
+  let walked = Mutex.new([])
+  fs_glob_walk(
+    os.fs,
+    "src/**/*.xo",
+    fn(p, _d) {
+      walked.with(fn(var xs) { xs.push(p) })
+      WalkAction.Continue
+    },
+    default_options().with_no_hidden(),
+  )?
+  expect(walked.with_read(fn(xs) { xs })) == hits
+}
+
+test "property: exact literal strings without meta match themselves" for s: Str {
+  let escaped = escape_meta(s)
+  let ok = is_match(escaped, s) ?? _ => false
+  expect(ok) == true
+}

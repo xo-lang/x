@@ -1,0 +1,156 @@
+test "StringSlice empty, CSV, comma, quotes, and square brackets" {
+  var f = new_flag_set("test")
+  let ss = f.string_slice("ss", [], "csv")
+  f.parse([])?
+  expect(f.get_string_slice("ss")?) == []
+
+  f.parse(["--ss="])?
+  expect(f.get_string_slice("ss")?) == []
+
+  f.parse(["--ss=one,two,4,3"])?
+  expect(ss.get()) == ["one", "two", "4", "3"]
+  expect(f.get_string_slice("ss")?) == ["one", "two", "4", "3"]
+
+  var f_def = new_flag_set("test")
+  let ss_def = f_def.string_slice("ss", ["default", "values"], "csv")
+  f_def.parse([])?
+  expect(ss_def.get()) == ["default", "values"]
+  f_def.parse(["--ss=a,b", "--ss=c"])?
+  expect(ss_def.get()) == ["a", "b", "c"]
+
+  var f_comma = new_flag_set("test")
+  let _ = f_comma.string_slice("ss", [], "csv")
+  f_comma.parse(["--ss=\"one,two\"", "--ss=\"three\"", "--ss=\"four,five\",six"])?
+  expect(f_comma.get_string_slice("ss")?) == ["one,two", "three", "four,five", "six"]
+
+  var f_sq = new_flag_set("test")
+  let _ = f_sq.string_slice("ss", [], "csv")
+  f_sq.parse(["--ss=\"[a-z]\"", "--ss=\"[a-z]+\""])?
+  expect(f_sq.get_string_slice("ss")?) == ["[a-z]", "[a-z]+"]
+
+  var sv = StringSliceValue{val: new_var(["a"])}
+  sv.append_val("b")?
+  expect(sv.get_slice()) == ["a", "b"]
+  sv.replace(["x", "y"])?
+  expect(sv.get_slice()) == ["x", "y"]
+}
+
+test "StringArray preserves commas verbatim across occurrences" {
+  var f = new_flag_set("test")
+  let sa = f.string_array("sa", ["default", "values"], "array")
+  f.parse([])?
+  expect(f.get_string_array("sa")?) == ["default", "values"]
+
+  f.parse(["--sa=a,b", "--sa=c,d"])?
+  expect(sa.get()) == ["a,b", "c,d"]
+  expect(f.get_string_array("sa")?) == ["a,b", "c,d"]
+
+  var f_empty = new_flag_set("test")
+  let _ = f_empty.string_array("sa", [], "array")
+  f_empty.parse(["--sa="])?
+  expect(f_empty.get_string_array("sa")?) == [""]
+}
+
+test "BoolSlice parses CSV booleans with quote stripping" {
+  var f = new_flag_set("test")
+  let bs = f.bool_slice("bs", [], "bool slice")
+  f.parse([])?
+  expect(f.get_bool_slice("bs")?) == []
+
+  f.parse(["--bs=1,F,TRUE,0"])?
+  expect(bs.get()) == [true, false, true, false]
+  expect(f.get_bool_slice("bs")?) == [true, false, true, false]
+
+  var f2 = new_flag_set("test")
+  let bs2 = f2.bool_slice("bs", [false], "bool slice")
+  f2.parse(["--bs=\"true\"", "--bs='false'"])?
+  expect(bs2.get()) == [true, false]
+}
+
+test "Numeric and Duration slice flags" {
+  var f = new_flag_set("test")
+  let isv = f.int_slice("is", [0, 1], "ints")
+  let i32v = f.int32_slice("i32s", [], "int32s")
+  let i64v = f.int64_slice("i64s", [], "int64s")
+  let uv = f.uint_slice("us", [], "uints")
+  let f32v = f.float32_slice("f32s", [], "f32s")
+  let f64v = f.float64_slice("f64s", [], "f64s")
+  let dv = f.duration_slice("ds", [], "durations")
+
+  f.parse([
+    "--is=1,2",
+    "--is=4,3",
+    "--i32s=-1,2",
+    "--i64s=10,0x20",
+    "--us=1,2,3",
+    "--f32s=1.5,2.5",
+    "--f64s=1.25,2.75",
+    "--ds=1ns,2ms",
+    "--ds=3m,4h",
+  ])?
+
+  expect(isv.get()) == [1, 2, 4, 3]
+  expect(f.get_int_slice("is")?) == [1, 2, 4, 3]
+  expect(i32v.get()) == [-1, 2]
+  expect(f.get_int32_slice("i32s")?) == [-1, 2]
+  expect(i64v.get()) == [10, 32]
+  expect(f.get_int64_slice("i64s")?) == [10, 32]
+  expect(uv.get()) == [1, 2, 3]
+  expect(f.get_uint_slice("us")?) == [1, 2, 3]
+  expect(f32v.get()) == [1.5, 2.5]
+  expect(f.get_float32_slice("f32s")?) == [1.5, 2.5]
+  expect(f64v.get()) == [1.25, 2.75]
+  expect(f.get_float64_slice("f64s")?) == [1.25, 2.75]
+  expect(dv.get()) == [1ns, 2ms, 180s, 14400s]
+  expect(f.get_duration_slice("ds")?) == [1ns, 2ms, 180s, 14400s]
+}
+
+test "StringToInt and StringToInt64 flags" {
+  var f = new_flag_set("test")
+  let s2i = f.string_to_int("s2i", {"a": 1, "b": 2}, "map")
+  f.parse([])?
+  expect(f.get_string_to_int("s2i")?) == {"a": 1, "b": 2}
+
+  f.parse(["--s2i=c=3,d=4", "--s2i=c=30"])?
+  expect(s2i.get()) == {"c": 30, "d": 4}
+  expect(f.get_string_to_int("s2i")?) == {"c": 30, "d": 4}
+
+  var f64 = new_flag_set("test")
+  let s2i64 = f64.string_to_int64("s2i64", {}, "map64")
+  f64.parse(["--s2i64=x=9223372036854775807"])?
+  expect(s2i64.get()) == {"x": Int64.max}
+  expect(f64.get_string_to_int64("s2i64")?) == {"x": Int64.max}
+
+  expect(f.parse(["--s2i=missingeq"]).is_err()) == true
+}
+
+test "StringToString full semantics including CSV quoting and commas in single values" {
+  let cases: List[(List[Str], Map[Str, Str], Map[Str, Str])] = [
+    ([], {}, {}),
+    ([], {"a": "1", "b": "2"}, {"a": "1", "b": "2"}),
+    (["--arg", "a=1"], {}, {"a": "1"}),
+    (["--arg", "a=1,b=2"], {}, {"a": "1", "b": "2"}),
+    (["--arg", "a=1,2"], {}, {"a": "1,2"}),
+    (["--arg", "a=1="], {}, {"a": "1="}),
+    (["--arg", "a=1,b=2", "--arg", "c=3", "--arg", "a=2"], {}, {"a": "2", "b": "2", "c": "3"}),
+    (["--arg", "a=4"], {"a": "1", "b": "2"}, {"a": "4"}),
+    (["--arg", "\"foo=bar,bar=qix\",qix=foo"], {}, {"foo": "bar,bar=qix", "qix": "foo"}),
+    (["--arg", "\"foo=bar,bar=qix\"", "--arg", "qix=foo"], {}, {"foo": "bar,bar=qix", "qix": "foo"}),
+    (["--arg=\"e=5,6\",a=1,b=2,d=4,c=3"], {}, {"a": "1", "b": "2", "c": "3", "d": "4", "e": "5,6"}),
+    (["--arg=a=1,b=2,\"e=5,6\""], {"da": "1", "db": "2"}, {"a": "1", "b": "2", "e": "5,6"}),
+  ]
+  for (args, def_val, expected) in cases {
+    var f = new_flag_set("test")
+    let m = f.string_to_string("arg", def_val, "s2s")
+    f.parse(args)?
+    expect(m.get()) == expected
+    expect(f.get_string_to_string("arg")?) == expected
+  }
+
+  // Invalid cases
+  for bad in ["missing-equals", "a=1\nb=2"] {
+    var f = new_flag_set("test")
+    let _ = f.string_to_string("arg", {}, "s2s")
+    expect(f.parse(["--arg", bad]).is_err()) == true
+  }
+}

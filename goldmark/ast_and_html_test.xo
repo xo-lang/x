@@ -1,0 +1,136 @@
+// AST, parser options, attributes, auto heading IDs, and HTML renderer tests.
+
+test "Markdown convenience helpers and options" {
+  expect(convert("# Hello *world*\n")) == "<h1>Hello <em>world</em></h1>\n"
+  expect(convert_gfm("- [x] ~~done~~ https://example.com\n")) ==
+    "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> <del>done</del> <a href=\"https://example.com\">https://example.com</a></li>\n</ul>\n"
+
+  let safe = default_markdown()
+  expect(safe.convert("<div>raw</div>\n\n<script>alert(1)</script>\n\n[xss](javascript:alert(1))\n[img](data:image/png;base64,abc)\n[bad](data:text/html,abc)\n")) ==
+    "<!-- raw HTML omitted -->\n<!-- raw HTML omitted -->\n<p><a href=\"\">xss</a>\n<a href=\"data:image/png;base64,abc\">img</a>\n<a href=\"\">bad</a></p>\n"
+
+  let wraps = default_markdown().with_hard_wraps().with_xhtml()
+  expect(wraps.convert("a\nb\n")) == "<p>a<br />\nb</p>\n"
+
+  // Escaped vs unescaped backslashes before newline.
+  let bs_md = default_markdown().with_xhtml()
+  expect(bs_md.convert("\\\na\n")) == "<p><br />\na</p>\n"
+  expect(bs_md.convert("\\\\\na\n")) == "<p>\\\na</p>\n"
+  expect(bs_md.convert("\\\\\\\na\n")) == "<p>\\<br />\na</p>\n"
+  expect(bs_md.convert("\\\\\\\\\na\n")) == "<p>\\\\\na</p>\n"
+}
+
+test "AutoHeadingID and Attribute parsing" {
+  let md = default_markdown().with_auto_heading_id().with_attribute()
+  let src = "# Heading One\n# Heading One\n# Special! *Chars* & 123\n## Custom {#my-id .cls1 .cls2 data-x=\"ok\"}\nSetext Attr\n=== {#sid .scls}\n"
+  let got = md.convert(src)
+  expect(got) ==
+    "<h1 id=\"heading-one\">Heading One</h1>\n" +
+      "<h1 id=\"heading-one-1\">Heading One</h1>\n" +
+      "<h1 id=\"special-chars--123\">Special! <em>Chars</em> &amp; 123</h1>\n" +
+      "<h2 id=\"my-id\" class=\"cls1 cls2\" data-x=\"ok\">Custom</h2>\n" +
+      "<h1 id=\"sid\" class=\"scls\">Setext Attr</h1>\n"
+}
+
+test "parse_attributes directly" {
+  var r1 = new_reader("{key=value&quot;}".bytes())
+  let (attrs1, ok1) = parse_attributes(r1)
+  expect(ok1) == true
+  expect(attrs1.len()) == 1
+  expect(attrs1[0].name) == "key"
+  expect(attrs1[0].value) == "value\""
+
+  var r2 = new_reader("{#id .class1 .class2}".bytes())
+  let (attrs2, ok2) = parse_attributes(r2)
+  expect(ok2) == true
+  expect(attrs2.len()) == 2
+  expect(attrs2[0].name) == "id"
+  expect(attrs2[0].value) == "id"
+  expect(attrs2[1].name) == "class"
+  expect(attrs2[1].value) == "class1 class2"
+}
+
+test "AST walk, tree mutation, text_content, and dump" {
+  let md = default_markdown()
+  let doc = md.parse("# Title\n\nHello **world**!\n")
+  expect(doc.child_count(0)) == 2
+  let h = doc.nodes[0].first_child
+  expect(doc.nodes[h].kind == NodeKind.Heading) == true
+  expect(doc.text_content(h)) == "Title"
+  let dumped = doc.dump()
+  expect(dumped.contains("Heading {Level: 1")) == true
+  expect(dumped.contains("Strong {")) == true
+
+  let visited = Mutex.new([])
+  let status = doc.walk(0, fn(d, nid, entering) {
+    if entering {
+      visited.with(fn(var xs) { xs.push(d.nodes[nid].kind) })
+    }
+    WalkStatus.Continue
+  })
+  expect(status == WalkStatus.Continue) == true
+  let list = visited.with(fn(xs) { xs })
+  expect(list.contains(NodeKind.Paragraph)) == true
+  expect(list.contains(NodeKind.Strong)) == true
+
+  // Direct AST mutation without cycles.
+  var d2 = new_document(b"abc")
+  let p = d2.alloc_node(NodeKind.Paragraph, NodeDetail.None)
+  d2.append_child(0, p)
+  let t1 = d2.new_string("first")
+  let t2 = d2.new_string("second")
+  let t3 = d2.new_string("mid")
+  d2.append_child(p, t1)
+  d2.append_child(p, t2)
+  d2.insert_before(p, t2, t3)
+  expect(d2.text_content(p)) == "firstmidsecond"
+  d2.remove_child(p, t3)
+  expect(d2.text_content(p)) == "firstsecond"
+  let t4 = d2.new_string("replaced")
+  d2.replace_child(p, t1, t4)
+  expect(d2.text_content(p)) == "replacedsecond"
+}
+
+test "HtmlRenderer custom node renderer overrides and decorator" {
+  let strong_fn: NodeRendererFn = fn(var bb, _doc, _id, entering, _cfg) {
+    if entering {
+      bb.write_str("<b class=\"important\">")
+    } else {
+      bb.write_str("</b>")
+    }
+    WalkStatus.Continue
+  }
+  let md1 = default_markdown().with_node_renderer(NodeKind.Strong, strong_fn)
+  expect(md1.convert("This is **important**.\n")) == "<p>This is <b class=\"important\">important</b>.</p>\n"
+
+  let emph_fn: NodeRendererFn = fn(var bb, _doc, _id, entering, _cfg) {
+    if entering {
+      bb.write_str("<i class=\"important\">")
+    } else {
+      bb.write_str("</i>")
+    }
+    WalkStatus.Continue
+  }
+  let md2 = default_markdown().with_node_renderers([(NodeKind.Emphasis, emph_fn)])
+  expect(md2.convert("*important*\n")) == "<p><i class=\"important\">important</i></p>\n"
+
+  let para_fn: NodeRendererFn = fn(var bb, _doc, _id, entering, _cfg) {
+    if entering {
+      bb.write_str("<div>")
+    } else {
+      bb.write_str("</div>")
+    }
+    WalkStatus.Continue
+  }
+  let md3 = default_markdown().with_tasklist().with_node_renderer(NodeKind.Paragraph, para_fn)
+  expect(md3.convert("- [ ] todo\n")) == "<ul>\n<li><div><input disabled=\"\" type=\"checkbox\"> todo</div></li>\n</ul>\n"
+
+  let decorator: NodeRendererDecorator = fn(var bb, doc, id, entering, cfg, next_fn) {
+    if entering {
+      bb.write_str("<!-- decorated -->")
+    }
+    next_fn(bb, doc, id, entering, cfg)
+  }
+  let md4 = default_markdown().with_node_renderer_decorator(NodeKind.Strong, decorator)
+  expect(md4.convert("**important**\n")) == "<p><!-- decorated --><strong>important</strong></p>\n"
+}

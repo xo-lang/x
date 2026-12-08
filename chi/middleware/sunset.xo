@@ -1,0 +1,51 @@
+// API deprecation (RFC 9745) and sunset (RFC 8594) response header middlewares.
+
+use std/http
+use std/time
+use github.com/xo-lang/x/chi/routectx
+
+const ZERO_TIME_SECS: Int = -62135596800
+
+/// Announces when a route will be removed per RFC 8594 (`Sunset` + optional `Link` headers).
+pub fn sunset(sunset_at: Time, links: List[Str] = []) -> routectx.Middleware {
+  if sunset_at.unix() == 0 || sunset_at.unix() <= ZERO_TIME_SECS {
+    fault("middleware.sunset: sunset_at must not be zero")
+  }
+  let formatted = format_http_date_gmt(sunset_at)
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      var resp = next(req).with_header("Sunset", formatted)
+      for link in links {
+        resp = resp.add_header("Link", link)
+      }
+      resp
+    }
+  }
+}
+
+/// Marks a route as deprecated per RFC 9745 (`Deprecation: @<unix>` + optional `Link` headers).
+pub fn deprecation(deprecated_at: Time, links: List[Str] = []) -> routectx.Middleware {
+  if deprecated_at.unix() == 0 || deprecated_at.unix() <= ZERO_TIME_SECS {
+    fault("middleware.deprecation: deprecated_at must not be zero")
+  }
+  let val = "@${deprecated_at.unix()}"
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      var resp = next(req).with_header("Deprecation", val)
+      for link in links {
+        resp = resp.add_header("Link", link)
+      }
+      resp
+    }
+  }
+}
+
+fn format_http_date_gmt(t: Time) -> Str {
+  let s = time.RFC1123_LAYOUT.format(t, time.utc())
+  if s.ends_with(" UTC") {
+    return s[0..s.len() - 4] + " GMT"
+  }
+  s
+}

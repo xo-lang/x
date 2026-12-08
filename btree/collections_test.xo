@@ -1,0 +1,598 @@
+use std/random
+
+fn cmp_list_int(a: List[Int], b: List[Int]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  var i = 0
+  while i < a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn cmp_list_str(a: List[Str], b: List[Str]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  var i = 0
+  while i < a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+test "BTreeMap constructors, CRUD, indexed operations, and errors" {
+  match try_new_map[Int, Str](1) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 1
+    _ => expect(false) == true
+  }
+  match try_new_map_with_max_items[Int, Str](1) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 1
+    _ => expect(false) == true
+  }
+
+  var m = new_map_with_max_items[Int, Str](3)
+  expect(m.is_empty()) == true
+  expect(m.len()) == 0
+  expect(m.height()) == 0
+  expect(m.sane()) == true
+
+  expect(m.set(20, "twenty")) == None
+  expect(m.set(10, "ten")) == None
+  expect(m.set(30, "thirty")) == None
+  expect(m.set(20, "TWENTY")) == Some("twenty")
+
+  expect(m.insert(10, "ignored")) == (Some("ten"), false)
+  expect(m.insert(25, "twenty-five")) == (None, true)
+  expect(m.replace(40, "forty")) == None
+  expect(m.replace(25, "TWENTY-FIVE")) == Some("twenty-five")
+
+  expect(m.get(10)) == Some("ten")
+  expect(m.lookup(20)) == Some("TWENTY")
+  expect(m.contains(25)) == true
+  expect(m.contains(99)) == false
+  expect(m.len()) == 4
+  expect(m.sane()) == true
+
+  expect(m.index_of(20)) == (1, true)
+  expect(m.index_of(22)) == (2, false)
+  expect(m.get_at(2)) == Some((25, "TWENTY-FIVE"))
+  expect(m.get_at(99)) == None
+
+  match m.try_get_at(4) {
+    Err(BTreeErr.OutOfBounds(index: idx, len: n)) => {
+      expect(idx) == 4
+      expect(n) == 4
+    }
+    _ => expect(false) == true
+  }
+
+  expect(m.insert_at(1, 15, "fifteen")) == true
+  expect(m.insert_at(1, 5, "out-of-order")) == false
+  expect(m.replace_at(1, 16, "sixteen")) == Some((15, "fifteen"))
+  expect(m.replace_at(1, 5, "out-of-order")) == None
+
+  match m.try_insert_at(2, 12, "bad") {
+    Err(BTreeErr.OutOfOrder) => ()
+    _ => expect(false) == true
+  }
+  match m.try_replace_at(1, 17, "seventeen") {
+    Ok(prev) => expect(prev) == (16, "sixteen")
+    Err(_) => expect(false) == true
+  }
+  match m.try_delete_at(1) {
+    Ok(removed) => expect(removed) == (17, "seventeen")
+    Err(_) => expect(false) == true
+  }
+
+  expect(cmp_list_int(m.keys(), [10, 20, 25, 30])) == true
+  expect(cmp_list_str(m.values(), ["ten", "TWENTY", "TWENTY-FIVE", "thirty"])) == true
+  let ents = m.entries()
+  expect(ents.len()) == 4
+  expect(ents[0]) == (10, "ten")
+  expect(ents[3]) == (30, "thirty")
+
+  expect(m.delete(20)) == Some("TWENTY")
+  expect(m.delete(20)) == None
+  expect(m.delete_at(1)) == Some((25, "TWENTY-FIVE"))
+  expect(m.len()) == 2
+  expect(m.sane()) == true
+}
+
+test "BTreeMap push/pop, seek, hints, ascend/descend, drain, delete_func, iter, clone, and Mutex values" {
+  var m = new_map[Int, Int](2)
+  expect(m.push_front(50, 500)) == true
+  expect(m.push_front(30, 300)) == true
+  expect(m.push_front(30, 301)) == false
+  expect(m.push_back(70, 700)) == true
+  expect(m.push_back(60, 600)) == false
+
+  expect(m.min()) == Some((30, 300))
+  expect(m.front()) == Some((30, 300))
+  expect(m.max()) == Some((70, 700))
+  expect(m.back()) == Some((70, 700))
+
+  expect(m.pop_front()) == Some((30, 300))
+  expect(m.pop_back()) == Some((70, 700))
+  expect(m.pop_min()) == Some((50, 500))
+  expect(m.pop_max()) == None
+  expect(m.is_empty()) == true
+
+  var hint = new_path_hint()
+  var i = 0
+  while i < 80 {
+    expect(m.set_hint(i * 2, i * 20, hint)) == None
+    i += 1
+  }
+  i = 0
+  while i < 80 {
+    expect(m.get_hint(i * 2, hint)) == Some(i * 20)
+    i += 1
+  }
+  expect(m.delete_hint(40, hint)) == Some(400)
+  expect(m.get_hint(40, hint)) == None
+  expect(m.set_hint(40, 400, hint)) == None
+
+  // seek / seek_next / seek_prev
+  expect(m.seek(41)) == Some((42, 420))
+  expect(m.seek_next(42)) == Some((44, 440))
+  expect(m.seek_prev(42)) == Some((40, 400))
+
+  // ascend / descend / ranges
+  let asc_vals = Mutex.new([])
+  m.ascend(Some(152), fn(k: Int, v: Int) -> Bool uses sync {
+    asc_vals.with(fn(var xs: List[Int]) {
+      xs.push(k + v)
+    })
+    k < 156
+  })
+  asc_vals.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [152 * 11, 154 * 11, 156 * 11])) == true
+  })
+
+  let desc_keys = Mutex.new([])
+  m.descend(Some(5), fn(k: Int, _v: Int) -> Bool uses sync {
+    desc_keys.with(fn(var xs: List[Int]) {
+      xs.push(k)
+    })
+    true
+  })
+  desc_keys.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [4, 2, 0])) == true
+  })
+
+  let range_a = Mutex.new([])
+  m.ascend_range(10, 16, fn(k: Int, _v: Int) -> Bool uses sync {
+    range_a.with(fn(var xs: List[Int]) {
+      xs.push(k)
+    })
+    true
+  })
+  range_a.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [10, 12, 14])) == true
+  })
+
+  let range_d = Mutex.new([])
+  m.descend_range(16, 10, fn(k: Int, _v: Int) -> Bool uses sync {
+    range_d.with(fn(var xs: List[Int]) {
+      xs.push(k)
+    })
+    true
+  })
+  range_d.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [16, 14, 12])) == true
+  })
+
+  let at_a = Mutex.new([])
+  m.ascend_at(78, fn(k: Int, _v: Int) -> Bool uses sync {
+    at_a.with(fn(var xs: List[Int]) {
+      xs.push(k)
+    })
+    true
+  })
+  at_a.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [156, 158])) == true
+  })
+
+  let at_d = Mutex.new([])
+  m.descend_at(1, fn(k: Int, _v: Int) -> Bool uses sync {
+    at_d.with(fn(var xs: List[Int]) {
+      xs.push(k)
+    })
+    true
+  })
+  at_d.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [2, 0])) == true
+  })
+
+  // MapIter roundtrips + snapshot isolation
+  var snap = m.clone()
+  var it = m.iter()
+  expect(it.first()) == true
+  expect(it.key()) == Some(0)
+  expect(it.value()) == Some(0)
+  expect(it.entry()) == Some((0, 0))
+  expect(it.index()) == 0
+  expect(it.seek(21)) == true
+  expect(it.entry()) == Some((22, 220))
+  expect(it.prev()) == true
+  expect(it.entry()) == Some((20, 200))
+  expect(it.last()) == true
+  expect(it.entry()) == Some((158, 1580))
+  expect(it.next()) == false
+  expect(it.valid()) == false
+
+  // drain, drain_at, delete_func, clone, clear
+  let drained = m.drain(10, 16)
+  expect(drained.len()) == 3
+  expect(drained[0]) == (10, 100)
+  expect(drained[2]) == (14, 140)
+  let drained2 = m.drain_at(0, 2)
+  expect(drained2.len()) == 2
+  expect(drained2[0]) == (0, 0)
+
+  expect(m.delete_func(fn(k: Int, _v: Int) -> Bool { k >= 100 })) == true
+  expect(m.delete_func(fn(k: Int, _v: Int) -> Bool { k >= 100 })) == false
+  expect(m.max()) == Some((98, 980))
+  expect(m.sane()) == true
+
+  // Snapshot clone wasn't modified; iter still sees all 80 entries.
+  expect(snap.len()) == 80
+  expect(it.first()) == true
+  var snap_cnt = 0
+  while true {
+    snap_cnt += 1
+    if !it.next() {
+      break
+    }
+  }
+  expect(snap_cnt) == 80
+
+  m.clear()
+  expect(m.is_empty()) == true
+  expect(m.sane()) == true
+
+  // String keys and Mutex values in BTreeMap
+  var lock_map = new_map[Str, Mutex[Int]](2)
+  let _ = lock_map.set("beta", Mutex.new(2))
+  let _ = lock_map.set("alpha", Mutex.new(1))
+  if let Some(cell) = lock_map.get("alpha") {
+    cell.with(fn(v: Int) {
+      expect(v) == 1
+    })
+  } else {
+    expect(false) == true
+  }
+  expect(cmp_list_str(lock_map.keys(), ["alpha", "beta"])) == true
+}
+
+test "BTreeSet operations and set algebra" {
+  match try_new_set[Int](1) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 1
+    _ => expect(false) == true
+  }
+  match try_new_set_with_max_items[Int](1) {
+    Err(BTreeErr.InvalidOrder(order: o)) => expect(o) == 1
+    _ => expect(false) == true
+  }
+
+  var s = new_set_with_max_items[Int](3)
+  expect(s.is_empty()) == true
+  expect(s.insert(10)) == true
+  expect(s.insert(10)) == false
+  expect(s.set(20)) == false
+  expect(s.set(20)) == true
+  expect(s.insert(30)) == true
+  expect(s.len()) == 3
+  expect(s.contains(20)) == true
+  expect(s.delete(20)) == true
+  expect(s.delete(20)) == false
+
+  expect(s.push_front(5)) == true
+  expect(s.push_front(5)) == false
+  expect(s.push_back(40)) == true
+  expect(s.push_back(35)) == false
+  expect(cmp_list_int(s.to_list(), [5, 10, 30, 40])) == true
+
+  expect(s.insert_at(2, 20)) == true
+  expect(s.replace_at(2, 25)) == Some(20)
+  expect(s.get_at(2)) == Some(25)
+  expect(s.index_of(25)) == (2, true)
+  expect(s.delete_at(2)) == Some(25)
+  expect(s.min()) == Some(5)
+  expect(s.front()) == Some(5)
+  expect(s.max()) == Some(40)
+  expect(s.back()) == Some(40)
+  expect(s.seek(11)) == Some(30)
+  expect(s.seek_next(10)) == Some(30)
+  expect(s.seek_prev(30)) == Some(10)
+
+  let _ = s.insert(15)
+  let _ = s.insert(25)
+  expect(s.drain_at(1, 2).len()) == 2
+  expect(cmp_list_int(s.to_list(), [5, 25, 30, 40])) == true
+  expect(s.drain(25, 40).len()) == 2
+  expect(cmp_list_int(s.to_list(), [5, 40])) == true
+  expect(s.pop_front()) == Some(5)
+  expect(s.pop_back()) == Some(40)
+  expect(s.is_empty()) == true
+
+  var i = 0
+  while i < 20 {
+    let _ = s.insert(i)
+    i += 1
+  }
+  expect(s.delete_func(fn(v: Int) -> Bool { v % 2 == 1 })) == true
+  expect(s.len()) == 10
+  expect(s.sane()) == true
+
+  // Set algebra tests across small multi-level sets
+  var a = new_set_with_max_items[Int](2)
+  var b = new_set_with_max_items[Int](2)
+  var c = new_set[Int](3)
+  var empty_s = new_set[Int](3)
+
+  i = 0
+  while i < 12 {
+    let _ = a.insert(i * 2)
+    i += 1
+  }
+  i = 4
+  while i < 16 {
+    let _ = b.insert(i * 2)
+    i += 1
+  }
+  let _ = c.insert(101)
+
+  expect(a.equal(a.clone())) == true
+  expect(a.equal(b)) == false
+  expect(a.equal(empty_s)) == false
+  expect(empty_s.equal(new_set[Int](3))) == true
+
+  expect(a.intersects(b)) == true
+  expect(a.intersects(c)) == false
+  expect(a.intersects(empty_s)) == false
+
+  // union & union_with
+  let u = a.union(b)
+  expect(u.len()) == 16
+  expect(u.min()) == Some(0)
+  expect(u.max()) == Some(30)
+  expect(u.sane()) == true
+
+  var au = a.clone()
+  au.union_with(b)
+  expect(au.equal(u)) == true
+  au.union_with(au.clone())
+  expect(au.equal(u)) == true
+
+  // intersection & intersection_with
+  let inter = a.intersection(b)
+  expect(cmp_list_int(inter.to_list(), [8, 10, 12, 14, 16, 18, 20, 22])) == true
+  var ai = a.clone()
+  ai.intersection_with(b)
+  expect(ai.equal(inter)) == true
+  expect(a.intersection(c).is_empty()) == true
+
+  // difference & difference_with
+  let diff = a.difference(b)
+  expect(cmp_list_int(diff.to_list(), [0, 2, 4, 6])) == true
+  var ad = a.clone()
+  ad.difference_with(b)
+  expect(ad.equal(diff)) == true
+  var ad_self = a.clone()
+  ad_self.difference_with(a.clone())
+  expect(ad_self.is_empty()) == true
+
+  // symmetric_difference & symmetric_difference_with
+  let sym = a.symmetric_difference(b)
+  expect(cmp_list_int(sym.to_list(), [0, 2, 4, 6, 24, 26, 28, 30])) == true
+  var asym = a.clone()
+  asym.symmetric_difference_with(b)
+  expect(asym.equal(sym)) == true
+  var asym_self = a.clone()
+  asym_self.symmetric_difference_with(a.clone())
+  expect(asym_self.is_empty()) == true
+
+  // Set iterator + descend
+  var it = sym.iter()
+  expect(it.first()) == true
+  expect(it.item()) == Some(0)
+  expect(it.last()) == true
+  expect(it.item()) == Some(30)
+
+  let r_list = Mutex.new([])
+  sym.ascend_range(4, 27, fn(v: Int) -> Bool uses sync {
+    r_list.with(fn(var xs: List[Int]) {
+      xs.push(v)
+    })
+    true
+  })
+  r_list.with(fn(xs: List[Int]) {
+    expect(cmp_list_int(xs, [4, 6, 24, 26])) == true
+  })
+
+  // Str set
+  var ss = new_set[Str](2)
+  let _ = ss.insert("z")
+  let _ = ss.insert("a")
+  let _ = ss.insert("m")
+  expect(cmp_list_str(ss.to_list(), ["a", "m", "z"])) == true
+  ss.clear()
+  expect(ss.is_empty()) == true
+}
+
+test "Queue FIFO behavior, contains_by, clone, and multi-level stress" {
+  var q = new_queue[Int](3)
+  expect(q.is_empty()) == true
+  expect(q.len()) == 0
+  expect(q.front()) == None
+  expect(q.pop()) == None
+  expect(q.at(0)) == None
+
+  var i = 0
+  while i < 250 {
+    q.push(i)
+    i += 1
+  }
+  expect(q.len()) == 250
+  expect(q.front()) == Some(0)
+  expect(q.at(123)) == Some(123)
+  expect(q.at(-1)) == None
+  expect(q.at(250)) == None
+  expect(q.contains(199)) == true
+  expect(q.contains(999)) == false
+  expect(q.sane()) == true
+
+  // contains_by must short-circuit as soon as predicate returns true
+  let calls = Mutex.new(0)
+  let found = q.contains_by(fn(v: Int) -> Bool uses sync {
+    calls.with(fn(var c: Int) {
+      c += 1
+    })
+    v == 5
+  })
+  expect(found) == true
+  calls.with(fn(c: Int) {
+    expect(c) == 6
+  })
+
+  var snap = q.clone()
+  expect(q.pop_where(fn(v: Int) -> Bool { v == 99 })) == None
+  expect(q.pop_where(fn(v: Int) -> Bool { v == 0 })) == Some(0)
+
+  i = 1
+  while i < 250 {
+    expect(q.pop()) == Some(i)
+    i += 1
+  }
+  expect(q.pop()) == None
+  expect(q.is_empty()) == true
+  expect(q.sane()) == true
+
+  // Cloned queue must be intact
+  expect(snap.len()) == 250
+  let items = snap.to_list()
+  expect(items.len()) == 250
+  expect(items[0]) == 0
+  expect(items[249]) == 249
+  snap.clear()
+  expect(snap.is_empty()) == true
+
+  // Custom equality Queue
+  var qby = new_queue_by[Int](fn(a: Int, b: Int) -> Bool { a % 10 == b % 10 }, 2)
+  qby.push(17)
+  expect(qby.contains(27)) == true
+  expect(qby.contains(28)) == false
+}
+
+test "Stack LIFO behavior, clone, and multi-level stress" {
+  var st = new_stack[Int](3)
+  expect(st.is_empty()) == true
+  expect(st.top()) == None
+  expect(st.pop()) == None
+  expect(st.at(0)) == None
+
+  var i = 0
+  while i < 250 {
+    st.push(i)
+    i += 1
+  }
+  expect(st.len()) == 250
+  expect(st.top()) == Some(249)
+  expect(st.at(0)) == Some(249)
+  expect(st.at(1)) == Some(248)
+  expect(st.at(249)) == Some(0)
+  expect(st.at(250)) == None
+  expect(st.contains(42)) == true
+  expect(st.contains(999)) == false
+  expect(st.sane()) == true
+
+  var snap = st.clone()
+  let listed = st.to_list()
+  expect(listed.len()) == 250
+  expect(listed[0]) == 249
+  expect(listed[249]) == 0
+
+  expect(st.pop_where(fn(v: Int) -> Bool { v == 0 })) == None
+  expect(st.pop_where(fn(v: Int) -> Bool { v == 249 })) == Some(249)
+
+  i = 248
+  while i >= 0 {
+    expect(st.pop()) == Some(i)
+    i -= 1
+  }
+  expect(st.is_empty()) == true
+  expect(st.sane()) == true
+
+  expect(snap.len()) == 250
+  snap.clear()
+  expect(snap.is_empty()) == true
+
+  var st_by = new_stack_by[Int](fn(a: Int, b: Int) -> Bool { a == b }, 2)
+  st_by.push(7)
+  expect(st_by.contains(7)) == true
+}
+
+test "Deque double-ended operations, clone, and randomized stress" {
+  var d = new_deque[Int](3)
+  expect(d.is_empty()) == true
+  expect(d.front()) == None
+  expect(d.back()) == None
+  expect(d.pop_front()) == None
+  expect(d.pop_back()) == None
+
+  d.push_back(20)
+  d.push_front(10)
+  d.push_back(30)
+  d.push_front(5)
+  expect(cmp_list_int(d.to_list(), [5, 10, 20, 30])) == true
+  expect(d.front()) == Some(5)
+  expect(d.back()) == Some(30)
+  expect(d.at(2)) == Some(20)
+  expect(d.contains(10)) == true
+  expect(d.contains(99)) == false
+  expect(d.sane()) == true
+
+  expect(d.pop_front_where(fn(v: Int) -> Bool { v == 99 })) == None
+  expect(d.pop_front_where(fn(v: Int) -> Bool { v == 5 })) == Some(5)
+  expect(d.pop_back_where(fn(v: Int) -> Bool { v == 99 })) == None
+  expect(d.pop_back_where(fn(v: Int) -> Bool { v == 30 })) == Some(30)
+  expect(cmp_list_int(d.to_list(), [10, 20])) == true
+
+  var snap = d.clone()
+  d.clear()
+  expect(d.is_empty()) == true
+  expect(snap.len()) == 2
+
+  // Multi-level alternating push_front / push_back stress
+  let rng = random.seeded(b"deque-test-seed-0000000000000001")
+  var step = 0
+  while step < 300 {
+    let op = rng.int(0, 4)
+    if op == 0 {
+      d.push_front(step)
+    } else if op == 1 {
+      d.push_back(step)
+    } else if op == 2 {
+      let _ = d.pop_front()
+    } else {
+      let _ = d.pop_back()
+    }
+    if step % 30 == 0 {
+      expect(d.sane()) == true
+    }
+    step += 1
+  }
+  expect(d.sane()) == true
+  var d_by = new_deque_by[Int](fn(a: Int, b: Int) -> Bool { a == b }, 2)
+  d_by.push_back(42)
+  expect(d_by.contains(42)) == true
+}

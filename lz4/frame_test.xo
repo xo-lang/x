@@ -1,0 +1,935 @@
+use std/binary
+use std/crypto
+
+// 59-byte reference LZ4 frame for repeat.txt (uncompressed 1040 bytes,
+// SHA-256: 1462afc4f60aee8f34c52c282024212b451430872e59ef7be8146a88694db634).
+const REPEAT_TXT_LZ4_HEX: Str = "04224d186440a728000000ff0b6162636465666768696a6b6c6d6e6f707172737475767a78797a1a00ffffffe150767a78797a00000000918b9370"
+
+// 327-byte malformed LZ4 block checksum test fixture (block checksum is 0xdeadbeef).
+const MALFORMED_BLOCK_LZ4_HEX: Str = "04224d1874708e30010000f5d849742077617320612062726967687420636f6c642064617920696e20417072696c2c20616e642074686520636c6f636b73207765726520737472696b696e6720746869727465656e2e2057696e73746f6e20536d6974682c20686973206368696e206e757a7a6c656420696e746f206869732062726561737420696e20616e206566666f727420746f20657363617065207468652076696c652077696e642c20736c697070656420717569636b6c79207468726f7567682074686520676c61737320646f6f7273206f6620566963746f7279204d616e73696f6e732c2074686f756768206e6f74400022656e3f00f02f6f2070726576656e74206120737769726c206f662067726974747920647573742066726f6d20656e746572696e6720616c6f6e6720776974682068696d2eefbeadde00000000e595a3d0"
+
+// 1234-byte reference LZ4 frame for gettysburg.txt (uncompressed 1548 bytes,
+// SHA-256: 40878db5ff73f384fc64e02bac26a80371fb4fe83acac5ebe390a54280582aee).
+const GETTYSBURG_LZ4_HEX: Str = "04224d186440a7bf040000f0122020466f75722073636f726520616e6420736576656e2079656172732061676f201e00f027666174686572732062726f7567687420666f727468206f6e0a7468697320636f6e74696e656e742c2061206e6577206e6174696f6e2c1900f10363656976656420696e204c6962657274792c6500f0096465646963617465640a746f207468652070726f706f73693800f006207468617420616c6c206d656e20617265206372652c00f10120657175616c2e0a20204e6f772077651c0052656e6761676200306120672900f00820436976696c205761722c2074657374696e6720776865c200015b00140a9f00636f7220616e79ae003720736fb000010901166fa700f0022c2063616e206c6f6e670a656e64757265860012578200566d6574206f7e00f100626174746c652d6669656c64206f66730043207761723200b66861766520636f6d652074600061206120706f72fd00043200014000e32c20617320612066696e616c0a72cc0050706c6163658301f0022074686f73652077686f206865726520675b00b27468656972206c697665737b00004e0103f30030206d69be01001d00e22e2020497420697320616c746f671d01316669742d0100fd00009001043001b077652073686f756c642064ad01206973cb00404275742cd701f00061206c61726765722073656e73652c9701002b01356e6f743e0127202d16008c0a636f6e736563721800912068616c6c6f77202d6200702067726f756e64690060546865206272db00406d656e2cda0000d10100a40051646561642cff00917374727567676c65640901112c6501076900f100642069742c206661722061626f7665d30230706f6f05001077e500f0036f20616464206f7220646574726163742e0a7500d0776f726c642077696c6c206c69d401a1206e6f74652c206e6f720a02b02072656d656d6265722077b1020026012261798100710a6275742069743502506e65766572af01326765742a007274686579206469ad0000e300028a0150666f722075b5011365e500312c20727803102ca2002562655001023900001500f00a7468650a756e66696e697368656420776f726b207768696368540311791b011266b2030121020017015120746875730c01f502736f0a6e6f626c7920616476616e636564140202770000b400019100017d000141000510034020746f0aa900027103407461736b0e013061696e9c01306265664d04217573cd017061742066726f6d9200b0736520686f6e6f7265640abc01001602d074616b6520696e637265617365d30121766f070301170410614201227573ed0206d800200a670e02007f00716c6173742066752b045061737572657103054400322d0a2003031377bf00c1686967686c79207265736f6c0a01028d011073d9004061642073830200e501024002226469b904447661696eca00019c02044004a3756e64657220476f642c3b00016001010305310a62692205b1662066726565646f6d202df804017300a0676f7665726e6d656e74210000c800a070656f706c652c2062792701140a0f00001202081f0006a100647065726973685901f21069732065617274682e0a0a4162726168616d204c696e636f6c6e2c204e6f76a502f01431392c20313836332c20476574747973627572672c2050656e6e73796c76616e69610a000000000e92f08d"
+
+struct FrameHeaderSpec {
+  flg: Int
+  bd: Int
+  content_size: Int?
+  dict_id: Int?
+  bad_hc: Int?
+}
+
+fn raw_frame_header(spec: FrameHeaderSpec) -> Bytes {
+  var desc = BytesBuilder.with_capacity(14)
+  desc.write_byte(UInt8(spec.flg & 0xff))
+  desc.write_byte(UInt8(spec.bd & 0xff))
+  if let Some(cs) = spec.content_size {
+    desc.write_le(cs, 8)
+  }
+  if let Some(did) = spec.dict_id {
+    desc.write_le(did, 4)
+  }
+  let db = desc.freeze()
+  let hc = spec.bad_hc ?? descriptor_checksum(db)
+  var out = BytesBuilder.with_capacity(4 + db.len() + 1)
+  out.write_le(FRAME_MAGIC, 4)
+  out.write(db)
+  out.write_byte(UInt8(hc & 0xff))
+  out.freeze()
+}
+
+fn raw_block_chunk(payload: Bytes, uncompressed: Bool, with_checksum: Bool) -> Bytes {
+  var out = BytesBuilder.with_capacity(8 + payload.len())
+  let sz_word = if uncompressed { payload.len() | 0x80000000 } else { payload.len() }
+  out.write_le(sz_word, 4)
+  out.write(payload)
+  if with_checksum {
+    out.write_le(checksum_zero(payload), 4)
+  }
+  out.freeze()
+}
+
+fn build_custom_frame(
+  spec: FrameHeaderSpec,
+  blocks: List[Bytes],
+  with_endmark: Bool,
+  content_for_crc: Bytes?,
+  bad_crc: Int?,
+) -> Bytes {
+  var out = BytesBuilder.new()
+  out.write(raw_frame_header(spec))
+  for b in blocks {
+    out.write(b)
+  }
+  if with_endmark {
+    out.write_le(0, 4)
+  }
+  if let Some(bcrc) = bad_crc {
+    out.write_le(bcrc, 4)
+  } else if let Some(plain) = content_for_crc {
+    out.write_le(checksum_zero(plain), 4)
+  }
+  out.freeze()
+}
+
+fn append_skip_frame(nibble: Int, payload: Bytes) -> Bytes {
+  var out = BytesBuilder.with_capacity(8 + payload.len())
+  out.write_le(FRAME_SKIP_MAGIC_BASE + (nibble & 0x0f), 4)
+  out.write_le(payload.len(), 4)
+  out.write(payload)
+  out.freeze()
+}
+
+struct ChunkZeroReader {
+  data: Bytes
+  pos: Int
+  chunk_cap: Int
+  zero_every: Int
+  calls: Int
+  fail_after: Int
+}
+
+fn new_chunk_zero_reader(
+  data: Bytes,
+  chunk_cap: Int,
+  zero_every: Int,
+  fail_after: Int = -1,
+) -> ChunkZeroReader {
+  ChunkZeroReader{
+    data: data,
+    pos: 0,
+    chunk_cap: chunk_cap,
+    zero_every: zero_every,
+    calls: 0,
+    fail_after: fail_after,
+  }
+}
+
+fn (var r: ChunkZeroReader) read(max: Int) -> Bytes? ! Lz4Err {
+  if r.fail_after >= 0 && r.calls >= r.fail_after {
+    return Err(Lz4Err.Io("injected read failure"))
+  }
+  r.calls += 1
+  if max <= 0 {
+    return Ok(Some(b""))
+  }
+  if r.pos >= r.data.len() {
+    return Ok(None)
+  }
+  if r.zero_every > 0 && r.calls % r.zero_every == 0 {
+    return Ok(Some(b""))
+  }
+  var n = if max < r.chunk_cap { max } else { r.chunk_cap }
+  let rem = r.data.len() - r.pos
+  if n > rem {
+    n = rem
+  }
+  let out = r.data[r.pos..r.pos + n]
+  r.pos += n
+  Ok(Some(out))
+}
+
+struct LimitedState {
+  data: List[UInt8]
+  calls: Int
+}
+
+struct LimitedWriter {
+  st: Mutex[LimitedState]
+  max_per_write: Int
+  short_after: Int
+  fail_after: Int
+}
+
+fn new_limited_writer(max_per_write: Int, short_after: Int = -1, fail_after: Int = -1) -> LimitedWriter {
+  LimitedWriter{
+    st: Mutex.new(LimitedState{data: [], calls: 0}),
+    max_per_write: max_per_write,
+    short_after: short_after,
+    fail_after: fail_after,
+  }
+}
+
+fn (var w: LimitedWriter) write(data: Bytes) -> Int ! Lz4Err {
+  w.st.with(fn(var s) -> Int ! Lz4Err {
+    if w.fail_after >= 0 && s.calls >= w.fail_after {
+      return Err(Lz4Err.Io("injected write failure"))
+    }
+    s.calls += 1
+    if w.short_after >= 0 && s.calls > w.short_after {
+      return Ok(0)
+    }
+    let take = if data.len() < w.max_per_write { data.len() } else { w.max_per_write }
+    for i in 0..take {
+      s.data.push(data[i])
+    }
+    Ok(take)
+  })
+}
+
+fn (w: LimitedWriter) bytes() -> Bytes {
+  w.st.with(fn(s) -> Bytes { Bytes.from_list(s.data) })
+}
+
+fn read_all_chunked(var r: Reader, chunk_size: Int) -> Bytes ! Lz4Err {
+  var out = BytesBuilder.new()
+  while true {
+    match r.read(chunk_size)? {
+      None => break
+      Some(chunk) => out.write(chunk)
+    }
+  }
+  Ok(out.freeze())
+}
+
+test "frame descriptor golden vectors and valid_frame_header" {
+  let cases = [
+    (BlockSize.Block64Kb, b"\x64\x40\xa7"),
+    (BlockSize.Block256Kb, b"\x64\x50\x08"),
+    (BlockSize.Block1Mb, b"\x64\x60\x85"),
+    (BlockSize.Block4Mb, b"\x64\x70\xb9"),
+  ]
+  for (bs, want_tail) in cases {
+    var fd = new_frame_descriptor()
+    fd.flags.set_block_size_index(bs.index())
+    let enc = fd.encode(FRAME_MAGIC)
+    expect(enc.len()) == 7
+    expect(binary.get_u32_le(enc, 0)) == FRAME_MAGIC
+    expect(enc[4..7]) == want_tail
+    expect(valid_frame_header(enc)?) == true
+  }
+
+  var df = descriptor_flags(0)
+  df.set_version(1)
+  df.set_block_independence(true)
+  df.set_block_checksum(true)
+  df.set_size(true)
+  df.set_content_checksum(true)
+  df.set_dict_id(true)
+  df.set_block_size_index(BlockSize.Block256Kb.index())
+  expect(df.version()) == 1
+  expect(df.block_independence()) == true
+  expect(df.block_checksum()) == true
+  expect(df.size()) == true
+  expect(df.content_checksum()) == true
+  expect(df.dict_id()) == true
+  expect(df.block_size_index()) == BlockSize.Block256Kb.index()
+
+  expect(valid_frame_header(b"hello world!!")) == Ok(false)
+  expect(valid_frame_header(b"lz4").is_err()) == true
+
+  var leg = new_frame_descriptor()
+  let leg_hdr = leg.encode(FRAME_MAGIC_LEGACY)
+  expect(leg_hdr) == b"\x02\x21\x4c\x18"
+  expect(valid_frame_header(leg_hdr)?) == true
+
+  let skip_plus_valid = append_skip_frame(5, b"skipme") + raw_frame_header(FrameHeaderSpec{
+    flg: 0x60,
+    bd: 0x40,
+    content_size: None,
+    dict_id: None,
+    bad_hc: None,
+  })
+  expect(valid_frame_header(skip_plus_valid)?) == true
+}
+
+test "decode real golden lz4 frames and malformed block fixture" {
+  let repeat_lz4 = Bytes.from_hex(REPEAT_TXT_LZ4_HEX).or_fault("hex")
+  let repeat_plain = decompress(repeat_lz4)?
+  expect(repeat_plain.len()) == 1040
+  expect(crypto.sha256(repeat_plain).to_hex()) == "1462afc4f60aee8f34c52c282024212b451430872e59ef7be8146a88694db634"
+
+  var rr = new_reader(repeat_lz4)
+  let repeat_chunked = read_all_chunked(rr, 7)?
+  expect(repeat_chunked) == repeat_plain
+  expect(rr.size()) == 0
+
+  let getty_lz4 = Bytes.from_hex(GETTYSBURG_LZ4_HEX).or_fault("hex")
+  let getty_plain = decompress(getty_lz4)?
+  expect(getty_plain.len()) == 1548
+  expect(crypto.sha256(getty_plain).to_hex()) == "40878db5ff73f384fc64e02bac26a80371fb4fe83acac5ebe390a54280582aee"
+
+  let pg_lz4 = Bytes.from_hex(PG_CONTROL_TAR_LZ4_HEX).or_fault("hex")
+  let pg_plain = decompress(pg_lz4)?
+  expect(pg_plain.len()) == 9728
+  expect(crypto.sha256(pg_plain).to_hex()) == "2d791dd638cfa8cac575c2da49dbe7de155a9ad89b9943cd02afab6ca0fffbe0"
+
+  let bad_blk_lz4 = Bytes.from_hex(MALFORMED_BLOCK_LZ4_HEX).or_fault("hex")
+  expect(decompress(bad_blk_lz4).err()?) == Lz4Err.InvalidBlockChecksum
+}
+
+test "robustness malformedCases header, block, endmark, and contentSize" {
+  // Empty stream returns empty bytes cleanly.
+  expect(decompress(b"")?) == b""
+
+  let sample = b"hello world! hello world! hello world!"
+  let sample_comp = compress_block(sample)
+
+  // Valid raw, valid compressed, valid block+content checksums, valid dependent blocks.
+  let raw_frame = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample, true, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(raw_frame)?) == sample
+
+  let comp_frame = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(comp_frame)?) == sample
+
+  let csum_frame = build_custom_frame(
+    FrameHeaderSpec{flg: 0x74, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, true)],
+    true,
+    Some(sample),
+    None,
+  )
+  expect(decompress(csum_frame)?) == sample
+
+  // Empty raw block (0x80000000) and compressed zero-literal token (\x00).
+  let empty_raw = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(b"", true, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(empty_raw)?) == b""
+
+  let empty_comp = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(b"\x00", false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(empty_comp)?) == b""
+
+  // ContentSize checks: ok, zeroMeansUnknown, tooBig, tooSmall, huge, secondFrame.
+  let cs_ok = build_custom_frame(
+    FrameHeaderSpec{flg: 0x68, bd: 0x40, content_size: Some(sample.len()), dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  var r_ok = new_reader(cs_ok)
+  expect(r_ok.read_all()?) == sample
+  expect(r_ok.size()) == sample.len()
+
+  let cs_zero = build_custom_frame(
+    FrameHeaderSpec{flg: 0x68, bd: 0x40, content_size: Some(0), dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(cs_zero)?) == sample
+
+  let cs_too_big = build_custom_frame(
+    FrameHeaderSpec{flg: 0x68, bd: 0x40, content_size: Some(sample.len() + 1), dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(cs_too_big).err()?) == Lz4Err.InvalidContentSize
+
+  let cs_too_small = build_custom_frame(
+    FrameHeaderSpec{flg: 0x68, bd: 0x40, content_size: Some(sample.len() - 1), dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(cs_too_small).err()?) == Lz4Err.InvalidContentSize
+
+  let cs_huge = build_custom_frame(
+    FrameHeaderSpec{flg: 0x68, bd: 0x40, content_size: Some(0x7fffffffffffffff), dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(cs_huge).err()?) == Lz4Err.InvalidContentSize
+
+  let two_cs = cs_ok + cs_too_small
+  expect(decompress(two_cs).err()?) == Lz4Err.InvalidContentSize
+
+  // Magic failures: bad, partial (1..3 bytes), only magic.
+  expect(decompress(b"\xef\xbe\xad\xde").err()?) == Lz4Err.InvalidFrame
+  expect(decompress(b"\x04").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(b"\x04\x22").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(b"\x04\x22\x4d").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(b"\x04\x22\x4d\x18").err()?) == Lz4Err.UnexpectedEof
+
+  // Descriptor failures: partial, badHC, version 0/2/3, reserved FLG bit 1, reserved BD bits, missing dict.
+  let valid_hdr = raw_frame_header(FrameHeaderSpec{flg: 0x6d, bd: 0x40, content_size: Some(10), dict_id: Some(1), bad_hc: None})
+  for cut in 5..valid_hdr.len() {
+    expect(decompress(valid_hdr[0..cut]).err()?) == Lz4Err.UnexpectedEof
+  }
+
+  let bad_hc_frame = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: Some(0x00)},
+    [],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(bad_hc_frame).err()?) == Lz4Err.InvalidHeaderChecksum
+
+  for ver in [0, 2, 3] {
+    let bad_ver = raw_frame_header(FrameHeaderSpec{
+      flg: (ver << 6) | 0x20,
+      bd: 0x40,
+      content_size: None,
+      dict_id: None,
+      bad_hc: None,
+    })
+    expect(decompress(bad_ver).err()?) == Lz4Err.InvalidFrameDescriptor
+  }
+
+  let reserved_flg = raw_frame_header(FrameHeaderSpec{flg: 0x62, bd: 0x40, content_size: None, dict_id: None, bad_hc: None})
+  expect(decompress(reserved_flg).err()?) == Lz4Err.InvalidFrameDescriptor
+
+  let reserved_bd = raw_frame_header(FrameHeaderSpec{flg: 0x60, bd: 0x41, content_size: None, dict_id: None, bad_hc: None})
+  expect(decompress(reserved_bd).err()?) == Lz4Err.InvalidFrameDescriptor
+
+  for bsi in 0..4 {
+    let bad_bsi = raw_frame_header(FrameHeaderSpec{flg: 0x60, bd: bsi << 4, content_size: None, dict_id: None, bad_hc: None})
+    expect(decompress(bad_bsi).err()?) == Lz4Err.OptionInvalidBlockSize
+  }
+
+  let dict_flag_frame = raw_frame_header(FrameHeaderSpec{flg: 0x61, bd: 0x40, content_size: None, dict_id: Some(42), bad_hc: None})
+  expect(decompress(dict_flag_frame).err()?) == Lz4Err.InvalidFrameDescriptor
+
+  // Block failures: tooBigRaw, tooBigCompressed, maxSizeField, decodesTooLarge, garbage, badChecksum, partial.
+  let hdr64 = raw_frame_header(FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None})
+
+  var too_big_raw = BytesBuilder.new()
+  too_big_raw.write(hdr64)
+  too_big_raw.write_le(65537 | 0x80000000, 4)
+  expect(decompress(too_big_raw.freeze()).is_err()) == true
+
+  var too_big_comp = BytesBuilder.new()
+  too_big_comp.write(hdr64)
+  too_big_comp.write_le(65537, 4)
+  expect(decompress(too_big_comp.freeze()).is_err()) == true
+
+  var max_size_blk = BytesBuilder.new()
+  max_size_blk.write(hdr64)
+  max_size_blk.write_le(0x7fffffff, 4)
+  expect(decompress(max_size_blk.freeze()).is_err()) == true
+
+  // Compressed 65537 zero bytes with Block64Kb fails decode bound check.
+  let big_zeros = Bytes.from_list(List.filled(65537, UInt8(0)))
+  let big_zeros_comp = compress_block(big_zeros)
+  expect(big_zeros_comp.len() < 65536) == true
+  let decodes_too_large = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(big_zeros_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(decodes_too_large).err()?) == Lz4Err.InvalidSourceShortBuffer
+
+  let garbage_blk = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(b"\xff\xff\xff\xff", false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(garbage_blk).is_err()) == true
+
+  let bad_blk_csum_hdr = raw_frame_header(FrameHeaderSpec{flg: 0x70, bd: 0x40, content_size: None, dict_id: None, bad_hc: None})
+  var bad_blk_csum = BytesBuilder.new()
+  bad_blk_csum.write(bad_blk_csum_hdr)
+  bad_blk_csum.write_le(sample_comp.len(), 4)
+  bad_blk_csum.write(sample_comp)
+  bad_blk_csum.write_le(checksum_zero(sample_comp) ^ 1, 4)
+  bad_blk_csum.write_le(0, 4)
+  expect(decompress(bad_blk_csum.freeze()).err()?) == Lz4Err.InvalidBlockChecksum
+
+  // Partial block size, partial block data, missing block checksum.
+  expect(decompress(hdr64 + b"\x04\x00").err()?) == Lz4Err.UnexpectedEof
+  var part_data = BytesBuilder.new()
+  part_data.write(hdr64)
+  part_data.write_le(10, 4)
+  part_data.write(b"\x10ab")
+  expect(decompress(part_data.freeze()).err()?) == Lz4Err.UnexpectedEof
+
+  var miss_blk_csum = BytesBuilder.new()
+  miss_blk_csum.write(bad_blk_csum_hdr)
+  miss_blk_csum.write_le(sample_comp.len(), 4)
+  miss_blk_csum.write(sample_comp)
+  miss_blk_csum.write_le(1, 2)
+  expect(decompress(miss_blk_csum.freeze()).err()?) == Lz4Err.UnexpectedEof
+
+  // EndMark and content checksum failures.
+  let no_endmark = build_custom_frame(
+    FrameHeaderSpec{flg: 0x60, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    false,
+    None,
+    None,
+  )
+  expect(decompress(no_endmark).err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(no_endmark + b"\x00\x00").err()?) == Lz4Err.UnexpectedEof
+
+  let miss_ccsum = build_custom_frame(
+    FrameHeaderSpec{flg: 0x64, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    None,
+  )
+  expect(decompress(miss_ccsum).err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(miss_ccsum + b"\x01\x02").err()?) == Lz4Err.UnexpectedEof
+
+  let bad_ccsum = build_custom_frame(
+    FrameHeaderSpec{flg: 0x64, bd: 0x40, content_size: None, dict_id: None, bad_hc: None},
+    [raw_block_chunk(sample_comp, false, false)],
+    true,
+    None,
+    Some(checksum_zero(sample) ^ 0xff),
+  )
+  expect(decompress(bad_ccsum).err()?) == Lz4Err.InvalidFrameChecksum
+}
+
+test "skippable frames, concatenated frames, trailing bytes, and block sizes" {
+  // All 16 skippable magics alone produce empty output.
+  for nib in 0..16 {
+    let sk = append_skip_frame(nib, b"metadata-skip-payload")
+    expect(decompress(sk)?) == b""
+  }
+
+  let p1 = b"first frame payload! first frame payload!"
+  let p2 = b"second frame payload! second frame payload!"
+  let f1 = compress_with(p1, [Lz4Option.BlockSize(BlockSize.Block64Kb), Lz4Option.BlockChecksum(true)])?
+  let f2 = compress_with(p2, [Lz4Option.BlockSize(BlockSize.Block256Kb), Lz4Option.Checksum(false)])?
+
+  let sk_a = append_skip_frame(0, b"head")
+  let sk_b = append_skip_frame(9, b"")
+  let sk_c = append_skip_frame(15, b"tail-meta")
+
+  expect(decompress(sk_a + f1 + sk_b + f2 + sk_c)?) == p1 + p2
+
+  // Truncated skippable frames and 0xFFFFFFFF size without data must return UnexpectedEof without huge alloc.
+  expect(decompress(b"\x50\x2a\x4d\x18\x05\x00").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(b"\x53\x2a\x4d\x18\x0a\x00\x00\x00\x01\x02\x03").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(b"\x5f\x2a\x4d\x18\xff\xff\xff\xff\x01\x02").err()?) == Lz4Err.UnexpectedEof
+
+  // Trailing invalid bytes after valid frame fail.
+  expect(decompress(f1 + b"\x00").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(f1 + b"\x04\x22\x4d").err()?) == Lz4Err.UnexpectedEof
+  expect(decompress(f1 + b"\x01\x02\x03\x04").err()?) == Lz4Err.InvalidFrame
+
+  // Block size roundtrips for all valid indices 4..7.
+  let data = test_pattern(150000, 17)
+  for bs in [BlockSize.Block64Kb, BlockSize.Block256Kb, BlockSize.Block1Mb, BlockSize.Block4Mb] {
+    let c = compress_with(data, [Lz4Option.BlockSize(bs), Lz4Option.BlockChecksum(true), Lz4Option.Checksum(true)])?
+    expect(decompress(c)?) == data
+  }
+}
+
+test "legacy frames robustness and writer/reader" {
+  // Empty legacy frame decodes cleanly to empty bytes.
+  let empty_leg = new_frame_descriptor().encode(FRAME_MAGIC_LEGACY)
+  expect(decompress(empty_leg)?) == b""
+
+  // Single block, multi-block, concatenated legacy frames, and kernel size trailer.
+  let p1 = b"legacy payload A legacy payload A legacy payload A"
+  let p2 = b"legacy payload B legacy payload B legacy payload B"
+  let c1 = compress_block(p1)
+  let c2 = compress_block(p2)
+
+  var single = BytesBuilder.new()
+  single.write_le(FRAME_MAGIC_LEGACY, 4)
+  single.write_le(c1.len(), 4)
+  single.write(c1)
+  let single_bytes = single.freeze()
+  expect(decompress(single_bytes)?) == p1
+
+  // Concatenated legacy frames with both block sizes and kernel size trailer.
+  var trailer = BytesBuilder.new()
+  trailer.write(single_bytes)
+  trailer.write_le(p1.len(), 4)
+  expect(decompress(trailer.freeze())?) == p1
+
+  var concat = BytesBuilder.new()
+  concat.write(single_bytes)
+  concat.write_le(FRAME_MAGIC_LEGACY, 4)
+  concat.write_le(c2.len(), 4)
+  concat.write(c2)
+  expect(decompress(concat.freeze())?) == p1 + p2
+
+  // Legacy blockSizeEqualsTotal: choose input where compressed block length == previous uncompressed cumulative length.
+  let p_prev = test_prng_bytes(6, 91)
+  let c_prev = compress_block(p_prev)
+  expect(c_prev.len()) == 7
+  // Second block of uncompressed length 6 -> 7 bytes, wait let's match exactly prev.len() == next_comp.len():
+  // With p_prev of len 7 and raw/uncompressible p_next of len 6? No, 6 bytes incompressible -> compressed block is 7 bytes!
+  let p_prev7 = b"1234567"
+  let p_next6 = b"abcdef"
+  let c_prev7 = compress_block(p_prev7)
+  let c_next6 = compress_block(p_next6)
+  expect(c_next6.len()) == p_prev7.len()
+  var same_len = BytesBuilder.new()
+  same_len.write_le(FRAME_MAGIC_LEGACY, 4)
+  same_len.write_le(c_prev7.len(), 4)
+  same_len.write(c_prev7)
+  same_len.write_le(c_next6.len(), 4)
+  same_len.write(c_next6)
+  expect(decompress(same_len.freeze())?) == p_prev7 + p_next6
+
+  // Legacy sizeTrailerMismatch, partial, blockTooBig.
+  var mismatch_trailer = BytesBuilder.new()
+  mismatch_trailer.write(single_bytes)
+  mismatch_trailer.write_le(p1.len() + 7, 4)
+  expect(decompress(mismatch_trailer.freeze()).is_err()) == true
+
+  expect(decompress(single_bytes[0..single_bytes.len() - 2]).err()?) == Lz4Err.UnexpectedEof
+
+  var too_big_leg = BytesBuilder.new()
+  too_big_leg.write_le(FRAME_MAGIC_LEGACY, 4)
+  too_big_leg.write_le(8388608 + 8388608 / 255 + 17, 4)
+  expect(decompress(too_big_leg.freeze()).err()?) == Lz4Err.OptionInvalidBlockSize
+
+  // Legacy Writer roundtrip.
+  var w = new_writer()
+  w.apply([Lz4Option.Legacy(true)])?
+  let payload = test_pattern(100000, 31)
+  expect(w.write(payload[0..40000])?) == 40000
+  expect(w.write(payload[40000..])?) == payload.len() - 40000
+  w.close()?
+  expect(decompress(w.bytes())?) == payload
+
+  // Empty legacy writer.
+  var ew = new_writer()
+  ew.apply([Lz4Option.Legacy(true)])?
+  ew.close()?
+  expect(decompress(ew.bytes())?) == b""
+}
+
+fn make_dependent_frame(chunks: List[Bytes], init_dict: Bytes, dict_id: Int?) -> Bytes ! Lz4Err {
+  var flg = 0x44 // Version=1, BI=0 (dependent), CChecksum=1
+  if dict_id.is_some() {
+    flg = flg | 0x01
+  }
+  var out = BytesBuilder.new()
+  out.write(raw_frame_header(FrameHeaderSpec{
+    flg: flg,
+    bd: 0x40, // 64KB
+    content_size: None,
+    dict_id: dict_id,
+    bad_hc: None,
+  }))
+  var c = new_compressor()
+  var csum = new_xxh_zero()
+  var win = if init_dict.len() > 65536 {
+    init_dict[init_dict.len() - 65536..]
+  } else {
+    init_dict
+  }
+  for blk in chunks {
+    let _ = csum.write(blk)
+    let bound = compress_block_bound(blk.len())
+    let comp_opt = c.compress_block_with_dict_into(blk, bound, win)?
+    match comp_opt {
+      None => out.write(raw_block_chunk(blk, true, false))
+      Some(comp) => {
+        if comp.is_empty() || comp.len() >= blk.len() {
+          out.write(raw_block_chunk(blk, true, false))
+        } else {
+          out.write(raw_block_chunk(comp, false, false))
+        }
+      }
+    }
+    let combined = win + blk
+    win = if combined.len() > 65536 {
+      combined[combined.len() - 65536..]
+    } else {
+      combined
+    }
+  }
+  out.write_le(0, 4)
+  out.write_le(csum.sum32(), 4)
+  Ok(out.freeze())
+}
+
+test "reader dependent linked blocks and dictionary preservation on reset" {
+  // Small, mixed, and full >64KB linked blocks referencing earlier blocks.
+  let b1 = test_pattern(1200, 11)
+  let b2 = b1[100..900] + test_pattern(300, 19)
+  let b3 = test_pattern(65536, 23)
+  let b4 = b3[10000..40000] + b1
+  let frame = make_dependent_frame([b1, b2, b3, b4], b"", None)?
+  let expected = b1 + b2 + b3 + b4
+  expect(decompress(frame)?) == expected
+
+  // Mixed chunked reads on dependent stream.
+  var r = new_reader(frame)
+  expect(read_all_chunked(r, 113)?) == expected
+
+  // Linked blocks with >64K preset dictionary kept across Reader.reset.
+  let big_dict = test_pattern(70000, 5)
+  let d1 = big_dict[69000..69500] + b"-tail-match"
+  let d2 = big_dict[68000..68400] + d1
+  let dframe1 = make_dependent_frame([d1, d2], big_dict, Some(0x11223344))?
+  let dframe2 = make_dependent_frame([d2, d1], big_dict, Some(0x11223344))?
+
+  var dr = new_reader(dframe1)
+  dr.apply([Lz4Option.Dictionary(big_dict), Lz4Option.DictionaryID(0x11223344)])?
+  expect(dr.read_all()?) == d1 + d2
+
+  // Reset must retain preset dictionary and dict ID expectation.
+  dr.reset(dframe2)
+  expect(dr.read_all()?) == d2 + d1
+}
+
+test "dictionary id writer/reader validation and mismatch errors" {
+  let dict = b"0123456789abcdef-shared-dictionary-payload-0123456789abcdef"
+  let msg = dict + b": custom payload repeating " + dict + b" again!"
+  let comp = compress_with(msg, [
+    Lz4Option.Dictionary(dict),
+    Lz4Option.DictionaryID(0xaabbccdd),
+  ])?
+
+  // Decoding with matching dictionary succeeds (both with and without DictionaryID option).
+  expect(decompress(comp, dict)?) == msg
+  expect(decompress_with(comp, [Lz4Option.Dictionary(dict), Lz4Option.DictionaryID(0xaabbccdd)])?) == msg
+
+  // Missing dictionary fails with InvalidFrameDescriptor.
+  expect(decompress(comp).err()?) == Lz4Err.InvalidFrameDescriptor
+
+  // Mismatched DictionaryID expectation fails with InvalidFrameDescriptor.
+  expect(decompress_with(comp, [
+    Lz4Option.Dictionary(dict),
+    Lz4Option.DictionaryID(0x12345678),
+  ]).err()?) == Lz4Err.InvalidFrameDescriptor
+
+  // Writer with DictionaryID but without Dictionary fails on first write/close.
+  var w = new_writer()
+  w.apply([Lz4Option.DictionaryID(7)])?
+  expect(w.write(b"abc").err()?) == Lz4Err.OptionNotApplicable
+}
+
+test "compressing reader streaming, size, dictionary, errors, and reset" {
+  let src = test_pattern(180000, 41)
+  var cr = new_compressing_reader_from(new_chunk_zero_reader(src, 1024, 3))
+  cr.apply([
+    Lz4Option.BlockSize(BlockSize.Block64Kb),
+    Lz4Option.BlockChecksum(true),
+    Lz4Option.Size(src.len()),
+    Lz4Option.CompressionLevel(CompressionLevel.Level3),
+  ])?
+
+  var comp_out = BytesBuilder.new()
+  while true {
+    match cr.read(777)? {
+      None => break
+      Some(ch) => comp_out.write(ch)
+    }
+  }
+  let frame = comp_out.freeze()
+  var dec_r = new_reader(frame)
+  expect(dec_r.read_all()?) == src
+  expect(dec_r.size()) == src.len()
+
+  // Reset with dictionary (clearing previous Size option).
+  let dict = test_pattern(4096, 73)
+  let src2 = dict[500..2500] + b"-suffix-" + dict[100..600]
+  cr.reset(src2)
+  cr.apply([Lz4Option.Size(0), Lz4Option.Dictionary(dict), Lz4Option.DictionaryID(99)])?
+  let frame2 = cr.read_all()?
+  expect(decompress(frame2, dict)?) == src2
+
+  // Failing underlying ByteReader propagates error cleanly.
+  var cr_err = new_compressing_reader_from(new_chunk_zero_reader(src, 256, 0, 2))
+  expect(cr_err.read_all().err()?) == Lz4Err.Io("injected read failure")
+
+  // Empty source via CompressingReader produces valid empty frame.
+  var cr_empty = new_compressing_reader(b"")
+  let empty_frame = cr_empty.read_all()?
+  expect(decompress(empty_frame)?) == b""
+}
+
+test "writer ccompat exact frame, HC blocks, partial writes, flush, read_from, close, and callbacks" {
+  // Exact frame bytes check matching pierrec/lz4/v4 TestWriterCCompatExactSizeBlock.
+  let input_exact = b"ABCDEFGHIJABCDklmnopqrstuv"
+  var cw = new_writer()
+  cw.apply([Lz4Option.CompressionLevel(CompressionLevel.CCompatFast), Lz4Option.BlockSize(BlockSize.Block64Kb)])?
+  expect(cw.write(input_exact)?) == input_exact.len()
+  cw.close()?
+  let want_exact = b"\x04\x22\x4d\x18\x64\x40\xa7\x1a\x00\x00\x80ABCDEFGHIJABCDklmnopqrstuv\x00\x00\x00\x00\xc2\xa8\xd2\x6c"
+  expect(cw.bytes()) == want_exact
+  expect(decompress(want_exact)?) == input_exact
+
+  // CCompatHC levels roundtrip over multi-block payload.
+  let hc_in = test_pattern(140000, 61)
+  for lvl in [CompressionLevel.CCompatLevel2, CompressionLevel.CCompatLevel6, CompressionLevel.CCompatLevel12] {
+    let enc = compress_with(hc_in, [Lz4Option.CompressionLevel(lvl), Lz4Option.BlockSize(BlockSize.Block64Kb)])?
+    expect(decompress(enc)?) == hc_in
+  }
+
+  // Empty writer.
+  var empty_w = new_writer()
+  expect(empty_w.stream_state()) == StreamState.NewState
+  empty_w.close()?
+  expect(empty_w.stream_state()) == StreamState.ClosedState
+  expect(decompress(empty_w.bytes())?) == b""
+
+  // Writer after close: flush and close are idempotent, write/read_from return WriterClosed, apply returns OptionClosedOrError.
+  empty_w.flush()?
+  empty_w.close()?
+  expect(empty_w.write(b"x").err()?) == Lz4Err.WriterClosed
+  var closed_src = new_bytes_reader(b"x")
+  expect(empty_w.read_from(closed_src).err()?) == Lz4Err.WriterClosed
+  expect(empty_w.apply([Lz4Option.Checksum(false)]).err()?) == Lz4Err.OptionClosedOrError
+
+  // Size option validation.
+  var sw = new_writer()
+  sw.apply([Lz4Option.Size(10)])?
+  expect(sw.write(b"12345")?) == 5
+  expect(sw.close().err()?) == Lz4Err.InvalidContentSize
+
+  // Partial writes, flush, and OnBlockDone with Atomic[Int].
+  let writer_done = Atomic[Int].new(0)
+  let reader_done = Atomic[Int].new(0)
+  var pw = new_writer()
+  pw.apply([
+    Lz4Option.BlockSize(BlockSize.Block64Kb),
+    Lz4Option.OnBlockDone(fn(n: Int) { let _ = writer_done.add(n) }),
+  ])?
+  let seg1 = test_pattern(10000, 1)
+  let seg2 = test_pattern(70000, 2)
+  expect(pw.write(seg1)?) == seg1.len()
+  pw.flush()?
+  expect(pw.write(seg2)?) == seg2.len()
+  pw.close()?
+  expect(writer_done.get() > 0 && writer_done.get() < pw.bytes().len()) == true
+
+  var pr = new_reader(pw.bytes())
+  pr.apply([Lz4Option.OnBlockDone(fn(n: Int) { let _ = reader_done.add(n) })])?
+  expect(pr.read_all()?) == seg1 + seg2
+  expect(reader_done.get()) == seg1.len() + seg2.len()
+
+  // Writer.read_from with zero-length chunks + Writer.reset.
+  let rf_src = test_pattern(90000, 88)
+  var zcr = new_chunk_zero_reader(rf_src, 511, 4)
+  pw.reset()
+  expect(pw.read_from(zcr)?) == rf_src.len()
+  pw.close()?
+  expect(decompress(pw.bytes())?) == rf_src
+
+  // Short/failing ByteWriter tests on Writer and Reader.write_to.
+  var lim_w = new_limited_writer(100, 2)
+  var r_short = new_reader(pw.bytes())
+  expect(r_short.write_to(lim_w).err()?) == Lz4Err.Io("lz4: short write")
+
+  var fail_w = new_limited_writer(100, -1, 1)
+  var r_fail = new_reader(pw.bytes())
+  expect(r_fail.write_to(fail_w).err()?) == Lz4Err.Io("injected write failure")
+
+  var tiny_sink = new_limited_writer(5)
+  var w_sink = new_writer_to(tiny_sink)
+  expect(w_sink.write(b"hello world hello world")?) == 23
+  w_sink.close()?
+  expect(decompress(tiny_sink.bytes())?) == b"hello world hello world"
+  expect(w_sink.writer().is_some()) == true
+
+  var err_sink = new_limited_writer(5, -1, 1)
+  var w_err_sink = new_writer_to(err_sink)
+  expect(w_err_sink.write(b"hello world").err()?) == Lz4Err.Io("injected write failure")
+  expect(w_err_sink.stream_state()) == StreamState.ErrorState
+
+  var close_err_sink = new_limited_writer(5, -1, 2)
+  var w_close_err = new_writer_to(close_err_sink)
+  expect(w_close_err.write(b"hello world")?) == 11
+  expect(w_close_err.close().err()?) == Lz4Err.Io("injected write failure")
+  expect(w_close_err.stream_state()) == StreamState.ErrorState
+}
+
+test "option errors, sticky reader errors, direct mode stale data, and fuzz corruption" {
+  // Option errors on Writer, Reader, CompressingReader.
+  var w = new_writer()
+  expect(w.apply([Lz4Option.CompressionLevel(CompressionLevel.Of(99))]).err()?) == Lz4Err.OptionInvalidCompressionLevel
+  w.reset()
+  expect(w.apply([
+    Lz4Option.CompressionLevel(CompressionLevel.CCompatFast),
+    Lz4Option.Dictionary(b"dict"),
+  ]).err()?) == Lz4Err.OptionNotApplicable
+  w.reset()
+  expect(w.apply([
+    Lz4Option.Legacy(true),
+    Lz4Option.Dictionary(b"dict"),
+  ]).err()?) == Lz4Err.OptionNotApplicable
+
+  var r = new_reader(b"")
+  expect(r.apply([Lz4Option.BlockSize(BlockSize.Block64Kb)]).err()?) == Lz4Err.OptionNotApplicable
+  r.reset(b"")
+  expect(r.apply([Lz4Option.Legacy(true)]).err()?) == Lz4Err.OptionNotApplicable
+
+  var cr = new_compressing_reader(b"")
+  expect(cr.apply([Lz4Option.Concurrency(2)]).err()?) == Lz4Err.OptionNotApplicable
+
+  // Sticky reader error across repeated read / write_to / apply calls until reset.
+  let bad_frame = Bytes.from_hex(MALFORMED_BLOCK_LZ4_HEX).or_fault("hex")
+  var sr = new_reader(bad_frame)
+  expect(sr.read(1024).err()?) == Lz4Err.InvalidBlockChecksum
+  expect(sr.stream_state()) == StreamState.ErrorState
+  expect(sr.read(1024).err()?) == Lz4Err.InvalidBlockChecksum
+  var sink = new_bytes_writer()
+  expect(sr.write_to(sink).err()?) == Lz4Err.InvalidBlockChecksum
+  expect(sr.apply([Lz4Option.Concurrency(1)]).err()?) == Lz4Err.InvalidBlockChecksum
+  sr.reset(compress(b"fresh valid stream"))
+  expect(sr.stream_state()) == StreamState.NewState
+  expect(sr.read_all()?) == b"fresh valid stream"
+
+  // Direct mode / stale data check: partial read, write_to remainder, reset discards unread tail.
+  let data = test_pattern(150000, 12)
+  let frame = compress_with(data, [Lz4Option.BlockSize(BlockSize.Block64Kb), Lz4Option.BlockChecksum(true)])?
+  var dr = new_reader(frame)
+  let first = dr.read(100)? ?? b""
+  expect(first.len()) == 100
+  var rem_sink = new_bytes_writer()
+  let rem_len = dr.write_to(rem_sink)?
+  expect(first.len() + rem_len) == data.len()
+  expect(first + rem_sink.bytes()) == data
+
+  // Interrupt mid-stream and reset to smaller frame: zero stale bytes leak.
+  dr.reset(frame)
+  let head = dr.read(50)? ?? b""
+  expect(head.len()) == 50
+  dr.reset(compress(b"short"))
+  expect(dr.read_all()?) == b"short"
+
+  // Truncation and single-byte corruption robustness sweep.
+  let small_in = test_pattern(3000, 99)
+  let valid = compress_with(small_in, [
+    Lz4Option.BlockSize(BlockSize.Block64Kb),
+    Lz4Option.BlockChecksum(true),
+    Lz4Option.Checksum(true),
+    Lz4Option.Size(small_in.len()),
+  ])?
+  for cut in 1..valid.len() {
+    expect(decompress(valid[0..cut]).is_err()) == true
+  }
+  var idx = 0
+  while idx < valid.len() {
+    let flipped = Bytes.from_list([UInt8(Int(valid[idx]) ^ 0xff)])
+    let mutated = valid[0..idx] + flipped + valid[idx + 1..]
+    expect(decompress(mutated).is_err()) == true
+    idx += 7
+  }
+}

@@ -1,0 +1,161 @@
+use std/binary
+
+struct Vector {
+  input: Str
+  seed: UInt64
+  want: UInt64
+}
+
+const S63: Str = "Call me Ishmael. Some years ago--never mind how long precisely-"
+
+const VECTORS: List[Vector] = [
+  Vector{input: "", seed: 0, want: 0xef46db3751d8e999},
+  Vector{input: "a", seed: 0, want: 0xd24ec4f1a98c6e5b},
+  Vector{input: "as", seed: 0, want: 0x1c330fb2d66be179},
+  Vector{input: "asd", seed: 0, want: 0x631c37ce72a97393},
+  Vector{input: "asdf", seed: 0, want: 0x415872f599cea71e},
+  Vector{input: S63, seed: 0, want: 0x02a2e85470d6fd96},
+  Vector{input: "", seed: 123, want: 0xe0db84de91f3e198},
+  Vector{input: "asdf", seed: UInt64.max, want: 0x9a2fd8473be539b6},
+  Vector{input: S63, seed: 54321, want: 0x1736d186daf5d1cd},
+]
+
+fn check_digest(input: Str, seed: UInt64, chunk_size: Int, want: UInt64) {
+  var d = new_with_seed(seed)
+  var ds = new_with_seed(seed)
+  var i = 0
+  let n = input.len()
+  while i < n {
+    var end = i + chunk_size
+    if end > n {
+      end = n
+    }
+    let chunk = input[i..end]
+    let nw = d.write(chunk.bytes())
+    expect(nw) == chunk.len()
+    let ns = ds.write_str(chunk)
+    expect(ns) == chunk.len()
+    i = end
+  }
+  expect(d.sum64()) == want
+  expect(ds.sum64()) == want
+  expect(d.sum()) == binary.u64_be(want.to_bits())
+  expect(d.sum(b"pre")) == b"pre" + binary.u64_be(want.to_bits())
+}
+
+test "primes match unsigned 64-bit constants" {
+  expect(UInt64.from_bits(PRIME1)) == PRIME1_U
+  expect(UInt64.from_bits(PRIME2)) == PRIME2_U
+  expect(UInt64.from_bits(PRIME3)) == PRIME3_U
+  expect(UInt64.from_bits(PRIME4)) == PRIME4_U
+  expect(UInt64.from_bits(PRIME5)) == PRIME5_U
+}
+
+test "official test vectors across all chunk sizes and one-shot sums" {
+  for tt in VECTORS {
+    var last_chunk = tt.input.len()
+    if last_chunk == 0 {
+      last_chunk = 1
+    }
+    for chunk_size in 1..=last_chunk {
+      check_digest(tt.input, tt.seed, chunk_size, tt.want)
+    }
+    expect(sum64_with_seed(tt.input.bytes(), tt.seed)) == tt.want
+    if tt.seed == 0 {
+      expect(sum64(tt.input.bytes())) == tt.want
+      expect(sum64_str(tt.input)) == tt.want
+    }
+  }
+}
+
+test "size and block_size" {
+  let d = new()
+  expect(d.size()) == 8
+  expect(d.block_size()) == 32
+}
+
+test "reset" {
+  let parts = ["The quic", "k br", "o", "wn fox jumps", " ov", "er the lazy ", "dog."]
+  var d = new()
+  for part in parts {
+    let _ = d.write_str(part)
+  }
+  let h0 = d.sum64()
+
+  d.reset()
+  let _ = d.write_str(parts.join(""))
+  let h1 = d.sum64()
+  expect(h0) == h1
+  expect(h0) == sum64_str(parts.join(""))
+}
+
+test "reset_with_seed" {
+  let parts = ["The quic", "k br", "o", "wn fox jumps", " ov", "er the lazy ", "dog."]
+  var d = new_with_seed(123)
+  for part in parts {
+    let _ = d.write_str(part)
+  }
+  let h0 = d.sum64()
+
+  d.reset_with_seed(123)
+  let _ = d.write_str(parts.join(""))
+  let h1 = d.sum64()
+  expect(h0) == h1
+}
+
+test "binary marshaling and unmarshaling" {
+  var d = new()
+  let _ = d.write_str("abc")
+  let b = d.marshal_binary()
+
+  var d2 = new()
+  let _ = d2.write_str("junk")
+  d2.unmarshal_binary(b)?
+  let _ = d2.write_str("def")
+  expect(d2.sum64()) == sum64_str("abcdef")
+
+  var d0 = new()
+  var d1 = new()
+  for _ in 0..64 {
+    let state = d0.marshal_binary()
+    var restored = new()
+    restored.unmarshal_binary(state)?
+    d0 = restored
+    expect(d0.sum64()) == d1.sum64()
+    let _ = d0.write(b"a")
+    let _ = d1.write(b"a")
+  }
+}
+
+test "unmarshal_binary errors" {
+  var d = new()
+  let r1 = d.unmarshal_binary(b"bad")
+  expect(r1.is_err()) == true
+  expect(r1.err()?.display()) == "xxhash: invalid hash state identifier"
+
+  let r2 = d.unmarshal_binary(b"xxh\x05" + Bytes.zeroed(72))
+  expect(r2.is_err()) == true
+  expect(r2.err()?.display()) == "xxhash: invalid hash state identifier"
+
+  let r3 = d.unmarshal_binary(b"xxh\x06" + Bytes.zeroed(10))
+  expect(r3.is_err()) == true
+  expect(r3.err()?.display()) == "xxhash: invalid hash state size"
+}
+
+test "large multi-block streaming matches one-shot" {
+  let payload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_".repeat(16)
+  let expected = sum64_str(payload)
+  for step in [1, 7, 15, 31, 32, 33, 64, 127] {
+    var d = new()
+    var i = 0
+    while i < payload.len() {
+      var end = i + step
+      if end > payload.len() {
+        end = payload.len()
+      }
+      let _ = d.write_str(payload[i..end])
+      i = end
+    }
+    expect(d.sum64()) == expected
+  }
+}

@@ -1,0 +1,153 @@
+// Conditional expression builders, functional switch/case, and partial application.
+
+/// Single-line conditional value selection (evaluates both arguments eagerly).
+pub fn ternary[T](condition: Bool, if_output: T, else_output: T) -> T {
+  if condition { if_output } else { else_output }
+}
+
+/// Lazy single-line conditional evaluation using closures.
+pub fn ternary_f[T, fx: Effects, gx: Effects](
+  condition: Bool,
+  if_func: fn() -> T uses fx,
+  else_func: fn() -> T uses gx,
+) -> T uses (fx, gx) {
+  if condition { if_func() } else { else_func() }
+}
+
+/// Fluent multi-branch conditional builder (`if_else(...).else_if(...).or_else(...)`).
+pub struct IfElse[T] {
+  result: T?
+}
+
+/// Starts a fluent conditional chain with `condition` and eager `result`.
+pub fn if_else[T](condition: Bool, result: T) -> IfElse[T] {
+  if condition {
+    return IfElse{result: Some(result)}
+  }
+  IfElse{result: None}
+}
+
+/// Starts a fluent conditional chain with `condition` and lazy `result_f`.
+pub fn if_else_f[T, fx: Effects](condition: Bool, result_f: fn() -> T uses fx) -> IfElse[T] uses fx {
+  if condition {
+    return IfElse{result: Some(result_f())}
+  }
+  IfElse{result: None}
+}
+
+/// Adds an `else if` branch evaluated if no previous branch matched.
+pub fn (i: IfElse[T]) else_if(condition: Bool, result: T) -> IfElse[T] {
+  if i.result.is_none() && condition {
+    return IfElse{result: Some(result)}
+  }
+  i
+}
+
+/// Adds a lazy `else if` branch evaluated only when reached and `condition` is true.
+pub fn (i: IfElse[T]) else_if_f[fx: Effects](
+  condition: Bool,
+  result_f: fn() -> T uses fx,
+) -> IfElse[T] uses fx {
+  if i.result.is_none() && condition {
+    return IfElse{result: Some(result_f())}
+  }
+  i
+}
+
+/// Terminates the conditional chain with an eager fallback value (`Else` is a keyword in Xo).
+pub fn (i: IfElse[T]) or_else(result: T) -> T {
+  i.result ?? result
+}
+
+/// Terminates the conditional chain with a lazy fallback closure.
+pub fn (i: IfElse[T]) or_else_f[fx: Effects](result_f: fn() -> T uses fx) -> T uses fx {
+  i.result ?? result_f()
+}
+
+/// Fluent functional switch/case builder (`switch(x).case(...).default(...)`).
+pub struct SwitchCase[T: Eq, R] {
+  predicate: T
+  result: R?
+}
+
+/// Starts a functional `switch` expression matching against `predicate`.
+pub fn switch[T: Eq, R](predicate: T) -> SwitchCase[T, R] {
+  SwitchCase{predicate: predicate, result: None}
+}
+
+/// Matches `val` with eager `result` if no prior case matched.
+pub fn (s: SwitchCase[T, R]) case(val: T, result: R) -> SwitchCase[T, R] {
+  if s.result.is_none() && s.predicate == val {
+    return SwitchCase{predicate: s.predicate, result: Some(result)}
+  }
+  s
+}
+
+/// Matches `val` with lazy `callback` if no prior case matched.
+pub fn (s: SwitchCase[T, R]) case_f[fx: Effects](
+  val: T,
+  callback: fn() -> R uses fx,
+) -> SwitchCase[T, R] uses fx {
+  if s.result.is_none() && s.predicate == val {
+    return SwitchCase{predicate: s.predicate, result: Some(callback())}
+  }
+  s
+}
+
+/// Ends the `switch` chain with an eager default value.
+pub fn (s: SwitchCase[T, R]) default(result: R) -> R {
+  s.result ?? result
+}
+
+/// Ends the `switch` chain with a lazy default closure.
+pub fn (s: SwitchCase[T, R]) default_f[fx: Effects](callback: fn() -> R uses fx) -> R uses fx {
+  s.result ?? callback()
+}
+
+/// Returns a new function with the first argument fixed to `arg1`.
+pub fn partial[T1, T2, R, fx: Effects](
+  f: fn(T1, T2) -> R uses fx,
+  arg1: T1,
+) -> fn(T2) -> R uses fx {
+  fn(t2: T2) -> R uses fx { f(arg1, t2) }
+}
+
+/// Alias for `partial`.
+pub fn partial1[T1, T2, R, fx: Effects](
+  f: fn(T1, T2) -> R uses fx,
+  arg1: T1,
+) -> fn(T2) -> R uses fx {
+  partial(f, arg1)
+}
+
+/// Returns a new function with the first of 3 arguments fixed to `arg1`.
+pub fn partial2[T1, T2, T3, R, fx: Effects](
+  f: fn(T1, T2, T3) -> R uses fx,
+  arg1: T1,
+) -> fn(T2, T3) -> R uses fx {
+  fn(t2: T2, t3: T3) -> R uses fx { f(arg1, t2, t3) }
+}
+
+/// Returns a new function with the first of 4 arguments fixed to `arg1`.
+pub fn partial3[T1, T2, T3, T4, R, fx: Effects](
+  f: fn(T1, T2, T3, T4) -> R uses fx,
+  arg1: T1,
+) -> fn(T2, T3, T4) -> R uses fx {
+  fn(t2: T2, t3: T3, t4: T4) -> R uses fx { f(arg1, t2, t3, t4) }
+}
+
+/// Returns a new function with the first of 5 arguments fixed to `arg1`.
+pub fn partial4[T1, T2, T3, T4, T5, R, fx: Effects](
+  f: fn(T1, T2, T3, T4, T5) -> R uses fx,
+  arg1: T1,
+) -> fn(T2, T3, T4, T5) -> R uses fx {
+  fn(t2: T2, t3: T3, t4: T4, t5: T5) -> R uses fx { f(arg1, t2, t3, t4, t5) }
+}
+
+/// Returns a new function with the first of 6 arguments fixed to `arg1`.
+pub fn partial5[T1, T2, T3, T4, T5, T6, R, fx: Effects](
+  f: fn(T1, T2, T3, T4, T5, T6) -> R uses fx,
+  arg1: T1,
+) -> fn(T2, T3, T4, T5, T6) -> R uses fx {
+  fn(t2: T2, t3: T3, t4: T4, t5: T5, t6: T6) -> R uses fx { f(arg1, t2, t3, t4, t5, t6) }
+}

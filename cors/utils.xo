@@ -1,0 +1,33 @@
+// Header normalization and list conversion utilities for CORS.
+
+use std/textproto
+
+/// Applies `f` to every string in `xs` and returns a new list of results.
+pub fn convert[fx: Effects](xs: List[Str], f: fn(Str) -> Str uses fx) -> List[Str] uses fx {
+  xs.map(f)
+}
+
+/// Converts each HTTP header name in `headers` to its canonical MIME key form.
+pub fn canonicalize_headers(headers: List[Str]) -> List[Str] {
+  convert(headers, textproto.canonical_key)
+}
+
+/// Converts each HTTP header name in `headers` to lowercase.
+pub fn normalize_headers(headers: List[Str]) -> List[Str] {
+  convert(headers, fn(s) { s.to_lower() })
+}
+
+/// Splits a comma-separated HTTP header list into trimmed, non-empty header names.
+pub fn parse_header_list(header_list: Str) -> List[Str] {
+  if header_list.is_empty() {
+    return []
+  }
+  var out: List[Str] = []
+  for part in header_list.split(",") {
+    let trimmed = textproto.trim(part)
+    if !trimmed.is_empty() {
+      out.push(trimmed)
+    }
+  }
+  out
+}

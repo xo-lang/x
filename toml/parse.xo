@@ -1,0 +1,925 @@
+// TOML 1.0 parser, AST builder, and strict semantic validation.
+
+enum TableState {
+  ImplicitSuper
+  ExplicitHeader
+  Dotted
+  Inline
+} derive Debug, Eq
+
+enum AstNode {
+  Scalar(val: TomlValue)
+  Array(items: List[Int])
+  Table(entries: Map[Str, Int], state: TableState)
+  ArrayOfTables(items: List[Int])
+}
+
+struct Parser {
+  items: List[Item]
+  cursor: Int = 0
+  input: Str
+  max_depth: Int
+  arr_depth: Int = 0
+  nodes: List[AstNode]
+  current_node: Int = 0
+  context: Key = Key([])
+  current_key: Str = ""
+  pos: Position = Position{}
+  ordered: List[Key] = []
+  key_info: Map[Str, KeyInfo] = {}
+}
+
+/// Parses a TOML 1.0 string into `(TomlValue.Table, MetaData)` or returns `ParseError`.
+pub fn parse_toml(data: Str, max_depth: Int = 128) -> (TomlValue, MetaData) ! ParseError {
+  parse_toml_bytes(data.bytes(), max_depth: max_depth, display_input: data)
+}
+
+/// Parses raw TOML 1.0 bytes (with BOM handling and UTF-8 / UTF-16 NULL checks)
+/// into `(TomlValue.Table, MetaData)` or returns `ParseError`.
+pub fn parse_toml_bytes(
+  raw_in: Bytes,
+  max_depth: Int = 128,
+  display_input: Str = "",
+) -> (TomlValue, MetaData) ! ParseError {
+  var raw = raw_in
+  var input_str = display_input
+  if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
+    raw = raw[2..raw.len()]
+    input_str = raw.to_str_lossy()
+  } else if raw.starts_with(b"\xef\xbb\xbf") {
+    raw = raw[3..raw.len()]
+    input_str = raw.to_str_lossy()
+  } else if input_str == "" {
+    input_str = raw.to_str_lossy()
+  }
+
+  let check_len = raw.len().min(6)
+  for i in 0..check_len {
+    if raw[i] == 0x00 {
+      return Err(
+        finalize_parse_error(
+          ParseError{
+            message: "files cannot contain NULL bytes; probably using UTF-16; TOML files must be UTF-8",
+            position: Position{line: 1, col: 1, start: i, len: 1},
+            kind: ParseErrorKind.Syntax,
+          },
+          input_str,
+        ),
+      )
+    }
+  }
+
+  let items = lex_bytes(raw, input_str)?
+  var p = Parser{
+    items: items,
+    input: input_str,
+    max_depth: max_depth,
+    nodes: [AstNode.Table(entries: {}, state: TableState.ExplicitHeader)],
+  }
+  while {
+    let it = p.next()
+    if it.typ is ItemType.Eof {
+      break
+    }
+    p.top_level(it)?
+  }
+  let root_map = p.build_table(0)
+  let md = MetaData{
+    context: Key([]),
+    key_info: p.key_info,
+    mapping: root_map,
+    keys_list: p.ordered,
+    decoded: #{},
+    input: input_str,
+  }
+  (TomlValue.Table(entries: root_map), md)
+}
+
+fn (var p: Parser) next() -> Item {
+  if p.cursor >= p.items.len() {
+    return Item{typ: ItemType.Eof, val: "", pos: p.pos}
+  }
+  let it = p.items[p.cursor]
+  p.cursor += 1
+  it
+}
+
+fn (var p: Parser) next_pos() -> Item {
+  let it = p.next()
+  p.pos = it.pos
+  it
+}
+
+fn (var p: Parser) expect(typ: ItemType) -> Item ! ParseError {
+  let it = p.next()
+  if it.typ != typ {
+    return Err(p.err_at(it.pos, "expected '${typ}', but got '${it.typ}'"))
+  }
+  it
+}
+
+fn (var p: Parser) alloc_node(node: AstNode) -> Int {
+  let id = p.nodes.len()
+  p.nodes.push(node)
+  id
+}
+
+fn (p: Parser) current_label() -> Str {
+  if p.current_key == "" {
+    return p.context.display()
+  }
+  if p.context.is_empty() {
+    return format_key_segment(p.current_key)
+  }
+  p.context.add(p.current_key).display()
+}
+
+fn (p: Parser) err_at(
+  pos: Position,
+  msg: Str,
+  usage: Str = "",
+  kind: ParseErrorKind = ParseErrorKind.Syntax,
+) -> ParseError {
+  finalize_parse_error(
+    ParseError{
+      message: msg,
+      usage: usage,
+      position: pos,
+      last_key: p.current_label(),
+      kind: kind,
+    },
+    p.input,
+  )
+}
+
+fn (p: Parser) err_here(
+  msg: Str,
+  usage: Str = "",
+  kind: ParseErrorKind = ParseErrorKind.Syntax,
+) -> ParseError {
+  p.err_at(p.pos, msg, usage: usage, kind: kind)
+}
+
+fn (var p: Parser) top_level(it: Item) -> () ! ParseError {
+  match it.typ {
+    CommentStart => {
+      let _ = p.expect(ItemType.Text)?
+    }
+    TableStart => {
+      var parts: List[Str] = []
+      var name = p.next_pos()
+      while name.typ != ItemType.TableEnd && name.typ != ItemType.Eof {
+        parts.push(p.key_string(name)?)
+        name = p.next()
+      }
+      if name.typ != ItemType.TableEnd {
+        return Err(p.err_here("expected ']' to close table header"))
+      }
+      let key = Key(parts)
+      p.open_header_table(key, is_array: false)?
+      p.set_type("", TomlType.Hash, it.pos)
+      p.ordered.push(key)
+    }
+    ArrayTableStart => {
+      var parts: List[Str] = []
+      var name = p.next_pos()
+      while name.typ != ItemType.ArrayTableEnd && name.typ != ItemType.Eof {
+        parts.push(p.key_string(name)?)
+        name = p.next()
+      }
+      if name.typ != ItemType.ArrayTableEnd {
+        return Err(p.err_here("expected ']]' to close array of tables header"))
+      }
+      let key = Key(parts)
+      p.open_header_table(key, is_array: true)?
+      p.set_type("", TomlType.ArrayHash, it.pos)
+      p.ordered.push(key)
+    }
+    KeyStart => {
+      let outer_node = p.current_node
+      let outer_ctx = p.context
+      var parts: List[Str] = []
+      var k = p.next_pos()
+      while k.typ != ItemType.KeyEnd && k.typ != ItemType.Eof {
+        parts.push(p.key_string(k)?)
+        k = p.next()
+      }
+      if k.typ != ItemType.KeyEnd {
+        return Err(p.err_here("expected '=' after key"))
+      }
+      let key = Key(parts)
+      if p.max_depth > 0 && outer_ctx.len() + key.len() > p.max_depth {
+        return Err(
+          finalize_parse_error(
+            ParseError{
+              message: "exceeds maximum table depth of ${p.max_depth}",
+              position: p.pos,
+              kind: ParseErrorKind.DepthExceeded,
+            },
+            p.input,
+          ),
+        )
+      }
+      let parents = key.parent()
+      let leaf = key.last()
+      let (target_node, new_ctx) = p.open_dotted_parents(outer_node, parents, outer_ctx)?
+      p.current_node = target_node
+      p.context = new_ctx
+      p.current_key = leaf
+      p.ordered.push(p.context.add(leaf))
+      let v_item = p.next()
+      let (val_id, typ) = p.parse_value(v_item)?
+      p.set_leaf_value(target_node, leaf, val_id)?
+      p.set_type(leaf, typ, v_item.pos)
+      p.current_node = outer_node
+      p.context = outer_ctx
+      p.current_key = ""
+    }
+    _ => return Err(p.err_at(it.pos, "unexpected token at top level: ${it.typ}"))
+  }
+}
+
+fn (var p: Parser) key_string(it: Item) -> Str ! ParseError {
+  match it.typ {
+    Text | String | RawString => it.val
+    StringEsc => p.replace_escapes(it, it.val)
+    _ => Err(p.err_at(it.pos, "unexpected key token type: ${it.typ}"))
+  }
+}
+
+fn (var p: Parser) parse_value(it: Item) -> (Int, TomlType) ! ParseError {
+  match it.typ {
+    String | RawString => {
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Str(it.val)))
+      (nid, TomlType.String)
+    }
+    StringEsc => {
+      let s = p.replace_escapes(it, it.val)?
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Str(s)))
+      (nid, TomlType.String)
+    }
+    MultilineString => {
+      let cleaned = strip_escaped_newlines(strip_first_newline(it.val))
+      let s = p.replace_escapes(it, cleaned)?
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Str(s)))
+      (nid, TomlType.String)
+    }
+    RawMultilineString => {
+      let s = strip_first_newline(it.val)
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Str(s)))
+      (nid, TomlType.String)
+    }
+    Integer => {
+      let n = p.parse_integer(it)?
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Int(n)))
+      (nid, TomlType.Integer)
+    }
+    Float => {
+      let f = p.parse_float(it)?
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Float(f)))
+      (nid, TomlType.Float)
+    }
+    Bool => {
+      let b = if it.val == "true" {
+        true
+      } else if it.val == "false" {
+        false
+      } else {
+        return Err(p.err_at(it.pos, "expected boolean value, got ${it.val.quote()}"))
+      }
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.Bool(b)))
+      (nid, TomlType.Bool)
+    }
+    Datetime => {
+      let dt = parse_toml_datetime(it.val).or_err(
+        p.err_at(
+          it.pos,
+          "invalid datetime: ${it.val.quote()}",
+          usage: USAGE_DATE,
+          kind: ParseErrorKind.ParseDate,
+        ),
+      )?
+      let nid = p.alloc_node(AstNode.Scalar(TomlValue.DateTime(dt)))
+      (nid, TomlType.Datetime)
+    }
+    Array => p.parse_array(it)
+    InlineTableStart => p.parse_inline_table()
+    _ => Err(p.err_at(it.pos, "unexpected value type: ${it.typ}"))
+  }
+}
+
+fn (var p: Parser) parse_integer(it: Item) -> Int ! ParseError {
+  let s = it.val
+  let b = s.bytes()
+  if b.is_empty() {
+    return Err(p.err_at(it.pos, "invalid empty integer"))
+  }
+  if b.len() >= 2 && b[0] == 0x30 {
+    let prefix = b[1]
+    if prefix == 0x78 || prefix == 0x6f || prefix == 0x62 {
+      let digits = s[2..s.len()]
+      if !underscores_valid_for_base(digits, prefix) {
+        return Err(p.err_at(it.pos, "Invalid integer ${s.quote()}: underscores must be surrounded by digits"))
+      }
+      return Int.parse_base(s, 0).or_err(
+        p.err_at(
+          it.pos,
+          "${s} is out of range for int64",
+          usage: USAGE_INT_OVERFLOW,
+          kind: ParseErrorKind.ParseRange,
+        ),
+      )
+    }
+  }
+  let unsigned_part = if b[0] == 0x2b || b[0] == 0x2d { s[1..s.len()] } else { s }
+  if !underscores_valid_for_base(unsigned_part, 0x64) {
+    return Err(p.err_at(it.pos, "Invalid integer ${s.quote()}: underscores must be surrounded by digits"))
+  }
+  if has_leading_zero_decimal(unsigned_part) {
+    return Err(p.err_at(it.pos, "Invalid integer ${s.quote()}: cannot have leading zeroes"))
+  }
+  Int.parse_base(s, 0).or_err(
+    p.err_at(
+      it.pos,
+      "${s} is out of range for int64",
+      usage: USAGE_INT_OVERFLOW,
+      kind: ParseErrorKind.ParseRange,
+    ),
+  )
+}
+
+fn (var p: Parser) parse_float(it: Item) -> Float ! ParseError {
+  let s = it.val
+  if s == "inf" || s == "+inf" {
+    return Float.inf
+  }
+  if s == "-inf" {
+    return -Float.inf
+  }
+  if s == "nan" || s == "+nan" {
+    return Float.nan
+  }
+  if s == "-nan" {
+    return Float.nan.copysign(-1.0)
+  }
+  let b = s.bytes()
+  let n = b.len()
+  var idx = 0
+  if idx < n && (b[idx] == 0x2b || b[idx] == 0x2d) {
+    idx += 1
+  }
+  let int_start = idx
+  while idx < n && ((b[idx] >= 0x30 && b[idx] <= 0x39) || b[idx] == 0x5f) {
+    idx += 1
+  }
+  let int_part = s[int_start..idx]
+  if int_part == "" {
+    return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: missing integer part"))
+  }
+  if !underscores_valid_for_base(int_part, 0x64) {
+    return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: underscores must be surrounded by digits"))
+  }
+  if has_leading_zero_decimal(int_part) {
+    return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: cannot have leading zeroes"))
+  }
+  var seen_dot_or_exp = false
+  if idx < n && b[idx] == 0x2e {
+    seen_dot_or_exp = true
+    idx += 1
+    let frac_start = idx
+    while idx < n && ((b[idx] >= 0x30 && b[idx] <= 0x39) || b[idx] == 0x5f) {
+      idx += 1
+    }
+    let frac_part = s[frac_start..idx]
+    if frac_part == "" {
+      return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: '.' must be followed by one or more digits"))
+    }
+    if !underscores_valid_for_base(frac_part, 0x64) {
+      return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: underscores must be surrounded by digits"))
+    }
+  }
+  if idx < n && (b[idx] == 0x65 || b[idx] == 0x45) {
+    seen_dot_or_exp = true
+    idx += 1
+    if idx < n && (b[idx] == 0x2b || b[idx] == 0x2d) {
+      idx += 1
+    }
+    let exp_start = idx
+    while idx < n && ((b[idx] >= 0x30 && b[idx] <= 0x39) || b[idx] == 0x5f) {
+      idx += 1
+    }
+    let exp_part = s[exp_start..idx]
+    if exp_part == "" {
+      return Err(p.err_at(it.pos, "Invalid float value: ${s.quote()}"))
+    }
+    if !underscores_valid_for_base(exp_part, 0x64) {
+      return Err(p.err_at(it.pos, "Invalid float ${s.quote()}: underscores must be surrounded by digits"))
+    }
+  }
+  if !seen_dot_or_exp || idx != n {
+    return Err(p.err_at(it.pos, "Invalid float value: ${s.quote()}"))
+  }
+  let clean = s.replace("_", "")
+  Float.parse(clean).or_err(
+    p.err_at(
+      it.pos,
+      "${s} is out of range for float64",
+      usage: USAGE_INT_OVERFLOW,
+      kind: ParseErrorKind.ParseRange,
+    ),
+  )
+}
+
+fn (var p: Parser) parse_array(it: Item) -> (Int, TomlType) ! ParseError {
+  if p.max_depth > 0 && p.arr_depth >= p.max_depth {
+    return Err(p.err_here("exceeds maximum array depth of ${p.max_depth}", kind: ParseErrorKind.DepthExceeded))
+  }
+  p.arr_depth += 1
+  if p.current_key != "" {
+    p.set_type(p.current_key, TomlType.Array, it.pos)
+  }
+  var elem_ids: List[Int] = []
+  var elem = p.next()
+  while elem.typ != ItemType.ArrayEnd {
+    if elem.typ is ItemType.Eof {
+      p.arr_depth -= 1
+      return Err(p.err_here("unexpected EOF inside array"))
+    }
+    if elem.typ is ItemType.CommentStart {
+      let _ = p.expect(ItemType.Text)?
+      elem = p.next()
+      continue
+    }
+    match p.parse_value(elem) {
+      Ok((eid, _)) => elem_ids.push(eid)
+      Err(e) => {
+        p.arr_depth -= 1
+        return Err(e)
+      }
+    }
+    elem = p.next()
+  }
+  p.arr_depth -= 1
+  let nid = p.alloc_node(AstNode.Array(items: elem_ids))
+  (nid, TomlType.Array)
+}
+
+fn (var p: Parser) parse_inline_table() -> (Int, TomlType) ! ParseError {
+  let outer_node = p.current_node
+  let outer_ctx = p.context
+  let outer_key = p.current_key
+  let base_ctx = if outer_key == "" { outer_ctx } else { outer_ctx.add(outer_key) }
+  if p.max_depth > 0 && base_ctx.len() > p.max_depth {
+    return Err(
+      finalize_parse_error(
+        ParseError{
+          message: "exceeds maximum table depth of ${p.max_depth}",
+          position: p.pos,
+          kind: ParseErrorKind.DepthExceeded,
+        },
+        p.input,
+      ),
+    )
+  }
+  let inline_id = p.alloc_node(AstNode.Table(entries: {}, state: TableState.Inline))
+  p.current_node = inline_id
+  p.context = base_ctx
+  p.current_key = ""
+
+  var tok = p.next()
+  while tok.typ != ItemType.InlineTableEnd {
+    if tok.typ is ItemType.Eof {
+      p.current_node = outer_node
+      p.context = outer_ctx
+      p.current_key = outer_key
+      return Err(p.err_here("unexpected EOF inside inline table"))
+    }
+    if tok.typ is ItemType.CommentStart {
+      let _ = p.expect(ItemType.Text)?
+      tok = p.next()
+      continue
+    }
+    if tok.typ != ItemType.KeyStart {
+      p.current_node = outer_node
+      p.context = outer_ctx
+      p.current_key = outer_key
+      return Err(p.err_at(tok.pos, "expected key inside inline table, got ${tok.typ}"))
+    }
+    var parts: List[Str] = []
+    var k = p.next_pos()
+    while k.typ != ItemType.KeyEnd && k.typ != ItemType.Eof {
+      parts.push(p.key_string(k)?)
+      k = p.next()
+    }
+    if k.typ != ItemType.KeyEnd {
+      p.current_node = outer_node
+      p.context = outer_ctx
+      p.current_key = outer_key
+      return Err(p.err_here("expected '=' in inline table"))
+    }
+    let key = Key(parts)
+    if p.max_depth > 0 && base_ctx.len() + key.len() > p.max_depth {
+      return Err(
+        finalize_parse_error(
+          ParseError{
+            message: "exceeds maximum table depth of ${p.max_depth}",
+            position: p.pos,
+            kind: ParseErrorKind.DepthExceeded,
+          },
+          p.input,
+        ),
+      )
+    }
+    let parents = key.parent()
+    let leaf = key.last()
+    let (target_node, new_ctx) = p.open_dotted_parents(inline_id, parents, base_ctx)?
+    p.context = new_ctx
+    p.current_key = leaf
+    p.ordered.push(p.context.add(leaf))
+    let v_tok = p.next()
+    let (val_id, typ) = p.parse_value(v_tok)?
+    p.set_leaf_value(target_node, leaf, val_id)?
+    p.set_type(leaf, typ, v_tok.pos)
+    p.context = base_ctx
+    p.current_key = ""
+    tok = p.next()
+  }
+
+  p.seal_inline(inline_id)
+  p.current_node = outer_node
+  p.context = outer_ctx
+  p.current_key = outer_key
+  (inline_id, TomlType.Hash)
+}
+
+fn (var p: Parser) seal_inline(node_id: Int) {
+  if let AstNode.Table(entries, state) = p.nodes[node_id] {
+    if state != TableState.Inline {
+      p.nodes[node_id] = AstNode.Table(entries: entries, state: TableState.Inline)
+    }
+    for (_, child_id) in entries {
+      p.seal_inline(child_id)
+    }
+  } else if let AstNode.Array(items) = p.nodes[node_id] {
+    for child_id in items {
+      p.seal_inline(child_id)
+    }
+  }
+}
+
+fn (var p: Parser) open_header_table(key: Key, is_array: Bool) -> () ! ParseError {
+  if p.max_depth > 0 && key.len() > p.max_depth {
+    return Err(
+      finalize_parse_error(
+        ParseError{
+          message: "exceeds maximum table depth of ${p.max_depth}",
+          position: p.pos,
+          kind: ParseErrorKind.DepthExceeded,
+        },
+        p.input,
+      ),
+    )
+  }
+  var cur = 0
+  var walked = Key([])
+  for seg in key.parent().parts() {
+    walked = walked.add(seg)
+    let child_opt = match p.nodes[cur] {
+      Table(entries, _) => entries.get(seg)
+      Scalar(_) | Array(_) | ArrayOfTables(_) => return Err(p.err_here("Key '${walked}' was already created as a hash.", kind: ParseErrorKind.DuplicateKey))
+    }
+    if let Some(child_id) = child_opt {
+      match p.nodes[child_id] {
+        Table(_, st) => {
+          if st is TableState.Inline {
+            return Err(p.err_here("Key '${walked}' was already defined as an inline table.", kind: ParseErrorKind.DuplicateKey))
+          }
+          cur = child_id
+        }
+        ArrayOfTables(items) => cur = items[items.len() - 1]
+        Scalar(_) | Array(_) => return Err(p.err_here("Key '${walked}' was already created as a hash.", kind: ParseErrorKind.DuplicateKey))
+      }
+    } else {
+      let nid = p.alloc_node(AstNode.Table(entries: {}, state: TableState.ImplicitSuper))
+      p.put_table_entry(cur, seg, nid)
+      cur = nid
+    }
+  }
+
+  let last = key.last()
+  let existing_opt = match p.nodes[cur] {
+    Table(entries, _) => entries.get(last)
+    Scalar(_) | Array(_) | ArrayOfTables(_) => return Err(p.err_here("Key '${key}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+  }
+
+  if is_array {
+    if let Some(existing_id) = existing_opt {
+      if let AstNode.ArrayOfTables(items_cur) = p.nodes[existing_id] {
+        var items = items_cur
+        let elem_id = p.alloc_node(AstNode.Table(entries: {}, state: TableState.ExplicitHeader))
+        items.push(elem_id)
+        p.nodes[existing_id] = AstNode.ArrayOfTables(items: items)
+        p.current_node = elem_id
+      } else {
+        return Err(p.err_here("Key '${key}' was already created and cannot be used as an array.", kind: ParseErrorKind.DuplicateKey))
+      }
+    } else {
+      let elem_id = p.alloc_node(AstNode.Table(entries: {}, state: TableState.ExplicitHeader))
+      let aot_id = p.alloc_node(AstNode.ArrayOfTables(items: [elem_id]))
+      p.put_table_entry(cur, last, aot_id)
+      p.current_node = elem_id
+    }
+  } else {
+    if let Some(existing_id) = existing_opt {
+      if let AstNode.Table(entries, st) = p.nodes[existing_id] {
+        if st is TableState.ImplicitSuper {
+          p.nodes[existing_id] = AstNode.Table(entries: entries, state: TableState.ExplicitHeader)
+          p.current_node = existing_id
+        } else {
+          return Err(p.err_here("Key '${key}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+        }
+      } else {
+        return Err(p.err_here("Key '${key}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+      }
+    } else {
+      let tbl_id = p.alloc_node(AstNode.Table(entries: {}, state: TableState.ExplicitHeader))
+      p.put_table_entry(cur, last, tbl_id)
+      p.current_node = tbl_id
+    }
+  }
+
+  p.context = key
+  p.current_key = ""
+}
+
+fn (var p: Parser) open_dotted_parents(
+  start_node: Int,
+  parents: Key,
+  base_ctx: Key,
+) -> (Int, Key) ! ParseError {
+  var cur = start_node
+  var ctx = base_ctx
+  for seg in parents.parts() {
+    ctx = ctx.add(seg)
+    let existing_opt = match p.nodes[cur] {
+      Table(entries, _) => entries.get(seg)
+      Scalar(_) | Array(_) | ArrayOfTables(_) => return Err(p.err_here("Key '${ctx}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+    }
+    if let Some(child_id) = existing_opt {
+      match p.nodes[child_id] {
+        Table(sub_entries, st) => {
+          match st {
+            Dotted => cur = child_id
+            ImplicitSuper => {
+              p.nodes[child_id] = AstNode.Table(entries: sub_entries, state: TableState.Dotted)
+              cur = child_id
+            }
+            ExplicitHeader => return Err(p.err_here("Cannot extend explicitly defined table '${ctx}' with dotted keys.", kind: ParseErrorKind.DuplicateKey))
+            Inline => return Err(p.err_here("Cannot extend inline table '${ctx}'.", kind: ParseErrorKind.DuplicateKey))
+          }
+        }
+        Scalar(_) | Array(_) | ArrayOfTables(_) => return Err(p.err_here("Key '${ctx}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+      }
+    } else {
+      let nid = p.alloc_node(AstNode.Table(entries: {}, state: TableState.Dotted))
+      p.put_table_entry(cur, seg, nid)
+      cur = nid
+    }
+  }
+  (cur, ctx)
+}
+
+fn (var p: Parser) set_leaf_value(table_node: Int, leaf: Str, val_id: Int) -> () ! ParseError {
+  if let AstNode.Table(entries, _) = p.nodes[table_node] {
+    if entries.contains(leaf) {
+      return Err(p.err_here("Key '${p.context.add(leaf)}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+    }
+    p.put_table_entry(table_node, leaf, val_id)
+  } else {
+    return Err(p.err_here("Key '${p.context.add(leaf)}' has already been defined.", kind: ParseErrorKind.DuplicateKey))
+  }
+}
+
+fn (var p: Parser) put_table_entry(table_node: Int, key: Str, child_id: Int) {
+  if let AstNode.Table(entries_cur, st) = p.nodes[table_node] {
+    var entries = entries_cur
+    entries.put(key, child_id)
+    p.nodes[table_node] = AstNode.Table(entries: entries, state: st)
+  }
+}
+
+fn (var p: Parser) set_type(key: Str, typ: TomlType, pos: Position) {
+  var key_ctx = p.context
+  if key != "" {
+    key_ctx = key_ctx.add(key)
+  }
+  if key_ctx.is_empty() {
+    key_ctx = Key([""])
+  }
+  p.key_info.put(key_ctx.display(), KeyInfo{pos: pos, toml_type: typ})
+}
+
+fn (p: Parser) build_value(node_id: Int) -> TomlValue {
+  match p.nodes[node_id] {
+    Scalar(v) => v
+    Array(items) => {
+      var out: List[TomlValue] = List.with_capacity(items.len())
+      for id in items {
+        out.push(p.build_value(id))
+      }
+      TomlValue.Array(items: out)
+    }
+    Table(entries, _) => TomlValue.Table(entries: p.build_entries(entries))
+    ArrayOfTables(items) => {
+      var out: List[Map[Str, TomlValue]] = List.with_capacity(items.len())
+      for id in items {
+        out.push(p.build_table(id))
+      }
+      TomlValue.ArrayOfTables(items: out)
+    }
+  }
+}
+
+fn (p: Parser) build_table(node_id: Int) -> Map[Str, TomlValue] {
+  if let AstNode.Table(entries, _) = p.nodes[node_id] {
+    p.build_entries(entries)
+  } else {
+    {}
+  }
+}
+
+fn (p: Parser) build_entries(entries: Map[Str, Int]) -> Map[Str, TomlValue] {
+  var out: Map[Str, TomlValue] = {}
+  for (k, cid) in entries {
+    out.put(k, p.build_value(cid))
+  }
+  out
+}
+
+fn (p: Parser) replace_escapes(it: Item, str_in: Str) -> Str ! ParseError {
+  let b = str_in.bytes()
+  var bb = BytesBuilder.with_capacity(b.len())
+  var copy_from = 0
+  var i = 0
+  while i < b.len() {
+    if b[i] != 0x5c {
+      i += 1
+      continue
+    }
+    if i > copy_from {
+      bb.write(b[copy_from..i])
+    }
+    if i + 1 >= b.len() {
+      return Err(p.err_at(it.pos, "unexpected end of string after '\\'", usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape))
+    }
+    let esc = b[i + 1]
+    match esc {
+      0x62 => {
+        bb.write_byte(0x08)
+        i += 2
+      }
+      0x74 => {
+        bb.write_byte(0x09)
+        i += 2
+      }
+      0x6e => {
+        bb.write_byte(0x0a)
+        i += 2
+      }
+      0x66 => {
+        bb.write_byte(0x0c)
+        i += 2
+      }
+      0x72 => {
+        bb.write_byte(0x0d)
+        i += 2
+      }
+      0x22 => {
+        bb.write_byte(0x22)
+        i += 2
+      }
+      0x5c => {
+        bb.write_byte(0x5c)
+        i += 2
+      }
+      0x20 | 0x09 => {
+        let esc_ch = if esc == 0x20 { " " } else { "\t" }
+        return Err(p.err_at(it.pos, "invalid escape: '\\${esc_ch}'", usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape))
+      }
+      0x75 => {
+        let hex_str = b[(i + 2)..(i + 6)].to_str_lossy()
+        let cp = Int.parse_base(hex_str, 16) ?? 0
+        let r = Rune.try(cp).or_err(
+          p.err_at(it.pos, "Escaped character '\\u${hex_str}' is not valid UTF-8.", usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape),
+        )?
+        bb.write_rune(r)
+        i += 6
+      }
+      0x55 => {
+        let hex_str = b[(i + 2)..(i + 10)].to_str_lossy()
+        let cp = Int.parse_base(hex_str, 16) ?? 0
+        let r = Rune.try(cp).or_err(
+          p.err_at(it.pos, "Escaped character '\\U${hex_str}' is not valid UTF-8.", usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape),
+        )?
+        bb.write_rune(r)
+        i += 10
+      }
+      _ => return Err(p.err_at(it.pos, "invalid escape in string", usage: USAGE_ESCAPE, kind: ParseErrorKind.LexEscape))
+    }
+    copy_from = i
+  }
+  if copy_from < b.len() {
+    bb.write(b[copy_from..b.len()])
+  }
+  bb.freeze().to_str_lossy()
+}
+
+fn strip_first_newline(s: Str) -> Str {
+  let b = s.bytes()
+  if b.len() > 0 && b[0] == 0x0a {
+    return b[1..b.len()].to_str_lossy()
+  }
+  if b.len() > 1 && b[0] == 0x0d && b[1] == 0x0a {
+    return b[2..b.len()].to_str_lossy()
+  }
+  s
+}
+
+fn strip_escaped_newlines(s: Str) -> Str {
+  let b = s.bytes()
+  if !b.contains(b"\\") {
+    return s
+  }
+  var bb = BytesBuilder.with_capacity(b.len())
+  var copy_from = 0
+  var i = 0
+  while i < b.len() {
+    if b[i] != 0x5c {
+      i += 1
+      continue
+    }
+    if i + 1 < b.len() && b[i + 1] == 0x5c {
+      i += 2
+      continue
+    }
+    var j = i + 1
+    var has_nl = false
+    while j < b.len() {
+      let c = b[j]
+      if c == 0x0a {
+        has_nl = true
+        j += 1
+      } else if c == 0x20 || c == 0x09 || c == 0x0d {
+        j += 1
+      } else {
+        break
+      }
+    }
+    if j > i + 1 && has_nl {
+      if i > copy_from {
+        bb.write(b[copy_from..i])
+      }
+      copy_from = j
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  if copy_from < b.len() {
+    bb.write(b[copy_from..b.len()])
+  }
+  bb.freeze().to_str_lossy()
+}
+
+fn has_leading_zero_decimal(s: Str) -> Bool {
+  let b = s.bytes()
+  b.len() > 1 && b[0] == 0x30
+}
+
+fn underscores_valid_for_base(s: Str, base_ch: UInt8) -> Bool {
+  let b = s.bytes()
+  if b.is_empty() {
+    return false
+  }
+  var prev_digit = false
+  for c in b {
+    if c == 0x5f {
+      if !prev_digit {
+        return false
+      }
+      prev_digit = false
+      continue
+    }
+    let ok = match base_ch {
+      0x62 => c == 0x30 || c == 0x31
+      0x6f => c >= 0x30 && c <= 0x37
+      0x78 => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46)
+      _ => c >= 0x30 && c <= 0x39
+    }
+    if !ok {
+      return false
+    }
+    prev_digit = true
+  }
+  prev_digit
+}

@@ -1,0 +1,28 @@
+// HTTP Basic Authentication middleware using constant-time credential verification.
+
+use std/crypto
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Protects downstream handlers using HTTP Basic Auth against `creds` (`user -> password`).
+pub fn basic_auth(realm: Str, creds: Map[Str, Str]) -> routectx.Middleware {
+  let cred_map = creds.clone()
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let (user, pass) = req.basic_auth() ?? return unauthorized_response(realm)
+      match cred_map.get(user) {
+        None => unauthorized_response(realm)
+        Some(expected_pass) => {
+          if !crypto.equal(pass.bytes(), expected_pass.bytes()) {
+            return unauthorized_response(realm)
+          }
+          next(req)
+        }
+      }
+    }
+  }
+}
+
+fn unauthorized_response(realm: Str) -> http.Response {
+  http.empty(401).add_header("WWW-Authenticate", "Basic realm=\"${realm}\"")
+}

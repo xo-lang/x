@@ -1,0 +1,549 @@
+// Tests for retry, retry_notify, retry_with_data, PermanentError, and RetryAfterError.
+use std/task
+
+/// Test backoff double that records reset and next_back_off counts via Atomic.
+struct CountingBackOff {
+  resets: Atomic[Int]
+  nexts: Atomic[Int]
+  interval: Duration = 1s
+}
+
+fn new_counting_back_off(interval: Duration = 1s) -> CountingBackOff {
+  CountingBackOff{
+    resets: Atomic[Int].new(0),
+    nexts: Atomic[Int].new(0),
+    interval: interval,
+  }
+}
+
+fn (var b: CountingBackOff) reset() {
+  let _ = b.resets.add(1)
+}
+
+fn (var b: CountingBackOff) next_back_off() -> Duration {
+  let _ = b.nexts.add(1)
+  b.interval
+}
+
+test "retry succeeds on third call" {
+  let calls = Atomic[Int].new(0)
+  let exp = new_exponential_back_off(os.clock, os.rand)
+  let res = retry(
+    fn() -> Bool ! OpErr[Str] {
+      let i = calls.add(1)
+      if i == 3 {
+        return Ok(true)
+      }
+      Err(OpErr.Transient("error"))
+    },
+    exp,
+    os.clock,
+  )?
+  expect(res) == true
+  expect(calls.get()) == 3
+}
+
+test "retry_with_data returns data on third call" {
+  let calls = Atomic[Int].new(0)
+  let exp = new_exponential_back_off(os.clock, os.rand)
+  let res = retry_with_data(
+    fn() -> Int ! OpErr[Str] {
+      let i = calls.add(1)
+      if i == 3 {
+        return Ok(42)
+      }
+      Err(OpErr.Transient("error"))
+    },
+    exp,
+    os.clock,
+  )?
+  expect(res) == 42
+  expect(calls.get()) == 3
+}
+
+test "retry_plain and retry_with work directly on plain error types" {
+  let calls = Atomic[Int].new(0)
+  let res = retry_plain(
+    fn() -> Int ! Str {
+      if calls.add(1) < 3 {
+        return Err("transient")
+      }
+      Ok(99)
+    },
+    new_constant_back_off(1ms),
+    os.clock,
+  )?
+  expect(res) == 99
+
+  let res2 = retry_with(
+    fn() -> Int ! Str { Err("fatal") },
+    new_constant_back_off(1ms),
+    os.clock,
+    fn(e: Str) { e != "fatal" },
+  )
+  match res2 {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Permanent
+      expect(re.last_err) == "fatal"
+    }
+  }
+}
+
+test "retry stops on task cancellation inside scope" {
+  let calls = Atomic[Int].new(0)
+  let outcome = scope s {
+    let h = s.spawn(fn() -> Result[Bool, RetryError[OpErr[Str]]] uses clock, sync {
+      retry(
+        fn() -> Bool ! OpErr[Str] uses sync {
+          let i = calls.add(1)
+          if i == 3 {
+            s.cancel()
+          }
+          Err(OpErr.Transient("error (${i})"))
+        },
+        new_constant_back_off(1ms),
+        os.clock,
+      )
+    })
+    h.await
+  }
+  match outcome {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Canceled
+      expect(re.last_err) == OpErr.Transient("error (3)")
+      expect(calls.get()) == 3
+    }
+  }
+}
+
+test "retry max_elapsed_time includes operation error" {
+  let res = retry(
+    fn() -> Bool ! OpErr[Str] { Err(OpErr.Transient("operation error")) },
+    new_exponential_back_off(os.clock, os.rand),
+    os.clock,
+    max_elapsed_time: 1ms,
+  )
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.MaxElapsedTime
+      expect(re.last_err) == OpErr.Transient("operation error")
+    }
+  }
+}
+
+test "retry error on max_tries and StopBackOff" {
+  let res = retry(
+    fn() -> Bool ! OpErr[Str] { Err(OpErr.Transient("operation error")) },
+    new_exponential_back_off(os.clock, os.rand),
+    os.clock,
+    max_tries: 1,
+  )
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Exhausted
+      expect(re.last_err) == OpErr.Transient("operation error")
+    }
+  }
+
+  let res2 = retry(
+    fn() -> Bool ! OpErr[Str] { Err(OpErr.Transient("operation error")) },
+    new_stop_back_off(),
+    os.clock,
+  )
+  match res2 {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Exhausted
+      expect(re.last_err) == OpErr.Transient("operation error")
+    }
+  }
+}
+
+test "retry permanent error stops immediately and unwraps" {
+  let calls = Atomic[Int].new(0)
+  let res = retry(
+    fn() -> Bool ! OpErr[Str] {
+      let _ = calls.add(1)
+      Err(permanent("operation error"))
+    },
+    new_exponential_back_off(os.clock, os.rand),
+    os.clock,
+  )
+  expect(calls.get()) == 1
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Permanent
+      expect(re.last_err) == OpErr.Transient("operation error")
+      expect(re.last_err.inner()) == Some("operation error")
+    }
+  }
+}
+
+test "permanent_error propagates with question mark into OpErr" {
+  let calls = Atomic[Int].new(0)
+  let res = retry(
+    fn() -> Int ! OpErr[Str] {
+      let _ = calls.add(1)
+      let _: Int = Err(permanent_error("bad input"))?
+      1
+    },
+    new_exponential_back_off(os.clock, os.rand),
+    os.clock,
+  )
+  expect(calls.get()) == 1
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Permanent
+      expect(re.last_err) == OpErr.Transient("bad input")
+    }
+  }
+}
+
+test "permanent error wins even when max_tries is 0, 1, or 2 (issue 177)" {
+  for i in 0..3 {
+    let res = retry(
+      fn() -> Int ! OpErr[Str] { Err(permanent("dummy")) },
+      new_exponential_back_off(os.clock, os.rand),
+      os.clock,
+      max_tries: i,
+    )
+    match res {
+      Ok(_) => expect(false)
+      Err(re) => {
+        expect(re.cause) == RetryCause.Permanent
+        expect(re.last_err) == OpErr.Transient("dummy")
+      }
+    }
+  }
+}
+
+test "retry_notify fires between attempts and not on terminal failure" {
+  let calls = Atomic[Int].new(0)
+  let got: Mutex[List[Str]] = Mutex[List[Str]].new([])
+  let res = retry_notify_with_data(
+    fn() -> Int ! OpErr[Str] uses sync {
+      let c = calls.add(1)
+      if c == 3 {
+        return Ok(1)
+      }
+      Err(OpErr.Transient("attempt ${c}"))
+    },
+    new_zero_back_off(),
+    os.clock,
+    fn(e: OpErr[Str], _d: Duration) uses sync {
+      got.with(fn(var xs) { xs.push(e.display()) })
+    },
+  )?
+  expect(res) == 1
+  expect(got.with_read(fn(xs) { xs })) == ["attempt 1", "attempt 2"]
+
+  // Not called for the terminal exhausting error
+  let n = Atomic[Int].new(0)
+  let res2 = retry_notify(
+    fn() -> Int ! OpErr[Str] { Err(OpErr.Transient("boom")) },
+    new_zero_back_off(),
+    os.clock,
+    fn(_e: OpErr[Str], _d: Duration) uses sync {
+      let _ = n.add(1)
+    },
+    max_tries: 2,
+  )
+  match res2 {
+    Ok(_) => expect(false)
+    Err(re) => expect(re.cause) == RetryCause.Exhausted
+  }
+  expect(n.get()) == 1
+
+  // Not called on permanent error
+  let np = Atomic[Int].new(0)
+  let res_perm = retry_notify(
+    fn() -> Int ! OpErr[Str] { Err(permanent("nope")) },
+    new_zero_back_off(),
+    os.clock,
+    fn(_e: OpErr[Str], _d: Duration) uses sync {
+      let _ = np.add(1)
+    },
+  )
+  expect(res_perm is Err(_))
+  expect(np.get()) == 0
+}
+
+test "retry_notify not called on cancellation" {
+  let n = Atomic[Int].new(0)
+  let res = scope s {
+    let h = s.spawn(fn() -> Result[Int, RetryError[OpErr[Str]]] uses clock, sync {
+      retry_notify(
+        fn() -> Int ! OpErr[Str] uses sync {
+          s.cancel()
+          Err(OpErr.Transient("boom"))
+        },
+        new_zero_back_off(),
+        os.clock,
+        fn(_e: OpErr[Str], _d: Duration) uses sync {
+          let _ = n.add(1)
+        },
+      )
+    })
+    h.await
+  }
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => expect(re.cause) == RetryCause.Canceled
+  }
+  expect(n.get()) == 0
+}
+
+test "retry_after overrides delay and resets backoff policy" {
+  let bo = new_counting_back_off(1s)
+  let calls = Atomic[Int].new(0)
+  let res = retry(
+    fn() -> Int ! OpErr[Str] {
+      if calls.add(1) == 1 {
+        return Err(retry_after(42s))
+      }
+      Ok(1)
+    },
+    bo,
+    os.clock,
+    max_elapsed_time: 0s,
+  )?
+  expect(res) == 1
+  expect(os.clock.sleeps()) == [42s]
+  expect(bo.resets.get()) == 2
+  expect(bo.nexts.get()) == 1
+}
+
+test "retry_after policy Stop wins over RetryAfterError" {
+  let calls = Atomic[Int].new(0)
+  let res = retry(
+    fn() -> Int ! OpErr[Str] {
+      let _ = calls.add(1)
+      Err(retry_after(1s, Some("rate limited")))
+    },
+    new_stop_back_off(),
+    os.clock,
+    max_elapsed_time: 0s,
+  )
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Exhausted
+      expect(re.last_err) == OpErr.Transient("rate limited")
+    }
+  }
+  expect(calls.get()) == 1
+  expect(os.clock.sleeps()) == []
+}
+
+test "retry_after_error display and unwrapping" {
+  let bare: RetryAfterError[Str] = retry_after_error(3s)
+  expect(bare.duration) == 3s
+  expect(bare.display()) == "retry after 3s"
+  expect(bare.err) == None
+
+  let with_cause = retry_after_error(3s, Some("rate limited"))
+  expect(with_cause.display()) == "rate limited (retry after 3s)"
+  expect(with_cause.err) == Some("rate limited")
+
+  let res = retry(
+    fn() -> Int ! OpErr[Str] { Err(retry_after(1s, Some("rate limited"))) },
+    new_constant_back_off(1s),
+    os.clock,
+    max_tries: 1,
+  )
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Exhausted
+      expect(re.last_err) == OpErr.Transient("rate limited")
+    }
+  }
+
+  let res_bare = retry(
+    fn() -> Int ! OpErr[Str] { Err(retry_after(1s)) },
+    new_constant_back_off(1s),
+    os.clock,
+    max_tries: 1,
+  )
+  match res_bare {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.Exhausted
+      expect(re.last_err) == retry_after(1s)
+    }
+  }
+}
+
+test "RetryError display matches Go formatting" {
+  let re = RetryError{last_err: "last", cause: RetryCause.Exhausted}
+  expect(re.display()) == "backoff: retries exhausted (last error: last)"
+  let re2 = RetryError{last_err: "perm", cause: RetryCause.Permanent}
+  expect(re2.display()) == "backoff: permanent error (last error: perm)"
+  let re3 = RetryError{last_err: "timeout", cause: RetryCause.MaxElapsedTime}
+  expect(re3.display()) == "backoff: maximum elapsed time exceeded (last error: timeout)"
+  let re4 = RetryError{last_err: "can", cause: RetryCause.Canceled}
+  expect(re4.display()) == "backoff: canceled (last error: can)"
+}
+
+test "retry elapsed time overflow does not wrap" {
+  let max_duration = Duration.from_nanos(Int.max)
+  // Backoff returning MaxInt64
+  let calls1 = Atomic[Int].new(0)
+  let res1 = retry(
+    fn() -> Int ! OpErr[Str] uses clock, sync {
+      if calls1.add(1) > 1 {
+        return Ok(1)
+      }
+      os.clock.sleep(1ms)
+      Err(OpErr.Transient("retry me"))
+    },
+    new_constant_back_off(max_duration),
+    os.clock,
+    max_elapsed_time: 1s,
+  )
+  match res1 {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.MaxElapsedTime
+      expect(re.last_err) == OpErr.Transient("retry me")
+    }
+  }
+  expect(calls1.get()) == 1
+
+  // RetryAfter returning MaxInt64
+  let calls2 = Atomic[Int].new(0)
+  let res2 = retry(
+    fn() -> Int ! OpErr[Str] uses clock, sync {
+      if calls2.add(1) > 1 {
+        return Ok(1)
+      }
+      os.clock.sleep(1ms)
+      Err(retry_after(max_duration, Some("retry me")))
+    },
+    new_zero_back_off(),
+    os.clock,
+    max_elapsed_time: 1s,
+  )
+  match res2 {
+    Ok(_) => expect(false)
+    Err(re) => {
+      expect(re.cause) == RetryCause.MaxElapsedTime
+      expect(re.last_err) == OpErr.Transient("retry me")
+    }
+  }
+  expect(calls2.get()) == 1
+}
+
+test "retry_after negative duration respects max_elapsed_time" {
+  let calls1 = Atomic[Int].new(0)
+  let res1 = retry(
+    fn() -> Int ! OpErr[Str] uses clock, sync {
+      if calls1.add(1) > 1 {
+        return Ok(1)
+      }
+      os.clock.sleep(2ms)
+      Err(retry_after(-1h, Some("rate limited")))
+    },
+    new_constant_back_off(1ms),
+    os.clock,
+    max_elapsed_time: 1ms,
+  )
+  match res1 {
+    Ok(_) => expect(false)
+    Err(re) => expect(re.cause) == RetryCause.MaxElapsedTime
+  }
+  expect(calls1.get()) == 1
+}
+
+test "retry_after negative duration clamps wait to zero" {
+  let calls2 = Atomic[Int].new(0)
+  let res2 = retry(
+    fn() -> Int ! OpErr[Str] {
+      if calls2.add(1) > 1 {
+        return Ok(1)
+      }
+      Err(retry_after(STOP, Some("rate limited")))
+    },
+    new_zero_back_off(),
+    os.clock,
+  )?
+  expect(res2) == 1
+  expect(os.clock.sleeps()) == [0s]
+}
+
+test "retry stops on task.with_timeout deadline" {
+  let calls = Atomic[Int].new(0)
+  let res = task.with_timeout(os.clock, 50ms, fn() -> Int ! RetryError[OpErr[Str]] uses clock, sync {
+    retry(
+      fn() -> Int ! OpErr[Str] uses sync {
+        let _ = calls.add(1)
+        Err(OpErr.Transient("slow op"))
+      },
+      new_constant_back_off(100ms),
+      os.clock,
+    )
+  })
+  expect(res is Err(task.Timed.TimedOut))
+  expect(calls.get()) == 1
+}
+
+test "retry canceled in notify stops before sleeping or retrying" {
+  let calls = Atomic[Int].new(0)
+  let res = scope s {
+    let h = s.spawn(fn() -> Result[Int, RetryError[OpErr[Str]]] uses clock, sync {
+      retry_notify(
+        fn() -> Int ! OpErr[Str] uses sync {
+          if calls.add(1) > 1 {
+            return Ok(42)
+          }
+          Err(OpErr.Transient("transient"))
+        },
+        new_zero_back_off(),
+        os.clock,
+        fn(_e: OpErr[Str], _d: Duration) uses sync {
+          s.cancel()
+        },
+      )
+    })
+    h.await
+  }
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => expect(re.cause) == RetryCause.Canceled
+  }
+  expect(calls.get()) == 1
+}
+
+test "retry canceled during wait stops before second attempt" {
+  let calls = Atomic[Int].new(0)
+  let res = scope s {
+    s.spawn_background(fn() uses clock {
+      os.clock.sleep(50ms)
+      s.cancel()
+    })
+    let h = s.spawn(fn() -> Result[Int, RetryError[OpErr[Str]]] uses clock, sync {
+      retry(
+        fn() -> Int ! OpErr[Str] uses sync {
+          if calls.add(1) > 1 {
+            return Ok(42)
+          }
+          Err(OpErr.Transient("transient"))
+        },
+        new_constant_back_off(100ms),
+        os.clock,
+      )
+    })
+    h.await
+  }
+  match res {
+    Ok(_) => expect(false)
+    Err(re) => expect(re.cause) == RetryCause.Canceled
+  }
+  expect(calls.get()) == 1
+}

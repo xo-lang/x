@@ -1,0 +1,190 @@
+// Dynamic MessagePack value model and decode/encode error types.
+
+/// Dynamic MessagePack data item preserving exact MessagePack wire distinctions.
+pub enum MsgValue {
+  /// MessagePack nil.
+  Nil
+  /// MessagePack boolean (`b`: boolean value).
+  Bool(b: Bool)
+  /// Signed 64-bit integer (`n`: signed integer value).
+  Int(n: Int64)
+  /// Unsigned 64-bit integer (`n`: unsigned integer value).
+  UInt(n: UInt64)
+  /// Single-precision IEEE 754 float (`f`: float32 value).
+  Float32(f: Float32)
+  /// Double-precision IEEE 754 float (`f`: float64 value).
+  Float64(f: Float)
+  /// UTF-8 string (`s`: string text).
+  Str(s: Str)
+  /// Binary byte array (`b`: binary bytes).
+  Bin(b: Bytes)
+  /// Ordered sequence of MessagePack values (`items`: element list).
+  Array(items: List[MsgValue])
+  /// Ordered list of key-value pairs (`entries`: key-value pairs in wire order).
+  Map(entries: List[(MsgValue, MsgValue)])
+  /// Application-defined extension value (`tag`: extension type ID, `data`: payload bytes).
+  Ext(tag: Int8, data: Bytes)
+  /// Standard MessagePack Timestamp extension (`sec`: seconds since Unix epoch, `nsec`: nanoseconds 0..999999999).
+  Timestamp(sec: Int64, nsec: Int32)
+} derive Debug, Eq
+
+/// Error returned when encoding, decoding, or querying MessagePack data.
+pub enum DecodeError {
+  /// Input ended before the value or header finished.
+  UnexpectedEof
+  /// Encountered an unexpected or reserved MessagePack wire tag (`code`: wire byte, `ctx`: context).
+  InvalidCode(code: UInt8, ctx: Str)
+  /// String payload contained invalid UTF-8 bytes when strict UTF-8 checking is enabled.
+  InvalidUtf8
+  /// Integer or length value overflowed the target type or range (`ctx`: context).
+  Overflow(ctx: Str)
+  /// Decoded value type did not match what the caller or query expected.
+  TypeMismatch(expected: Str, got: Str)
+  /// Extension length is negative, oversized, or invalid for the extension type.
+  InvalidExtLen(len: Int)
+  /// Timestamp extension payload or field values are invalid or out of range.
+  InvalidTimestamp(msg: Str)
+  /// Query path syntax or array index segment is malformed.
+  InvalidQuery(msg: Str)
+  /// Nesting depth or container limit was exceeded.
+  LimitExceeded(msg: Str)
+  /// Unconsumed trailing bytes remained after decoding a single MessagePack value.
+  TrailingData(pos: Int)
+} derive Debug, Eq
+
+/// Returns a human-readable message describing `e`.
+pub fn (e: DecodeError) display() -> Str {
+  match e {
+    DecodeError.UnexpectedEof => "msgpack: unexpected EOF"
+    DecodeError.InvalidCode(code, ctx) => "msgpack: invalid code=0x${Int(code):02x} ${ctx}"
+    DecodeError.InvalidUtf8 => "msgpack: invalid UTF-8 string"
+    DecodeError.Overflow(ctx) => "msgpack: overflow ${ctx}"
+    DecodeError.TypeMismatch(expected, got) => "msgpack: expected ${expected}, got ${got}"
+    DecodeError.InvalidExtLen(len) => "msgpack: invalid ext len=${len}"
+    DecodeError.InvalidTimestamp(msg) => "msgpack: invalid timestamp: ${msg}"
+    DecodeError.InvalidQuery(msg) => "msgpack: invalid query: ${msg}"
+    DecodeError.LimitExceeded(msg) => "msgpack: limit exceeded: ${msg}"
+    DecodeError.TrailingData(pos) => "msgpack: trailing data at offset ${pos}"
+  }
+}
+
+/// Wraps a signed `Int` as `MsgValue.Int`.
+pub fn from_int(n: Int) -> MsgValue {
+  MsgValue.Int(n: Int64(n))
+}
+
+/// Wraps an unsigned `UInt64` as `MsgValue.UInt`.
+pub fn from_uint(n: UInt64) -> MsgValue {
+  MsgValue.UInt(n: n)
+}
+
+/// Wraps a `Time` instant as `MsgValue.Timestamp`.
+pub fn from_time(t: Time) -> MsgValue {
+  MsgValue.Timestamp(sec: Int64(t.unix()), nsec: Int32(t.nanosecond()))
+}
+
+/// Extracts a signed `Int` from `Int` or in-range `UInt`; returns `None` otherwise.
+pub fn (v: MsgValue) to_int() -> Int? {
+  match v {
+    MsgValue.Int(n) => Some(Int(n))
+    MsgValue.UInt(n) => {
+      let b = n.to_bits()
+      if b >= 0 { Some(b) } else { None }
+    }
+    _ => None
+  }
+}
+
+/// Extracts an unsigned `UInt64` from `UInt` or non-negative `Int`; returns `None` otherwise.
+pub fn (v: MsgValue) to_uint() -> UInt64? {
+  match v {
+    MsgValue.UInt(n) => Some(n)
+    MsgValue.Int(n) => {
+      let i = Int(n)
+      if i >= 0 { Some(UInt64.from_bits(i)) } else { None }
+    }
+    _ => None
+  }
+}
+
+/// Converts any numeric `MsgValue` (`Int`, `UInt`, `Float32`, `Float64`) to `Float`.
+pub fn (v: MsgValue) to_float() -> Float? {
+  match v {
+    MsgValue.Float64(f) => Some(f)
+    MsgValue.Float32(f) => Some(Float(f))
+    MsgValue.Int(n) => Some(Float(n))
+    MsgValue.UInt(n) => Some(Float(n))
+    _ => None
+  }
+}
+
+/// Converts `(sec, nsec)` into a `Time` if `nsec` is in `0..999999999` and the instant fits `Time`.
+fn secs_nanos_to_time(sec: Int64, nsec: Int64) -> Time? {
+  let s = Int(sec)
+  let ns = Int(nsec)
+  if ns < 0 || ns > 999999999 {
+    return None
+  }
+  // Int.min = -9223372037 * 10^9 + 145224192; handle that second without multiplying -9223372037 * 10^9.
+  if s == -9223372037 {
+    if ns < 145224192 {
+      return None
+    }
+    return Some(Time.from_unix_nanos(-9223372036000000000 - (1000000000 - ns)))
+  }
+  let base = s.checked_mul(1000000000)?
+  let total = base.checked_add(ns)?
+  Some(Time.from_unix_nanos(total))
+}
+
+/// Extracts a `Time` from `MsgValue.Timestamp` if it fits in `Time`'s nanosecond range.
+pub fn (v: MsgValue) to_time() -> Time? {
+  match v {
+    MsgValue.Timestamp(sec, nsec) => secs_nanos_to_time(sec, Int64(nsec))
+    _ => None
+  }
+}
+
+/// Looks up string `key` in a `MsgValue.Map` (last matching key wins); returns `None` if absent or not a map.
+pub fn (v: MsgValue) get(key: Str) -> MsgValue? {
+  match v {
+    MsgValue.Map(entries) => {
+      var found: MsgValue? = None
+      for entry in entries {
+        if let MsgValue.Str(s) = entry.0 {
+          if s == key {
+            found = Some(entry.1)
+          }
+        }
+      }
+      found
+    }
+    _ => None
+  }
+}
+
+/// Returns the element at `index` of a `MsgValue.Array`; returns `None` if out of bounds or not an array.
+pub fn (v: MsgValue) at(index: Int) -> MsgValue? {
+  match v {
+    MsgValue.Array(items) => items.get(index)
+    _ => None
+  }
+}
+
+/// Returns a short type name for `v` suitable for diagnostic messages.
+pub fn (v: MsgValue) kind_name() -> Str {
+  match v {
+    MsgValue.Nil => "nil"
+    MsgValue.Bool(_) => "bool"
+    MsgValue.Int(_) => "int"
+    MsgValue.UInt(_) => "uint"
+    MsgValue.Float32(_) => "float32"
+    MsgValue.Float64(_) => "float64"
+    MsgValue.Str(_) => "str"
+    MsgValue.Bin(_) => "bin"
+    MsgValue.Array(_) => "array"
+    MsgValue.Map(_) => "map"
+    MsgValue.Ext(..) => "ext"
+    MsgValue.Timestamp(..) => "timestamp"
+  }
+}

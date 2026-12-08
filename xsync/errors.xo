@@ -1,0 +1,70 @@
+// Package errors defines shared error types and thread-safe cancellation tokens
+// for the xsync synchronization primitives.
+
+/// Error type returned by blocking and configuration operations in `xsync`.
+pub enum SyncErr {
+  /// The operation was canceled via a `CancelToken`.
+  Canceled
+  /// The operation exceeded its deadline or timeout duration.
+  TimedOut
+  /// A concurrency limit was negative or otherwise invalid.
+  InvalidLimit(n: Int)
+  /// A semaphore weight or capacity was negative or otherwise invalid.
+  InvalidWeight(n: Int)
+  /// More semaphore permits were released than currently held.
+  TooManyReleased
+} derive Debug, Eq
+
+/// Formats a `SyncErr` into a human-readable error message.
+pub fn (e: SyncErr) display() -> Str {
+  match e {
+    SyncErr.Canceled => "xsync: canceled"
+    SyncErr.TimedOut => "xsync: timed out"
+    SyncErr.InvalidLimit(n) => "xsync: invalid limit ${n}"
+    SyncErr.InvalidWeight(n) => "xsync: invalid weight ${n}"
+    SyncErr.TooManyReleased => "xsync: released more permits than held"
+  }
+}
+
+/// A thread-safe, idempotent cancellation token analogous to Go's cancelable `context.Context`.
+///
+/// Copies share the same underlying cancellation state and channel.
+pub struct CancelToken {
+  canceled: Atomic[Bool]
+  closed: Atomic[Bool]
+  done_ch: Chan[()]
+}
+
+/// Creates a new un-canceled `CancelToken`.
+pub fn new_cancel_token() -> CancelToken {
+  CancelToken{
+    canceled: Atomic[Bool].new(false),
+    closed: Atomic[Bool].new(false),
+    done_ch: Chan[()].new(cap: 0),
+  }
+}
+
+/// Cancels the token and closes its `done()` channel.
+///
+/// Safe to call concurrently and multiple times; subsequent calls are idempotent
+/// and do not return until `done()` has been closed.
+pub fn (t: CancelToken) cancel() {
+  if t.canceled.compare_and_swap(false, true) {
+    t.done_ch.close()
+    t.closed.set(true)
+  } else {
+    while !t.closed.get() {
+      // Wait for the CAS winner to finish closing done_ch.
+    }
+  }
+}
+
+/// Reports whether `cancel()` has been called on this token.
+pub fn (t: CancelToken) is_canceled() -> Bool {
+  t.canceled.get()
+}
+
+/// Returns a channel that is closed when `cancel()` is called.
+pub fn (t: CancelToken) done() -> Chan[()] {
+  t.done_ch
+}

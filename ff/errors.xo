@@ -1,0 +1,171 @@
+/// Error types returned by flag parsing, config file parsing, and command execution.
+
+/// Errors produced by `ff` flag sets, parsers, options, and commands.
+pub enum FfErr {
+  /// Returned when `-h` or `--help` is encountered and no explicit help flag overrides it.
+  Help(context: Str)
+  /// Returned when two flags collide on short name, long name, or derived environment variable key.
+  DuplicateFlag(name: Str, existing: Str, key: Str)
+  /// Returned when a config file key matches multiple flags via environment variable keys.
+  AmbiguousFlag(name: Str)
+  /// Returned when an operation requires a command or flag set to be parsed first.
+  NotParsed
+  /// Returned when `parse` is called on a command or flag set that has already been parsed.
+  AlreadyParsed(context: Str)
+  /// Returned when an unrecognized flag or config key is encountered.
+  UnknownFlag(flag_name: Str)
+  /// Returned when a selected `Command` is executed without an `exec` handler.
+  NoExec(command: Str)
+  /// Returned when a `FlagConfig` fails validation (missing name, bad characters, duplicate, etc.).
+  InvalidFlagConfig(msg: Str)
+  /// Returned when setting or resetting a flag fails value parsing or validation.
+  FlagValueErr(flag_name: Str, msg: Str)
+  /// Returned when an `.env` config line cannot be parsed into `KEY=VALUE`.
+  InvalidLine(line: Str)
+  /// Returned when an enum or typed flag receives an unacceptable value.
+  InvalidValue(value: Str)
+  /// Returned when a non-boolean flag has no argument value provided.
+  MissingValue(flag_name: Str)
+  /// Returned when a config file parser fails.
+  ParseConfigErr(msg: Str)
+  /// Returned when reading a config file through `Fs` fails.
+  FsErr(err: FsErr)
+  /// Returned when parsing JSON config input fails.
+  JsonErr(msg: Str)
+  /// Returned when a flag set operation is unsupported (e.g. mutating an adapted flag set).
+  Unsupported(msg: Str)
+} derive Display
+
+/// Renders `e` as a human-readable error message matching Go `peterbourgon/ff` conventions.
+pub fn (e: FfErr) display() -> Str {
+  match e {
+    FfErr.Help(context) => {
+      if context == "" {
+        "flag: help requested"
+      } else {
+        "${context}: flag: help requested"
+      }
+    }
+    FfErr.DuplicateFlag(name, existing, key) => {
+      if key == "" {
+        if existing == "" {
+          "${name}: duplicate flag"
+        } else {
+          "${name}: duplicate flag (${existing})"
+        }
+      } else {
+        "${name}: duplicate flag (${existing}) (${key})"
+      }
+    }
+    FfErr.AmbiguousFlag(name) => "${name}: ambiguous flag"
+    FfErr.NotParsed => "not parsed"
+    FfErr.AlreadyParsed(context) => {
+      if context == "" {
+        "already parsed"
+      } else {
+        "${context}: already parsed"
+      }
+    }
+    FfErr.UnknownFlag(flag_name) => "\"${flag_name}\": unknown flag"
+    FfErr.NoExec(command) => {
+      if command == "" {
+        "no exec function"
+      } else {
+        "${command}: no exec function"
+      }
+    }
+    FfErr.InvalidFlagConfig(msg) => msg
+    FfErr.FlagValueErr(flag_name, msg) => {
+      if flag_name == "" {
+        msg
+      } else {
+        "${flag_name}: ${msg}"
+      }
+    }
+    FfErr.InvalidLine(line) => "invalid line: ${line}"
+    FfErr.InvalidValue(value) => {
+      if value == "" {
+        "invalid value"
+      } else {
+        "invalid value: ${value}"
+      }
+    }
+    FfErr.MissingValue(flag_name) => {
+      if flag_name == "" {
+        "missing value"
+      } else {
+        "${flag_name}: missing value"
+      }
+    }
+    FfErr.ParseConfigErr(msg) => "parse config file: ${msg}"
+    FfErr.FsErr(err) => err.display()
+    FfErr.JsonErr(msg) => msg
+    FfErr.Unsupported(msg) => msg
+  }
+}
+
+/// Returns `true` if `e` represents a help request (`-h` / `--help`).
+pub fn (e: FfErr) is_help() -> Bool {
+  e is FfErr.Help(_)
+}
+
+/// Returns `true` if `e` represents an unknown flag or config key error.
+pub fn (e: FfErr) is_unknown_flag() -> Bool {
+  e is FfErr.UnknownFlag(_)
+}
+
+/// Returns `true` if `e` indicates the target was already parsed.
+pub fn (e: FfErr) is_already_parsed() -> Bool {
+  e is FfErr.AlreadyParsed(_)
+}
+
+/// Returns `true` if `e` indicates the target was not yet parsed.
+pub fn (e: FfErr) is_not_parsed() -> Bool {
+  e is FfErr.NotParsed
+}
+
+/// Returns `true` if `e` indicates a selected command had no `exec` function.
+pub fn (e: FfErr) is_no_exec() -> Bool {
+  e is FfErr.NoExec(_)
+}
+
+/// Returns `true` if `e` indicates duplicate flags or colliding env keys.
+pub fn (e: FfErr) is_duplicate_flag() -> Bool {
+  e is FfErr.DuplicateFlag(_, _, _)
+}
+
+/// Returns `true` if `e` indicates an ambiguous config key matching multiple env flags.
+pub fn (e: FfErr) is_ambiguous_flag() -> Bool {
+  e is FfErr.AmbiguousFlag(_)
+}
+
+/// Returns `true` if `e` indicates a malformed line in an `.env` config file.
+pub fn (e: FfErr) is_invalid_line() -> Bool {
+  e is FfErr.InvalidLine(_)
+}
+
+/// Returns `true` if `e` indicates an invalid enum or typed value.
+pub fn (e: FfErr) is_invalid_value() -> Bool {
+  e is FfErr.InvalidValue(_)
+}
+
+/// Returns `true` if `e` wraps an `FsErr.NotFound` missing-file error.
+pub fn (e: FfErr) is_not_found() -> Bool {
+  match e {
+    FfErr.FsErr(inner) => inner is FsErr.NotFound(_)
+    FfErr.Help(_) | FfErr.DuplicateFlag(_, _, _) | FfErr.AmbiguousFlag(_) | FfErr.NotParsed | FfErr.AlreadyParsed(_) | FfErr.UnknownFlag(_) | FfErr.NoExec(_) | FfErr.InvalidFlagConfig(_) | FfErr.FlagValueErr(_, _) | FfErr.InvalidLine(_) | FfErr.InvalidValue(_) | FfErr.MissingValue(_) | FfErr.ParseConfigErr(_) | FfErr.JsonErr(_) | FfErr.Unsupported(_) => false
+  }
+}
+
+/// Returns the unknown flag name (often including leading hyphens) if `e` is `UnknownFlag`, or `""`.
+pub fn (e: FfErr) get_flag_name() -> Str {
+  match e {
+    FfErr.UnknownFlag(flag_name) => flag_name
+    FfErr.Help(_) | FfErr.DuplicateFlag(_, _, _) | FfErr.AmbiguousFlag(_) | FfErr.NotParsed | FfErr.AlreadyParsed(_) | FfErr.NoExec(_) | FfErr.InvalidFlagConfig(_) | FfErr.FlagValueErr(_, _) | FfErr.InvalidLine(_) | FfErr.InvalidValue(_) | FfErr.MissingValue(_) | FfErr.ParseConfigErr(_) | FfErr.FsErr(_) | FfErr.JsonErr(_) | FfErr.Unsupported(_) => ""
+  }
+}
+
+/// Returns the unknown flag name with a single leading `-` trimmed, matching Go `UnknownFlagError.GetName`.
+pub fn (e: FfErr) get_name() -> Str {
+  e.get_flag_name().trim_prefix("-")
+}

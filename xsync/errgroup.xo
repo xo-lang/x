@@ -1,0 +1,197 @@
+// Port of golang.org/x/sync/errgroup to Xo 0.58 structured concurrency.
+use std/task
+
+struct GroupState {
+  active: Int = 0
+  waiters: List[Chan[()]] = []
+}
+
+/// A collection of tasks working on subtasks that are part of the same overall task.
+///
+/// `Group` binds task lifetimes to a `task.Group` from an enclosing `scope`, limits
+/// concurrent tasks when configured with `set_limit`, propagates the first error from
+/// `wait()`, and optionally cancels an associated `CancelToken` on first error or `wait()`.
+pub struct Group[E] {
+  tg: task.Group
+  tok: CancelToken
+  cancel_on_err: Bool
+  sem: Mutex[Chan[()]?]
+  st: Mutex[GroupState]
+  err_box: Mutex[E?]
+}
+
+/// Creates a new `Group` backed by `tg` with no concurrency limit and no automatic
+/// cancellation on task errors.
+pub fn new_group[E](tg: task.Group) -> Group[E] {
+  Group[E]{
+    tg: tg,
+    tok: new_cancel_token(),
+    cancel_on_err: false,
+    sem: Mutex[Chan[()]?].new(None),
+    st: Mutex[GroupState].new(GroupState{}),
+    err_box: Mutex[E?].new(None),
+  }
+}
+
+/// Creates a new `Group` and an associated `CancelToken`.
+///
+/// The returned `CancelToken` is canceled the first time a task started with `go`
+/// or `try_go` fails with an error, or when `wait()` finishes, whichever occurs first.
+pub fn with_context[E](tg: task.Group) -> (Group[E], CancelToken) {
+  let tok = new_cancel_token()
+  let g = Group[E]{
+    tg: tg,
+    tok: tok,
+    cancel_on_err: true,
+    sem: Mutex[Chan[()]?].new(None),
+    st: Mutex[GroupState].new(GroupState{}),
+    err_box: Mutex[E?].new(None),
+  }
+  (g, tok)
+}
+
+/// Alias for `with_context`: creates a `Group` and its linked `CancelToken`.
+pub fn with_cancel[E](tg: task.Group) -> (Group[E], CancelToken) {
+  with_context(tg)
+}
+
+/// Runs `f` with a scoped `Group[E]` and linked `CancelToken`, automatically awaiting
+/// `wait()` when `f` succeeds or canceling the scope if `f` returns an error.
+pub fn run[E, fx: Effects](f: fn(var Group[E]) -> () ! E uses fx) -> () ! E uses fx {
+  scope s {
+    var (g, _tok) = with_context[E](s.group())
+    f(g)?
+    g.wait()?
+  }
+}
+
+/// Limits the number of active tasks in this group to at most `n`.
+///
+/// A negative value removes any limit. A limit of `0` prevents new tasks from starting.
+/// Faults if `n >= 0` while tasks in the group are still active.
+pub fn (var g: Group[E]) set_limit(n: Int) {
+  if n < 0 {
+    g.sem.with(fn(var s) { s = None })
+    return
+  }
+  let active = g.st.with(fn(st) { st.active })
+  if active > 0 {
+    fault("errgroup: modify limit while ${active} tasks in the group are still active")
+  }
+  g.sem.with(fn(var s) { s = Some(Chan[()].new(cap: n)) })
+}
+
+/// Starts `f` in a new task in the group, blocking if the configured concurrency
+/// limit is currently reached.
+///
+/// The first non-`Ok` error returned by any task cancels the group's `CancelToken`
+/// (when created via `with_context` / `with_cancel`) and is returned by `wait()`.
+pub fn (var g: Group[E]) go[fx: Effects](f: fn() -> () ! E uses fx) uses fx {
+  let held_sem = g.sem.with(fn(s) { s })
+  if let Some(sem) = held_sem {
+    sem.send(())
+  }
+  g.spawn_task(held_sem, f)
+}
+
+/// Attempts to start `f` in a new task without blocking on the concurrency limit.
+///
+/// Returns `true` if the task was started, or `false` if the limit is reached or `0`.
+pub fn (var g: Group[E]) try_go[fx: Effects](f: fn() -> () ! E uses fx) -> Bool uses fx {
+  let held_sem = g.sem.with(fn(s) { s })
+  if let Some(sem) = held_sem {
+    if !sem.try_send(()) {
+      return false
+    }
+  }
+  g.spawn_task(held_sem, f)
+  true
+}
+
+/// Blocks until all tasks started in this group have returned, cancels the group's
+/// `CancelToken` if `cancel_on_err` is enabled, and returns the first task error, if any.
+pub fn (g: Group[E]) wait() -> () ! E {
+  let ch = g.st.with(fn(var st) -> Chan[()]? {
+    if st.active == 0 {
+      return None
+    }
+    let w = Chan[()].new(cap: 0)
+    st.waiters.push(w)
+    Some(w)
+  })
+  if let Some(w) = ch {
+    let _ = w.recv()
+  }
+  if g.cancel_on_err {
+    g.tok.cancel()
+  }
+  let first = g.err_box.with_read(fn(cur) -> E? { cur })
+  if let Some(e) = first {
+    return Err(e)
+  }
+}
+
+/// Cancels the group's `CancelToken`.
+pub fn (g: Group[E]) cancel() {
+  g.tok.cancel()
+}
+
+/// Returns the group's `CancelToken`.
+pub fn (g: Group[E]) token() -> CancelToken {
+  g.tok
+}
+
+fn (g: Group[E]) spawn_task[fx: Effects](held_sem: Chan[()]?, f: fn() -> () ! E uses fx) uses fx {
+  let st_box = g.st
+  let err_box = g.err_box
+  let tok = g.tok
+  let cancel_on_err = g.cancel_on_err
+  var added = false
+  var handed_off = false
+  defer {
+    if !handed_off {
+      if added {
+        finish_task(st_box, held_sem)
+      } else if let Some(sem) = held_sem {
+        let _ = sem.try_recv()
+      }
+    }
+  }
+  st_box.with(fn(var st) { st.active += 1 })
+  added = true
+  g.tg.spawn(fn() {
+    defer finish_task(st_box, held_sem)
+    match f() {
+      Ok(_) => ()
+      Err(e) => {
+        err_box.with(fn(var cur) {
+          if cur is None {
+            cur = Some(e)
+          }
+        })
+        if cancel_on_err {
+          tok.cancel()
+        }
+      }
+    }
+  })
+  handed_off = true
+}
+
+fn finish_task(st_box: Mutex[GroupState], held_sem: Chan[()]?) {
+  if let Some(sem) = held_sem {
+    let _ = sem.try_recv()
+  }
+  let waiters = st_box.with(fn(var st) -> List[Chan[()]] {
+    st.active -= 1
+    if st.active == 0 && !st.waiters.is_empty() {
+      let ws = st.waiters
+      st.waiters = []
+      return ws
+    }
+    []
+  })
+  for w in waiters {
+    w.close()
+  }
+}

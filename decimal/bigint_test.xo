@@ -1,0 +1,114 @@
+use std/random
+
+test "BigInt basic construction and sign" {
+  let z = big_zero()
+  expect(z.sign()) == 0
+  expect(z.is_zero()) == true
+  expect(z.to_str()) == "0"
+  expect(big_from_int(0)) == z
+  expect(big_from_int(-0)) == z
+  expect(big_from_int(Int.min).to_str()) == "-9223372036854775808"
+  expect(big_from_int(Int.max).to_str()) == "9223372036854775807"
+  expect(big_from_uint64_bits(-1).to_str()) == "18446744073709551615"
+  expect(big_from_int(Int.min).to_int()?) == Int.min
+  expect(big_from_uint64_bits(-1).to_uint64_bits()?) == -1
+}
+
+test "BigInt add sub cmp mul across multi-limb boundaries" {
+  let a = big_from_str("1234567890123456789012345678901234567890")?
+  let b = big_from_str("9876543210987654321098765432109876543210")?
+  expect(a.add(b).to_str()) == "11111111101111111110111111111011111111100"
+  expect(a.sub(b).to_str()) == "-8641975320864197532086419753208641975320"
+  expect(b.sub(a).to_str()) == "8641975320864197532086419753208641975320"
+  expect(a.mul(b).to_str()) == "12193263113702179522618503273386678859448712086533622923332237463801111263526900"
+  expect(a.lt(b)) == true
+  expect(a.neg().gt(b.neg())) == true
+  expect(a.sub(a)) == big_zero()
+}
+
+test "BigInt Knuth D quo_rem edge cases including all-ones limbs" {
+  let d1 = big_from_str("340282366920938463463374607431768211455")?                   // 2^128 - 1
+  let d2 = big_from_str("170141183460469231731687303715884105729")?                   // 2^127 + 1
+  let u = big_from_str("6277101735386680763835789423207666416102355444464034512895")? // 2^192 - 1
+  let (q1, r1) = u.quo_rem(d1)?
+  expect(q1.mul(d1).add(r1)) == u
+  expect(r1.lt(d1)) == true
+
+  let (q2, r2) = u.quo_rem(d2)?
+  expect(q2.mul(d2).add(r2)) == u
+  expect(r2.lt(d2)) == true
+
+  let p = big_from_str("1000000000000000000000000000000000000000000000000000000000000")?
+  let q_div = big_from_str("999999999999999999999999999999999999999999")?
+  let (qq, rr) = p.quo_rem(q_div)?
+  expect(qq.mul(q_div).add(rr)) == p
+  expect(rr.cmp_abs(q_div)) == Ordering.Less
+
+  // Negative dividend / divisor truncation semantics matching Go QuoRem
+  let neg_u = big_from_int(-17)
+  let pos_v = big_from_int(5)
+  let (qn, rn) = neg_u.quo_rem(pos_v)?
+  expect(qn.to_int()?) == -3
+  expect(rn.to_int()?) == -2
+
+  let (qnn, rnn) = neg_u.quo_rem(pos_v.neg())?
+  expect(qnn.to_int()?) == 3
+  expect(rnn.to_int()?) == -2
+
+  expect(u.quo_rem(big_zero()).is_err()) == true
+}
+
+test "BigInt shifts, pow10, sqrt, bytes_be, bit_len" {
+  let x = big_from_str("98765432109876543210987654321098765432109876543210")?
+  expect(x.lsh(73).rsh(73)) == x
+  let b = x.abs_bytes_be()
+  expect(big_from_bytes_be(b)) == x
+  expect(big_zero().abs_bytes_be().len()) == 0
+  expect(big_from_bytes_be(b"\x00\x00\x01\x02").to_int()?) == 258
+
+  let p = big_pow10(50)?
+  expect(p.to_str()) == "100000000000000000000000000000000000000000000000000"
+  let s = p.sqrt()?
+  expect(s.to_str()) == "10000000000000000000000000"
+  expect(s.mul(s)) == p
+
+  let n = big_from_str("1234567890123456789012345678901234567890")?
+  let sq2 = n.sqrt()?
+  expect(sq2.mul(sq2).le(n)) == true
+  let sq2_next = sq2.add(big_one())
+  expect(sq2_next.mul(sq2_next).gt(n)) == true
+}
+
+test "BigInt property: quo_rem identity across random sizes" {
+  let rng = random.seeded(b"decimal-bigint-seed-000000000001")
+  var i = 0
+  while i < 80 {
+    var u_limbs = List[Int].with_capacity(5)
+    var v_limbs = List[Int].with_capacity(3)
+    let u_len = rng.int(1, 6)
+    let v_len = rng.int(1, 4)
+    var k = 0
+    while k < u_len {
+      let w = if rng.int(0, 5) == 0 { -1 } else { rng.word() }
+      u_limbs.push(w)
+      k += 1
+    }
+    k = 0
+    while k < v_len {
+      let w = if rng.int(0, 5) == 0 { -1 } else { rng.word() }
+      v_limbs.push(w)
+      k += 1
+    }
+    let u = big_canon(rng.bool(), u_limbs)
+    var v = big_canon(rng.bool(), v_limbs)
+    if v.is_zero() {
+      v = big_one()
+    }
+    let (q, r) = u.quo_rem(v)?
+    expect(q.mul(v).add(r)) == u
+    expect(r.cmp_abs(v)) == Ordering.Less
+    let roundtrip = big_from_str(u.to_str())?
+    expect(roundtrip) == u
+    i += 1
+  }
+}

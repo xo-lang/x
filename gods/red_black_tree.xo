@@ -1,0 +1,829 @@
+// Arena-indexed Red-Black Tree (`RedBlackTree[K, V]`) with full 5-case insert
+// and 6-case delete rebalancing, zero RC cycles, bidirectional iterator, and JSON codecs.
+
+use std/json
+
+enum RbColor {
+  Black
+  Red
+}
+
+struct RbSlot[K, V] {
+  entry: (K, V)?
+  color: RbColor
+  left: Int
+  right: Int
+  parent: Int
+}
+
+/// Self-balancing Red-Black binary search tree ordered by a key comparator.
+/// Uses an integer-indexed flat arena so parent links never create RC cycles.
+pub struct RedBlackTree[K, V] {
+  nodes: List[RbSlot[K, V]]
+  free: List[Int]
+  root: Int
+  len: Int
+  cmp: fn(K, K) -> Ordering
+}
+
+enum IterPos {
+  Begin
+  Between
+  End
+}
+
+/// Stateful bidirectional in-order iterator over `RedBlackTree[K, V]`.
+pub struct RbtIterator[K, V] {
+  tree: RedBlackTree[K, V]
+  node_idx: Int
+  pos: IterPos
+}
+
+/// Creates a `RedBlackTree[K, V]` using the natural `Ord` comparator on `K`.
+pub fn red_black_tree[K: Ord, V]() -> RedBlackTree[K, V] {
+  RedBlackTree[K, V]{nodes: [], free: [], root: -1, len: 0, cmp: fn(a: K, b: K) -> Ordering { a.cmp(b) }}
+}
+
+/// Creates a `RedBlackTree[K, V]` using custom key comparator `cmp`.
+pub fn red_black_tree_with[K, V](cmp: fn(K, K) -> Ordering) -> RedBlackTree[K, V] {
+  RedBlackTree[K, V]{nodes: [], free: [], root: -1, len: 0, cmp: cmp}
+}
+
+fn is_red(color: RbColor) -> Bool {
+  match color {
+    Red => true
+    Black => false
+  }
+}
+
+fn (self: RedBlackTree[K, V]) node_color(idx: Int) -> RbColor {
+  if idx < 0 {
+    return RbColor.Black
+  }
+  self.nodes[idx].color
+}
+
+fn (var self: RedBlackTree[K, V]) alloc_node(key: K, value: V, color: RbColor, parent: Int) -> Int {
+  let slot = RbSlot[K, V]{
+    entry: Some((key, value)),
+    color: color,
+    left: -1,
+    right: -1,
+    parent: parent,
+  }
+  if !self.free.is_empty() {
+    let idx = self.free.pop().or_fault("empty free list")
+    self.nodes[idx] = slot
+    return idx
+  }
+  let idx = self.nodes.len()
+  self.nodes.push(slot)
+  idx
+}
+
+fn (var self: RedBlackTree[K, V]) free_node(idx: Int) {
+  self.nodes[idx] = RbSlot[K, V]{
+    entry: None,
+    color: RbColor.Black,
+    left: -1,
+    right: -1,
+    parent: -1,
+  }
+  self.free.push(idx)
+}
+
+fn (self: RedBlackTree[K, V]) node_entry(idx: Int) -> (K, V) {
+  self.nodes[idx].entry.or_fault("dangling RedBlackTree arena node")
+}
+
+fn (self: RedBlackTree[K, V]) node_key(idx: Int) -> K {
+  let (k, _) = self.node_entry(idx)
+  k
+}
+
+fn (self: RedBlackTree[K, V]) grandparent(idx: Int) -> Int {
+  if idx < 0 {
+    return -1
+  }
+  let p = self.nodes[idx].parent
+  if p < 0 {
+    return -1
+  }
+  self.nodes[p].parent
+}
+
+fn (self: RedBlackTree[K, V]) sibling(idx: Int) -> Int {
+  if idx < 0 {
+    return -1
+  }
+  let p = self.nodes[idx].parent
+  if p < 0 {
+    return -1
+  }
+  if idx == self.nodes[p].left {
+    return self.nodes[p].right
+  }
+  self.nodes[p].left
+}
+
+fn (self: RedBlackTree[K, V]) uncle(idx: Int) -> Int {
+  let gp = self.grandparent(idx)
+  if gp < 0 {
+    return -1
+  }
+  self.sibling(self.nodes[idx].parent)
+}
+
+fn (var self: RedBlackTree[K, V]) replace_node(old_idx: Int, new_idx: Int) {
+  let p = self.nodes[old_idx].parent
+  if p < 0 {
+    self.root = new_idx
+  } else if old_idx == self.nodes[p].left {
+    self.nodes[p].left = new_idx
+  } else {
+    self.nodes[p].right = new_idx
+  }
+  if new_idx >= 0 {
+    self.nodes[new_idx].parent = p
+  }
+}
+
+fn (var self: RedBlackTree[K, V]) rotate_left(idx: Int) {
+  let right = self.nodes[idx].right
+  self.replace_node(idx, right)
+  let rl = self.nodes[right].left
+  self.nodes[idx].right = rl
+  if rl >= 0 {
+    self.nodes[rl].parent = idx
+  }
+  self.nodes[right].left = idx
+  self.nodes[idx].parent = right
+}
+
+fn (var self: RedBlackTree[K, V]) rotate_right(idx: Int) {
+  let left = self.nodes[idx].left
+  self.replace_node(idx, left)
+  let lr = self.nodes[left].right
+  self.nodes[idx].left = lr
+  if lr >= 0 {
+    self.nodes[lr].parent = idx
+  }
+  self.nodes[left].right = idx
+  self.nodes[idx].parent = left
+}
+
+fn (var self: RedBlackTree[K, V]) insert_case1(idx: Int) {
+  if self.nodes[idx].parent < 0 {
+    self.nodes[idx].color = RbColor.Black
+    return ()
+  }
+  self.insert_case2(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) insert_case2(idx: Int) {
+  let p = self.nodes[idx].parent
+  if !is_red(self.node_color(p)) {
+    return ()
+  }
+  self.insert_case3(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) insert_case3(idx: Int) {
+  let u = self.uncle(idx)
+  if is_red(self.node_color(u)) {
+    let p = self.nodes[idx].parent
+    let gp = self.grandparent(idx)
+    self.nodes[p].color = RbColor.Black
+    self.nodes[u].color = RbColor.Black
+    self.nodes[gp].color = RbColor.Red
+    self.insert_case1(gp)
+    return ()
+  }
+  self.insert_case4(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) insert_case4(start_idx: Int) {
+  var idx = start_idx
+  let p = self.nodes[idx].parent
+  let gp = self.grandparent(idx)
+  if idx == self.nodes[p].right && p == self.nodes[gp].left {
+    self.rotate_left(p)
+    idx = self.nodes[idx].left
+  } else if idx == self.nodes[p].left && p == self.nodes[gp].right {
+    self.rotate_right(p)
+    idx = self.nodes[idx].right
+  }
+  self.insert_case5(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) insert_case5(idx: Int) {
+  let p = self.nodes[idx].parent
+  let gp = self.grandparent(idx)
+  self.nodes[p].color = RbColor.Black
+  self.nodes[gp].color = RbColor.Red
+  if idx == self.nodes[p].left && p == self.nodes[gp].left {
+    self.rotate_right(gp)
+  } else if idx == self.nodes[p].right && p == self.nodes[gp].right {
+    self.rotate_left(gp)
+  }
+}
+
+fn (self: RedBlackTree[K, V]) maximum_node(start: Int) -> Int {
+  var cur = start
+  while cur >= 0 && self.nodes[cur].right >= 0 {
+    cur = self.nodes[cur].right
+  }
+  cur
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case1(idx: Int) {
+  if self.nodes[idx].parent < 0 {
+    return ()
+  }
+  self.delete_case2(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case2(idx: Int) {
+  let s = self.sibling(idx)
+  let p = self.nodes[idx].parent
+  if is_red(self.node_color(s)) {
+    self.nodes[p].color = RbColor.Red
+    self.nodes[s].color = RbColor.Black
+    if idx == self.nodes[p].left {
+      self.rotate_left(p)
+    } else {
+      self.rotate_right(p)
+    }
+  }
+  self.delete_case3(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case3(idx: Int) {
+  let s = self.sibling(idx)
+  let p = self.nodes[idx].parent
+  let sl = if s >= 0 { self.nodes[s].left } else { -1 }
+  let sr = if s >= 0 { self.nodes[s].right } else { -1 }
+  if !is_red(self.node_color(p)) && !is_red(self.node_color(s)) && !is_red(self.node_color(sl)) && !is_red(self.node_color(sr)) {
+    if s >= 0 {
+      self.nodes[s].color = RbColor.Red
+    }
+    self.delete_case1(p)
+    return ()
+  }
+  self.delete_case4(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case4(idx: Int) {
+  let s = self.sibling(idx)
+  let p = self.nodes[idx].parent
+  let sl = if s >= 0 { self.nodes[s].left } else { -1 }
+  let sr = if s >= 0 { self.nodes[s].right } else { -1 }
+  if is_red(self.node_color(p)) && !is_red(self.node_color(s)) && !is_red(self.node_color(sl)) && !is_red(self.node_color(sr)) {
+    if s >= 0 {
+      self.nodes[s].color = RbColor.Red
+    }
+    self.nodes[p].color = RbColor.Black
+    return ()
+  }
+  self.delete_case5(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case5(idx: Int) {
+  let s = self.sibling(idx)
+  let p = self.nodes[idx].parent
+  let sl = if s >= 0 { self.nodes[s].left } else { -1 }
+  let sr = if s >= 0 { self.nodes[s].right } else { -1 }
+  if idx == self.nodes[p].left && !is_red(self.node_color(s)) && is_red(self.node_color(sl)) && !is_red(self.node_color(sr)) {
+    self.nodes[s].color = RbColor.Red
+    self.nodes[sl].color = RbColor.Black
+    self.rotate_right(s)
+  } else if idx == self.nodes[p].right && !is_red(self.node_color(s)) && is_red(self.node_color(sr)) && !is_red(self.node_color(sl)) {
+    self.nodes[s].color = RbColor.Red
+    self.nodes[sr].color = RbColor.Black
+    self.rotate_left(s)
+  }
+  self.delete_case6(idx)
+}
+
+fn (var self: RedBlackTree[K, V]) delete_case6(idx: Int) {
+  let s = self.sibling(idx)
+  let p = self.nodes[idx].parent
+  self.nodes[s].color = self.node_color(p)
+  self.nodes[p].color = RbColor.Black
+  if idx == self.nodes[p].left && is_red(self.node_color(self.nodes[s].right)) {
+    let sr = self.nodes[s].right
+    self.nodes[sr].color = RbColor.Black
+    self.rotate_left(p)
+  } else if is_red(self.node_color(self.nodes[s].left)) {
+    let sl = self.nodes[s].left
+    self.nodes[sl].color = RbColor.Black
+    self.rotate_right(p)
+  }
+}
+
+fn (self: RedBlackTree[K, V]) lookup_idx(key: K) -> Int {
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return cur
+      Less => cur = self.nodes[cur].left
+      Greater => cur = self.nodes[cur].right
+    }
+  }
+  -1
+}
+
+/// Inserts or updates `key` -> `value` in the tree.
+pub fn (var self: RedBlackTree[K, V]) put(key: K, value: V) {
+  if self.root < 0 {
+    let idx = self.alloc_node(key, value, RbColor.Black, -1)
+    self.root = idx
+    self.len = 1
+    return ()
+  }
+  var cur = self.root
+  var inserted = -1
+  while true {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => {
+        self.nodes[cur].entry = Some((key, value))
+        return ()
+      }
+      Less => {
+        let l = self.nodes[cur].left
+        if l < 0 {
+          inserted = self.alloc_node(key, value, RbColor.Red, cur)
+          self.nodes[cur].left = inserted
+          break
+        }
+        cur = l
+      }
+      Greater => {
+        let r = self.nodes[cur].right
+        if r < 0 {
+          inserted = self.alloc_node(key, value, RbColor.Red, cur)
+          self.nodes[cur].right = inserted
+          break
+        }
+        cur = r
+      }
+    }
+  }
+  self.insert_case1(inserted)
+  self.len += 1
+}
+
+/// Returns the value associated with `key`, or `None` if absent.
+pub fn (self: RedBlackTree[K, V]) get(key: K) -> V? {
+  let idx = self.lookup_idx(key)
+  if idx < 0 {
+    return None
+  }
+  let (_, v) = self.node_entry(idx)
+  Some(v)
+}
+
+/// Removes `key` from the tree if present.
+pub fn (var self: RedBlackTree[K, V]) remove(key: K) {
+  var node = self.lookup_idx(key)
+  if node < 0 {
+    return ()
+  }
+  if self.nodes[node].left >= 0 && self.nodes[node].right >= 0 {
+    let pred = self.maximum_node(self.nodes[node].left)
+    self.nodes[node].entry = self.nodes[pred].entry
+    node = pred
+  }
+  let child = if self.nodes[node].right < 0 {
+    self.nodes[node].left
+  } else {
+    self.nodes[node].right
+  }
+  if !is_red(self.nodes[node].color) {
+    self.nodes[node].color = self.node_color(child)
+    self.delete_case1(node)
+  }
+  let had_no_parent = self.nodes[node].parent < 0
+  self.replace_node(node, child)
+  if had_no_parent && child >= 0 {
+    self.nodes[child].color = RbColor.Black
+  }
+  self.free_node(node)
+  self.len -= 1
+}
+
+/// Returns `true` if empty.
+pub fn (self: RedBlackTree[K, V]) empty() -> Bool { self.len == 0 }
+
+/// Returns the number of entries in the tree.
+pub fn (self: RedBlackTree[K, V]) size() -> Int { self.len }
+
+/// Removes all entries from the tree.
+pub fn (var self: RedBlackTree[K, V]) clear() {
+  self.nodes = []
+  self.free = []
+  self.root = -1
+  self.len = 0
+}
+
+fn (self: RedBlackTree[K, V]) left_idx() -> Int {
+  var cur = self.root
+  var prev = -1
+  while cur >= 0 {
+    prev = cur
+    cur = self.nodes[cur].left
+  }
+  prev
+}
+
+fn (self: RedBlackTree[K, V]) right_idx() -> Int {
+  var cur = self.root
+  var prev = -1
+  while cur >= 0 {
+    prev = cur
+    cur = self.nodes[cur].right
+  }
+  prev
+}
+
+/// Returns the minimum `(key, value)` entry, or `None` if empty.
+pub fn (self: RedBlackTree[K, V]) left() -> (K, V)? {
+  let idx = self.left_idx()
+  if idx < 0 { None } else { self.nodes[idx].entry }
+}
+
+/// Returns the maximum `(key, value)` entry, or `None` if empty.
+pub fn (self: RedBlackTree[K, V]) right() -> (K, V)? {
+  let idx = self.right_idx()
+  if idx < 0 { None } else { self.nodes[idx].entry }
+}
+
+/// Returns the greatest entry with `entry.key <= key`, or `None`.
+pub fn (self: RedBlackTree[K, V]) floor(key: K) -> (K, V)? {
+  var best = -1
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return self.nodes[cur].entry
+      Less => cur = self.nodes[cur].left
+      Greater => {
+        best = cur
+        cur = self.nodes[cur].right
+      }
+    }
+  }
+  if best < 0 { None } else { self.nodes[best].entry }
+}
+
+/// Returns the smallest entry with `entry.key >= key`, or `None`.
+pub fn (self: RedBlackTree[K, V]) ceiling(key: K) -> (K, V)? {
+  var best = -1
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return self.nodes[cur].entry
+      Less => {
+        best = cur
+        cur = self.nodes[cur].left
+      }
+      Greater => cur = self.nodes[cur].right
+    }
+  }
+  if best < 0 { None } else { self.nodes[best].entry }
+}
+
+/// Returns all keys in ascending sorted order.
+pub fn (self: RedBlackTree[K, V]) keys() -> List[K] {
+  var out = List[K].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.key())
+  }
+  out
+}
+
+/// Returns all values in ascending key order.
+pub fn (self: RedBlackTree[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.value())
+  }
+  out
+}
+
+fn (self: RedBlackTree[K, V]) render_node(idx: Int, prefix: Str, is_tail: Bool, var sb: StrBuilder) {
+  let r = self.nodes[idx].right
+  if r >= 0 {
+    let next_prefix = prefix + (if is_tail { "│   " } else { "    " })
+    self.render_node(r, next_prefix, false, sb)
+  }
+  sb.write(prefix)
+  sb.write(if is_tail { "└── " } else { "┌── " })
+  sb.write(self.node_key(idx).debug())
+  sb.write("\n")
+  let l = self.nodes[idx].left
+  if l >= 0 {
+    let next_prefix = prefix + (if is_tail { "    " } else { "│   " })
+    self.render_node(l, next_prefix, true, sb)
+  }
+}
+
+/// Returns a tree-formatted string representation matching `gods`.
+pub fn (self: RedBlackTree[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("RedBlackTree\n")
+  if self.root >= 0 {
+    self.render_node(self.root, "", true, sb)
+  }
+  sb.freeze()
+}
+
+/// Verifies all Red-Black tree invariants (BST order, root black, no consecutive reds,
+/// uniform black height, parent-child links, exact size). Returns `true` if valid.
+pub fn (self: RedBlackTree[K, V]) verify_invariants() -> Bool {
+  if self.root < 0 {
+    return self.len == 0
+  }
+  if is_red(self.nodes[self.root].color) {
+    return false
+  }
+  if self.nodes[self.root].parent != -1 {
+    return false
+  }
+  let ks = self.keys()
+  if ks.len() != self.len {
+    return false
+  }
+  var i = 1
+  while i < ks.len() {
+    if self.cmp(ks[i - 1], ks[i]) != Ordering.Less {
+      return false
+    }
+    i += 1
+  }
+  let (ok, _bh) = self.check_subtree(self.root, -1)
+  ok
+}
+
+fn (self: RedBlackTree[K, V]) check_subtree(idx: Int, expected_parent: Int) -> (Bool, Int) {
+  if idx < 0 {
+    return (true, 1)
+  }
+  let n = self.nodes[idx]
+  if n.parent != expected_parent || n.entry.is_none() {
+    return (false, 0)
+  }
+  if is_red(n.color) {
+    if is_red(self.node_color(n.left)) || is_red(self.node_color(n.right)) {
+      return (false, 0)
+    }
+  }
+  let (ok_l, bh_l) = self.check_subtree(n.left, idx)
+  let (ok_r, bh_r) = self.check_subtree(n.right, idx)
+  if !ok_l || !ok_r || bh_l != bh_r {
+    return (false, 0)
+  }
+  let add = if is_red(n.color) { 0 } else { 1 }
+  (true, bh_l + add)
+}
+
+/// Encodes `RedBlackTree[Str, V]` as a JSON object sorted by keys.
+pub fn red_black_tree_to_json[V: Json](tree: RedBlackTree[Str, V]) -> Bytes {
+  var bb = BytesBuilder.new()
+  bb.write_byte(UInt8('{'))
+  var it = tree.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      bb.write_byte(UInt8(','))
+    }
+    first = false
+    bb.write(json.encode(it.key()))
+    bb.write_byte(UInt8(':'))
+    bb.write(json.encode(it.value()))
+  }
+  bb.write_byte(UInt8('}'))
+  bb.freeze()
+}
+
+/// Decodes a JSON object into a `RedBlackTree[Str, V]`.
+pub fn red_black_tree_from_json[V: Json](data: Bytes) -> RedBlackTree[Str, V] ! GodsErr {
+  let items = json.decode[Map[Str, V]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var tree = red_black_tree[Str, V]()
+  for (k, v) in items.entries() {
+    tree.put(k, v)
+  }
+  tree
+}
+
+// --- EnumerableWithKey ---
+
+/// Calls `f(key, value)` in ascending key order.
+pub fn (self: RedBlackTree[K, V]) each[fx: Effects](f: fn(K, V) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.key(), it.value())
+  }
+}
+
+/// Returns `true` if `f(key, value)` is `true` for at least one entry.
+pub fn (self: RedBlackTree[K, V]) any[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(key, value)` is `true` for all entries.
+pub fn (self: RedBlackTree[K, V]) all[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.key(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns the first `(key, value)` entry matching `f`, or `None`.
+pub fn (self: RedBlackTree[K, V]) find[fx: Effects](f: fn(K, V) -> Bool uses fx) -> (K, V)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let k = it.key()
+    let v = it.value()
+    if f(k, v) {
+      return Some((k, v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional in-order iterator starting before the smallest key.
+pub fn (self: RedBlackTree[K, V]) iterator() -> RbtIterator[K, V] {
+  RbtIterator[K, V]{tree: self, node_idx: -1, pos: IterPos.Begin}
+}
+
+/// Returns an iterator positioned directly at `key` (or `End` if absent).
+pub fn (self: RedBlackTree[K, V]) iterator_at(key: K) -> RbtIterator[K, V] {
+  let idx = self.lookup_idx(key)
+  if idx < 0 {
+    return RbtIterator[K, V]{tree: self, node_idx: -1, pos: IterPos.End}
+  }
+  RbtIterator[K, V]{tree: self, node_idx: idx, pos: IterPos.Between}
+}
+
+/// Advances to the next key in ascending order.
+pub fn (var it: RbtIterator[K, V]) next() -> Bool {
+  match it.pos {
+    End => {
+      it.node_idx = -1
+      return false
+    }
+    Begin => {
+      let l = it.tree.left_idx()
+      if l < 0 {
+        it.node_idx = -1
+        it.pos = IterPos.End
+        return false
+      }
+      it.node_idx = l
+      it.pos = IterPos.Between
+      return true
+    }
+    Between => ()
+  }
+  let r = it.tree.nodes[it.node_idx].right
+  if r >= 0 {
+    var cur = r
+    while it.tree.nodes[cur].left >= 0 {
+      cur = it.tree.nodes[cur].left
+    }
+    it.node_idx = cur
+    it.pos = IterPos.Between
+    return true
+  }
+  var cur = it.node_idx
+  while it.tree.nodes[cur].parent >= 0 {
+    let p = it.tree.nodes[cur].parent
+    if cur == it.tree.nodes[p].left {
+      it.node_idx = p
+      it.pos = IterPos.Between
+      return true
+    }
+    cur = p
+  }
+  it.node_idx = -1
+  it.pos = IterPos.End
+  false
+}
+
+/// Moves backward to the previous key in descending order.
+pub fn (var it: RbtIterator[K, V]) prev() -> Bool {
+  match it.pos {
+    Begin => {
+      it.node_idx = -1
+      return false
+    }
+    End => {
+      let r = it.tree.right_idx()
+      if r < 0 {
+        it.node_idx = -1
+        it.pos = IterPos.Begin
+        return false
+      }
+      it.node_idx = r
+      it.pos = IterPos.Between
+      return true
+    }
+    Between => ()
+  }
+  let l = it.tree.nodes[it.node_idx].left
+  if l >= 0 {
+    var cur = l
+    while it.tree.nodes[cur].right >= 0 {
+      cur = it.tree.nodes[cur].right
+    }
+    it.node_idx = cur
+    it.pos = IterPos.Between
+    return true
+  }
+  var cur = it.node_idx
+  while it.tree.nodes[cur].parent >= 0 {
+    let p = it.tree.nodes[cur].parent
+    if cur == it.tree.nodes[p].right {
+      it.node_idx = p
+      it.pos = IterPos.Between
+      return true
+    }
+    cur = p
+  }
+  it.node_idx = -1
+  it.pos = IterPos.Begin
+  false
+}
+
+/// Returns the current key (faults if iterator is out of bounds).
+pub fn (it: RbtIterator[K, V]) key() -> K {
+  let (k, _) = it.tree.node_entry(it.node_idx)
+  k
+}
+
+/// Returns the current value (faults if iterator is out of bounds).
+pub fn (it: RbtIterator[K, V]) value() -> V {
+  let (_, v) = it.tree.node_entry(it.node_idx)
+  v
+}
+
+/// Resets iterator to before the smallest element.
+pub fn (var it: RbtIterator[K, V]) begin() {
+  it.node_idx = -1
+  it.pos = IterPos.Begin
+}
+
+/// Moves iterator past the largest element.
+pub fn (var it: RbtIterator[K, V]) end() {
+  it.node_idx = -1
+  it.pos = IterPos.End
+}
+
+/// Moves to the smallest element; returns `true` if non-empty.
+pub fn (var it: RbtIterator[K, V]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to the largest element; returns `true` if non-empty.
+pub fn (var it: RbtIterator[K, V]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(key, value)` returns `true`.
+pub fn (var it: RbtIterator[K, V]) next_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(key, value)` returns `true`.
+pub fn (var it: RbtIterator[K, V]) prev_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}

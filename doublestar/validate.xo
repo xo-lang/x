@@ -1,0 +1,97 @@
+// Pattern syntax validation for doublestar patterns.
+
+const VAL_BACKSLASH: UInt8 = 92
+const VAL_LBRACK: UInt8 = 91
+const VAL_RBRACK: UInt8 = 93
+const VAL_CARET: UInt8 = 94
+const VAL_BANG: UInt8 = 33
+const VAL_LBRACE: UInt8 = 123
+const VAL_RBRACE: UInt8 = 125
+
+/// Reports whether `s` is a syntactically valid doublestar pattern using `'/'`
+/// as the path separator.
+pub fn validate_pattern(s: Str) -> Bool {
+  do_validate_pattern(s, '/')
+}
+
+/// Reports whether `s` is a syntactically valid doublestar pattern using the
+/// OS native path separator (`'\\'` on Windows, `'/'` elsewhere).
+pub fn validate_path_pattern(s: Str) -> Bool {
+  do_validate_pattern(s, os_path_separator())
+}
+
+/// Validates pattern syntax with an explicit separator rune.
+pub fn do_validate_pattern(s: Str, separator: Rune) -> Bool {
+  let bytes = s.bytes()
+  let l = bytes.len()
+  let allow_esc = separator != '\\'
+  var alt_depth = 0
+  var i = 0
+
+  while i < l {
+    let b = bytes[i]
+    if b == VAL_BACKSLASH {
+      if allow_esc {
+        i += 1
+        if i >= l {
+          return false
+        }
+      }
+      i += 1
+      continue
+    }
+
+    if b == VAL_LBRACK {
+      i += 1
+      if i >= l {
+        return false
+      }
+      if bytes[i] == VAL_CARET || bytes[i] == VAL_BANG {
+        i += 1
+      }
+      if i < l && bytes[i] == VAL_RBRACK {
+        // Class beginning with `]` matches literal `]`.
+        i += 1
+      }
+      if i >= l {
+        return false
+      }
+
+      var closed = false
+      while i < l {
+        if allow_esc && bytes[i] == VAL_BACKSLASH {
+          i += 2
+        } else if bytes[i] == VAL_RBRACK {
+          closed = true
+          break
+        } else {
+          i += 1
+        }
+      }
+      if !closed {
+        return false
+      }
+      i += 1
+      continue
+    }
+
+    if b == VAL_LBRACE {
+      alt_depth += 1
+      i += 1
+      continue
+    }
+
+    if b == VAL_RBRACE {
+      if alt_depth == 0 {
+        return false
+      }
+      alt_depth -= 1
+      i += 1
+      continue
+    }
+
+    i += 1
+  }
+
+  alt_depth == 0
+}

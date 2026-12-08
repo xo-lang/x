@@ -1,0 +1,139 @@
+// Arbitrary-precision byte size formatting and parsing using std/big.
+use std/big
+
+const BIG_IEC_EXP: big.BigInt = big.from_int(1024)
+const BIG_SI_EXP: big.BigInt = big.from_int(1000)
+const BIG_TEN: big.BigInt = big.from_int(10)
+
+/// One byte as a BigInt.
+pub const BIG_BYTE: big.BigInt = big.from_int(1)
+/// One kibibyte (1,024 bytes) as a BigInt.
+pub const BIG_KI_BYTE: big.BigInt = BIG_BYTE.mul(BIG_IEC_EXP)
+/// One mebibyte (1,024 KiB) as a BigInt.
+pub const BIG_MI_BYTE: big.BigInt = BIG_KI_BYTE.mul(BIG_IEC_EXP)
+/// One gibibyte (1,024 MiB) as a BigInt.
+pub const BIG_GI_BYTE: big.BigInt = BIG_MI_BYTE.mul(BIG_IEC_EXP)
+/// One tebibyte (1,024 GiB) as a BigInt.
+pub const BIG_TI_BYTE: big.BigInt = BIG_GI_BYTE.mul(BIG_IEC_EXP)
+/// One pebibyte (1,024 TiB) as a BigInt.
+pub const BIG_PI_BYTE: big.BigInt = BIG_TI_BYTE.mul(BIG_IEC_EXP)
+/// One exbibyte (1,024 PiB) as a BigInt.
+pub const BIG_EI_BYTE: big.BigInt = BIG_PI_BYTE.mul(BIG_IEC_EXP)
+/// One zebibyte (1,024 EiB) as a BigInt.
+pub const BIG_ZI_BYTE: big.BigInt = BIG_EI_BYTE.mul(BIG_IEC_EXP)
+/// One yobibyte (1,024 ZiB) as a BigInt.
+pub const BIG_YI_BYTE: big.BigInt = BIG_ZI_BYTE.mul(BIG_IEC_EXP)
+/// One robibyte (1,024 YiB) as a BigInt.
+pub const BIG_RI_BYTE: big.BigInt = BIG_YI_BYTE.mul(BIG_IEC_EXP)
+/// One quebibyte (1,024 RiB) as a BigInt.
+pub const BIG_QI_BYTE: big.BigInt = BIG_RI_BYTE.mul(BIG_IEC_EXP)
+
+/// One SI byte as a BigInt.
+pub const BIG_SI_BYTE: big.BigInt = big.from_int(1)
+/// One SI kilobyte (1,000 bytes) as a BigInt.
+pub const BIG_K_BYTE: big.BigInt = BIG_SI_BYTE.mul(BIG_SI_EXP)
+/// One SI megabyte (1,000 kB) as a BigInt.
+pub const BIG_M_BYTE: big.BigInt = BIG_K_BYTE.mul(BIG_SI_EXP)
+/// One SI gigabyte (1,000 MB) as a BigInt.
+pub const BIG_G_BYTE: big.BigInt = BIG_M_BYTE.mul(BIG_SI_EXP)
+/// One SI terabyte (1,000 GB) as a BigInt.
+pub const BIG_T_BYTE: big.BigInt = BIG_G_BYTE.mul(BIG_SI_EXP)
+/// One SI petabyte (1,000 TB) as a BigInt.
+pub const BIG_P_BYTE: big.BigInt = BIG_T_BYTE.mul(BIG_SI_EXP)
+/// One SI exabyte (1,000 PB) as a BigInt.
+pub const BIG_E_BYTE: big.BigInt = BIG_P_BYTE.mul(BIG_SI_EXP)
+/// One SI zettabyte (1,000 EB) as a BigInt.
+pub const BIG_Z_BYTE: big.BigInt = BIG_E_BYTE.mul(BIG_SI_EXP)
+/// One SI yottabyte (1,000 ZB) as a BigInt.
+pub const BIG_Y_BYTE: big.BigInt = BIG_Z_BYTE.mul(BIG_SI_EXP)
+/// One SI ronnabyte (1,000 YB) as a BigInt.
+pub const BIG_R_BYTE: big.BigInt = BIG_Y_BYTE.mul(BIG_SI_EXP)
+/// One SI quettabyte (1,000 RB) as a BigInt.
+pub const BIG_Q_BYTE: big.BigInt = BIG_R_BYTE.mul(BIG_SI_EXP)
+
+const BIG_SI_SIZES: List[Str] = ["B", "kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB", "RB", "QB"]
+const BIG_IEC_SIZES: List[Str] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB", "RiB", "QiB"]
+
+const BIG_BYTES_SIZE_TABLE: Map[Str, big.BigInt] = {
+  "b": BIG_BYTE,
+  "kib": BIG_KI_BYTE,
+  "kb": BIG_K_BYTE,
+  "mib": BIG_MI_BYTE,
+  "mb": BIG_M_BYTE,
+  "gib": BIG_GI_BYTE,
+  "gb": BIG_G_BYTE,
+  "tib": BIG_TI_BYTE,
+  "tb": BIG_T_BYTE,
+  "pib": BIG_PI_BYTE,
+  "pb": BIG_P_BYTE,
+  "eib": BIG_EI_BYTE,
+  "eb": BIG_E_BYTE,
+  "zib": BIG_ZI_BYTE,
+  "zb": BIG_Z_BYTE,
+  "yib": BIG_YI_BYTE,
+  "yb": BIG_Y_BYTE,
+  "rib": BIG_RI_BYTE,
+  "rb": BIG_R_BYTE,
+  "qib": BIG_QI_BYTE,
+  "qb": BIG_Q_BYTE,
+  "": BIG_BYTE,
+  "ki": BIG_KI_BYTE,
+  "k": BIG_K_BYTE,
+  "mi": BIG_MI_BYTE,
+  "m": BIG_M_BYTE,
+  "gi": BIG_GI_BYTE,
+  "g": BIG_G_BYTE,
+  "ti": BIG_TI_BYTE,
+  "t": BIG_T_BYTE,
+  "pi": BIG_PI_BYTE,
+  "p": BIG_P_BYTE,
+  "ei": BIG_EI_BYTE,
+  "e": BIG_E_BYTE,
+  "z": BIG_Z_BYTE,
+  "zi": BIG_ZI_BYTE,
+  "y": BIG_Y_BYTE,
+  "yi": BIG_YI_BYTE,
+  "r": BIG_R_BYTE,
+  "ri": BIG_RI_BYTE,
+  "q": BIG_Q_BYTE,
+  "qi": BIG_QI_BYTE,
+}
+
+fn humanate_big_bytes(s: big.BigInt, base: big.BigInt, sizes: List[Str]) -> Str {
+  if s.cmp(BIG_TEN) < 0 {
+    return "${s} B"
+  }
+  let (val0, mag0) = oomm(s, base, sizes.len() - 1)
+  var val = val0
+  var mag = mag0
+  let base_f = Float(base.to_int() ?? 1000)
+  if val >= base_f - 0.5 && mag + 1 < sizes.len() {
+    val = 1.0
+    mag += 1
+  }
+  let suffix = sizes[mag]
+  let prec = if val < 10.0 { 1 } else { 0 }
+  "${val.to_fixed(prec)} ${suffix}"
+}
+
+/// Produces a human-readable representation of an SI size from a BigInt.
+pub fn big_bytes(s: big.BigInt) -> Str {
+  humanate_big_bytes(s, BIG_SI_EXP, BIG_SI_SIZES)
+}
+
+/// Produces a human-readable representation of an IEC binary size from a BigInt.
+pub fn big_ibytes(s: big.BigInt) -> Str {
+  humanate_big_bytes(s, BIG_IEC_EXP, BIG_IEC_SIZES)
+}
+
+/// Parses a string representation of bytes (including ZB..QB / ZiB..QiB) into a BigInt.
+pub fn parse_big_bytes(s: Str) -> big.BigInt ! HumanizeErr {
+  let (num, extra) = split_byte_number_and_unit(s)
+  if num.is_empty() || num == "." {
+    return Err(HumanizeErr.InvalidNumber(s))
+  }
+  let val = big.parse_rat(num).map_err(fn(_e) { HumanizeErr.InvalidNumber(s) })?
+  let m = BIG_BYTES_SIZE_TABLE.get(extra).or_err(HumanizeErr.UnhandledSize(extra))?
+  let scaled = val.mul(m.to_rat())
+  scaled.num().quo(scaled.denom())
+}

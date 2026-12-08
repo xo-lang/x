@@ -1,0 +1,58 @@
+// RouteContext tests ported from go_refs/chi/context_test.go.
+
+use github.com/xo-lang/x/chi/routectx
+
+test "context route pattern" {
+  let ctx = new_route_context()
+  ctx.with_state(fn(var s: routectx.RouteContextState) {
+    s.route_patterns = ["/users", "/{id}", "/profile"]
+  })
+  expect(ctx.route_pattern()) == "/users/{id}/profile"
+
+  let ctx2 = new_route_context()
+  ctx2.with_state(fn(var s: routectx.RouteContextState) {
+    s.route_patterns = ["/"]
+  })
+  expect(ctx2.route_pattern()) == "/"
+
+  let ctx3 = new_route_context()
+  ctx3.with_state(fn(var s: routectx.RouteContextState) {
+    s.route_patterns = ["/v1/*", "/resources/*", "/*", "/*", "/{resource_id}"]
+  })
+  expect(ctx3.route_pattern()) == "/v1/resources/{resource_id}"
+}
+
+test "replace wildcards consecutive" {
+  expect(replace_wildcards("/a/*/*/b/*")) == "/a/b/*"
+  expect(replace_wildcards("/*/")) == "/"
+  expect(replace_wildcards("/users/{id}/posts")) == "/users/{id}/posts"
+}
+
+test "route params get returns last added value" {
+  var rp = routectx.new_route_params()
+  rp.add("id", "first")
+  rp.add("*", "tail/one")
+  rp.add("*", "tail/two")
+  rp.add("id", "second")
+  expect(rp.get("id")) == "second"
+  expect(rp.get("*")) == "tail/two"
+  expect(rp.get("missing")) == ""
+
+  let snap = rp.clone()
+  rp.reset()
+  expect(rp.get("id")) == ""
+  expect(snap.get("id")) == "second"
+}
+
+test "route context clone is detached" {
+  let ctx = new_route_context()
+  ctx.add_url_param("a", "1")
+  ctx.set_route_path("/x")
+  let cloned = ctx.clone()
+  ctx.add_url_param("a", "2")
+  ctx.set_route_path("/y")
+  expect(ctx.url_param("a")) == "2"
+  expect(ctx.route_path()) == "/y"
+  expect(cloned.url_param("a")) == "1"
+  expect(cloned.route_path()) == "/x"
+}

@@ -1,0 +1,174 @@
+// Tests for SelectBuilder ported from select_test.go.
+use std/task
+
+test "select builder full query to_sql" {
+  let sub_q = select_stmt(["aa", "bb"]).from("dd")
+  let b = select_stmt(["a", "b"])
+    .prefix("WITH prefix AS ?", [sql_int(0)])
+    .distinct()
+    .columns(["c"])
+    .column("IF(d IN (${placeholders(3)}), 1, 0) as stat_column", [sql_int(1), sql_int(2), sql_int(3)])
+    .column_expr(expr("a > ?", [sql_int(100)]))
+    .column_expr(alias(eq({"b": sql_ints([101, 102, 103])}), "b_alias"))
+    .column_expr(alias(sub_q, "subq"))
+    .from("e")
+    .join_clause("CROSS JOIN j1")
+    .join("j2")
+    .left_join("j3")
+    .right_join("j4")
+    .inner_join("j5")
+    .cross_join("j6")
+    .where("f = ?", [sql_int(4)])
+    .where_eq({"g": sql_int(5)})
+    .where_eq({"h": sql_int(6)})
+    .where_eq({"i": sql_ints([7, 8, 9])})
+    .where_expr(or([expr("j = ?", [sql_int(10)]), and([eq({"k": sql_int(11)}), expr("true")])]))
+    .group_by(["l"])
+    .having("m = n")
+    .order_by_clause("? DESC", [sql_int(1)])
+    .order_by(["o ASC", "p DESC"])
+    .limit(12)
+    .offset(13)
+    .suffix("FETCH FIRST ? ROWS ONLY", [sql_int(14)])
+
+  let (sql_str, args) = b.to_sql()?
+  let expected_sql = "WITH prefix AS ? SELECT DISTINCT a, b, c, IF(d IN (?,?,?), 1, 0) as stat_column, a > ?, (b IN (?,?,?)) AS b_alias, (SELECT aa, bb FROM dd) AS subq FROM e CROSS JOIN j1 JOIN j2 LEFT JOIN j3 RIGHT JOIN j4 INNER JOIN j5 CROSS JOIN j6 WHERE f = ? AND g = ? AND h = ? AND i IN (?,?,?) AND (j = ? OR (k = ? AND true)) GROUP BY l HAVING m = n ORDER BY ? DESC, o ASC, p DESC LIMIT 12 OFFSET 13 FETCH FIRST ? ROWS ONLY"
+  expect(sql_str) == expected_sql
+  expect(args) == [
+    sql_int(0),
+    sql_int(1),
+    sql_int(2),
+    sql_int(3),
+    sql_int(100),
+    sql_int(101),
+    sql_int(102),
+    sql_int(103),
+    sql_int(4),
+    sql_int(5),
+    sql_int(6),
+    sql_int(7),
+    sql_int(8),
+    sql_int(9),
+    sql_int(10),
+    sql_int(11),
+    sql_int(1),
+    sql_int(14),
+  ]
+}
+
+test "select builder from_select and nested dollar placeholders" {
+  let sub_q = select_stmt(["c"]).from("d").where_eq({"i": sql_int(0)})
+  let b = select_stmt(["a", "b"]).from_select(sub_q, "subq")
+  let (sql1, args1) = b.to_sql()?
+  expect(sql1) == "SELECT a, b FROM (SELECT c FROM d WHERE i = ?) AS subq"
+  expect(args1) == [sql_int(0)]
+
+  let sub_q2 = select_stmt(["c"]).from("t").where_expr(gt({"c": sql_int(1)})).placeholder_format(DOLLAR)
+  let b2 = select_stmt(["c"]).from_select(sub_q2, "subq").where_expr(lt({"c": sql_int(2)})).placeholder_format(DOLLAR)
+  let (sql2, args2) = b2.to_sql()?
+  expect(sql2) == "SELECT c FROM (SELECT c FROM t WHERE c > $1) AS subq WHERE c < $2"
+  expect(args2) == [sql_int(1), sql_int(2)]
+}
+
+test "select builder error on empty columns and must_sql fault" {
+  expect(select_stmt().from("x").to_sql() is Err(_))
+  let iso = task.isolate(fn() -> (Str, List[SqlVal]) {
+    select_stmt().from("foo").must_sql()
+  })
+  expect(iso is Err(_))
+}
+
+test "select builder placeholder formats" {
+  let b = select_stmt(["test"]).where("x = ? AND y = ?")
+  let (s1, _) = b.placeholder_format(QUESTION).to_sql()?
+  expect(s1) == "SELECT test WHERE x = ? AND y = ?"
+  let (s2, _) = b.placeholder_format(DOLLAR).to_sql()?
+  expect(s2) == "SELECT test WHERE x = $1 AND y = $2"
+  let (s3, _) = b.placeholder_format(COLON).to_sql()?
+  expect(s3) == "SELECT test WHERE x = :1 AND y = :2"
+  let (s4, _) = b.placeholder_format(AT_P).to_sql()?
+  expect(s4) == "SELECT test WHERE x = @p1 AND y = @p2"
+}
+
+test "select builder joins and nested select join" {
+  let (s1, a1) = select_stmt(["*"]).from("bar").join("baz ON bar.foo = baz.foo").to_sql()?
+  expect(s1) == "SELECT * FROM bar JOIN baz ON bar.foo = baz.foo"
+  expect(a1) == []
+
+  let (s2, a2) = select_stmt(["*"]).from("bar").join("baz ON bar.foo = baz.foo AND baz.foo = ?", [sql_int(42)]).to_sql()?
+  expect(s2) == "SELECT * FROM bar JOIN baz ON bar.foo = baz.foo AND baz.foo = ?"
+  expect(a2) == [sql_int(42)]
+
+  let nested = select_stmt(["*"]).from("baz").where("foo = ?", [sql_int(42)])
+  let (s3, a3) = select_stmt(["*"])
+    .from("bar")
+    .join_raw(nested.prefix("JOIN (").suffix(") r ON bar.foo = r.foo"))
+    .to_sql()?
+  expect(s3) == "SELECT * FROM bar JOIN ( SELECT * FROM baz WHERE foo = ? ) r ON bar.foo = r.foo"
+  expect(a3) == [sql_int(42)]
+}
+
+test "select options, remove_limit, remove_offset, remove_columns, empty where" {
+  let (s1, _) = select_stmt(["*"]).from("foo").distinct().options(["SQL_NO_CACHE"]).to_sql()?
+  expect(s1) == "SELECT DISTINCT SQL_NO_CACHE * FROM foo"
+
+  let (s2, _) = select_stmt(["*"]).from("foo").limit(10).remove_limit().to_sql()?
+  expect(s2) == "SELECT * FROM foo"
+
+  let (s3, _) = select_stmt(["*"]).from("foo").offset(10).remove_offset().to_sql()?
+  expect(s3) == "SELECT * FROM foo"
+
+  let (s4, _) = select_stmt(["*"]).from("users").where("").to_sql()?
+  expect(s4) == "SELECT * FROM users"
+
+  let (s5, _) = select_stmt(["id"]).from("users").remove_columns().columns(["name"]).to_sql()?
+  expect(s5) == "SELECT name FROM users"
+}
+
+test "nested select placeholder numbering in where, prefix, from_select, conjunction, and join" {
+  let nested = statement_builder()
+    .placeholder_format(DOLLAR)
+    .select_stmt(["*"])
+    .prefix("NOT EXISTS (")
+    .from("bar")
+    .where("y = ?", [sql_int(42)])
+    .suffix(")")
+  let (outer_sql, _) = statement_builder()
+    .placeholder_format(DOLLAR)
+    .select_stmt(["*"])
+    .from("foo")
+    .where("x = ?")
+    .where_raw(nested)
+    .to_sql()?
+  expect(outer_sql) == "SELECT * FROM foo WHERE x = $1 AND NOT EXISTS ( SELECT * FROM bar WHERE y = $2 )"
+
+  let subq = select_stmt(["a"]).where("b = ?", [sql_int(1)]).placeholder_format(DOLLAR)
+  let with_cte = subq.prefix("WITH a AS (").suffix(")")
+  let (s2, a2) = select_stmt(["*"])
+    .prefix_raw(with_cte)
+    .from_select(subq, "q")
+    .where("c = ?", [sql_int(2)])
+    .placeholder_format(DOLLAR)
+    .to_sql()?
+  expect(s2) == "WITH a AS ( SELECT a WHERE b = $1 ) SELECT * FROM (SELECT a WHERE b = $2) AS q WHERE c = $3"
+  expect(a2) == [sql_int(1), sql_int(1), sql_int(2)]
+
+  let subq3 = select_stmt(["a"]).where_eq({"b": sql_int(1)}).prefix("EXISTS(").suffix(")").placeholder_format(DOLLAR)
+  let (s3, a3) = select_stmt(["*"])
+    .where_expr(or([as_raw(subq3)]))
+    .where("c = ?", [sql_int(2)])
+    .placeholder_format(DOLLAR)
+    .to_sql()?
+  expect(s3) == "SELECT * WHERE (EXISTS( SELECT a WHERE b = $1 )) AND c = $2"
+  expect(a3) == [sql_int(1), sql_int(2)]
+
+  let subq4 = select_stmt(["a"]).where_eq({"b": sql_int(2)}).placeholder_format(DOLLAR)
+  let (s4, a4) = select_stmt(["t1.a"])
+    .from("t1")
+    .where_eq({"a": sql_int(1)})
+    .join_raw(subq4.prefix("JOIN (").suffix(") t2 ON (t1.a = t2.a)"))
+    .placeholder_format(DOLLAR)
+    .to_sql()?
+  expect(s4) == "SELECT t1.a FROM t1 JOIN ( SELECT a WHERE b = $1 ) t2 ON (t1.a = t2.a) WHERE a = $2"
+  expect(a4) == [sql_int(2), sql_int(1)]
+}

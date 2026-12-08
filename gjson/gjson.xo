@@ -1,0 +1,153 @@
+// Top-level Get, GetBytes, GetMany, GetManyBytes, and Res.get entrypoints.
+
+/// Searches `json` for `path`, using optional custom `modifiers`.
+pub fn get(json: Str, path: Str, modifiers: Modifiers = Modifiers{}) -> Res {
+  let (res, _) = get_with_bytes_tracked(json.bytes(), path, modifiers)
+  res
+}
+
+/// Searches `json` bytes for `path`, using optional custom `modifiers`.
+pub fn get_bytes(json: Bytes, path: Str, modifiers: Modifiers = Modifiers{}) -> Res {
+  let (res, _) = get_with_bytes_tracked(json, path, modifiers)
+  res
+}
+
+/// Searches `json` for each path in `paths`, returning one `Res` per path.
+pub fn get_many(json: Str, paths: List[Str], modifiers: Modifiers = Modifiers{}) -> List[Res] {
+  get_many_bytes(json.bytes(), paths, modifiers: modifiers)
+}
+
+/// Searches `json` bytes for each path in `paths`, returning one `Res` per path.
+pub fn get_many_bytes(json: Bytes, paths: List[Str], modifiers: Modifiers = Modifiers{}) -> List[Res] {
+  var out: List[Res] = List[Res].with_capacity(paths.len())
+  for p in paths {
+    out.push(get_bytes(json, p, modifiers: modifiers))
+  }
+  out
+}
+
+/// Searches `r` for `path`, adjusting `index` and `indexes` relative to `r.index`.
+pub fn (r: Res) get(path: Str, modifiers: Modifiers = Modifiers{}) -> Res {
+  var res = get(r.raw, path, modifiers: modifiers)
+  if !res.indexes.is_empty() {
+    for i in 0..res.indexes.len() {
+      res.indexes.set(i, res.indexes[i] + r.index)
+    }
+  } else {
+    res.index += r.index
+  }
+  res
+}
+
+fn get_with_bytes_tracked(jb: Bytes, path0: Str, mods: Modifiers) -> (Res, Bool) {
+  var path = path0
+  let pb = path.bytes()
+  if pb.len() > 1 {
+    if pb[0] == '@' || pb[0] == '!' {
+      let json_str = jb.to_str_lossy()
+      let (npath, rjson, ok) = if pb[0] == '@' {
+        exec_modifier(json_str, path, mods)
+      } else {
+        exec_static(path)
+      }
+      if ok {
+        path = npath
+        let npb = path.bytes()
+        if npb.len() > 0 && (npb[0] == '|' || npb[0] == '.') {
+          var res = get(rjson, npb[1..npb.len()].to_str_lossy(), modifiers: mods)
+          res.index = 0
+          res.indexes = []
+          return (res, false)
+        }
+        return (parse(rjson), false)
+      }
+    }
+    if pb[0] == '[' || pb[0] == '{' {
+      let kind = pb[0]
+      let (subs, rem, ok) = parse_sub_selectors(path)
+      if ok {
+        let rmb = rem.bytes()
+        if rmb.len() == 0 || rmb[0] == '|' || rmb[0] == '.' {
+          var b = BytesBuilder.new()
+          b.write_byte(kind)
+          var i = 0
+          for sub in subs {
+            let sub_res = get_bytes(jb, sub.path, modifiers: mods)
+            if sub_res.exists() {
+              if i > 0 {
+                b.write_byte(',')
+              }
+              if kind == '{' {
+                if sub.name.len() > 0 {
+                  let snb = sub.name.bytes()
+                  if snb[0] == '"' && valid(sub.name) {
+                    b.write_str(sub.name)
+                  } else {
+                    append_json_string(b, sub.name)
+                  }
+                } else {
+                  let last = name_of_last(sub.path)
+                  if is_simple_name(last) {
+                    append_json_string(b, last)
+                  } else {
+                    append_json_string(b, "_")
+                  }
+                }
+                b.write_byte(':')
+              }
+              var raw = sub_res.raw
+              if raw.len() == 0 {
+                raw = sub_res.str()
+                if raw.len() == 0 {
+                  raw = "null"
+                }
+              }
+              b.write_str(raw)
+              i += 1
+            }
+          }
+          b.write_byte(if kind == '[' { ']' } else { '}' })
+          var res = Res{raw: b.freeze().to_str_lossy(), kind: Type.Json}
+          if rmb.len() > 0 {
+            res = res.get(rmb[1..rmb.len()].to_str_lossy(), modifiers: mods)
+          }
+          res.index = 0
+          return (res, false)
+        }
+      }
+    }
+  }
+  var c = ParseContext{json: jb}
+  let p_bytes = path.bytes()
+  if p_bytes.len() >= 2 && p_bytes[0] == '.' && p_bytes[1] == '.' {
+    c.lines = true
+    let (_, _) = parse_array(c, 0, p_bytes[2..p_bytes.len()].to_str_lossy(), mods)
+  } else {
+    var i = 0
+    while i < jb.len() {
+      let ch = jb[i]
+      if ch == '{' {
+        let (_, _) = parse_object(c, i + 1, path, mods)
+        break
+      }
+      if ch == '[' {
+        let (_, _) = parse_array(c, i + 1, path, mods)
+        break
+      }
+      if ch > ' ' {
+        return (Res{}, false)
+      }
+      i += 1
+    }
+  }
+  if c.piped {
+    var res = c.value.get(c.pipe, modifiers: mods)
+    res.index = 0
+    return (res, false)
+  }
+  let from_source = !c.calcd && c.value.raw.len() > 0
+  if c.calcd {
+    c.value.index = 0
+  }
+  (c.value, from_source)
+}

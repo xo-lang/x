@@ -1,0 +1,334 @@
+// Ported from BurntSushi/toml decode_test.go covering decode, decode_file,
+// decode_as, MetaData, BOM handling, signbits, datetimes, and max_depth.
+use std/testing
+use std/time
+
+struct SimpleCfg {
+  a as "a": Int
+} derive Json, Eq, Debug
+
+struct NestedOwner {
+  name: Str
+  dob: Time
+} derive Json, Eq, Debug
+
+struct AppCfg {
+  title: Str
+  ports: List[Int]
+  enabled: Bool = false
+  owner: NestedOwner
+  extras: Map[Str, Int] = {}
+} derive Json, Eq, Debug
+
+struct PartialCfg {
+  title: Str
+} derive Json, Eq, Debug
+
+struct DateHolder {
+  day: time.Date
+} derive Json, Eq, Debug
+
+test "decode_file and decode_file_as via MemFs" {
+  os.fs.write("config.toml", b"a = 42\n")?
+  let (val, md) = decode_file(os.fs, "config.toml")?
+  expect(val.get("a")) == Some(TomlValue.Int(42))
+  expect(md.keys()) == [Key(["a"])]
+  expect(md.table_type(["a"])) == "Integer"
+
+  let (cfg, md2) = decode_file_as[SimpleCfg](os.fs, "config.toml")?
+  expect(cfg) == SimpleCfg{a: 42}
+  expect(md2.undecoded()) == []
+
+  match decode_file(os.fs, "missing.toml") {
+    Ok(_) => fault("expected NotFound error")
+    Err(TomlErr.Io(FsErr.NotFound(path))) => expect(path) == "missing.toml"
+    Err(other) => fault("unexpected error: ${other}")
+  }
+
+  os.fs.fail_next(testing.FsOp.Read, "config.toml", FsErr.Io(path: "config.toml", msg: "disk read error"))
+  match decode_file(os.fs, "config.toml") {
+    Ok(_) => fault("expected injected Io error")
+    Err(TomlErr.Io(FsErr.Io(msg: m, ..))) => expect(m) == "disk read error"
+    Err(other) => fault("unexpected error: ${other}")
+  }
+}
+
+test "decode strips UTF-8 and UTF-16 BOMs and rejects UTF-16 NULL bytes" {
+  let bom_cases: List[Bytes] = [
+    b"\xff\xfea = \"b\"",
+    b"\xfe\xffa = \"b\"",
+    b"\xef\xbb\xbfa = \"b\"",
+  ]
+  for raw in bom_cases {
+    let (cfg, _) = decode_bytes_as[SimpleCfgStr](raw)?
+    expect(cfg.a) == "b"
+  }
+
+  let utf16_null = b"\xff\xfea\x00=\x001\x00"
+  match decode_bytes(utf16_null) {
+    Ok(_) => fault("expected UTF-16 NULL error")
+    Err(TomlErr.Parse(pe)) => expect(pe.message.contains("UTF-16")) == true
+    Err(other) => fault("unexpected error: ${other}")
+  }
+}
+
+struct SimpleCfgStr {
+  a as "a": Str
+} derive Json
+
+test "decode_as populates nested structs, lists, maps, Time, Date, and MetaData" {
+  let doc = "title = \"TOML Example\"\nports = [8001, 8001, 8002]\nenabled = true\nignored_top = \"unused\"\n[owner]\nname = \"Tom\"\ndob = 1979-05-27T07:32:00Z\n[extras]\nalpha = 1\nbeta = 2\n"
+  var (cfg, md) = decode_as[AppCfg](doc)?
+  expect(cfg.title) == "TOML Example"
+  expect(cfg.ports) == [8001, 8001, 8002]
+  expect(cfg.enabled) == true
+  expect(cfg.owner.name) == "Tom"
+  expect(cfg.owner.dob.format_rfc3339()) == "1979-05-27T07:32:00Z"
+  expect(cfg.extras) == {"alpha": 1, "beta": 2}
+  expect(md.is_defined(["owner", "dob"])) == true
+  expect(md.is_defined(["missing"])) == false
+  expect(md.is_defined([])) == false
+  expect(md.table_type(["owner", "dob"])) == "Datetime"
+  expect(md.table_type([])) == ""
+  expect(md.undecoded()) == [Key(["ignored_top"])]
+
+  md.mark_decoded(["ignored_top"])
+  expect(md.undecoded()) == []
+
+  let (dh, _) = decode_as[DateHolder]("day = 2024-02-29")?
+  expect(dh.day) == time.Date{year: 2024, month: 2, day: 29}
+}
+
+test "MetaData.primitive_decode updates undecoded keys" {
+  let doc = "title = \"Main\"\n[plugin]\nhost = \"localhost\"\nport = 8080\n"
+  let (root, _) = decode(doc)?
+  let prim_tbl = root.get("plugin").or_fault("plugin must exist")
+  let prim = Primitive{value: prim_tbl, context: Key(["plugin"])}
+  let (p, _) = decode_as[PartialCfg](doc)?
+  expect(p.title) == "Main"
+
+  // Fresh MetaData via decode + primitive_decode
+  var (_, md2) = decode(doc)?
+  md2.mark_decoded(["title"])
+  expect(md2.undecoded()) == [Key(["plugin"]), Key(["plugin", "host"]), Key(["plugin", "port"])]
+  let decoded_plugin = md2.primitive_decode[PluginCfg](prim)?
+  expect(decoded_plugin) == PluginCfg{host: "localhost", port: 8080}
+  expect(md2.undecoded()) == []
+}
+
+struct PluginCfg {
+  host: Str
+  port: Int
+} derive Json, Eq, Debug
+
+test "decode datetimes valid and invalid" {
+  let cases: List[(Str, TomlDateTime)] = [
+    (
+      "1979-05-27T07:32:00Z",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 0, offset_minutes: 0),
+    ),
+    (
+      "1979-05-27T07:32:00.999999Z",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 999999000, offset_minutes: 0),
+    ),
+    (
+      "1979-05-27T00:32:00-07:00",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 0, minute: 32, second: 0, nanos: 0, offset_minutes: -420),
+    ),
+    (
+      "1979-05-27T00:32:00.24-07:00",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 0, minute: 32, second: 0, nanos: 240000000, offset_minutes: -420),
+    ),
+    (
+      "1979-05-27 07:32:00Z",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 0, offset_minutes: 0),
+    ),
+    (
+      "1979-05-27t07:32:00z",
+      TomlDateTime.OffsetDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 0, offset_minutes: 0),
+    ),
+    (
+      "1979-05-27T07:32:00",
+      TomlDateTime.LocalDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 0),
+    ),
+    (
+      "1979-05-27T07:32:00.25",
+      TomlDateTime.LocalDateTime(year: 1979, month: 5, day: 27, hour: 7, minute: 32, second: 0, nanos: 250000000),
+    ),
+    ("1979-05-27", TomlDateTime.LocalDate(year: 1979, month: 5, day: 27)),
+    ("07:32:00", TomlDateTime.LocalTime(hour: 7, minute: 32, second: 0, nanos: 0)),
+    ("07:32:00.999999", TomlDateTime.LocalTime(hour: 7, minute: 32, second: 0, nanos: 999999000)),
+    ("2000-02-29", TomlDateTime.LocalDate(year: 2000, month: 2, day: 29)),
+    ("2024-02-29", TomlDateTime.LocalDate(year: 2024, month: 2, day: 29)),
+    ("0001-01-01", TomlDateTime.LocalDate(year: 1, month: 1, day: 1)),
+    ("9999-12-31", TomlDateTime.LocalDate(year: 9999, month: 12, day: 31)),
+  ]
+  for (raw, want) in cases {
+    let (v, _) = decode("d = ${raw}  # c")?
+    expect(v.get("d")) == Some(TomlValue.DateTime(want))
+  }
+
+  let bad = [
+    "123",
+    "1230",
+    "2100-02-29",
+    "1988-02-30",
+    "2006-13-01",
+    "2006-00-01",
+    "2006-01-32",
+    "2006-01-00",
+    "24:00:00",
+    "00:60:00",
+    "00:00:61",
+    "1987-7-05T17:45:00Z",
+    "1987-07-5T17:45:00Z",
+    "02026-05-07",
+    "10000-01-01 00:00:00",
+    "17:45",
+    "1987-07-05T17:45Z",
+    "1987-07-05T17:45",
+    "12:13:14.",
+    "1997-09-09T09:09:09.",
+    "1997-09-09T09:09:09.Z",
+    "1985-06-18 17:04:07+25:00",
+    "1985-06-18 17:04:07+12:60",
+    "1997-09-09T09:09:09.09+09",
+    "1997-09-09T09:09:09.09+0909",
+  ]
+  for raw in bad {
+    if raw == "123" || raw == "1230" {
+      // Valid integer, would fail only if decoded as Time
+      continue
+    }
+    match decode("d = ${raw}") {
+      Ok(_) => fault("expected invalid datetime for ${raw}")
+      Err(_) => ()
+    }
+  }
+}
+
+test "decode float signbit and special values" {
+  let doc = "n1 = nan\nn2 = -nan\ni1 = inf\ni2 = -inf\nz1 = 0\nz2 = -0\nzf1 = 0.0\nzf2 = -0.0\n"
+  let (v, _) = decode(doc)?
+  let n1 = v.get("n1")?.as_float()?
+  let n2 = v.get("n2")?.as_float()?
+  let i1 = v.get("i1")?.as_float()?
+  let i2 = v.get("i2")?.as_float()?
+  let z1 = v.get("z1")?.as_int()?
+  let z2 = v.get("z2")?.as_int()?
+  let zf1 = v.get("zf1")?.as_float()?
+  let zf2 = v.get("zf2")?.as_float()?
+
+  expect(n1.is_nan()) == true
+  expect(n1.signbit()) == false
+  expect(n2.is_nan()) == true
+  expect(n2.signbit()) == true
+  expect(i1.is_inf() && !i1.signbit()) == true
+  expect(i2.is_inf() && i2.signbit()) == true
+  expect(z1) == 0
+  expect(z2) == 0
+  expect(zf1.signbit()) == false
+  expect(zf2.signbit()) == true
+}
+
+test "MetaData keys and dot conflicts match BurntSushi/toml" {
+  let (_, md) = decode("\"a.b\" = \"str\"\na.b = 1\n\"\" = 2\n")?
+  var parts: List[Str] = []
+  for k in md.keys() {
+    parts.push("${k}=${md.table_type(k.parts())}")
+  }
+  expect(parts.join("; ")) == "\"a.b\"=String; a.b=Integer; \"\"=Integer"
+
+  let cases: List[(Str, List[Key])] = [
+    ("", []),
+    ("b=1\na=1", [Key(["b"]), Key(["a"])]),
+    ("a.b=1\na.a=1", [Key(["a", "b"]), Key(["a", "a"])]),
+    ("[tbl]\na=1", [Key(["tbl"]), Key(["tbl", "a"])]),
+    ("[tbl]\na.a=1", [Key(["tbl"]), Key(["tbl", "a", "a"])]),
+    ("tbl={a=1}", [Key(["tbl"]), Key(["tbl", "a"])]),
+    ("tbl={a={b=1}}", [Key(["tbl"]), Key(["tbl", "a"]), Key(["tbl", "a", "b"])]),
+  ]
+  for (input, want) in cases {
+    let (_, m) = decode(input)?
+    expect(m.keys()) == want
+  }
+}
+
+test "max_depth enforcement for tables and arrays" {
+  let make_tbl = fn(n: Int) -> Str {
+    ".a".repeat(n)[1..(n * 2)] + "=1"
+  }
+  let make_arr = fn(n: Int) -> Str {
+    "a=" + "[".repeat(n) + "1" + "]".repeat(n)
+  }
+
+  let _ = decode("\n\n" + make_tbl(128))?
+  match decode("\n\n" + make_tbl(129)) {
+    Ok(_) => fault("expected tbl(129) depth error")
+    Err(e) => expect(e.display()) == "toml: line 3: exceeds maximum table depth of 128"
+  }
+  let _ = decode("\n\n" + make_tbl(300), max_depth: 0)?
+  let _ = decode("\n\n" + make_tbl(5), max_depth: 5)?
+  match decode("\n\n" + make_tbl(6), max_depth: 5) {
+    Ok(_) => fault("expected tbl(6) depth error")
+    Err(e) => expect(e.display()) == "toml: line 3: exceeds maximum table depth of 5"
+  }
+
+  let _ = decode(make_arr(128))?
+  match decode(make_arr(129)) {
+    Ok(_) => fault("expected arr(129) depth error")
+    Err(e) => expect(e.display()) == "toml: line 1 (last key \"a\"): exceeds maximum array depth of 128"
+  }
+  match decode("x=1\n" + make_arr(129)) {
+    Ok(_) => fault("expected line 2 arr(129) depth error")
+    Err(e) => expect(e.display()) == "toml: line 2 (last key \"a\"): exceeds maximum array depth of 128"
+  }
+  let _ = decode(make_arr(300), max_depth: 0)?
+  let _ = decode(make_arr(5), max_depth: 5)?
+  match decode(make_arr(6), max_depth: 5) {
+    Ok(_) => fault("expected arr(6) depth error")
+    Err(e) => expect(e.display()) == "toml: line 1 (last key \"a\"): exceeds maximum array depth of 5"
+  }
+}
+
+test "Key methods, TomlValue accessors, and semantic equality" {
+  let k = Key(["a", "b.c", ""])
+  expect(k.display()) == "a.\"b.c\".\"\""
+  expect(k.maybe_quoted(0)) == "a"
+  expect(k.maybe_quoted(1)) == "\"b.c\""
+  expect(k.maybe_quoted(2)) == "\"\""
+  expect(k.last()) == ""
+  expect(k.parent()) == Key(["a", "b.c"])
+  expect(k.parent().add("d")) == Key(["a", "b.c", "d"])
+
+  let tv_nan1 = TomlValue.Float(Float.nan)
+  let tv_nan2 = TomlValue.Float(Float.nan.copysign(-1.0))
+  expect(toml_value_equal(tv_nan1, tv_nan2)) == true
+
+  let dt_utc = parse_toml_datetime("1979-05-27T07:32:00Z").or_fault("valid dt")
+  let dt_pdt = parse_toml_datetime("1979-05-27T00:32:00-07:00").or_fault("valid dt")
+  expect(toml_value_equal(TomlValue.DateTime(dt_utc), TomlValue.DateTime(dt_pdt))) == true
+
+  let (doc, _) = decode("b = true\ni = 7\nf = 1.5\ns = \"hi\"\ndt = 2020-01-01\narr = [1, 2]\n[[aot]]\nx = 1\n")?
+  expect(doc.toml_type()) == TomlType.Hash
+  expect(doc.get("b")?.as_bool()) == Some(true)
+  expect(doc.get("i")?.as_int()) == Some(7)
+  expect(doc.get("f")?.as_float()) == Some(1.5)
+  expect(doc.get("s")?.as_str()) == Some("hi")
+  expect(doc.get("dt")?.as_datetime()) == Some(TomlDateTime.LocalDate(year: 2020, month: 1, day: 1))
+  expect(doc.get("arr")?.as_array()?.len()) == 2
+  expect(doc.get("aot")?.as_array_of_tables()?.len()) == 1
+  expect(doc.as_table()?.len()) == 7
+}
+
+test "decode_file UTF-16 BOM via MemFs and decode_as error cases" {
+  os.fs.write("bom16.toml", b"\xff\xfea = 99\n")?
+  let (v, _) = decode_file(os.fs, "bom16.toml")?
+  expect(v.get("a")) == Some(TomlValue.Int(99))
+
+  match decode_as[Int]("a = 1") {
+    Ok(_) => fault("expected top-level decode_as error")
+    Err(TomlErr.Decode(_)) => ()
+    Err(other) => fault("unexpected ${other}")
+  }
+}

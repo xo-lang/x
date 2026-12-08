@@ -1,0 +1,284 @@
+// Core types, value conversions, comparison, and modifier registry for gjson.
+
+/// The type of a GJSON `Res` value.
+///
+/// Variant declaration order matches Go's `gjson.Type` ordering:
+/// `Null < False < Number < String < True < Json`.
+pub enum Type {
+  /// JSON `null` or non-existent value.
+  Null
+  /// JSON `false` boolean.
+  False
+  /// JSON number.
+  Number
+  /// JSON string.
+  String
+  /// JSON `true` boolean.
+  True
+  /// Raw JSON object or array block.
+  Json
+} derive Debug, Eq, Ord
+
+/// Returns a string representation of `t` (`"Null"`, `"False"`, `"Number"`, `"String"`, `"True"`, `"JSON"`).
+pub fn (t: Type) display() -> Str {
+  match t {
+    Type.Null => "Null"
+    Type.False => "False"
+    Type.Number => "Number"
+    Type.String => "String"
+    Type.True => "True"
+    Type.Json => "JSON"
+  }
+}
+
+/// Returns a string representation of `t`.
+pub fn (t: Type) str() -> Str { t.display() }
+
+/// Dynamic decoded JSON value returned by `Res.value()`.
+pub enum Value {
+  /// JSON boolean.
+  Bool(v: Bool)
+  /// JSON number.
+  Num(v: Float)
+  /// JSON string.
+  Str(v: Str)
+  /// JSON array (elements may be `None` for JSON `null`).
+  Array(items: List[Value?])
+  /// JSON object (values may be `None` for JSON `null`).
+  Object(fields: Map[Str, Value?])
+} derive Debug, Eq
+
+/// Signature for custom `@modifier` functions `(json, arg) -> json`.
+pub type ModifierFn = fn(Str, Str) -> Str
+
+/// Registry of custom `@modifier` functions.
+///
+/// Replaces Go's global `AddModifier` state so custom modifiers stay pure and
+/// concurrency-safe without global mutable variables.
+pub struct Modifiers {
+  funcs: Map[Str, ModifierFn] = {}
+}
+
+/// Creates an empty custom `Modifiers` registry.
+pub fn modifiers() -> Modifiers { Modifiers{} }
+
+/// Registers a custom modifier named `name` (without the `@` prefix).
+///
+/// Attempts to overwrite built-in stock modifiers (`pretty`, `ugly`, `reverse`,
+/// `this`, `flatten`, `join`, `valid`, `keys`, `values`, `tostr`, `fromstr`,
+/// `group`, `dig`) are silently ignored, matching `tidwall/gjson`.
+pub fn (var m: Modifiers) add(name: Str, f: ModifierFn) {
+  if is_stock_modifier(name) {
+    return ()
+  }
+  m.funcs.put(name, f)
+}
+
+/// Reports whether a built-in or registered custom modifier named `name` exists.
+pub fn (m: Modifiers) exists(name: Str) -> Bool {
+  is_stock_modifier(name) || m.funcs.contains(name)
+}
+
+fn (m: Modifiers) get_custom(name: Str) -> ModifierFn? {
+  m.funcs.get(name)
+}
+
+/// Represents a JSON value returned from `parse` or `get`.
+///
+/// Named `Res` instead of `Result` because `Result` is predeclared in Xo's
+/// prelude (`XO0603`).
+pub struct Res {
+  /// The JSON type of the result.
+  pub kind: Type = Type.Null
+  /// The raw JSON substring or synthesized JSON text.
+  pub raw: Str = ""
+  /// The unescaped string value when `kind` is `Type.String`.
+  pub str_val: Str = ""
+  /// The numeric value when `kind` is `Type.Number`.
+  pub num: Float = 0.0
+  /// Byte offset of `raw` in the original JSON, or `0` if unknown.
+  pub index: Int = 0
+  /// Byte offsets of matched elements for `#` query paths.
+  pub indexes: List[Int] = []
+} derive Debug, Eq
+
+/// Returns the string representation of `r` (implements `Display`).
+pub fn (r: Res) display() -> Str { r.str() }
+
+/// Returns the string representation of `r` (matching Go's `Result.String()`).
+pub fn (r: Res) str() -> Str {
+  match r.kind {
+    Type.Null => ""
+    Type.False => "false"
+    Type.Number => {
+      if r.raw.len() == 0 {
+        return r.num.to_fixed(-1)
+      }
+      let b = r.raw.bytes()
+      var i = 0
+      if b[0] == '-' {
+        i = 1
+      }
+      while i < b.len() {
+        if b[i] < '0' || b[i] > '9' {
+          return r.num.to_fixed(-1)
+        }
+        i += 1
+      }
+      r.raw
+    }
+    Type.String => r.str_val
+    Type.Json => r.raw
+    Type.True => "true"
+  }
+}
+
+/// Returns a boolean representation of `r`.
+pub fn (r: Res) bool() -> Bool {
+  match r.kind {
+    Type.True => true
+    Type.String => Bool.parse(r.str_val.to_lower()) ?? false
+    Type.Number => r.num != 0.0
+    Type.Null | Type.False | Type.Json => false
+  }
+}
+
+/// Returns a signed 64-bit integer representation of `r`.
+pub fn (r: Res) int() -> Int {
+  match r.kind {
+    Type.True => 1
+    Type.String => {
+      match parse_int(r.str_val) {
+        Some(n) => n
+        None => match Float.parse(r.str_val) {
+          Some(f) => f2i(f)
+          None => 0
+        }
+      }
+    }
+    Type.Number => {
+      if let Some(i) = safe_int(r.num) {
+        return i
+      }
+      if let Some(i) = parse_int(r.raw) {
+        return i
+      }
+      f2i(r.num)
+    }
+    Type.Null | Type.False | Type.Json => 0
+  }
+}
+
+/// Returns an unsigned 64-bit integer representation of `r`.
+pub fn (r: Res) uint() -> UInt64 {
+  match r.kind {
+    Type.True => 1
+    Type.String => {
+      match parse_uint(r.str_val) {
+        Some(n) => n
+        None => match Float.parse(r.str_val) {
+          Some(f) => f2u(f)
+          None => 0
+        }
+      }
+    }
+    Type.Number => {
+      if let Some(i) = safe_int(r.num) {
+        if i >= 0 {
+          return UInt64(i)
+        }
+      }
+      if let Some(u) = parse_uint(r.raw) {
+        return u
+      }
+      f2u(r.num)
+    }
+    Type.Null | Type.False | Type.Json => 0
+  }
+}
+
+/// Returns a floating-point representation of `r`.
+pub fn (r: Res) float() -> Float {
+  match r.kind {
+    Type.True => 1.0
+    Type.String => Float.parse(r.str_val) ?? 0.0
+    Type.Number => r.num
+    Type.Null | Type.False | Type.Json => 0.0
+  }
+}
+
+/// Parses `r.str()` as an RFC 3339 timestamp, returning `None` if invalid or out of `Time` range.
+pub fn (r: Res) time() -> Time? {
+  Time.parse_rfc3339(r.str())
+}
+
+/// Reports whether `r` represents an existing JSON value (including explicit `null`).
+pub fn (r: Res) exists() -> Bool {
+  r.kind != Type.Null || r.raw.len() != 0
+}
+
+/// Reports whether `r` is a JSON object.
+pub fn (r: Res) is_object() -> Bool {
+  r.kind == Type.Json && r.raw.len() > 0 && r.raw.bytes()[0] == '{'
+}
+
+/// Reports whether `r` is a JSON array.
+pub fn (r: Res) is_array() -> Bool {
+  r.kind == Type.Json && r.raw.len() > 0 && r.raw.bytes()[0] == '['
+}
+
+/// Reports whether `r` is a JSON boolean (`true` or `false`).
+pub fn (r: Res) is_bool() -> Bool {
+  r.kind == Type.True || r.kind == Type.False
+}
+
+/// Reports whether `r` is ordered before `other`.
+///
+/// Cross-type order is `Null < False < Number < String < True < Json`.
+/// When both are `Type.String`, `case_sensitive` controls ASCII case folding.
+pub fn (r: Res) less(other: Res, case_sensitive: Bool) -> Bool {
+  if r.kind < other.kind {
+    return true
+  }
+  if r.kind > other.kind {
+    return false
+  }
+  if r.kind == Type.String {
+    if case_sensitive {
+      return r.str_val < other.str_val
+    }
+    return string_less_insensitive(r.str_val, other.str_val)
+  }
+  if r.kind == Type.Number {
+    if r.num.is_nan() || other.num.is_nan() {
+      return false
+    }
+    return r.num < other.num
+  }
+  r.raw < other.raw
+}
+
+fn string_less_insensitive(a: Str, b: Str) -> Bool {
+  let ab = a.bytes()
+  let bb = b.bytes()
+  let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+  var i = 0
+  while i < limit {
+    var ca = ab[i]
+    var cb = bb[i]
+    if ca >= 'A' && ca <= 'Z' {
+      ca = UInt8(Int(ca) + 32)
+    }
+    if cb >= 'A' && cb <= 'Z' {
+      cb = UInt8(Int(cb) + 32)
+    }
+    if ca < cb {
+      return true
+    }
+    if ca > cb {
+      return false
+    }
+    i += 1
+  }
+  ab.len() < bb.len()
+}

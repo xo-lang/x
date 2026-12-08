@@ -1,0 +1,135 @@
+// Bitap fuzzy matching algorithm for go-diff.
+
+/// Locates the best instance of `pattern` in `text` near `loc`, or returns -1 if not found.
+pub fn (dmp: DiffMatchPatch) match_main(text: Str, pattern: Str, loc_in: Int) -> Int {
+  dmp.match_main_bytes(text.bytes(), pattern.bytes(), loc_in)
+}
+
+fn (dmp: DiffMatchPatch) match_main_bytes(text: Bytes, pattern: Bytes, loc_in: Int) -> Int {
+  let loc = 0.max(loc_in.min(text.len()))
+  if text == pattern {
+    return 0
+  }
+  if text.is_empty() {
+    return -1
+  }
+  if loc + pattern.len() <= text.len() && text[loc..loc + pattern.len()] == pattern {
+    return loc
+  }
+  dmp.match_bitap_bytes(text, pattern, loc)
+}
+
+/// Locates the best instance of `pattern` in `text` near `loc` using the Bitap algorithm,
+/// returning the byte index or -1 if no match within `match_threshold` is found.
+pub fn (dmp: DiffMatchPatch) match_bitap(text: Str, pattern: Str, loc: Int) -> Int {
+  dmp.match_bitap_bytes(text.bytes(), pattern.bytes(), loc)
+}
+
+fn (dmp: DiffMatchPatch) match_bitap_bytes(text: Bytes, pattern: Bytes, loc: Int) -> Int {
+  let plen = pattern.len()
+  let tlen = text.len()
+  var s = List[Int].filled(256, 0)
+  for i in 0..plen {
+    let shift = plen - i - 1
+    if shift >= 0 && shift < 64 {
+      let c = Int(pattern[i])
+      s.set(c, s[c] | 1.wrapping_shl(shift))
+    }
+  }
+
+  var score_threshold = dmp.match_threshold
+  var best_loc = index_of_bytes(text, pattern, loc)
+  if best_loc != -1 {
+    score_threshold = dmp.match_bitap_score_len(0, best_loc, loc, plen).min(score_threshold)
+    best_loc = last_index_of_bytes(text, pattern, loc + plen)
+    if best_loc != -1 {
+      score_threshold = dmp.match_bitap_score_len(0, best_loc, loc, plen).min(score_threshold)
+    }
+  }
+
+  let matchmask = if plen - 1 >= 0 && plen - 1 < 64 { 1.wrapping_shl(plen - 1) } else { 0 }
+  best_loc = -1
+
+  var bin_min = 0
+  var bin_mid = 0
+  var bin_max = plen + tlen
+  var last_rd: List[Int] = []
+
+  for d in 0..plen {
+    bin_min = 0
+    bin_mid = bin_max
+    while bin_min < bin_mid {
+      if dmp.match_bitap_score_len(d, loc + bin_mid, loc, plen) <= score_threshold {
+        bin_min = bin_mid
+      } else {
+        bin_max = bin_mid
+      }
+      bin_mid = (bin_max - bin_min) / 2 + bin_min
+    }
+    bin_max = bin_mid
+    var start = 1.max(loc - bin_mid + 1)
+    let finish = (loc + bin_mid).min(tlen) + plen
+
+    var rd = List[Int].filled(finish + 2, 0)
+    rd.set(finish + 1, if d < 64 { 1.wrapping_shl(d).wrapping_sub(1) } else { -1 })
+
+    var j = finish
+    while j >= start {
+      var char_match = 0
+      if tlen > j - 1 {
+        char_match = s[Int(text[j - 1])]
+      }
+      if d == 0 {
+        rd.set(j, (rd[j + 1].wrapping_shl(1) | 1) & char_match)
+      } else {
+        let exact = (rd[j + 1].wrapping_shl(1) | 1) & char_match
+        let sub_ins = (last_rd[j + 1] | last_rd[j]).wrapping_shl(1) | 1
+        rd.set(j, exact | sub_ins | last_rd[j + 1])
+      }
+      if (rd[j] & matchmask) != 0 {
+        let score = dmp.match_bitap_score_len(d, j - 1, loc, plen)
+        if score <= score_threshold {
+          score_threshold = score
+          best_loc = j - 1
+          if best_loc > loc {
+            start = 1.max(2 * loc - best_loc)
+          } else {
+            break
+          }
+        }
+      }
+      j -= 1
+    }
+    if dmp.match_bitap_score_len(d + 1, loc, loc, plen) > score_threshold {
+      break
+    }
+    last_rd = rd
+  }
+  best_loc
+}
+
+fn (dmp: DiffMatchPatch) match_bitap_score_len(e: Int, x: Int, loc: Int, plen: Int) -> Float {
+  let accuracy = Float(e) / Float(plen)
+  let proximity = Float((loc - x).abs())
+  if dmp.match_distance == 0 {
+    if proximity == 0.0 {
+      return accuracy
+    }
+    return 1.0
+  }
+  accuracy + (proximity / Float(dmp.match_distance))
+}
+
+/// Initializes the bitmask alphabet map for the Bitap algorithm.
+pub fn (dmp: DiffMatchPatch) match_alphabet(pattern: Str) -> Map[UInt8, Int] {
+  let pb = pattern.bytes()
+  var s: Map[UInt8, Int] = {}
+  for i in 0..pb.len() {
+    let shift = pb.len() - i - 1
+    if shift >= 0 && shift < 64 {
+      let mask = 1.wrapping_shl(shift)
+      s.update(pb[i], 0, fn(var cur) { cur = cur | mask })
+    }
+  }
+  s
+}

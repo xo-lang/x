@@ -1,0 +1,55 @@
+// Tests for ftoa.xo ported from ftoa_test.go and ftoa_precision_test.go.
+
+test "ftoa" {
+  expect(ftoa(200.0)) == "200"
+  expect(ftoa(20.0)) == "20"
+  expect(ftoa(2.0)) == "2"
+  expect(ftoa(2.2)) == "2.2"
+  expect(ftoa(2.02)) == "2.02"
+  expect(ftoa(200.02)) == "200.02"
+}
+
+test "ftoa_with_digits" {
+  expect(ftoa_with_digits(1.23, 0)) == "1"
+  expect(ftoa_with_digits(20.0, 0)) == "20"
+  expect(ftoa_with_digits(1.23, 1)) == "1.2"
+  expect(ftoa_with_digits(1.23, 2)) == "1.23"
+  expect(ftoa_with_digits(1.23, 3)) == "1.23"
+}
+
+test "ftoa_with_digits large limit" {
+  for digits in [6, 7, Int.max - 1, Int.max] {
+    for num in [1.25, -1.25, 1234.25] {
+      expect(ftoa_with_digits(num, digits)) == ftoa(num)
+    }
+  }
+}
+
+fn rand_digits(g: testing.Gen, n: Int) -> Str {
+  var b = StrBuilder.new()
+  for _ in 0..n {
+    let d = g.int_in(0, 9)
+    b.write("${d}")
+  }
+  b.freeze()
+}
+
+test "strip_trailing_digits property" for g: testing.Gen {
+  let ls = g.int_in(0, 19)
+  let rs = g.int_in(0, 19)
+  let s = if rs == 0 {
+    rand_digits(g, ls)
+  } else {
+    "${rand_digits(g, ls)}.${rand_digits(g, rs)}"
+  }
+  let digits = g.int_in(0, s.len())
+  let stripped = strip_trailing_digits(s, digits)
+  expect(s.starts_with(stripped))
+  if s.contains(".") {
+    let a = s.split(".")
+    let b = stripped.split(".")
+    expect(a[0]) == b[0]
+  } else {
+    expect(stripped) == s
+  }
+}

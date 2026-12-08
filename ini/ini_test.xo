@@ -1,0 +1,554 @@
+use std/time
+use std/timego
+
+fn bytes_concat(parts: List[Bytes]) -> Bytes {
+  var b = BytesBuilder.new()
+  for p in parts {
+    b.write(p)
+  }
+  b.freeze()
+}
+
+test "BOM stripping for UTF-8, UTF-16LE, UTF-16BE, and repeated BOMs" {
+  let f1 = load_bytes(bytes_concat([b"\xef\xbb\xbf", b"[app]\nname = xorepro\n"])) ?? e => fault("${e}")
+  expect(f1.section("app").key("name").string()) == "xorepro"
+
+  let f2 = load_bytes(bytes_concat([b"\xff\xfe", b"[sec]\nk = v\n"])) ?? e => fault("${e}")
+  expect(f2.section("sec").key("k").string()) == "v"
+
+  let f3 = load_bytes(bytes_concat([b"\xfe\xff", b"root = yes\n"])) ?? e => fault("${e}")
+  expect(f3.section("").key("root").string()) == "yes"
+
+  let f4 = load_bytes(bytes_concat([b"\xef\xbb\xbf", b"\xef\xbb\xbf", b"a = 1\n[b]\nc = 2\n"])) ?? e => fault("${e}")
+  expect(f4.section("").key("a").string()) == "1"
+  expect(f4.section("b").key("c").string()) == "2"
+
+  // Incomplete UTF-8 BOM parses as a normal line without delimiter; valid UTF-16LE BOM leaves empty DEFAULT.
+  expect(load_bytes(b"\xef\xbb").is_err()) == true
+  let f5 = load_bytes(b"\xff\xfe") ?? e => fault("${e}")
+  expect(f5.section_names()) == [DEFAULT_SECTION]
+}
+
+test "parse errors report line, column, and ParseErrKind" {
+  match load_str("[unclosed\nkey = val\n") {
+    Err(IniErr.Parse(line, column, ParseErrKind.UnclosedSection(line: msg))) => {
+      expect(line) == 1
+      expect(column) == 1
+      expect(msg) == "[unclosed\n"
+    }
+    Err(e) => fault("expected UnclosedSection, got ${e}")
+    Ok(_) => fault("expected UnclosedSection, got Ok")
+  }
+
+  match load_str("a = 1\nno_delimiter_here\n") {
+    Err(IniErr.Parse(line, column, ParseErrKind.DelimiterNotFound(_))) => {
+      expect(line) == 2
+      expect(column) == 1
+    }
+    Err(e) => fault("expected DelimiterNotFound, got ${e}")
+    Ok(_) => fault("expected DelimiterNotFound, got Ok")
+  }
+
+  match load_str("= empty_key\n") {
+    Err(IniErr.Parse(line, column, ParseErrKind.EmptyKeyName(_))) => {
+      expect(line) == 1
+      expect(column) == 1
+    }
+    Err(e) => fault("expected EmptyKeyName, got ${e}")
+    Ok(_) => fault("expected EmptyKeyName, got Ok")
+  }
+
+  match load_str("\"unclosed_key = val\n") {
+    Err(IniErr.Parse(line, column, ParseErrKind.MissingClosingKeyQuote(_))) => {
+      expect(line) == 1
+      expect(column) == 1
+    }
+    Err(e) => fault("expected MissingClosingKeyQuote, got ${e}")
+    Ok(_) => fault("expected MissingClosingKeyQuote, got Ok")
+  }
+
+  match load_str("k = `unterminated\nsecond line\n") {
+    Err(IniErr.Parse(line, _, ParseErrKind.MissingClosingValueQuote(_, _))) => {
+      expect(line) == 1
+    }
+    Err(e) => fault("expected MissingClosingValueQuote, got ${e}")
+    Ok(_) => fault("expected MissingClosingValueQuote, got Ok")
+  }
+}
+
+test "skip_unrecognizable_lines skips malformed lines cleanly" {
+  let opts = LoadOptions{skip_unrecognizable_lines: true}
+  let src = "not a kv pair\na = 1\n= no key\n[sec]\n'unclosed\nb = 2\n"
+  let f = load_str(src, opts) ?? e => fault("${e}")
+  expect(f.section("").key("a").string()) == "1"
+  expect(f.section("sec").key("b").string()) == "2"
+}
+
+test "comments, custom symbols, multi-byte symbols, and inline comment options" {
+  let src = "; default comment\n[DEFAULT]\n; root key comment\nroot = 1 ; inline root\n# section header 1\n# section header 2\n[sec] # header inline\n# key comment\na = hello # inline a\n"
+  let f = load_str(src) ?? e => fault("${e}")
+  expect(f.section("").comment()) == "; default comment"
+  expect(f.section("").key("root").comment()) == "; root key comment\n; inline root"
+  expect(f.section("sec").comment()) == "# section header 1\n# section header 2\n# header inline"
+  expect(f.section("sec").key("a").comment()) == "# key comment\n# inline a"
+  expect(f.section("sec").key("a").string()) == "hello"
+
+  // Multi-byte UTF-8 comment symbols.
+  let custom = "€ euro comment\n§ ignored = 1\n[real]\nurl = https://example.com/#frag § trail\n"
+  let fc = load_str(custom, LoadOptions{comment_symbols: "€§"}) ?? e => fault("${e}")
+  expect(fc.section("real").key("url").string()) == "https://example.com/#frag"
+  expect(fc.section("real").key("url").comment()) == "§ trail"
+  expect(!fc.section("").has_key("ignored")) == true
+
+  // Disabled comment symbols treats # and ; as normal data.
+  let f_nocmt = load_str("k = a#b;c\n", LoadOptions{comment_symbols: ""}) ?? e => fault("${e}")
+  expect(f_nocmt.section("").key("k").string()) == "a#b;c"
+
+  // space_before_inline_comment keeps URL fragments intact unless preceded by a space.
+  let f_sp = load_str("u1 = https://x.org/#frag # real comment\nu2 = a#b\n", LoadOptions{space_before_inline_comment: true}) ?? e => fault("${e}")
+  expect(f_sp.section("").key("u1").string()) == "https://x.org/#frag"
+  expect(f_sp.section("").key("u1").comment()) == "# real comment"
+  expect(f_sp.section("").key("u2").string()) == "a#b"
+
+  // ignore_inline_comment preserves everything on value lines (except trailing comment on quoted values? No, ignores inline altogether).
+  let f_ign = load_str("k = foo # not comment\n", LoadOptions{ignore_inline_comment: true}) ?? e => fault("${e}")
+  expect(f_ign.section("").key("k").string()) == "foo # not comment"
+}
+
+test "quoted values, multiline triple quotes, unescape options, and continuation" {
+  let src = "single = 'hello world'\ndbl = \"say \\\"hi\\\"\"\nbacktick = `raw 'quotes' and \"dbl\"`\ncmt_esc = foo \\# bar \\; baz\ncont = line1 \\\n  line2 \\\n  line3\nmulti = \"\"\"line 1\nline 2\nline 3\"\"\"\n"
+  let f1 = load_str(src) ?? e => fault("${e}")
+  expect(f1.section("").key("single").string()) == "hello world"
+  // Without unescape_value_double_quotes, inner quotes prevent stripping outer quotes.
+  expect(f1.section("").key("dbl").string()) == "\"say \\\"hi\\\"\""
+  expect(f1.section("").key("backtick").string()) == "raw 'quotes' and \"dbl\""
+  expect(f1.section("").key("cont").string()) == "line1 line2 line3"
+  expect(f1.section("").key("multi").string()) == "line 1\nline 2\nline 3"
+
+  // unescape_value_double_quotes, unescape_value_comment_symbols, ignore_continuation, ignore_inline_comment
+  let opts = LoadOptions{
+    ignore_continuation: true,
+    ignore_inline_comment: true,
+    unescape_value_double_quotes: true,
+    unescape_value_comment_symbols: true,
+  }
+  let f2 = load_str("esc_dbl = \"a\\\"b\"\nesc_cmt = foo \\# bar \\; baz\ncont = a\\\nb = c\n", opts) ?? e => fault("${e}")
+  expect(f2.section("").key("esc_dbl").string()) == "a\"b"
+  expect(f2.section("").key("esc_cmt").string()) == "foo # bar ; baz"
+  expect(f2.section("").key("cont").string()) == "a\\"
+  expect(f2.section("").key("b").string()) == "c"
+
+  let f3 = load_str("esc = a\\#b\\;c # cmt\n", LoadOptions{space_before_inline_comment: true, unescape_value_comment_symbols: true}) ?? e => fault("${e}")
+  expect(f3.section("").key("esc").string()) == "a#b;c"
+  expect(f3.section("").key("esc").comment()) == "# cmt"
+
+  // preserve_surrounding_quotes keeps single and double quotes around values.
+  let fp = load_str("q1 = \"hello\"\nq2 = 'world'\n", LoadOptions{preserve_surrounding_quotes: true}) ?? e => fault("${e}")
+  expect(fp.section("").key("q1").string()) == "\"hello\""
+  expect(fp.section("").key("q2").string()) == "'world'"
+}
+
+test "python multiline values including empty lines, EOF, and long lines" {
+  let opts = LoadOptions{allow_python_multiline_values: true}
+  let src = "v1 = some text here\n\tsome more text\n\t\n\tbottom\n\nv2 = first\nother = not_indented\n"
+  let f = load_str(src, opts) ?? e => fault("${e}")
+  expect(f.section("").key("v1").string()) == "some text here\n\tsome more text\n\t\n\tbottom"
+  expect(f.section("").key("v2").string()) == "first"
+  expect(f.section("").key("other").string()) == "not_indented"
+
+  // EOF multiline without trailing newline (like multiline_eof.ini)
+  let eof_src = "[sec]\nkey = first line\n\tsecond line\n\tthird line"
+  let f_eof = load_str(eof_src, opts) ?? e => fault("${e}")
+  expect(f_eof.section("sec").key("key").string()) == "first line\n\tsecond line\n\tthird line"
+
+  // > 4KB line handling (verifying no scanner token size truncation)
+  var long_b = StrBuilder.new()
+  long_b.write("long = .")
+  for _ in 0..10 {
+    long_b.write("\n  ")
+    for _ in 0..60 {
+      long_b.write("lorem_ipsum_")
+    }
+  }
+  let f_long = load_str(long_b.freeze(), opts) ?? e => fault("${e}")
+  expect(f_long.section("").key("long").string().len() > 7000) == true
+}
+
+test "raw sections parsed via options and API" {
+  let src = "[normal]\nk = 1\n[raw_one]\nanything goes\n=== not ini ===\n[empty_raw]\n[after]\nx = y\n"
+  let f = load_str(src, LoadOptions{raw_sections: ["raw_one", "empty_raw"]}) ?? e => fault("${e}")
+  expect(f.section("normal").key("k").string()) == "1"
+  expect(f.section("raw_one").body()) == "anything goes\n=== not ini ==="
+  expect(f.section("empty_raw").body()) == ""
+  expect(f.section("after").key("x").string()) == "y"
+
+  f.section("raw_one").set_body("updated raw\n")
+  expect(f.section("raw_one").body()) == "updated raw"
+  f.section("normal").set_body("ignored because not raw")
+  expect(f.section("normal").body()) == ""
+
+  let r2 = f.new_raw_section("manual_raw", "line a\nline b\n") ?? e => fault("${e}")
+  expect(r2.body()) == "line a\nline b"
+}
+
+test "case insensitivity, mappers, delimiters, and DEFAULT_SECTION options" {
+  let fi = load_str("[SecName]\nKeyOne = Val1\n", LoadOptions{case_insensitive: true}) ?? e => fault("${e}")
+  expect(fi.has_section("SECNAME")) == true
+  expect(fi.section("secname").key("KEYONE").string()) == "Val1"
+
+  let fs_ci = load_str("[MySec]\nKeyA = 1\n", LoadOptions{case_insensitive_sections: true}) ?? e => fault("${e}")
+  expect(fs_ci.section("mysec").key("KeyA").string()) == "1"
+  expect(fs_ci.section("mysec").has_key("keya")) == false
+
+  let fk_ci = load_str("[MySec]\nKeyA = 1\n", LoadOptions{case_insensitive_keys: true}) ?? e => fault("${e}")
+  expect(fk_ci.has_section("mysec")) == false
+  expect(fk_ci.section("MySec").key("keya").string()) == "1"
+
+  // Mappers and custom default section & custom KV delimiters.
+  let mapped = load_str(
+    "global_key : hello\n[UserProfile]\nFirstName = Alice\nLastName : Bob\n",
+    LoadOptions{
+      default_section: "GLOBAL",
+      key_value_delimiters: ":=",
+      value_mapper: Some(fn(v: Str) -> Str { v.to_upper() }),
+    },
+  ) ?? e => fault("${e}")
+  expect(mapped.section("").key("global_key").value()) == "hello"
+  expect(mapped.section("").key("global_key").string()) == "HELLO"
+  expect(mapped.section("UserProfile").key("FirstName").string()) == "ALICE"
+  expect(mapped.section("UserProfile").key("LastName").string()) == "BOB"
+  expect(snake_case_mapper("UserProfileId")) == "USER_PROFILE_ID"
+  expect(title_underscore_mapper("UserProfileId")) == "user_profile_id"
+}
+
+test "section inheritance, parent_keys, child_sections, and git subsections" {
+  let src = r#"""
+app = root_app
+[package]
+name = ini
+version = 1.0
+[package.sub]
+version = 2.0
+extra = yes
+[package.sub.deep]
+flag = true
+[branch "master"]
+remote = origin
+[branch "feat\"quote\\slash"]
+remote = fork
+[branch.legacy]
+remote = old
+"""#
+  let f = load_str(src) ?? e => fault("${e}")
+  let sub = f.section("package.sub")
+  expect(sub.key("name").string()) == "ini"
+  expect(sub.key("version").string()) == "2.0"
+  expect(f.section("package.sub.deep").key("name").string()) == "ini"
+  expect(f.section("package.sub.deep").key("extra").string()) == "yes"
+  expect(f.section("package.sub.deep").has_key("name")) == true
+  // Inherited from DEFAULT? DEFAULT is only used for variable expansion, not get_key.
+  expect(f.section("package.sub.deep").has_key("app")) == false
+
+  let pkeys = f.section("package.sub.deep").parent_keys().map(fn(k: Key) { k.name() })
+  expect(pkeys) == ["version", "extra", "name", "version"]
+
+  let children = f.child_sections("package").map(fn(s: Section) { s.name() })
+  expect(children) == ["package.sub", "package.sub.deep"]
+
+  // Custom child section delimiter
+  let fc = load_str("[a::b]\nx = 9\n[a]\ny = 8\n", LoadOptions{child_section_delimiter: "::"}) ?? e => fault("${e}")
+  expect(fc.section("a::b").key("y").string()) == "8"
+
+  // Git subsections
+  let subs = f.subsections("branch").map(fn(p: (Str, Section)) { p.0 })
+  expect(subs) == ["master", "feat\"quote\\slash", "legacy"]
+  expect(f.subsection("branch", "master").key("remote").string()) == "origin"
+  expect(f.subsection("branch", "feat\"quote\\slash").key("remote").string()) == "fork"
+  expect(f.subsection("branch", "legacy").key("remote").string()) == "old"
+  // Lazy missing subsection attaches cleanly on write
+  let miss_sub = f.subsection("branch", "new_one")
+  miss_sub.key("remote").set_value("upstream")
+  expect(f.subsection("branch", "new_one").key("remote").string()) == "upstream"
+}
+
+test "non-unique sections and delete_section_with_index" {
+  let f = load_str("[dup]\na = 1\n[dup]\na = 2\n[other]\nx = 9\n[dup]\na = 3\n", LoadOptions{allow_non_unique_sections: true}) ?? e => fault("${e}")
+  expect(f.section("dup").key("a").string()) == "1"
+  expect(f.section_with_index("dup", 1).key("a").string()) == "2"
+  expect(f.section_with_index("dup", 2).key("a").string()) == "3"
+
+  let dups = f.sections_by_name("dup") ?? e => fault("${e}")
+  expect(dups.len()) == 3
+  expect(dups[1].key("a").string()) == "2"
+
+  expect(f.get_section_with_index("dup", 5).is_err()) == true
+  expect(f.delete_section_with_index("dup", -1)) == Err(IniErr.NegativeDeleteIndex(index: -1))
+
+  f.delete_section_with_index("dup", 1) ?? e => fault("${e}")
+  expect((f.sections_by_name("dup") ?? e => fault("${e}")).len()) == 2
+  expect(f.section_with_index("dup", 1).key("a").string()) == "3"
+
+  f.delete_section("dup")
+  expect(f.has_section("dup")) == false
+
+  // Unique section mode rejects non-zero delete index
+  let fu = load_str("[a]\nk = v\n") ?? e => fault("${e}")
+  expect(fu.delete_section_with_index("a", 1)) == Err(IniErr.NonZeroDeleteIndexRequiresNonUnique)
+}
+
+test "section and key lazy semantics, identity, shadows, nested values, and auto-increment" {
+  let f = empty(LoadOptions{allow_shadows: true, allow_nested_values: true, allow_boolean_keys: true})
+  let missing_sec = f.section("missing")
+  let missing_key = missing_sec.key("k")
+  expect(missing_key.value()) == ""
+  expect(f.has_section("missing")) == false
+
+  // Calling set_value attaches both section and key lazily.
+  missing_key.set_value("attached")
+  expect(f.has_section("missing")) == true
+  expect(f.section("missing").has_key("k")) == true
+  expect(f.section("missing").has_value("attached")) == true
+  expect(same_section(missing_sec, f.section("missing"))) == true
+  expect(same_key(missing_key, f.section("missing").key("k"))) == true
+
+  // Delete key
+  f.section("missing").delete_key("k")
+  expect(f.section("missing").has_key("k")) == false
+
+  // Shadow keys & duplicates & empty shadows
+  let f_sh = load_str(
+    "[s]\narr = a\narr = b\narr = a\narr =\n\tnested1\n\tnested2\n- = first\n- = second\nbflag\n",
+    LoadOptions{allow_shadows: true, allow_nested_values: true, allow_boolean_keys: true},
+  ) ?? e => fault("${e}")
+  let s = f_sh.section("s")
+  expect(s.key("arr").values()) == ["a", "b"]
+  expect(s.key("arr").nested_values()) == ["nested1", "nested2"]
+  expect(s.key("#1").string()) == "first"
+  expect(s.key("#2").string()) == "second"
+  expect(s.key("bflag").is_boolean()) == true
+  expect(s.key("bflag").bool() ?? e => fault("${e}")) == true
+  expect(s.key("#1").add_shadow("bad")) == Err(IniErr.ShadowOnAutoOrBool)
+  expect(s.key("bflag").add_nested_value("bad")) == Err(IniErr.NestedOnAutoOrBool)
+
+  let f_dup = load_str(
+    "[s]\nk = a\nk =\nk = a\n",
+    LoadOptions{allow_shadows: true, allow_duplicate_shadow_values: true, preserve_empty_shadow_values: true},
+  ) ?? e => fault("${e}")
+  expect(f_dup.section("s").key("k").values()) == ["a", "", "a"]
+}
+
+test "variable expansion including hierarchy, DEFAULT fallback, cycles, and amplification guard" {
+  let src = """
+HOST = example.com
+[base]
+BASE = https://%(HOST)s
+[base.api]
+URL = %(BASE)s/v1
+MISSING = prefix-%(DOES_NOT_EXIST)s-suffix
+SELF = %(SELF)s
+CYCLE_A = %(CYCLE_B)s
+CYCLE_B = %(CYCLE_A)s
+"""
+  let f = load_str(src) ?? e => fault("${e}")
+  let api = f.section("base.api")
+  expect(api.key("URL").string()) == "https://example.com/v1"
+  expect(api.key("URL").value()) == "%(BASE)s/v1"
+  expect(api.key("MISSING").string()) == "prefix-%(DOES_NOT_EXIST)s-suffix"
+
+  // Cycles terminate safely
+  let _ = api.key("SELF").string()
+  let _ = api.key("CYCLE_A").string()
+
+  // Exponential billion-laughs style amplification terminates within MAX_EXPANDED_LEN / MAX_SUBSTITUTIONS
+  var bomb = StrBuilder.new()
+  bomb.write("[bomb]\nk0 = 0123456789\n")
+  for i in 1..25 {
+    bomb.write("k${i} = %(k${i - 1})s%(k${i - 1})s\n")
+  }
+  let fb = load_str(bomb.freeze()) ?? e => fault("${e}")
+  let expanded = fb.section("bomb").key("k24").string()
+  expect(expanded.len() <= MAX_EXPANDED_LEN + 64) == true
+}
+
+test "typed getters, must_* defaults, in_* enums, range_*, and typed lists" {
+  let src = """
+[types]
+b_true = on
+b_false = No
+b_bad = maybe
+i_dec = -42
+i_hex = 0xff
+i_oct = 0o77
+i_bin = 0b1010
+u_val = 18446744073709551615
+f_val = 3.14159
+dur = 1h30m15s
+rfc_time = 2024-05-06T07:08:09Z
+fmt_time = 2024-05-06 07:08:09
+str_list = a, b\\,c, "d", 'e'
+int_list = 10, bad, 20, 30
+time_list = 2024-01-02, bad, 2024-03-04
+enum_str = blue
+range_num = 50
+"""
+  let f = load_str(src) ?? e => fault("${e}")
+  let sec = f.section("types")
+
+  expect(sec.key("b_true").bool() ?? e => fault("${e}")) == true
+  expect(sec.key("b_false").bool() ?? e => fault("${e}")) == false
+  expect(sec.key("b_bad").bool().is_err()) == true
+  expect(sec.key("b_bad").must_bool(true)) == true
+
+  expect(sec.key("i_dec").int() ?? e => fault("${e}")) == -42
+  expect(sec.key("i_hex").int() ?? e => fault("${e}")) == 255
+  expect(sec.key("i_oct").int() ?? e => fault("${e}")) == 63
+  expect(sec.key("i_bin").int() ?? e => fault("${e}")) == 10
+  expect(sec.key("missing").must_int(99)) == 99
+  expect(sec.has_key("missing")) == false
+
+  let max_u64: UInt64 = 18446744073709551615
+  expect(sec.key("u_val").uint64() ?? e => fault("${e}")) == max_u64
+  expect((sec.key("f_val").float64() ?? e => fault("${e}")) > 3.14) == true
+  expect(sec.key("dur").duration() ?? e => fault("${e}")) == Duration.from_secs(5415.0)
+
+  let expected_t = timego.layout(timego.RFC3339).parse("2024-05-06T07:08:09Z", time.utc()) ?? e => fault("${e}")
+  expect(sec.key("rfc_time").time() ?? e => fault("${e}")) == expected_t
+  expect(sec.key("fmt_time").time_format("2006-01-02 15:04:05") ?? e => fault("${e}")) == expected_t
+
+  expect(sec.key("str_list").strings(",")) == ["a", "b,c", "\"d\"", "'e'"]
+  expect(sec.key("int_list").ints(",")) == [10, 0, 20, 30]
+  expect(sec.key("int_list").valid_ints(",")) == [10, 20, 30]
+  expect(sec.key("int_list").strict_ints(",").is_err()) == true
+
+  let t1 = timego.layout("2006-01-02").parse("2024-01-02", time.utc()) ?? e => fault("${e}")
+  let t3 = timego.layout("2006-01-02").parse("2024-03-04", time.utc()) ?? e => fault("${e}")
+  expect(sec.key("time_list").times_format("2006-01-02", ",")) == [t1, Time.UNIX_EPOCH, t3]
+  expect(sec.key("time_list").valid_times_format("2006-01-02", ",")) == [t1, t3]
+  expect(sec.key("time_list").strict_times_format("2006-01-02", ",").is_err()) == true
+
+  expect(sec.key("enum_str").in_str("red", ["red", "green", "blue"])) == "blue"
+  expect(sec.key("enum_str").in_str("red", ["red", "green"])) == "red"
+  expect(sec.key("range_num").range_int(0, 1, 100)) == 50
+  expect(sec.key("range_num").range_int(0, 100, 200)) == 0
+  expect(sec.key("b_true").validate(fn(s: Str) { "[${s}]" })) == "[on]"
+}
+
+test "MemFs load_file, save_to, reload, append_sources, ignore_missing_files, first_source_only" {
+  os.fs.write("base.ini", b"[srv]\nhost = 127.0.0.1\nport = 8080\n") ?? e => fault("${e}")
+  os.fs.write("override.ini", b"[srv]\nport = 9090\n[db]\ndsn = mem\n") ?? e => fault("${e}")
+
+  let f = load_sources(
+    os.fs,
+    [DataSource.File(path: "base.ini"), DataSource.File(path: "override.ini"), DataSource.Text(text: "[srv]\nmode = prod\n")],
+  ) ?? e => fault("${e}")
+  let srv = f.section("srv")
+  let port = srv.key("port")
+  expect(srv.key("host").string()) == "127.0.0.1"
+  expect(port.string()) == "9090"
+  expect(srv.key("mode").string()) == "prod"
+  expect(f.section("db").key("dsn").string()) == "mem"
+
+  // Update file on MemFs and reload: handles remain valid and reflect reloaded value!
+  os.fs.write("override.ini", b"[srv]\nport = 7070\n") ?? e => fault("${e}")
+  f.reload(os.fs) ?? e => fault("${e}")
+  expect(port.string()) == "7070"
+  expect(f.has_section("db")) == false
+
+  // save_to & load_file round-trip
+  f.save_to(os.fs, "saved.ini") ?? e => fault("${e}")
+  let f2 = load_file(os.fs, "saved.ini") ?? e => fault("${e}")
+  expect(f2.section("srv").key("port").string()) == "7070"
+
+  // ignore_missing_files & first_source_only
+  expect(load_file(os.fs, "does_not_exist.ini").is_err()) == true
+  let f_miss = load_sources(
+    os.fs,
+    [DataSource.File(path: "does_not_exist.ini"), DataSource.Text(text: "x = 1\n")],
+    LoadOptions{ignore_missing_files: true},
+  ) ?? e => fault("${e}")
+  expect(f_miss.section("").key("x").string()) == "1"
+
+  let f_first = load_sources(
+    os.fs,
+    [DataSource.File(path: "does_not_exist.ini"), DataSource.File(path: "base.ini"), DataSource.File(path: "override.ini")],
+    LoadOptions{ignore_missing_files: true, first_source_only: true},
+  ) ?? e => fault("${e}")
+  expect(f_first.section("srv").key("port").string()) == "8080"
+  expect(f_first.has_section("db")) == false
+
+  // append_str
+  f_first.append_str("[added]\nk = v\n") ?? e => fault("${e}")
+  expect(f_first.section("added").key("k").string()) == "v"
+}
+
+test "write_to_str formatting options and lossless round-trip across tricky keys/values" {
+  let f = empty(LoadOptions{allow_shadows: true, allow_nested_values: true, allow_boolean_keys: true})
+  f.section("").set_comment("# Top default comment")
+  let _ = f.section("").new_key("global", "yes") ?? e => fault("${e}")
+
+  let app = f.new_section("app") ?? e => fault("${e}")
+  app.set_comment("; App settings")
+  let _ = app.new_key("short", "1") ?? e => fault("${e}")
+  let k_long = app.new_key("much_longer_key", "2") ?? e => fault("${e}")
+  k_long.set_comment("# about longer")
+  let _ = app.new_key("multi", "line1\nline2") ?? e => fault("${e}")
+  let _ = app.new_key("with=eq", "has \"quotes\" and `backticks`") ?? e => fault("${e}")
+  let _ = app.new_key("has\"dbl", "val#cmt") ?? e => fault("${e}")
+  let _ = app.new_key("has`bt", "ok") ?? e => fault("${e}")
+  let _ = app.new_boolean_key("feature_flag") ?? e => fault("${e}")
+  let sh = app.new_key("list_k", "one") ?? e => fault("${e}")
+  sh.add_shadow("two") ?? e => fault("${e}")
+  sh.add_nested_value("sub_item") ?? e => fault("${e}")
+  let _ = f.new_raw_section("raw", "unparsed === body\n") ?? e => fault("${e}")
+
+  // Indenting a section where an empty nested-value line precedes another line returns WriteErr.
+  expect(f.write_to_str(WriteOptions{default_header: true, indent: "  "}).is_err()) == true
+
+  let out = f.write_to_str(WriteOptions{default_header: true}) ?? e => fault("${e}")
+  expect(out.contains("[DEFAULT]")) == true
+  expect(out.contains("\nfeature_flag\n")) == true
+
+  // Re-parse rendered output and verify key-for-key equality
+  let rt = load_str(out, LoadOptions{allow_shadows: true, allow_nested_values: true, allow_boolean_keys: true, raw_sections: ["raw"]}) ?? e => fault("${e}")
+  expect(rt.section("").key("global").string()) == "yes"
+  expect(rt.section("app").key("short").string()) == "1"
+  expect(rt.section("app").key("much_longer_key").string()) == "2"
+  expect(rt.section("app").key("multi").string()) == "line1\nline2"
+  expect(rt.section("app").key("with=eq").string()) == "has \"quotes\" and `backticks`"
+  expect(rt.section("app").key("has\"dbl").string()) == "val#cmt"
+  expect(rt.section("app").key("has`bt").string()) == "ok"
+  expect(rt.section("app").key("feature_flag").is_boolean()) == true
+  expect(rt.section("app").key("list_k").values()) == ["one", "two"]
+  expect(rt.section("app").key("list_k").nested_values()) == ["sub_item"]
+  expect(rt.section("raw").body()) == "unparsed === body"
+
+  // Indented output without swallows works cleanly and round-trips
+  let f_ind = load_str("[sec]\na = 1\nlonger = two\n") ?? e => fault("${e}")
+  let ind_out = f_ind.write_to_str(WriteOptions{indent: "  "}) ?? e => fault("${e}")
+  expect(ind_out) == "[sec]\n  a      = 1\n  longer = two\n"
+  let rt_ind = load_str(ind_out) ?? e => fault("${e}")
+  expect(rt_ind.section("sec").key("longer").string()) == "two"
+
+  // Non-default header omitted when default section has only keys
+  let f_no_hdr = load_str("a = 1\n[b]\nc = 2\n") ?? e => fault("${e}")
+  let compact = f_no_hdr.write_to_str(WriteOptions{blank_line_between_sections: false, align_delimiters: false}) ?? e => fault("${e}")
+  expect(compact) == "a=1\n[b]\nc=2\n"
+  let spaced = f_no_hdr.write_to_str(WriteOptions{blank_line_between_sections: false, align_delimiters: false, format_left: " ", format_right: " "}) ?? e => fault("${e}")
+  expect(spaced) == "a = 1\n[b]\nc = 2\n"
+}
+
+test "concurrent readers and writers on shared File under scope" {
+  let f = load_str("[shared]\ncounter = 0\n") ?? e => fault("${e}")
+  scope s {
+    for i in 0..8 {
+      let _: Task[(), Never] = s.spawn(fn() {
+        let sec = f.section("shared")
+        let _ = sec.key("counter").string()
+        sec.key("k_${i}").set_value("${i}")
+      })
+    }
+  }
+  for i in 0..8 {
+    expect(f.section("shared").key("k_${i}").string()) == "${i}"
+  }
+}

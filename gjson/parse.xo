@@ -1,0 +1,961 @@
+// Core JSON token scanning, string unescaping/escaping, number parsing, and iteration.
+
+const HEX_CHARS: Bytes = b"0123456789abcdef"
+
+fn hex4(b: Bytes, start: Int) -> Int {
+  var val = 0
+  for i in start..(start + 4) {
+    let c = b[i]
+    let d = if c >= '0' && c <= '9' {
+      Int(c) - Int('0')
+    } else if c >= 'a' && c <= 'f' {
+      Int(c) - Int('a') + 10
+    } else if c >= 'A' && c <= 'F' {
+      Int(c) - Int('A') + 10
+    } else {
+      return 0
+    }
+    val = (val << 4) | d
+  }
+  val
+}
+
+fn unescape(raw: Bytes) -> Str {
+  let n = raw.len()
+  var out = BytesBuilder.with_capacity(n)
+  var i = 0
+  var run = 0
+  while i < n {
+    let c = raw[i]
+    if c < ' ' {
+      if i > run {
+        out.write(raw[run..i])
+      }
+      return out.freeze().to_str_lossy()
+    }
+    if c == '\\' {
+      if i > run {
+        out.write(raw[run..i])
+      }
+      i += 1
+      if i >= n {
+        return out.freeze().to_str_lossy()
+      }
+      let esc = raw[i]
+      if esc == '\\' {
+        out.write_byte('\\')
+      } else if esc == '/' {
+        out.write_byte('/')
+      } else if esc == 'b' {
+        out.write_byte(UInt8(8))
+      } else if esc == 'f' {
+        out.write_byte(UInt8(12))
+      } else if esc == 'n' {
+        out.write_byte('\n')
+      } else if esc == 'r' {
+        out.write_byte('\r')
+      } else if esc == 't' {
+        out.write_byte('\t')
+      } else if esc == '"' {
+        out.write_byte('"')
+      } else if esc == 'u' {
+        if i + 5 > n {
+          return out.freeze().to_str_lossy()
+        }
+        var r = hex4(raw, i + 1)
+        i += 5
+        if r >= 0xD800 && r < 0xDC00 {
+          if i + 6 <= n && raw[i] == '\\' && raw[i + 1] == 'u' {
+            let r2 = hex4(raw, i + 2)
+            if r2 >= 0xDC00 && r2 < 0xE000 {
+              r = 0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00)
+              i += 6
+            }
+          }
+        }
+        let rune = Rune.try(r) ?? '\u{FFFD}'
+        out.write_rune(rune)
+        run = i
+        continue
+      } else {
+        return out.freeze().to_str_lossy()
+      }
+      i += 1
+      run = i
+      continue
+    }
+    i += 1
+  }
+  if n > run {
+    out.write(raw[run..n])
+  }
+  out.freeze().to_str_lossy()
+}
+
+fn append_hex16(var out: BytesBuilder, x: Int) {
+  out.write_byte(HEX_CHARS[(x >> 12) & 0xF])
+  out.write_byte(HEX_CHARS[(x >> 8) & 0xF])
+  out.write_byte(HEX_CHARS[(x >> 4) & 0xF])
+  out.write_byte(HEX_CHARS[x & 0xF])
+}
+
+/// Appends `s` encoded as a valid JSON string (including surrounding quotes) to `out`.
+///
+/// When `escape_html` is `true` (the default, matching `tidwall/gjson`), `<`, `>`,
+/// and `&` are escaped as `\u003c`, `\u003e`, and `\u0026`.
+pub fn append_json_string(var out: BytesBuilder, s: Str, escape_html: Bool = true) {
+  append_json_bytes(out, s.bytes(), escape_html: escape_html)
+}
+
+/// Appends raw bytes `b` encoded as a valid JSON string (including surrounding quotes) to `out`.
+///
+/// Invalid UTF-8 sequences are replaced with U+FFFD (`\xef\xbf\xbd`), matching Go's `AppendJSONString`.
+pub fn append_json_bytes(var out: BytesBuilder, b: Bytes, escape_html: Bool = true) {
+  out.write_byte('"')
+  let n = b.len()
+  var i = 0
+  while i < n {
+    let c = b[i]
+    if c < ' ' {
+      out.write_byte('\\')
+      if c == UInt8(8) {
+        out.write_byte('b')
+      } else if c == UInt8(12) {
+        out.write_byte('f')
+      } else if c == '\n' {
+        out.write_byte('n')
+      } else if c == '\r' {
+        out.write_byte('r')
+      } else if c == '\t' {
+        out.write_byte('t')
+      } else {
+        out.write_byte('u')
+        append_hex16(out, Int(c))
+      }
+    } else if c == '>' || c == '<' || c == '&' {
+      if escape_html {
+        out.write(b"\\u")
+        append_hex16(out, Int(c))
+      } else {
+        out.write_byte(c)
+      }
+    } else if c == '\\' {
+      out.write(b"\\\\")
+    } else if c == '"' {
+      out.write(b"\\\"")
+    } else if c > UInt8(127) {
+      let (r, w) = b.decode_rune(i)
+      if w == 0 {
+        break
+      }
+      if r == '\u{FFFD}' && w == 1 {
+        out.write(b"\xef\xbf\xbd")
+      } else if r == '\u{2028}' || r == '\u{2029}' {
+        out.write(b"\\u202")
+        out.write_byte(HEX_CHARS[Int(r) & 0xF])
+      } else {
+        out.write(b[i..(i + w)])
+      }
+      i += w - 1
+    } else {
+      out.write_byte(c)
+    }
+    i += 1
+  }
+  out.write_byte('"')
+}
+
+/// Returns `s` encoded as a JSON string literal (including quotes).
+pub fn json_string(s: Str, escape_html: Bool = true) -> Str {
+  var out = BytesBuilder.with_capacity(s.len() + 2)
+  append_json_string(out, s, escape_html: escape_html)
+  out.freeze().to_str_lossy()
+}
+
+fn parse_uint(s0: Str) -> UInt64? {
+  var s = s0
+  while s.len() == 0 || s.len() >= 20 {
+    let sb = s.bytes()
+    if sb.len() > 0 && sb[0] == '0' {
+      if sb.len() == 1 {
+        return Some(UInt64(0))
+      }
+      s = s[1..]
+      continue
+    }
+    if sb.len() == 20 {
+      for j in 0..sb.len() {
+        if sb[j] < '0' || sb[j] > '9' {
+          return None
+        }
+      }
+      if s > "18446744073709551615" {
+        return Some(UInt64.max)
+      }
+    } else {
+      return None
+    }
+    break
+  }
+  let sb = s.bytes()
+  var n = UInt64(0)
+  for i in 0..sb.len() {
+    let c = sb[i]
+    if c < '0' || c > '9' {
+      return None
+    }
+    n = n * UInt64(10) + UInt64(Int(c) - Int('0'))
+  }
+  Some(n)
+}
+
+fn parse_int(s0: Str) -> Int? {
+  var s = s0
+  var sign = false
+  let sb = s.bytes()
+  if sb.len() > 0 && sb[0] == '-' {
+    sign = true
+    s = s[1..]
+  }
+  let n = parse_uint(s)?
+  let abs_min_int: UInt64 = 9223372036854775808
+  if sign {
+    if n >= abs_min_int {
+      return Some(Int.min)
+    }
+    return Some(-Int(n))
+  }
+  if n > UInt64(9223372036854775807) {
+    return Some(Int.max)
+  }
+  Some(Int(n))
+}
+
+fn safe_int(f: Float) -> Int? {
+  if f.is_nan() || f < -9007199254740991.0 || f > 9007199254740991.0 {
+    return None
+  }
+  Some(Int(f))
+}
+
+fn f2u(f: Float) -> UInt64 {
+  if f.is_nan() || f < 0.0 {
+    return UInt64(0)
+  }
+  if f >= 18446744073709551616.0 {
+    return UInt64.max
+  }
+  UInt64(f)
+}
+
+fn f2i(f: Float) -> Int {
+  if f.is_nan() {
+    return 0
+  }
+  if f >= 9223372036854775808.0 {
+    return Int.max
+  }
+  if f < -9223372036854775808.0 {
+    return Int.min
+  }
+  Int(f)
+}
+
+fn is_even_backslashes(b: Bytes, quote_idx: Int, content_start: Int) -> Bool {
+  if quote_idx <= content_start || b[quote_idx - 1] != '\\' {
+    return false
+  }
+  var n = 0
+  var j = quote_idx - 2
+  while j >= content_start {
+    if b[j] != '\\' {
+      break
+    }
+    n += 1
+    j -= 1
+  }
+  (n & 1) == 0
+}
+
+fn squash_end(b: Bytes, start: Int) -> Int {
+  let n = b.len()
+  if start >= n {
+    return n
+  }
+  var i = start
+  var depth = 0
+  if b[i] != '"' {
+    i = start + 1
+    depth = 1
+  }
+  while i < n {
+    let c = b[i]
+    if c >= '"' && c <= '}' {
+      if c == '"' {
+        i += 1
+        let s2 = i
+        while i < n {
+          if b[i] > '\\' {
+            i += 1
+            continue
+          }
+          if b[i] == '"' {
+            if is_even_backslashes(b, i, s2) {
+              i += 1
+              continue
+            }
+            break
+          }
+          i += 1
+        }
+        if depth == 0 {
+          if i >= n {
+            return n
+          }
+          return i + 1
+        }
+      } else if c == '{' || c == '[' || c == '(' {
+        depth += 1
+      } else if c == '}' || c == ']' || c == ')' {
+        depth -= 1
+        if depth == 0 {
+          return i + 1
+        }
+      }
+    }
+    i += 1
+  }
+  n
+}
+
+fn squash(s: Str) -> Str {
+  let b = s.bytes()
+  let end = squash_end(b, 0)
+  b[0..end].to_str_lossy()
+}
+
+fn parse_squash(b: Bytes, start: Int) -> (Int, Str) {
+  let n = b.len()
+  var i = start + 1
+  var depth = 1
+  while i < n {
+    let c = b[i]
+    if c == '"' {
+      i += 1
+      let s2 = i
+      while i < n {
+        if b[i] > '\\' || b[i] != '"' {
+          i += 1
+          continue
+        }
+        if is_even_backslashes(b, i, s2) {
+          i += 1
+          continue
+        }
+        break
+      }
+    } else if c == '{' || c == '[' || c == '(' {
+      depth += 1
+    } else if c == '}' || c == ']' || c == ')' {
+      depth -= 1
+      if depth == 0 {
+        i += 1
+        return (i, b[start..i].to_str_lossy())
+      }
+    }
+    i += 1
+  }
+  (i, b[start..n].to_str_lossy())
+}
+
+fn to_num(b: Bytes, start: Int) -> (Str, Float) {
+  let n = b.len()
+  var i = start + 1
+  while i < n {
+    let c = b[i]
+    if c <= '-' {
+      if c <= ' ' || c == ',' {
+        let raw = b[start..i].to_str_lossy()
+        return (raw, Float.parse(raw) ?? 0.0)
+      }
+    } else if c == ']' || c == '}' {
+      let raw = b[start..i].to_str_lossy()
+      return (raw, Float.parse(raw) ?? 0.0)
+    }
+    i += 1
+  }
+  let raw = b[start..n].to_str_lossy()
+  (raw, Float.parse(raw) ?? 0.0)
+}
+
+fn to_lit(b: Bytes, start: Int) -> Str {
+  let n = b.len()
+  var i = start + 1
+  while i < n {
+    let c = b[i]
+    if c < 'a' || c > 'z' {
+      return b[start..i].to_str_lossy()
+    }
+    i += 1
+  }
+  b[start..n].to_str_lossy()
+}
+
+fn to_str(b: Bytes, start: Int) -> (Str, Str) {
+  let n = b.len()
+  var i = start + 1
+  while i < n {
+    let c = b[i]
+    if c > '\\' {
+      i += 1
+      continue
+    }
+    if c == '"' {
+      return (b[start..(i + 1)].to_str_lossy(), b[(start + 1)..i].to_str_lossy())
+    }
+    if c == '\\' {
+      i += 1
+      while i < n {
+        if b[i] > '\\' {
+          i += 1
+          continue
+        }
+        if b[i] == '"' {
+          if is_even_backslashes(b, i, start + 1) {
+            i += 1
+            continue
+          }
+          return (b[start..(i + 1)].to_str_lossy(), unescape(b[(start + 1)..i]))
+        }
+        i += 1
+      }
+      let end = if i + 1 < n { i + 1 } else { i }
+      return (b[start..end].to_str_lossy(), unescape(b[(start + 1)..i]))
+    }
+    i += 1
+  }
+  (b[start..n].to_str_lossy(), b[(start + 1)..n].to_str_lossy())
+}
+
+fn parse_string(b: Bytes, start: Int) -> (Int, Str, Bool, Bool) {
+  let n = b.len()
+  var i = start
+  while i < n {
+    let c = b[i]
+    if c > '\\' {
+      i += 1
+      continue
+    }
+    if c == '"' {
+      return (i + 1, b[(start - 1)..(i + 1)].to_str_lossy(), false, true)
+    }
+    if c == '\\' {
+      i += 1
+      while i < n {
+        if b[i] > '\\' {
+          i += 1
+          continue
+        }
+        if b[i] == '"' {
+          if is_even_backslashes(b, i, start) {
+            i += 1
+            continue
+          }
+          return (i + 1, b[(start - 1)..(i + 1)].to_str_lossy(), true, true)
+        }
+        i += 1
+      }
+      break
+    }
+    i += 1
+  }
+  (i, b[(start - 1)..n].to_str_lossy(), false, false)
+}
+
+fn parse_number(b: Bytes, start: Int) -> (Int, Str) {
+  let n = b.len()
+  var i = start + 1
+  while i < n {
+    let c = b[i]
+    if c <= ' ' || c == ',' || c == ']' || c == '}' {
+      return (i, b[start..i].to_str_lossy())
+    }
+    i += 1
+  }
+  (i, b[start..n].to_str_lossy())
+}
+
+fn parse_literal(b: Bytes, start: Int) -> (Int, Str) {
+  let n = b.len()
+  var i = start + 1
+  while i < n {
+    let c = b[i]
+    if c < 'a' || c > 'z' {
+      return (i, b[start..i].to_str_lossy())
+    }
+    i += 1
+  }
+  (i, b[start..n].to_str_lossy())
+}
+
+fn parse_any(b: Bytes, start: Int, hit: Bool) -> (Int, Res, Bool) {
+  let n = b.len()
+  var i = start
+  while i < n {
+    let c = b[i]
+    if c == '{' || c == '[' {
+      let s = i
+      let (next_i, val) = parse_squash(b, i)
+      if hit {
+        return (next_i, Res{kind: Type.Json, raw: val, index: s}, true)
+      }
+      return (next_i, Res{}, true)
+    }
+    if c <= ' ' {
+      i += 1
+      continue
+    }
+    if c == '"' {
+      let (next_i, val, vesc, ok) = parse_string(b, i + 1)
+      if !ok {
+        return (next_i, Res{}, false)
+      }
+      if hit {
+        let vb = val.bytes()
+        let str_val = if vesc {
+          unescape(vb[1..(vb.len() - 1)])
+        } else {
+          vb[1..(vb.len() - 1)].to_str_lossy()
+        }
+        return (next_i, Res{kind: Type.String, raw: val, str_val: str_val}, true)
+      }
+      return (next_i, Res{}, true)
+    }
+    if c == 'n' || c == 't' || c == 'f' {
+      let (next_i, val) = parse_literal(b, i)
+      if hit {
+        let kind = if c == 't' {
+          Type.True
+        } else if c == 'f' {
+          Type.False
+        } else {
+          Type.Null
+        }
+        return (next_i, Res{kind: kind, raw: val}, true)
+      }
+      i = next_i
+      continue
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+      let (next_i, val) = parse_number(b, i)
+      if hit {
+        let num = Float.parse(val) ?? 0.0
+        return (next_i, Res{kind: Type.Number, raw: val, num: num}, true)
+      }
+      return (next_i, Res{}, true)
+    }
+    i += 1
+  }
+  (i, Res{}, false)
+}
+
+/// Parses `json` and returns the top-level `Res` value without validating syntax.
+pub fn parse(json: Str) -> Res {
+  parse_bytes(json.bytes())
+}
+
+/// Parses `json` bytes and returns the top-level `Res` value without validating syntax.
+pub fn parse_bytes(json: Bytes) -> Res {
+  let n = json.len()
+  var value = Res{}
+  var i = 0
+  while i < n {
+    let c = json[i]
+    if c == '{' || c == '[' {
+      value.kind = Type.Json
+      value.raw = json[i..n].to_str_lossy()
+      break
+    }
+    if c <= ' ' {
+      i += 1
+      continue
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+      let (raw, num) = to_num(json, i)
+      value.kind = Type.Number
+      value.raw = raw
+      value.num = num
+    } else if c == 'n' {
+      value.kind = Type.Null
+      value.raw = to_lit(json, i)
+    } else if c == 't' {
+      value.kind = Type.True
+      value.raw = to_lit(json, i)
+    } else if c == 'f' {
+      value.kind = Type.False
+      value.raw = to_lit(json, i)
+    } else if c == '"' {
+      let (raw, str_val) = to_str(json, i)
+      value.kind = Type.String
+      value.raw = raw
+      value.str_val = str_val
+    } else {
+      return Res{}
+    }
+    break
+  }
+  if value.exists() {
+    value.index = i
+  }
+  value
+}
+
+/// Iterates through lines of JSON in JSON Lines format (`http://jsonlines.org/`).
+///
+/// Iteration stops early if `iterator` returns `false`.
+pub fn for_each_line[fx: Effects](json: Str, iterator: fn(Res) -> Bool uses fx) uses fx {
+  let b = json.bytes()
+  var i = 0
+  while true {
+    let (next_i, res, _) = parse_any(b, i, true)
+    i = next_i
+    if !res.exists() {
+      break
+    }
+    if !iterator(res) {
+      return ()
+    }
+  }
+}
+
+struct EntryIter {
+  b: Bytes
+  base_index: Int
+  indexes: List[Int]
+  i: Int
+  obj: Bool
+  key: Res
+  idx: Int
+  single: Bool
+  single_val: Res
+  done: Bool
+}
+
+fn new_entry_iter(r: Res) -> EntryIter {
+  if !r.exists() {
+    return EntryIter{
+      b: b"",
+      base_index: 0,
+      indexes: [],
+      i: 0,
+      obj: false,
+      key: Res{},
+      idx: 0,
+      single: false,
+      single_val: Res{},
+      done: true,
+    }
+  }
+  if r.kind != Type.Json {
+    return EntryIter{
+      b: b"",
+      base_index: 0,
+      indexes: [],
+      i: 0,
+      obj: false,
+      key: Res{},
+      idx: 0,
+      single: true,
+      single_val: r,
+      done: false,
+    }
+  }
+  let b = r.raw.bytes()
+  let n = b.len()
+  var i = 0
+  var obj = false
+  var key = Res{}
+  var found = false
+  while i < n {
+    let c = b[i]
+    if c == '{' {
+      i += 1
+      key.kind = Type.String
+      obj = true
+      found = true
+      break
+    }
+    if c == '[' {
+      i += 1
+      key.kind = Type.Number
+      key.num = -1.0
+      found = true
+      break
+    }
+    if c > ' ' {
+      break
+    }
+    i += 1
+  }
+  EntryIter{
+    b: b,
+    base_index: r.index,
+    indexes: r.indexes,
+    i: i,
+    obj: obj,
+    key: key,
+    idx: 0,
+    single: false,
+    single_val: Res{},
+    done: !found,
+  }
+}
+
+fn (var it: EntryIter) next() -> (Res, Res)? {
+  if it.done {
+    return None
+  }
+  if it.single {
+    it.done = true
+    return Some((Res{}, it.single_val))
+  }
+  let n = it.b.len()
+  if it.i >= n {
+    it.done = true
+    return None
+  }
+  if it.obj {
+    var found_key = false
+    while it.i < n {
+      if it.b[it.i] == '"' {
+        let s = it.i
+        let (next_i, k_raw, kesc, ok) = parse_string(it.b, s + 1)
+        if !ok {
+          it.done = true
+          return None
+        }
+        it.i = next_i
+        let kb = k_raw.bytes()
+        it.key.str_val = if kesc {
+          unescape(kb[1..(kb.len() - 1)])
+        } else {
+          kb[1..(kb.len() - 1)].to_str_lossy()
+        }
+        it.key.raw = k_raw
+        it.key.index = s + it.base_index
+        found_key = true
+        break
+      }
+      it.i += 1
+    }
+    if !found_key {
+      it.done = true
+      return None
+    }
+  } else {
+    it.key.num += 1.0
+  }
+  while it.i < n {
+    let c = it.b[it.i]
+    if c <= ' ' || c == ',' || c == ':' {
+      it.i += 1
+      continue
+    }
+    break
+  }
+  let s = it.i
+  let (next_i2, mut_val, ok2) = parse_any(it.b, s, true)
+  if !ok2 {
+    it.done = true
+    return None
+  }
+  var val = mut_val
+  it.i = next_i2
+  if !it.indexes.is_empty() {
+    if it.idx < it.indexes.len() {
+      val.index = it.indexes[it.idx]
+    }
+  } else {
+    val.index = s + it.base_index
+  }
+  it.idx += 1
+  Some((it.key, val))
+}
+
+/// Iterates over entries of an object (passing `(key, value)`), elements of an
+/// array (passing `(index_res, value)`), or the scalar itself once.
+///
+/// Iteration stops if `iterator` returns `false`.
+pub fn (r: Res) for_each[fx: Effects](iterator: fn(Res, Res) -> Bool uses fx) uses fx {
+  var it = new_entry_iter(r)
+  for (k, v) in it {
+    if !iterator(k, v) {
+      return ()
+    }
+  }
+}
+
+struct ArrayOrMapRes {
+  a: List[Res]
+  ai: List[Value?]
+  o: Map[Str, Res]
+  oi: Map[Str, Value?]
+  vc: UInt8
+}
+
+/// Returns the elements of a JSON array, `[]` for null/missing, or `[r]` for non-arrays.
+pub fn (r: Res) array() -> List[Res] {
+  if r.kind == Type.Null {
+    return []
+  }
+  if !r.is_array() {
+    return [r]
+  }
+  r.array_or_map('[', false).a
+}
+
+/// Returns the members of a JSON object as `Map[Str, Res]`, or an empty map if not an object.
+pub fn (r: Res) map() -> Map[Str, Res] {
+  if r.kind != Type.Json {
+    return {}
+  }
+  r.array_or_map('{', false).o
+}
+
+/// Returns a decoded dynamic `Value?` (`None` for JSON `null`, missing, or invalid JSON).
+pub fn (r: Res) value() -> Value? {
+  if r.kind == Type.String {
+    return Some(Value.Str(r.str_val))
+  }
+  match r.kind {
+    Type.Null => None
+    Type.False => Some(Value.Bool(false))
+    Type.True => Some(Value.Bool(true))
+    Type.Number => Some(Value.Num(r.num))
+    Type.String => Some(Value.Str(r.str_val))
+    Type.Json => {
+      let am = r.array_or_map(UInt8(0), true)
+      if am.vc == '{' {
+        return Some(Value.Object(am.oi))
+      }
+      if am.vc == '[' {
+        return Some(Value.Array(am.ai))
+      }
+      None
+    }
+  }
+}
+
+fn (r: Res) array_or_map(vc0: UInt8, valueize: Bool) -> ArrayOrMapRes {
+  let b = r.raw.bytes()
+  let n = b.len()
+  var i = 0
+  var vc = vc0
+  var a: List[Res] = []
+  var ai: List[Value?] = []
+  var o: Map[Str, Res] = {}
+  var oi: Map[Str, Value?] = {}
+  var found_open = false
+  if vc == UInt8(0) {
+    while i < n {
+      let c = b[i]
+      if c == '{' || c == '[' {
+        vc = c
+        i += 1
+        found_open = true
+        break
+      }
+      if c > ' ' {
+        break
+      }
+      i += 1
+    }
+  } else {
+    while i < n {
+      let c = b[i]
+      if c == vc {
+        i += 1
+        found_open = true
+        break
+      }
+      if c > ' ' {
+        break
+      }
+      i += 1
+    }
+  }
+  if found_open {
+    var count = 0
+    var key = Res{}
+    while i < n {
+      let c = b[i]
+      if c <= ' ' {
+        i += 1
+        continue
+      }
+      if c == ']' || c == '}' {
+        break
+      }
+      var val = Res{}
+      if c == '{' || c == '[' {
+        val.kind = Type.Json
+        let end = squash_end(b, i)
+        val.raw = b[i..end].to_str_lossy()
+      } else if c == 'n' {
+        val.kind = Type.Null
+        val.raw = to_lit(b, i)
+      } else if c == 't' {
+        val.kind = Type.True
+        val.raw = to_lit(b, i)
+      } else if c == 'f' {
+        val.kind = Type.False
+        val.raw = to_lit(b, i)
+      } else if c == '"' {
+        val.kind = Type.String
+        (val.raw, val.str_val) = to_str(b, i)
+      } else if (c >= '0' && c <= '9') || c == '-' {
+        val.kind = Type.Number
+        (val.raw, val.num) = to_num(b, i)
+      } else {
+        i += 1
+        continue
+      }
+      val.index = i + r.index
+      i += val.raw.len()
+      if vc == '{' {
+        if (count & 1) == 0 {
+          key = val
+        } else if valueize {
+          if !oi.contains(key.str_val) {
+            oi.put(key.str_val, val.value())
+          }
+        } else {
+          if !o.contains(key.str_val) {
+            o.put(key.str_val, val)
+          }
+        }
+        count += 1
+      } else if valueize {
+        ai.push(val.value())
+      } else {
+        a.push(val)
+      }
+    }
+  }
+  if !r.indexes.is_empty() {
+    if r.indexes.len() != a.len() {
+      for k in 0..a.len() {
+        var elem = a[k]
+        elem.index = 0
+        a.set(k, elem)
+      }
+    } else {
+      for k in 0..a.len() {
+        var elem = a[k]
+        elem.index = r.indexes[k]
+        a.set(k, elem)
+      }
+    }
+  }
+  ArrayOrMapRes{a: a, ai: ai, o: o, oi: oi, vc: vc}
+}

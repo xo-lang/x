@@ -1,0 +1,544 @@
+// MessagePack Encoder and top-level marshaling helpers,
+// ported from vmihailenco/msgpack/v5.
+
+/// Stateful MessagePack encoder writing wire bytes into a `BytesBuilder`.
+pub struct Encoder {
+  /// Accumulated encoded bytes.
+  out: BytesBuilder
+  /// Encode integer values in the smallest MessagePack representation.
+  pub use_compact_ints: Bool
+  /// Encode integral floating-point values as integers when lossless.
+  pub use_compact_floats: Bool
+  /// Sort map entries deterministically by key before encoding.
+  pub sort_map_keys: Bool
+}
+
+/// Creates a new `Encoder` with configurable compactness and map-key sorting.
+pub fn new_encoder(compact_ints: Bool = true, compact_floats: Bool = false, sort_map_keys: Bool = false) -> Encoder {
+  Encoder{out: BytesBuilder.new(), use_compact_ints: compact_ints, use_compact_floats: compact_floats, sort_map_keys: sort_map_keys}
+}
+
+/// Enables or disables compact integer encoding when encoding typed integers via `*_cond` or `MsgValue`.
+pub fn (var e: Encoder) set_use_compact_ints(on: Bool) {
+  e.use_compact_ints = on
+}
+
+/// Enables or disables compact integer encoding for integral floats.
+pub fn (var e: Encoder) set_use_compact_floats(on: Bool) {
+  e.use_compact_floats = on
+}
+
+/// Enables or disables deterministic sorting of map keys in `encode_value`.
+pub fn (var e: Encoder) set_sort_map_keys(on: Bool) {
+  e.sort_map_keys = on
+}
+
+/// Returns the encoded bytes accumulated so far without resetting the encoder.
+pub fn (e: Encoder) bytes() -> Bytes {
+  e.out.freeze()
+}
+
+/// Returns the encoded bytes accumulated so far and resets the encoder buffer.
+pub fn (var e: Encoder) freeze() -> Bytes {
+  let b = e.out
+  e.out = BytesBuilder.new()
+  b.freeze()
+}
+
+/// Discards any buffered output while keeping encoder configuration flags.
+pub fn (var e: Encoder) reset() {
+  e.out = BytesBuilder.new()
+}
+
+/// Returns the number of bytes written to the encoder so far.
+pub fn (e: Encoder) len() -> Int {
+  e.out.len()
+}
+
+/// Encodes MessagePack `nil`.
+pub fn (var e: Encoder) encode_nil() {
+  e.out.write_byte(NIL)
+}
+
+/// Encodes a boolean value (`true` or `false`).
+pub fn (var e: Encoder) encode_bool(v: Bool) {
+  e.out.write_byte(if v { TRUE } else { FALSE })
+}
+
+/// Encodes a `UInt8` in 2 bytes with explicit `UINT8` tag.
+pub fn (var e: Encoder) encode_uint8(v: UInt8) {
+  e.out.write_byte(UINT8)
+  e.out.write_byte(v)
+}
+
+/// Encodes a `UInt8` compactly if `use_compact_ints` is set, else with `UINT8`.
+pub fn (var e: Encoder) encode_uint8_cond(v: UInt8) {
+  if e.use_compact_ints {
+    e.encode_uint(UInt64(v))
+  } else {
+    e.encode_uint8(v)
+  }
+}
+
+/// Encodes a `UInt16` in 3 bytes with explicit `UINT16` tag.
+pub fn (var e: Encoder) encode_uint16(v: UInt16) {
+  e.out.write_byte(UINT16)
+  e.out.write_be(Int(v), 2)
+}
+
+/// Encodes a `UInt16` compactly if `use_compact_ints` is set, else with `UINT16`.
+pub fn (var e: Encoder) encode_uint16_cond(v: UInt16) {
+  if e.use_compact_ints {
+    e.encode_uint(UInt64(v))
+  } else {
+    e.encode_uint16(v)
+  }
+}
+
+/// Encodes a `UInt32` in 5 bytes with explicit `UINT32` tag.
+pub fn (var e: Encoder) encode_uint32(v: UInt32) {
+  e.out.write_byte(UINT32)
+  e.out.write_be(Int(v), 4)
+}
+
+/// Encodes a `UInt32` compactly if `use_compact_ints` is set, else with `UINT32`.
+pub fn (var e: Encoder) encode_uint32_cond(v: UInt32) {
+  if e.use_compact_ints {
+    e.encode_uint(UInt64(v))
+  } else {
+    e.encode_uint32(v)
+  }
+}
+
+/// Encodes a `UInt64` in 9 bytes with explicit `UINT64` tag.
+pub fn (var e: Encoder) encode_uint64(v: UInt64) {
+  e.out.write_byte(UINT64)
+  e.out.write_be(v.to_bits(), 8)
+}
+
+/// Encodes a `UInt64` compactly if `use_compact_ints` is set, else with `UINT64`.
+pub fn (var e: Encoder) encode_uint64_cond(v: UInt64) {
+  if e.use_compact_ints {
+    e.encode_uint(v)
+  } else {
+    e.encode_uint64(v)
+  }
+}
+
+/// Encodes an `Int8` in 2 bytes with explicit `INT8` tag.
+pub fn (var e: Encoder) encode_int8(v: Int8) {
+  e.out.write_byte(INT8)
+  e.out.write_byte(UInt8.wrapping_from(Int(v)))
+}
+
+/// Encodes an `Int8` compactly if `use_compact_ints` is set, else with `INT8`.
+pub fn (var e: Encoder) encode_int8_cond(v: Int8) {
+  if e.use_compact_ints {
+    e.encode_int(Int(v))
+  } else {
+    e.encode_int8(v)
+  }
+}
+
+/// Encodes an `Int16` in 3 bytes with explicit `INT16` tag.
+pub fn (var e: Encoder) encode_int16(v: Int16) {
+  e.out.write_byte(INT16)
+  e.out.write_be(Int(v), 2)
+}
+
+/// Encodes an `Int16` compactly if `use_compact_ints` is set, else with `INT16`.
+pub fn (var e: Encoder) encode_int16_cond(v: Int16) {
+  if e.use_compact_ints {
+    e.encode_int(Int(v))
+  } else {
+    e.encode_int16(v)
+  }
+}
+
+/// Encodes an `Int32` in 5 bytes with explicit `INT32` tag.
+pub fn (var e: Encoder) encode_int32(v: Int32) {
+  e.out.write_byte(INT32)
+  e.out.write_be(Int(v), 4)
+}
+
+/// Encodes an `Int32` compactly if `use_compact_ints` is set, else with `INT32`.
+pub fn (var e: Encoder) encode_int32_cond(v: Int32) {
+  if e.use_compact_ints {
+    e.encode_int(Int(v))
+  } else {
+    e.encode_int32(v)
+  }
+}
+
+/// Encodes an `Int64` in 9 bytes with explicit `INT64` tag.
+pub fn (var e: Encoder) encode_int64(v: Int64) {
+  e.out.write_byte(INT64)
+  e.out.write_be(Int(v), 8)
+}
+
+/// Encodes an `Int64` compactly if `use_compact_ints` is set, else with `INT64`.
+pub fn (var e: Encoder) encode_int64_cond(v: Int64) {
+  if e.use_compact_ints {
+    e.encode_int(Int(v))
+  } else {
+    e.encode_int64(v)
+  }
+}
+
+/// Encodes an unsigned 64-bit integer in the smallest MessagePack representation (1, 2, 3, 5, or 9 bytes).
+pub fn (var e: Encoder) encode_uint(v: UInt64) {
+  let bits = v.to_bits()
+  if bits < 0 {
+    e.encode_uint64(v)
+  } else if bits <= 127 {
+    e.out.write_byte(UInt8(bits))
+  } else if bits <= 255 {
+    e.encode_uint8(UInt8(bits))
+  } else if bits <= 65535 {
+    e.encode_uint16(UInt16(bits))
+  } else if bits <= 4294967295 {
+    e.encode_uint32(UInt32(bits))
+  } else {
+    e.encode_uint64(v)
+  }
+}
+
+/// Encodes a signed integer in the smallest MessagePack representation (1, 2, 3, 5, or 9 bytes).
+pub fn (var e: Encoder) encode_int(v: Int) {
+  if v >= 0 {
+    e.encode_uint(UInt64.from_bits(v))
+    return
+  }
+  if v >= -32 {
+    e.out.write_byte(UInt8.wrapping_from(v))
+  } else if v >= -128 {
+    e.encode_int8(Int8(v))
+  } else if v >= -32768 {
+    e.encode_int16(Int16(v))
+  } else if v >= -2147483648 {
+    e.encode_int32(Int32(v))
+  } else {
+    e.encode_int64(Int64(v))
+  }
+}
+
+/// Encodes a `Float32`, or a compact integer if `use_compact_floats` is set and lossless.
+pub fn (var e: Encoder) encode_float32(v: Float32) {
+  let f = Float(v)
+  if e.use_compact_floats && !f.is_nan() && !f.is_inf() && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+    let i = Int(f)
+    if Float32(i) == v {
+      e.encode_int(i)
+      return
+    }
+  }
+  e.out.write_byte(FLOAT32)
+  e.out.write_be(Int(v.to_bits()), 4)
+}
+
+/// Encodes a 64-bit `Float`, or a compact integer if `use_compact_floats` is set and lossless.
+pub fn (var e: Encoder) encode_float64(v: Float) {
+  if e.use_compact_floats && !v.is_nan() && !v.is_inf() && v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
+    let i = Int(v)
+    if Float(i) == v {
+      e.encode_int(i)
+      return
+    }
+  }
+  e.out.write_byte(FLOAT64)
+  e.out.write_be(v.to_bits(), 8)
+}
+
+fn (var e: Encoder) write_str_len_unchecked(n: Int) {
+  if n < 32 {
+    e.out.write_byte(UInt8(Int(FIX_STR_LOW) | n))
+  } else if n < 256 {
+    e.out.write_byte(STR8)
+    e.out.write_byte(UInt8(n))
+  } else if n <= 65535 {
+    e.out.write_byte(STR16)
+    e.out.write_be(n, 2)
+  } else {
+    e.out.write_byte(STR32)
+    e.out.write_be(n, 4)
+  }
+}
+
+fn (var e: Encoder) write_bytes_len_unchecked(n: Int) {
+  if n < 256 {
+    e.out.write_byte(BIN8)
+    e.out.write_byte(UInt8(n))
+  } else if n <= 65535 {
+    e.out.write_byte(BIN16)
+    e.out.write_be(n, 2)
+  } else {
+    e.out.write_byte(BIN32)
+    e.out.write_be(n, 4)
+  }
+}
+
+/// Encodes a MessagePack string length header for `n` bytes.
+pub fn (var e: Encoder) encode_str_len(n: Int) -> () ! DecodeError {
+  if n < 0 || n > 4294967295 {
+    return Err(DecodeError.Overflow(ctx: "string length ${n} out of uint32 range"))
+  }
+  e.write_str_len_unchecked(n)
+  Ok(())
+}
+
+/// Encodes a MessagePack binary length header for `n` bytes.
+pub fn (var e: Encoder) encode_bytes_len(n: Int) -> () ! DecodeError {
+  if n < 0 || n > 4294967295 {
+    return Err(DecodeError.Overflow(ctx: "bytes length ${n} out of uint32 range"))
+  }
+  e.write_bytes_len_unchecked(n)
+  Ok(())
+}
+
+/// Encodes a UTF-8 string using fixstr, str8, str16, or str32.
+pub fn (var e: Encoder) encode_str(s: Str) {
+  e.write_str_len_unchecked(s.len())
+  e.out.write_str(s)
+}
+
+/// Encodes a `Bytes` slice using bin8, bin16, or bin32.
+pub fn (var e: Encoder) encode_bytes(b: Bytes) {
+  e.write_bytes_len_unchecked(b.len())
+  e.out.write(b)
+}
+
+/// Encodes a MessagePack array length header for `n` elements.
+pub fn (var e: Encoder) encode_array_len(n: Int) -> () ! DecodeError {
+  if n < 0 || n > 4294967295 {
+    return Err(DecodeError.Overflow(ctx: "array length ${n} out of uint32 range"))
+  }
+  if n < 16 {
+    e.out.write_byte(UInt8(Int(FIX_ARRAY_LOW) | n))
+  } else if n <= 65535 {
+    e.out.write_byte(ARRAY16)
+    e.out.write_be(n, 2)
+  } else {
+    e.out.write_byte(ARRAY32)
+    e.out.write_be(n, 4)
+  }
+  Ok(())
+}
+
+/// Encodes a MessagePack map length header for `n` key-value pairs.
+pub fn (var e: Encoder) encode_map_len(n: Int) -> () ! DecodeError {
+  if n < 0 || n > 4294967295 {
+    return Err(DecodeError.Overflow(ctx: "map length ${n} out of uint32 range"))
+  }
+  if n < 16 {
+    e.out.write_byte(UInt8(Int(FIX_MAP_LOW) | n))
+  } else if n <= 65535 {
+    e.out.write_byte(MAP16)
+    e.out.write_be(n, 2)
+  } else {
+    e.out.write_byte(MAP32)
+    e.out.write_be(n, 4)
+  }
+  Ok(())
+}
+
+/// Encodes a MessagePack extension header for `tag` and `len` payload bytes.
+pub fn (var e: Encoder) encode_ext_header(tag: Int8, len: Int) -> () ! DecodeError {
+  if len < 0 || len > 4294967295 {
+    return Err(DecodeError.InvalidExtLen(len: len))
+  }
+  match len {
+    1 => e.out.write_byte(FIX_EXT1)
+    2 => e.out.write_byte(FIX_EXT2)
+    4 => e.out.write_byte(FIX_EXT4)
+    8 => e.out.write_byte(FIX_EXT8)
+    16 => e.out.write_byte(FIX_EXT16)
+    _ => if len <= 255 {
+      e.out.write_byte(EXT8)
+      e.out.write_byte(UInt8(len))
+    } else if len <= 65535 {
+      e.out.write_byte(EXT16)
+      e.out.write_be(len, 2)
+    } else {
+      e.out.write_byte(EXT32)
+      e.out.write_be(len, 4)
+    }
+  }
+  e.out.write_byte(UInt8.wrapping_from(Int(tag)))
+  Ok(())
+}
+
+/// Encodes a MessagePack extension value (`tag` plus raw `data`).
+pub fn (var e: Encoder) encode_ext(tag: Int8, data: Bytes) -> () ! DecodeError {
+  e.encode_ext_header(tag, data.len())?
+  e.out.write(data)
+  Ok(())
+}
+
+/// Encodes a MessagePack Timestamp extension (type -1) in 4, 8, or 12 payload bytes.
+pub fn (var e: Encoder) encode_timestamp(sec: Int64, nsec: Int32) -> () ! DecodeError {
+  let ns = Int(nsec)
+  if ns < 0 || ns > 999999999 {
+    return Err(DecodeError.InvalidTimestamp(msg: "nanoseconds ${ns} out of range 0..999999999"))
+  }
+  let s = Int(sec)
+  if s >= 0 && s < 17179869184 {
+    let data = ns.wrapping_shl(34) | s
+    if data.shr_logical(32) == 0 {
+      e.encode_ext_header(TIME_EXT_ID, 4)?
+      e.out.write_be(data, 4)
+      return Ok(())
+    }
+    e.encode_ext_header(TIME_EXT_ID, 8)?
+    e.out.write_be(data, 8)
+    return Ok(())
+  }
+  e.encode_ext_header(TIME_EXT_ID, 12)?
+  e.out.write_be(ns, 4)
+  e.out.write_be(s, 8)
+  Ok(())
+}
+
+/// Encodes a `Time` instant as a MessagePack Timestamp extension (type -1).
+pub fn (var e: Encoder) encode_time(t: Time) -> () ! DecodeError {
+  e.encode_timestamp(Int64(t.unix()), Int32(t.nanosecond()))
+}
+
+fn value_rank(v: MsgValue) -> Int {
+  match v {
+    MsgValue.Nil => 0
+    MsgValue.Bool(_) => 1
+    MsgValue.Int(_) => 2
+    MsgValue.UInt(_) => 3
+    MsgValue.Float32(_) => 4
+    MsgValue.Float64(_) => 5
+    MsgValue.Str(_) => 6
+    MsgValue.Bin(_) => 7
+    MsgValue.Array(_) => 8
+    MsgValue.Map(_) => 9
+    MsgValue.Ext(..) => 10
+    MsgValue.Timestamp(..) => 11
+  }
+}
+
+fn cmp_bytes(a: Bytes, b: Bytes) -> Ordering {
+  let n = a.len().min(b.len())
+  for i in 0..n {
+    if a[i] != b[i] {
+      return a[i].cmp(b[i])
+    }
+  }
+  a.len().cmp(b.len())
+}
+
+fn cmp_msg_value(a: MsgValue, b: MsgValue) -> Ordering {
+  let ra = value_rank(a)
+  let rb = value_rank(b)
+  if ra != rb {
+    return ra.cmp(rb)
+  }
+  match a {
+    MsgValue.Nil => Ordering.Equal
+    MsgValue.Bool(ba) => if let MsgValue.Bool(bb) = b {
+      if ba == bb { Ordering.Equal } else if !ba { Ordering.Less } else { Ordering.Greater }
+    } else { Ordering.Equal }
+    MsgValue.Int(na) => if let MsgValue.Int(nb) = b { na.cmp(nb) } else { Ordering.Equal }
+    MsgValue.UInt(na) => if let MsgValue.UInt(nb) = b { na.cmp(nb) } else { Ordering.Equal }
+    MsgValue.Float32(fa) => if let MsgValue.Float32(fb) = b { fa.cmp(fb) } else { Ordering.Equal }
+    MsgValue.Float64(fa) => if let MsgValue.Float64(fb) = b { fa.cmp(fb) } else { Ordering.Equal }
+    MsgValue.Str(sa) => if let MsgValue.Str(sb) = b { sa.cmp(sb) } else { Ordering.Equal }
+    MsgValue.Bin(ba) => if let MsgValue.Bin(bb) = b { cmp_bytes(ba, bb) } else { Ordering.Equal }
+    MsgValue.Array(xs) => if let MsgValue.Array(ys) = b {
+      let n = xs.len().min(ys.len())
+      for i in 0..n {
+        let o = cmp_msg_value(xs[i], ys[i])
+        if o != Ordering.Equal {
+          return o
+        }
+      }
+      xs.len().cmp(ys.len())
+    } else { Ordering.Equal }
+    MsgValue.Map(xs) => if let MsgValue.Map(ys) = b {
+      let n = xs.len().min(ys.len())
+      for i in 0..n {
+        let ko = cmp_msg_value(xs[i].0, ys[i].0)
+        if ko != Ordering.Equal {
+          return ko
+        }
+        let vo = cmp_msg_value(xs[i].1, ys[i].1)
+        if vo != Ordering.Equal {
+          return vo
+        }
+      }
+      xs.len().cmp(ys.len())
+    } else { Ordering.Equal }
+    MsgValue.Ext(ta, da) => if let MsgValue.Ext(tb, db) = b {
+      ta.cmp(tb).then(cmp_bytes(da, db))
+    } else { Ordering.Equal }
+    MsgValue.Timestamp(sa, nsa) => if let MsgValue.Timestamp(sb, nsb) = b {
+      sa.cmp(sb).then(nsa.cmp(nsb))
+    } else { Ordering.Equal }
+  }
+}
+
+fn encode_value_at(var e: Encoder, v: MsgValue, depth: Int) -> () ! DecodeError {
+  if depth > 1024 {
+    return Err(DecodeError.LimitExceeded(msg: "max encode depth 1024 exceeded"))
+  }
+  match v {
+    MsgValue.Nil => e.encode_nil()
+    MsgValue.Bool(b) => e.encode_bool(b)
+    MsgValue.Int(n) => e.encode_int64_cond(n)
+    MsgValue.UInt(n) => e.encode_uint64_cond(n)
+    MsgValue.Float32(f) => e.encode_float32(f)
+    MsgValue.Float64(f) => e.encode_float64(f)
+    MsgValue.Str(s) => e.encode_str(s)
+    MsgValue.Bin(b) => e.encode_bytes(b)
+    MsgValue.Array(items) => {
+      e.encode_array_len(items.len())?
+      for item in items {
+        encode_value_at(e, item, depth + 1)?
+      }
+    }
+    MsgValue.Map(entries) => {
+      e.encode_map_len(entries.len())?
+      if e.sort_map_keys && entries.len() > 1 {
+        var idx = List[Int].with_capacity(entries.len())
+        for i in 0..entries.len() {
+          idx.push(i)
+        }
+        idx.sort_in_place_with(fn(a, b) { cmp_msg_value(entries[a].0, entries[b].0) })
+        for i in idx {
+          encode_value_at(e, entries[i].0, depth + 1)?
+          encode_value_at(e, entries[i].1, depth + 1)?
+        }
+      } else {
+        for entry in entries {
+          encode_value_at(e, entry.0, depth + 1)?
+          encode_value_at(e, entry.1, depth + 1)?
+        }
+      }
+    }
+    MsgValue.Ext(tag, data) => e.encode_ext(tag, data)?
+    MsgValue.Timestamp(sec, nsec) => e.encode_timestamp(sec, nsec)?
+  }
+  Ok(())
+}
+
+/// Encodes a dynamic `MsgValue` according to the encoder's flags.
+pub fn (var e: Encoder) encode_value(v: MsgValue) -> () ! DecodeError {
+  encode_value_at(e, v, 0)
+}
+
+/// Marshals `v` into MessagePack bytes using default encoder options.
+pub fn marshal(v: MsgValue) -> Bytes ! DecodeError {
+  var e = new_encoder()
+  e.encode_value(v)?
+  Ok(e.freeze())
+}
+
+/// Marshals `v` into MessagePack bytes with explicit encoder options.
+pub fn marshal_with(v: MsgValue, compact_ints: Bool = true, compact_floats: Bool = false, sort_map_keys: Bool = false) -> Bytes ! DecodeError {
+  var e = new_encoder(compact_ints: compact_ints, compact_floats: compact_floats, sort_map_keys: sort_map_keys)
+  e.encode_value(v)?
+  Ok(e.freeze())
+}

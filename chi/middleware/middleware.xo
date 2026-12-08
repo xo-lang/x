@@ -1,0 +1,18 @@
+// General middleware constructors and context key utilities matching go-chi/chi/v5/middleware.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Wraps an `http` handler as a middleware that replaces the remainder of the chain.
+pub fn new_mw(h: routectx.Handler) -> routectx.Middleware {
+  fn(_next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      h(req)
+    }
+  }
+}
+
+/// Returns a typed `http.Key[T]` scoped to `chi/middleware`.
+pub fn context_key[T](name: Str) -> http.Key[T] {
+  http.key("chi/middleware:${name}")
+}

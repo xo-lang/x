@@ -1,0 +1,111 @@
+// SI metric prefix formatting and parsing (quecto .. quetta).
+use std/regexp
+
+const MIN_SI_EXPONENT: Int = -30
+const MAX_SI_EXPONENT: Int = 30
+
+const SI_PARSE_RE: regexp.Regex = regexp.must(r"^([\-0-9.]+)\s?([qryzafpnµμmkMGTPEZYRQ]?)(.*)")
+
+const REV_SI_PREFIX_TABLE: Map[Str, Float] = {
+  "q": 1e-30,
+  "r": 1e-27,
+  "y": 1e-24,
+  "z": 1e-21,
+  "a": 1e-18,
+  "f": 1e-15,
+  "p": 1e-12,
+  "n": 1e-9,
+  "µ": 1e-6,
+  "μ": 1e-6,
+  "m": 1e-3,
+  "": 1.0,
+  "k": 1e3,
+  "M": 1e6,
+  "G": 1e9,
+  "T": 1e12,
+  "P": 1e15,
+  "E": 1e18,
+  "Z": 1e21,
+  "Y": 1e24,
+  "R": 1e27,
+  "Q": 1e30,
+}
+
+fn si_prefix_for_exp(exp: Int) -> Str {
+  match exp {
+    -30 => "q"
+    -27 => "r"
+    -24 => "y"
+    -21 => "z"
+    -18 => "a"
+    -15 => "f"
+    -12 => "p"
+    -9 => "n"
+    -6 => "µ"
+    -3 => "m"
+    0 => ""
+    3 => "k"
+    6 => "M"
+    9 => "G"
+    12 => "T"
+    15 => "P"
+    18 => "E"
+    21 => "Z"
+    24 => "Y"
+    27 => "R"
+    30 => "Q"
+    _ => ""
+  }
+}
+
+/// Finds the most appropriate SI prefix for `input` and returns the scaled value and prefix.
+pub fn compute_si(input: Float) -> (Float, Str) {
+  if input == 0.0 {
+    return (0.0, "")
+  }
+  if input.is_inf() || input.is_nan() {
+    return (input, "")
+  }
+  let mag = input.abs()
+  var exponent = Int((mag.log10().floor() / 3.0).floor()) * 3
+
+  if exponent < MIN_SI_EXPONENT {
+    exponent = MIN_SI_EXPONENT
+  } else if exponent > MAX_SI_EXPONENT {
+    exponent = MAX_SI_EXPONENT
+  }
+
+  var value = mag / (10.0).pow(Float(exponent))
+  if value == 1000.0 && exponent + 3 <= MAX_SI_EXPONENT {
+    exponent += 3
+    value = mag / (10.0).pow(Float(exponent))
+  }
+
+  (value.copysign(input), si_prefix_for_exp(exponent))
+}
+
+/// Formats `input` with the appropriate SI prefix and `unit`, stripping trailing zeros.
+pub fn si(input: Float, unit: Str) -> Str {
+  let (value, prefix) = compute_si(input)
+  "${ftoa(value)} ${prefix}${unit}"
+}
+
+/// Formats `input` with an SI prefix and `unit`, limiting fractional places to `decimals`.
+pub fn si_with_digits(input: Float, decimals: Int, unit: Str) -> Str {
+  let (value, prefix) = compute_si(input)
+  "${ftoa_with_digits(value, decimals)} ${prefix}${unit}"
+}
+
+/// Parses an SI-prefixed value and unit string back into `(value, unit)`.
+pub fn parse_si(input: Str) -> (Float, Str) ! HumanizeErr {
+  let caps = SI_PARSE_RE.captures(input).or_err(HumanizeErr.InvalidInput(msg: "invalid input"))?
+  if caps.len() != 4 {
+    return Err(HumanizeErr.InvalidInput(msg: "invalid input"))
+  }
+  let num_str = caps[1] ?? ""
+  let pfx = caps[2] ?? ""
+  let unit = caps[3] ?? ""
+  let mag = REV_SI_PREFIX_TABLE.get(pfx).or_err(HumanizeErr.InvalidInput(msg: "invalid SI prefix: ${pfx}"))?
+  let base = Float.parse(num_str).or_err(HumanizeErr.InvalidNumber(num_str))?
+  (base * mag, unit)
+}

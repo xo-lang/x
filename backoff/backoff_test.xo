@@ -1,0 +1,41 @@
+// Tests for ZeroBackOff, StopBackOff, ConstantBackOff, and BackOffMaxRetries.
+
+fn assert_policy_sequence[fx: Effects](expected: Duration, policy: BackOff[fx]) uses fx {
+  var p = policy
+  for _ in 0..10 {
+    let next = p.next_back_off()
+    expect(next) == expected
+  }
+}
+
+test "zero and stop backoff" {
+  assert_policy_sequence(0s, new_zero_back_off())
+  assert_policy_sequence(STOP, new_stop_back_off())
+}
+
+test "constant backoff" {
+  var b = new_constant_back_off(1s)
+  expect(b.next_back_off()) == 1s
+  expect(b.next_back_off()) == 1s
+  b.reset()
+  expect(b.next_back_off()) == 1s
+}
+
+test "with_max_retries limits and resets" {
+  var b = with_max_retries(new_constant_back_off(100ms), 3)
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == STOP
+  expect(b.next_back_off()) == STOP
+  b.reset()
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == 100ms
+  expect(b.next_back_off()) == STOP
+}
+
+test "with_max_retries zero stops immediately" {
+  var b = with_max_retries(new_constant_back_off(100ms), 0)
+  expect(b.next_back_off()) == STOP
+}

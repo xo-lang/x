@@ -1,0 +1,68 @@
+// Route pattern parser tests ported from go_refs/chi/pattern_test.go.
+
+use std/task
+
+test "pat next segment static" {
+  let (nt, key, rex, tail, start, end_i) = pat_next_segment("/users/profile")
+  expect(nt) == NodeTyp.NtStatic
+  expect(key) == ""
+  expect(rex) == ""
+  expect(tail) == 0
+  expect(start) == 0
+  expect(end_i) == 14
+}
+
+test "pat next segment param and tail" {
+  let (nt, key, rex, tail, start, end_i) = pat_next_segment("/users/{id}/posts")
+  expect(nt) == NodeTyp.NtParam
+  expect(key) == "id"
+  expect(rex) == ""
+  expect(tail) == 47 // '/'
+  expect(start) == 7
+  expect(end_i) == 11
+
+  let (nt2, key2, _, tail2, _, end2) = pat_next_segment("/foo-{suffix}.json")
+  expect(nt2) == NodeTyp.NtParam
+  expect(key2) == "suffix"
+  expect(tail2) == 46 // '.'
+  expect(end2) == 13
+}
+
+test "pat next segment regexp with nested braces" {
+  let (nt, key, rex, tail, start, end_i) = pat_next_segment("/foo-{suffix:[a-z]{2,3}}.json")
+  expect(nt) == NodeTyp.NtRegexp
+  expect(key) == "suffix"
+  expect(rex) == "^[a-z]{2,3}$"
+  expect(tail) == 46 // '.'
+  expect(start) == 5
+  expect(end_i) == 24
+}
+
+test "pat next segment anonymous regexp" {
+  let (nt, key, rex, _, _, _) = pat_next_segment("/{:[0-9]+}")
+  expect(nt) == NodeTyp.NtRegexp
+  expect(key) == ""
+  expect(rex) == "^[0-9]+$"
+}
+
+test "pat next segment catch all" {
+  let (nt, key, _, tail, start, end_i) = pat_next_segment("/static/*")
+  expect(nt) == NodeTyp.NtCatchAll
+  expect(key) == "*"
+  expect(tail) == 0
+  expect(start) == 8
+  expect(end_i) == 9
+}
+
+test "pat param keys extraction" {
+  expect(pat_param_keys("/articles/{year:\\d{4}}/{month}/{slug}.html")) == ["year", "month", "slug"]
+  expect(pat_param_keys("/bare/{param}/*")) == ["param", "*"]
+  expect(pat_param_keys("/static/only")) == []
+}
+
+test "pat invalid syntax faults" {
+  expect(task.isolate(fn() { let _ = pat_next_segment("/users/{unclosed") }).is_err()) == true
+  expect(task.isolate(fn() { let _ = pat_next_segment("/*/mid/end") }).is_err()) == true
+  expect(task.isolate(fn() { let _ = pat_next_segment("/*/mid/{p}") }).is_err()) == true
+  expect(task.isolate(fn() { let _ = pat_param_keys("/users/{id}/{id}") }).is_err()) == true
+}

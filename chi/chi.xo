@@ -1,0 +1,127 @@
+// Package chi is a composable, zero-allocation-inspired HTTP router for Xo,
+// ported faithfully from go-chi/chi/v5 and integrated with std/http.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Error enum for chi routing setup and traversal.
+pub type ChiErr = routectx.ChiErr
+
+/// Composed chi HTTP handler function type.
+pub type Handler = routectx.Handler
+
+/// Composed chi HTTP middleware function type.
+pub type Middleware = routectx.Middleware
+
+/// Key/value pair store for matched URL path parameters.
+pub type RouteParams = routectx.RouteParams
+
+/// Shared routing context tracking matched parameters, patterns, and 405 allowed methods.
+pub type RouteContext = routectx.RouteContext
+
+/// Inspectable route entry returned by `Routes.routes()`.
+pub type Route = routectx.Route
+
+/// Router traversal interface (`routes`, `middlewares`, `matches`, `find`).
+pub type Routes = routectx.Routes
+
+/// Composed endpoint + middleware chain wrapper.
+pub type ChainHandler = routectx.ChainHandler
+
+/// Core chi router interface using `std/http.Request` and `std/http.Response`.
+pub interface Router {
+  fn serve_http(self, req: http.Request) -> http.Response
+  fn routes(self) -> List[Route]
+  fn middlewares(self) -> List[Middleware]
+  fn matches(self, rctx: RouteContext, method: Str, path: Str) -> Bool
+  fn find(self, rctx: RouteContext, method: Str, path: Str) -> Str
+  fn use_mw(self, mw: Middleware)
+  fn use_mws(self, mws: List[Middleware])
+  fn with_mw(self, mw: Middleware) -> Mux
+  fn with_mws(self, mws: List[Middleware]) -> Mux
+  fn group(self, f: fn(Mux) uses sync) -> Mux
+  fn route(self, pattern: Str, f: fn(Mux) uses sync) -> Mux
+  fn mount(self, pattern: Str, h: Handler)
+  fn mount_mux(self, pattern: Str, sub: Mux)
+  fn handle(self, pattern: Str, h: Handler)
+  fn handle_func(self, pattern: Str, h: Handler)
+  fn method(self, method_name: Str, pattern: Str, h: Handler)
+  fn method_func(self, method_name: Str, pattern: Str, h: Handler)
+  fn connect(self, pattern: Str, h: Handler)
+  fn delete(self, pattern: Str, h: Handler)
+  fn get(self, pattern: Str, h: Handler)
+  fn head(self, pattern: Str, h: Handler)
+  fn options(self, pattern: Str, h: Handler)
+  fn patch(self, pattern: Str, h: Handler)
+  fn post(self, pattern: Str, h: Handler)
+  fn put(self, pattern: Str, h: Handler)
+  fn query(self, pattern: Str, h: Handler)
+  fn trace(self, pattern: Str, h: Handler)
+  fn not_found(self, h: Handler)
+  fn method_not_allowed(self, h: Handler)
+}
+
+/// Returns a new `Mux` implementing the chi `Router` and `Routes` interfaces.
+pub fn new_router() -> Mux {
+  new_mux()
+}
+
+/// Registers a custom HTTP method on `mx` (required because Xo avoids mutable globals).
+pub fn register_method(mx: Mux, method: Str) -> Int {
+  mx.register_method(method)
+}
+
+/// Allocates a fresh `RouteContext` for routing probes (`matches`, `find`) or custom dispatch.
+pub fn new_route_context() -> RouteContext {
+  routectx.new_route_context()
+}
+
+/// Returns the `http.Key[RouteContext]` used to attach `RouteContext` to an `http.Request`.
+pub fn route_ctx_key() -> http.Key[RouteContext] {
+  routectx.route_ctx_key()
+}
+
+/// Extracts the `RouteContext` attached to `req`, if present.
+pub fn route_context(req: http.Request) -> RouteContext? {
+  routectx.route_context(req)
+}
+
+/// Attaches `rctx` to a copy of `req`.
+pub fn with_route_context(req: http.Request, rctx: RouteContext) -> http.Request {
+  routectx.with_route_context(req, rctx)
+}
+
+/// Attaches an explicit unescaped raw path to `req` for percent-encoded routing segments (`%2f`).
+pub fn with_raw_path(req: http.Request, raw_path: Str) -> http.Request {
+  routectx.with_raw_path(req, raw_path)
+}
+
+/// Builds an in-memory `http.Request` preserving any escaped raw path (`%2f`) for chi routing.
+pub fn new_request(method: Str, target: Str, headers: Map[Str, Str] = {}, body: Bytes = b"") -> http.Request {
+  routectx.new_request(method, target, headers, body)
+}
+
+/// Returns the URL parameter `key` from `req`'s `RouteContext`, or `""` if absent.
+pub fn url_param(req: http.Request, key: Str) -> Str {
+  routectx.url_param(req, key)
+}
+
+/// Returns the URL parameter `key` from `rctx`, or `""` if `None` or absent.
+pub fn url_param_from_ctx(rctx: RouteContext?, key: Str) -> Str {
+  routectx.url_param_from_ctx(rctx, key)
+}
+
+/// Returns a matched path parameter stored on `req` (Go 1.22 `r.PathValue` equivalent).
+pub fn path_value(req: http.Request, key: Str) -> Str {
+  routectx.path_value(req, key)
+}
+
+/// Returns the matched full route pattern recorded on `req` (Go 1.22 `r.Pattern` equivalent).
+pub fn request_pattern(req: http.Request) -> Str {
+  routectx.request_pattern(req)
+}
+
+/// Replaces consecutive `"/*/"` sequences in a route pattern with `"/"`.
+pub fn replace_wildcards(p: Str) -> Str {
+  routectx.replace_wildcards(p)
+}

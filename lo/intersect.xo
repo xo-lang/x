@@ -1,0 +1,383 @@
+// Membership predicates, counts, set operations (intersect, difference, union,
+// without), and element-wise nth selection/removal helpers.
+
+/// Reports whether `element` is in `collection`.
+pub fn contains[T: Eq](collection: List[T], element: T) -> Bool {
+  collection.contains(element)
+}
+
+/// Reports whether any element in `collection` satisfies `predicate`.
+pub fn contains_by[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> Bool uses fx {
+  collection.any(predicate)
+}
+
+/// Reports whether every element of `sub` appears in `collection`
+/// (true when `sub` is empty).
+pub fn every[T: Hash](collection: List[T], sub: List[T]) -> Bool {
+  if sub.is_empty() {
+    return true
+  }
+  let set = collection.to_set()
+  for elem in sub {
+    if !set.contains(elem) {
+      return false
+    }
+  }
+  true
+}
+
+/// Reports whether every element in `collection` satisfies `predicate`
+/// (true when `collection` is empty).
+pub fn every_by[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> Bool uses fx {
+  collection.all(predicate)
+}
+
+/// Reports whether at least one element of `sub` appears in `collection`
+/// (false when `sub` is empty).
+pub fn some[T: Hash](collection: List[T], sub: List[T]) -> Bool {
+  if sub.is_empty() {
+    return false
+  }
+  let set = collection.to_set()
+  for elem in sub {
+    if set.contains(elem) {
+      return true
+    }
+  }
+  false
+}
+
+/// Reports whether at least one element of `collection` satisfies `predicate`.
+pub fn some_by[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> Bool uses fx {
+  collection.any(predicate)
+}
+
+/// Reports whether no element of `sub` appears in `collection`.
+pub fn none[T: Hash](collection: List[T], sub: List[T]) -> Bool {
+  !some(collection, sub)
+}
+
+/// Reports whether no element of `collection` satisfies `predicate`.
+pub fn none_by[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> Bool uses fx {
+  !some_by(collection, predicate)
+}
+
+/// Counts occurrences equal to `value` in `collection`.
+pub fn count[T: Eq](collection: List[T], value: T) -> Int {
+  var c = 0
+  for item in collection {
+    if item == value {
+      c += 1
+    }
+  }
+  c
+}
+
+/// Counts elements for which `predicate` returns true.
+pub fn count_by[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> Int uses fx {
+  var c = 0
+  for item in collection {
+    if predicate(item) {
+      c += 1
+    }
+  }
+  c
+}
+
+/// Fallible counterpart to `count_by`.
+pub fn count_by_err[T, E, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool ! E uses fx,
+) -> Int ! E uses fx {
+  var c = 0
+  for item in collection {
+    if predicate(item)? {
+      c += 1
+    }
+  }
+  Ok(c)
+}
+
+/// Counts frequency of each distinct value in `collection`.
+pub fn count_values[T: Hash](collection: List[T]) -> Map[T, Int] {
+  var counts: Map[T, Int] = {}
+  for item in collection {
+    counts[item] = (counts.get(item) ?? 0) + 1
+  }
+  counts
+}
+
+/// Counts frequency of keys produced by `transform`.
+pub fn count_values_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> U uses fx,
+) -> Map[U, Int] uses fx {
+  var counts: Map[U, Int] = {}
+  for item in collection {
+    let k = transform(item)
+    counts[k] = (counts.get(k) ?? 0) + 1
+  }
+  counts
+}
+
+/// Returns unique elements present in every list of `lists`, preserving order
+/// from the first list.
+pub fn intersect[T: Hash](lists: List[List[T]]) -> List[T] {
+  if lists.is_empty() {
+    return []
+  }
+  var seen: Map[T, Bool] = {}
+  for elem in lists[0] {
+    seen[elem] = true
+  }
+  for idx in 1..lists.len() {
+    if seen.is_empty() {
+      return []
+    }
+    for elem in lists[idx] {
+      if seen.contains(elem) {
+        seen[elem] = false
+      }
+    }
+    var next: Map[T, Bool] = {}
+    for (k, not_in_current) in seen {
+      if !not_in_current {
+        next[k] = true
+      }
+    }
+    seen = next
+  }
+  var out: List[T] = []
+  for elem in lists[0] {
+    if seen.contains(elem) {
+      let _ = seen.remove(elem)
+      out.push(elem)
+    }
+  }
+  out
+}
+
+/// Intersection keyed by `transform`, keeping first-list elements.
+pub fn intersect_by[T, K: Hash, fx: Effects](
+  transform: fn(T) -> K uses fx,
+  lists: List[List[T]],
+) -> List[T] uses fx {
+  if lists.is_empty() {
+    return []
+  }
+  var seen: Map[K, Bool] = {}
+  var first_keys: List[K] = []
+  for elem in lists[0] {
+    let k = transform(elem)
+    first_keys.push(k)
+    seen[k] = true
+  }
+  for idx in 1..lists.len() {
+    if seen.is_empty() {
+      return []
+    }
+    for elem in lists[idx] {
+      let k = transform(elem)
+      if seen.contains(k) {
+        seen[k] = false
+      }
+    }
+    var next: Map[K, Bool] = {}
+    for (k, not_in_current) in seen {
+      if !not_in_current {
+        next[k] = true
+      }
+    }
+    seen = next
+  }
+  var out: List[T] = []
+  for (i, elem) in lists[0].indexed() {
+    let k = first_keys[i]
+    if seen.contains(k) {
+      let _ = seen.remove(k)
+      out.push(elem)
+    }
+  }
+  out
+}
+
+/// Returns `(only_in_list1, only_in_list2)` (elements preserving original order;
+/// duplicates preserved just like `lo.Difference`).
+pub fn difference[T: Hash](list1: List[T], list2: List[T]) -> (List[T], List[T]) {
+  let left_set = list1.to_set()
+  let right_set = list2.to_set()
+  var left_diff: List[T] = []
+  var right_diff: List[T] = []
+  for elem in list1 {
+    if !right_set.contains(elem) {
+      left_diff.push(elem)
+    }
+  }
+  for elem in list2 {
+    if !left_set.contains(elem) {
+      right_diff.push(elem)
+    }
+  }
+  (left_diff, right_diff)
+}
+
+/// Returns unique elements across all `lists` in order of first appearance.
+pub fn union[T: Hash](lists: List[List[T]]) -> List[T] {
+  var seen: Set[T] = #{}
+  var out: List[T] = []
+  for list in lists {
+    for elem in list {
+      if !seen.contains(elem) {
+        seen.add(elem)
+        out.push(elem)
+      }
+    }
+  }
+  out
+}
+
+/// Returns unique elements across all `lists` keyed by `iteratee`, preserving first
+/// occurrence.
+pub fn union_by[T, V: Hash, fx: Effects](
+  iteratee: fn(T) -> V uses fx,
+  lists: List[List[T]],
+) -> List[T] uses fx {
+  var seen: Set[V] = #{}
+  var out: List[T] = []
+  for list in lists {
+    for elem in list {
+      let key = iteratee(elem)
+      if !seen.contains(key) {
+        seen.add(key)
+        out.push(elem)
+      }
+    }
+  }
+  out
+}
+
+/// Returns elements from `collection` excluding all values in `exclude`.
+pub fn without[T: Hash](collection: List[T], exclude: List[T]) -> List[T] {
+  let excl = exclude.to_set()
+  var out: List[T] = []
+  for elem in collection {
+    if !excl.contains(elem) {
+      out.push(elem)
+    }
+  }
+  out
+}
+
+/// Returns elements from `collection` whose `iteratee` keys are not in `exclude`.
+pub fn without_by[T, K: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> K uses fx,
+  exclude: List[K],
+) -> List[T] uses fx {
+  let excl = exclude.to_set()
+  var out: List[T] = []
+  for elem in collection {
+    if !excl.contains(iteratee(elem)) {
+      out.push(elem)
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `without_by`.
+pub fn without_by_err[T, K: Hash, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> K ! E uses fx,
+  exclude: List[K],
+) -> List[T] ! E uses fx {
+  let excl = exclude.to_set()
+  var out: List[T] = []
+  for elem in collection {
+    if !excl.contains(iteratee(elem)?) {
+      out.push(elem)
+    }
+  }
+  Ok(out)
+}
+
+/// Excludes all elements equal to `zero`.
+pub fn without_empty[T: Eq](collection: List[T], zero: T) -> List[T] {
+  compact_by(collection, zero)
+}
+
+/// Returns elements excluding the given 0-based indices `nths`.
+pub fn without_nth[T](collection: List[T], nths: List[Int]) -> List[T] {
+  let skip = nths.to_set()
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if !skip.contains(i) {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Returns elements at every `n`-th index starting from `start` (default 0).
+/// Faults when `n <= 0` or `start < 0`.
+pub fn every_nth[T](collection: List[T], n: Int, start: Int = 0) -> List[T] {
+  if n <= 0 {
+    return fail_with("lo.every_nth: n must be greater than 0")
+  }
+  if start < 0 {
+    return fail_with("lo.every_nth: start must not be negative")
+  }
+  var out: List[T] = []
+  var i = start
+  while i < collection.len() {
+    out.push(collection[i])
+    i += n
+  }
+  out
+}
+
+/// Reports whether `list1` and `list2` contain the same elements with the same
+/// multiplicities regardless of order.
+pub fn elements_match[T: Hash](list1: List[T], list2: List[T]) -> Bool {
+  elements_match_by(list1, list2, fn(x) { x })
+}
+
+/// Reports whether `list1` and `list2` contain the same keys under `iteratee`
+/// with the same multiplicities regardless of order.
+pub fn elements_match_by[T, K: Hash, fx: Effects](
+  list1: List[T],
+  list2: List[T],
+  iteratee: fn(T) -> K uses fx,
+) -> Bool uses fx {
+  if list1.len() != list2.len() {
+    return false
+  }
+  var counts: Map[K, Int] = {}
+  for elem in list1 {
+    let k = iteratee(elem)
+    counts[k] = (counts.get(k) ?? 0) + 1
+  }
+  for elem in list2 {
+    let k = iteratee(elem)
+    let c = counts.get(k) ?? 0
+    if c <= 0 {
+      return false
+    }
+    counts[k] = c - 1
+  }
+  true
+}

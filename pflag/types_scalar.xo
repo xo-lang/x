@@ -1,0 +1,467 @@
+use std/time
+use std/timego
+
+/// Value wrapper for `Bool` flags (`kind() == "bool"`). Implements `BoolFlag`.
+pub struct BoolValue {
+  pub val: Var[Bool]
+}
+
+/// Returns the formatted boolean string.
+pub fn (b: BoolValue) string() -> Str {
+  "${b.val.get()}"
+}
+
+/// Parses `true`/`false` style boolean text (`Bool.parse`) into `b`.
+pub fn (var b: BoolValue) set(s: Str) -> () ! Str {
+  let v = Bool.parse(s) ?? return Err("must be true or false")
+  b.val.set(v)
+  Ok(())
+}
+
+/// Returns `"bool"`.
+pub fn (b: BoolValue) kind() -> Str { "bool" }
+
+/// Indicates this flag may appear without an explicit `=value`.
+pub fn (b: BoolValue) is_bool_flag() -> Bool { true }
+
+/// Callback-based value invoked on each flag occurrence (`kind() == "func"`).
+pub struct FuncValue {
+  callback: fn(Str) -> () ! Str uses sync
+}
+
+/// Constructs a `FuncValue`.
+pub fn new_func_value(callback: fn(Str) -> () ! Str uses sync) -> FuncValue {
+  FuncValue{callback: callback}
+}
+
+/// Always returns `""`, matching Go's `funcValue`.
+pub fn (f: FuncValue) string() -> Str { "" }
+
+/// Invokes the callback with `s`.
+pub fn (var f: FuncValue) set(s: Str) -> () ! Str {
+  let cb = f.callback
+  cb(s)
+}
+
+/// Returns `"func"`.
+pub fn (f: FuncValue) kind() -> Str { "func" }
+
+/// Callback-based boolean flag value invoked without requiring an argument (`kind() == "boolfunc"`).
+pub struct BoolFuncValue {
+  callback: fn(Str) -> () ! Str uses sync
+}
+
+/// Constructs a `BoolFuncValue`.
+pub fn new_bool_func_value(callback: fn(Str) -> () ! Str uses sync) -> BoolFuncValue {
+  BoolFuncValue{callback: callback}
+}
+
+/// Always returns `""`.
+pub fn (f: BoolFuncValue) string() -> Str { "" }
+
+/// Invokes the callback with `s`.
+pub fn (var f: BoolFuncValue) set(s: Str) -> () ! Str {
+  let cb = f.callback
+  cb(s)
+}
+
+/// Returns `"boolfunc"`.
+pub fn (f: BoolFuncValue) kind() -> Str { "boolfunc" }
+
+/// Indicates this flag accepts standalone invocations (`--flag`, `-f`).
+pub fn (f: BoolFuncValue) is_bool_flag() -> Bool { true }
+
+/// Incrementing counter flag value (`kind() == "count"`).
+pub struct CountValue {
+  pub val: Var[Int]
+}
+
+/// Returns the decimal count string.
+pub fn (c: CountValue) string() -> Str { "${c.val.get()}" }
+
+/// Increments the counter when `s == "+1"`, otherwise parses a base-0 integer.
+pub fn (var c: CountValue) set(s: Str) -> () ! Str {
+  if s == "+1" {
+    c.val.update(fn(var cur) { cur += 1 })
+    return Ok(())
+  }
+  let v = parse_signed_checked(s, Int.min, Int.max, "must be an integer")?
+  c.val.set(v)
+  Ok(())
+}
+
+/// Returns `"count"`.
+pub fn (c: CountValue) kind() -> Str { "count" }
+
+/// Value wrapper for `Duration` flags (`kind() == "duration"`).
+pub struct DurationValue {
+  pub val: Var[Duration]
+}
+
+/// Returns Go-style duration string (for example `"0s"`, `"2m0s"`).
+pub fn (d: DurationValue) string() -> Str { "${d.val.get()}" }
+
+/// Parses duration syntax (`"30s"`, `"5m"`, etc.).
+pub fn (var d: DurationValue) set(s: Str) -> () ! Str {
+  let v = Duration.parse(s) ?? _ => return Err("must be a duration like \"30s\" or \"5m\"")
+  d.val.set(v)
+  Ok(())
+}
+
+/// Returns `"duration"`.
+pub fn (d: DurationValue) kind() -> Str { "duration" }
+
+/// Value wrapper for `Float` (64-bit) flags (`kind() == "float64"`).
+pub struct Float64Value {
+  pub val: Var[Float]
+}
+
+/// Returns shortest general float formatting.
+pub fn (f: Float64Value) string() -> Str { "${f.val.get()}" }
+
+/// Parses a 64-bit float.
+pub fn (var f: Float64Value) set(s: Str) -> () ! Str {
+  let v = parse_float64_checked(s)?
+  f.val.set(v)
+  Ok(())
+}
+
+/// Returns `"float64"`.
+pub fn (f: Float64Value) kind() -> Str { "float64" }
+
+/// Value wrapper for `Float32` flags (`kind() == "float32"`).
+pub struct Float32Value {
+  pub val: Var[Float32]
+}
+
+/// Returns shortest 32-bit float formatting.
+pub fn (f: Float32Value) string() -> Str { "${f.val.get()}" }
+
+/// Parses a 32-bit float.
+pub fn (var f: Float32Value) set(s: Str) -> () ! Str {
+  let v = parse_float32_checked(s)?
+  f.val.set(v)
+  Ok(())
+}
+
+/// Returns `"float32"`.
+pub fn (f: Float32Value) kind() -> Str { "float32" }
+
+/// Value wrapper for `Int` flags (`kind() == "int"`).
+pub struct IntValue {
+  pub val: Var[Int]
+}
+
+/// Returns decimal integer string.
+pub fn (i: IntValue) string() -> Str { "${i.val.get()}" }
+
+/// Parses a base-0 integer.
+pub fn (var i: IntValue) set(s: Str) -> () ! Str {
+  let v = parse_signed_checked(s, Int.min, Int.max, "must be an integer")?
+  i.val.set(v)
+  Ok(())
+}
+
+/// Returns `"int"`.
+pub fn (i: IntValue) kind() -> Str { "int" }
+
+/// Value wrapper for `Int8` flags (`kind() == "int8"`).
+pub struct Int8Value {
+  pub val: Var[Int8]
+}
+
+/// Returns decimal integer string.
+pub fn (i: Int8Value) string() -> Str { "${i.val.get()}" }
+
+/// Parses a base-0 8-bit signed integer.
+pub fn (var i: Int8Value) set(s: Str) -> () ! Str {
+  let v = parse_signed_checked(s, Int(Int8.min), Int(Int8.max), "must be an integer")?
+  let narrowed = Int8.try(v) ?? return Err("value out of range")
+  i.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"int8"`.
+pub fn (i: Int8Value) kind() -> Str { "int8" }
+
+/// Value wrapper for `Int16` flags (`kind() == "int16"`).
+pub struct Int16Value {
+  pub val: Var[Int16]
+}
+
+/// Returns decimal integer string.
+pub fn (i: Int16Value) string() -> Str { "${i.val.get()}" }
+
+/// Parses a base-0 16-bit signed integer.
+pub fn (var i: Int16Value) set(s: Str) -> () ! Str {
+  let v = parse_signed_checked(s, Int(Int16.min), Int(Int16.max), "must be an integer")?
+  let narrowed = Int16.try(v) ?? return Err("value out of range")
+  i.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"int16"`.
+pub fn (i: Int16Value) kind() -> Str { "int16" }
+
+/// Value wrapper for `Int32` flags (`kind() == "int32"`).
+pub struct Int32Value {
+  pub val: Var[Int32]
+}
+
+/// Returns decimal integer string.
+pub fn (i: Int32Value) string() -> Str { "${i.val.get()}" }
+
+/// Parses a base-0 32-bit signed integer.
+pub fn (var i: Int32Value) set(s: Str) -> () ! Str {
+  let v = parse_signed_checked(s, Int(Int32.min), Int(Int32.max), "must be an integer")?
+  let narrowed = Int32.try(v) ?? return Err("value out of range")
+  i.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"int32"`.
+pub fn (i: Int32Value) kind() -> Str { "int32" }
+
+/// Value wrapper for `Int64` flags (`kind() == "int64"`).
+pub struct Int64Value {
+  pub val: Var[Int64]
+}
+
+/// Returns decimal integer string.
+pub fn (i: Int64Value) string() -> Str { "${i.val.get()}" }
+
+/// Parses a base-0 64-bit signed integer.
+pub fn (var i: Int64Value) set(s: Str) -> () ! Str {
+  let v = parse_signed_checked(s, Int.min, Int.max, "must be an integer")?
+  let narrowed = Int64.try(v) ?? return Err("value out of range")
+  i.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"int64"`.
+pub fn (i: Int64Value) kind() -> Str { "int64" }
+
+/// Value wrapper for `UInt64` flags named `"uint"` (`kind() == "uint"`).
+pub struct UIntValue {
+  pub val: Var[UInt64]
+}
+
+/// Returns decimal unsigned integer string.
+pub fn (u: UIntValue) string() -> Str { "${u.val.get()}" }
+
+/// Parses a base-0 unsigned 64-bit integer.
+pub fn (var u: UIntValue) set(s: Str) -> () ! Str {
+  let v = parse_uint64_checked(s, UInt64.max, "must be a non-negative integer")?
+  u.val.set(v)
+  Ok(())
+}
+
+/// Returns `"uint"`.
+pub fn (u: UIntValue) kind() -> Str { "uint" }
+
+/// Value wrapper for `UInt8` flags (`kind() == "uint8"`).
+pub struct UInt8Value {
+  pub val: Var[UInt8]
+}
+
+/// Returns decimal unsigned integer string.
+pub fn (u: UInt8Value) string() -> Str { "${u.val.get()}" }
+
+/// Parses a base-0 unsigned 8-bit integer.
+pub fn (var u: UInt8Value) set(s: Str) -> () ! Str {
+  let v = parse_uint64_checked(s, UInt64(UInt8.max), "must be a non-negative integer")?
+  let narrowed = UInt8.try(Int(v)) ?? return Err("value out of range")
+  u.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"uint8"`.
+pub fn (u: UInt8Value) kind() -> Str { "uint8" }
+
+/// Value wrapper for `UInt16` flags (`kind() == "uint16"`).
+pub struct UInt16Value {
+  pub val: Var[UInt16]
+}
+
+/// Returns decimal unsigned integer string.
+pub fn (u: UInt16Value) string() -> Str { "${u.val.get()}" }
+
+/// Parses a base-0 unsigned 16-bit integer.
+pub fn (var u: UInt16Value) set(s: Str) -> () ! Str {
+  let v = parse_uint64_checked(s, UInt64(UInt16.max), "must be a non-negative integer")?
+  let narrowed = UInt16.try(Int(v)) ?? return Err("value out of range")
+  u.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"uint16"`.
+pub fn (u: UInt16Value) kind() -> Str { "uint16" }
+
+/// Value wrapper for `UInt32` flags (`kind() == "uint32"`).
+pub struct UInt32Value {
+  pub val: Var[UInt32]
+}
+
+/// Returns decimal unsigned integer string.
+pub fn (u: UInt32Value) string() -> Str { "${u.val.get()}" }
+
+/// Parses a base-0 unsigned 32-bit integer.
+pub fn (var u: UInt32Value) set(s: Str) -> () ! Str {
+  let v = parse_uint64_checked(s, UInt64(UInt32.max), "must be a non-negative integer")?
+  let narrowed = UInt32.try(Int(v)) ?? return Err("value out of range")
+  u.val.set(narrowed)
+  Ok(())
+}
+
+/// Returns `"uint32"`.
+pub fn (u: UInt32Value) kind() -> Str { "uint32" }
+
+/// Value wrapper for `UInt64` flags (`kind() == "uint64"`).
+pub struct UInt64Value {
+  pub val: Var[UInt64]
+}
+
+/// Returns decimal unsigned integer string.
+pub fn (u: UInt64Value) string() -> Str { "${u.val.get()}" }
+
+/// Parses a base-0 unsigned 64-bit integer.
+pub fn (var u: UInt64Value) set(s: Str) -> () ! Str {
+  let v = parse_uint64_checked(s, UInt64.max, "must be a non-negative integer")?
+  u.val.set(v)
+  Ok(())
+}
+
+/// Returns `"uint64"`.
+pub fn (u: UInt64Value) kind() -> Str { "uint64" }
+
+/// Value wrapper for `Str` flags (`kind() == "string"`).
+pub struct StrValue {
+  pub val: Var[Str]
+}
+
+/// Returns the current string value.
+pub fn (s: StrValue) string() -> Str { s.val.get() }
+
+/// Assigns `v` directly to the string flag.
+pub fn (var s: StrValue) set(v: Str) -> () ! Str {
+  s.val.set(v)
+  Ok(())
+}
+
+/// Returns `"string"`.
+pub fn (s: StrValue) kind() -> Str { "string" }
+
+/// Value wrapper storing hex-encoded bytes (`kind() == "bytesHex"`).
+pub struct BytesHexValue {
+  pub val: Var[Bytes]
+}
+
+/// Formats bytes as uppercase hexadecimal matching Go `%X`.
+pub fn (b: BytesHexValue) string() -> Str {
+  b.val.get().to_hex().to_upper()
+}
+
+/// Trims whitespace and decodes hexadecimal bytes.
+pub fn (var b: BytesHexValue) set(s: Str) -> () ! Str {
+  let bin = Bytes.from_hex(s.trim()) ?? return Err("invalid hex string: ${s.quote()}")
+  b.val.set(bin)
+  Ok(())
+}
+
+/// Returns `"bytesHex"`.
+pub fn (b: BytesHexValue) kind() -> Str { "bytesHex" }
+
+/// Value wrapper storing standard padded base64 bytes (`kind() == "bytesBase64"`).
+pub struct BytesBase64Value {
+  pub val: Var[Bytes]
+}
+
+/// Encodes stored bytes as standard padded base64.
+pub fn (b: BytesBase64Value) string() -> Str {
+  b.val.get().to_base64()
+}
+
+/// Trims whitespace and decodes standard padded base64 bytes.
+pub fn (var b: BytesBase64Value) set(s: Str) -> () ! Str {
+  let bin = Bytes.from_base64(s.trim()) ?? return Err("illegal base64 data")
+  b.val.set(bin)
+  Ok(())
+}
+
+/// Returns `"bytesBase64"`.
+pub fn (b: BytesBase64Value) kind() -> Str { "bytesBase64" }
+
+/// Value wrapper parsing timestamps against a list of Go layouts (`kind() == "time"`).
+///
+/// `None` represents Go's zero `time.Time{}` and formats as `""`.
+pub struct TimeValue {
+  pub val: Var[Time?]
+  pub offset: Var[Duration]
+  pub formats: List[Str]
+}
+
+/// Formats the timestamp as RFC3339Nano, or `""` when `None`.
+pub fn (t: TimeValue) string() -> Str {
+  let tm = t.val.get() ?? return ""
+  let off = t.offset.get()
+  let z = if off == 0s { time.utc() } else { time.fixed("", off) }
+  timego.format(tm, z, timego.RFC3339_NANO)
+}
+
+/// Parses trimmed `s` using each configured Go layout in `formats` until one matches.
+pub fn (var t: TimeValue) set(s: Str) -> () ! Str {
+  let trimmed = s.trim()
+  for f in t.formats {
+    if let Ok(parsed) = timego.parse(trimmed, f, time.utc()) {
+      let off = Time.rfc3339_offset(trimmed) ?? 0s
+      t.val.set(parsed)
+      t.offset.set(off)
+      return Ok(())
+    }
+  }
+  var sb = StrBuilder.new()
+  for (i, f) in t.formats.indexed() {
+    if i > 0 {
+      sb.write(", ")
+    }
+    sb.write("`${f}`")
+  }
+  Err("invalid time format `${trimmed}` must be one of: ${sb.freeze()}")
+}
+
+/// Returns `"time"`.
+pub fn (t: TimeValue) kind() -> Str { "time" }
+
+/// Interface analogous to Go's `encoding.TextMarshaler` + `encoding.TextUnmarshaler`.
+pub interface TextCodec {
+  fn marshal_text(self) -> Bytes ! Str
+  fn unmarshal_text(var self, data: Bytes) -> () ! Str
+  fn text_type(self) -> Str
+}
+
+/// Generic `Value` adapter for any type implementing `TextCodec`.
+pub struct TextValue[T: TextCodec] {
+  pub val: Var[T]
+}
+
+/// Formats `TextCodec` by calling `marshal_text()`.
+pub fn (t: TextValue[T]) string() -> Str {
+  let cur = t.val.get()
+  match cur.marshal_text() {
+    Ok(b) => b.to_str() ?? ""
+    Err(_) => ""
+  }
+}
+
+/// Unmarshals `s` bytes using `unmarshal_text` and commits on success.
+pub fn (var t: TextValue[T]) set(s: Str) -> () ! Str {
+  var next = t.val.get()
+  next.unmarshal_text(s.bytes())?
+  t.val.set(next)
+  Ok(())
+}
+
+/// Returns the codec's declared type string.
+pub fn (t: TextValue[T]) kind() -> Str {
+  t.val.get().text_type()
+}

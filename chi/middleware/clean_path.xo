@@ -1,0 +1,23 @@
+// CleanPath middleware normalizing redundant slashes via std/path.clean.
+
+use std/http
+use std/path
+use github.com/xo-lang/x/chi/routectx
+
+/// Cleans double/redundant slashes in the routing path (`//users///1` -> `/users/1`).
+pub fn clean_path(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    if let Some(rctx) = routectx.route_context(req) {
+      let rp = rctx.route_path()
+      if rp.is_empty() {
+        var source = req.value(routectx.raw_path_key()) ?? ""
+        if source.is_empty() {
+          let ep = req.escaped_path()
+          source = if !ep.is_empty() { ep } else { req.url.path }
+        }
+        rctx.set_route_path(path.clean(source))
+      }
+    }
+    next(req)
+  }
+}

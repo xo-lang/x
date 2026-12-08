@@ -1,0 +1,664 @@
+// Fast JSON path mutation preserving original formatting, whitespace, and key ordering (tidwall/sjson).
+
+use std/json
+
+const MAX_PAD: Int = 100000
+
+/// Options controlling `sjson` mutation behavior.
+pub struct Options {
+  /// Hint that the target path likely already exists so sjson attempts a fast direct splice.
+  pub optimistic: Bool = false
+  /// Hint to modify `Bytes` input in place when `optimistic` is true and the updated value fits.
+  pub replace_in_place: Bool = false
+} derive Eq, Hash
+
+/// Errors returned by `sjson` operations.
+pub enum SjsonErr {
+  /// Target JSON root is neither an object nor an array.
+  InvalidContainer
+  /// Attempted to set a non-numeric key on a JSON array.
+  NonNumericArrayKey(key: Str)
+  /// Array padding would exceed `MAX_PAD` (100000).
+  PadLimitExceeded(key: Str, have: Int, limit: Int)
+  /// Deleting via complex wildcard/query paths is not supported.
+  CannotDeleteComplexPath
+  /// Float value is NaN or infinite, which is invalid in JSON.
+  InvalidFloat(msg: Str)
+  /// JSON encoding error for a `Json` value.
+  JsonEncode(from json.DecodeErr)
+} derive Eq, Hash
+
+/// Formats an `SjsonErr` with messages matching `tidwall/sjson`.
+pub fn (e: SjsonErr) display() -> Str {
+  match e {
+    InvalidContainer => "json must be an object or array"
+    NonNumericArrayKey(key) => "cannot set array element for non-numeric key '${key}'"
+    PadLimitExceeded(key, have, limit) => "cannot pad array for key '${key}', has ${have} elements, limit is ${limit}"
+    CannotDeleteComplexPath => "cannot delete value from a complex path"
+    InvalidFloat(msg) => msg
+    JsonEncode(inner) => "${inner}"
+  }
+}
+
+/// Dynamic typed JSON input value for `set` / `set_options` / `set_bytes`.
+pub enum JsonVal {
+  Null
+  Bool(b: Bool)
+  Int(n: Int)
+  Float(f: Float)
+  Str(s: Str)
+  Bytes(b: Bytes)
+  Raw(json: Str)
+  Array(items: List[JsonVal])
+  Object(fields: List[(Str, JsonVal)])
+} derive Eq
+
+/// Sets `value` at `path` in JSON string `doc`, preserving existing formatting.
+pub fn set(doc: Str, path: Str, value: JsonVal) -> Str ! SjsonErr {
+  set_options(doc, path, value, Options{})
+}
+
+/// Sets `value` at `path` in JSON string `doc` with `opts`.
+pub fn set_options(doc: Str, path: Str, value: JsonVal, opts: Options = Options{}) -> Str ! SjsonErr {
+  let clean_opts = if opts.replace_in_place { opts with {replace_in_place: false} } else { opts }
+  let res = set_bytes_options(doc.bytes(), path, value, clean_opts)?
+  res.to_str_lossy()
+}
+
+/// Sets `value` at `path` in JSON `Bytes` `doc`, preserving existing formatting.
+pub fn set_bytes(doc: Bytes, path: Str, value: JsonVal) -> Bytes ! SjsonErr {
+  set_bytes_options(doc, path, value, Options{})
+}
+
+/// Sets `value` at `path` in JSON `Bytes` `doc` with `opts`.
+pub fn set_bytes_options(doc: Bytes, path: Str, value: JsonVal, opts: Options = Options{}) -> Bytes ! SjsonErr {
+  let (raw, stringify) = encode_json_val(value)?
+  set_raw_inner(doc, path, raw, stringify, false, opts)
+}
+
+/// Sets pre-encoded raw JSON text `value` at `path` in `doc`.
+pub fn set_raw(doc: Str, path: Str, value: Str) -> Str ! SjsonErr {
+  set_raw_options(doc, path, value, Options{})
+}
+
+/// Sets pre-encoded raw JSON text `value` at `path` in `doc` with `opts`.
+pub fn set_raw_options(doc: Str, path: Str, value: Str, opts: Options = Options{}) -> Str ! SjsonErr {
+  let clean_opts = if opts.replace_in_place { opts with {replace_in_place: false} } else { opts }
+  let res = set_raw_inner(doc.bytes(), path, value.bytes(), false, false, clean_opts)?
+  res.to_str_lossy()
+}
+
+/// Sets pre-encoded raw JSON `Bytes` `value` at `path` in `doc`.
+pub fn set_raw_bytes(doc: Bytes, path: Str, value: Bytes) -> Bytes ! SjsonErr {
+  set_raw_bytes_options(doc, path, value, Options{})
+}
+
+/// Sets pre-encoded raw JSON `Bytes` `value` at `path` in `doc` with `opts`.
+pub fn set_raw_bytes_options(doc: Bytes, path: Str, value: Bytes, opts: Options = Options{}) -> Bytes ! SjsonErr {
+  set_raw_inner(doc, path, value, false, false, opts)
+}
+
+/// Deletes the value at `path` from JSON string `doc`.
+pub fn delete(doc: Str, path: Str) -> Str ! SjsonErr {
+  delete_options(doc, path, Options{})
+}
+
+/// Deletes the value at `path` from JSON string `doc` with `opts`.
+pub fn delete_options(doc: Str, path: Str, opts: Options = Options{}) -> Str ! SjsonErr {
+  let clean_opts = if opts.replace_in_place { opts with {replace_in_place: false} } else { opts }
+  let res = set_raw_inner(doc.bytes(), path, b"", false, true, clean_opts)?
+  res.to_str_lossy()
+}
+
+/// Deletes the value at `path` from JSON `Bytes` `doc`.
+pub fn delete_bytes(doc: Bytes, path: Str) -> Bytes ! SjsonErr {
+  delete_bytes_options(doc, path, Options{})
+}
+
+/// Deletes the value at `path` from JSON `Bytes` `doc` with `opts`.
+pub fn delete_bytes_options(doc: Bytes, path: Str, opts: Options = Options{}) -> Bytes ! SjsonErr {
+  set_raw_inner(doc, path, b"", false, true, opts)
+}
+
+/// Sets a `Str` value at `path` in `doc`.
+pub fn set_str(doc: Str, path: Str, value: Str, opts: Options = Options{}) -> Str ! SjsonErr {
+  set_options(doc, path, JsonVal.Str(value), opts)
+}
+
+/// Sets an `Int` value at `path` in `doc`.
+pub fn set_int(doc: Str, path: Str, value: Int, opts: Options = Options{}) -> Str ! SjsonErr {
+  set_options(doc, path, JsonVal.Int(value), opts)
+}
+
+/// Sets a `Float` value at `path` in `doc`.
+pub fn set_float(doc: Str, path: Str, value: Float, opts: Options = Options{}) -> Str ! SjsonErr {
+  set_options(doc, path, JsonVal.Float(value), opts)
+}
+
+/// Sets a `Bool` value at `path` in `doc`.
+pub fn set_bool(doc: Str, path: Str, value: Bool, opts: Options = Options{}) -> Str ! SjsonErr {
+  set_options(doc, path, JsonVal.Bool(value), opts)
+}
+
+/// Sets `null` at `path` in `doc`.
+pub fn set_null(doc: Str, path: Str, opts: Options = Options{}) -> Str ! SjsonErr {
+  set_options(doc, path, JsonVal.Null, opts)
+}
+
+/// Sets any `Json`-implementing value at `path` in `doc`.
+pub fn set_json[T: Json](doc: Str, path: Str, value: T, opts: Options = Options{}) -> Str ! SjsonErr {
+  let encoded = json.encode_str(value)
+  set_raw_options(doc, path, encoded, opts)
+}
+
+/// Sets any `Json`-implementing value at `path` in `doc` (`Bytes`).
+pub fn set_json_bytes[T: Json](doc: Bytes, path: Str, value: T, opts: Options = Options{}) -> Bytes ! SjsonErr {
+  let encoded = json.encode(value)
+  set_raw_bytes_options(doc, path, encoded, opts)
+}
+
+/// Returns the raw JSON substring at `path`, or `None` if not found (useful for inspection and tests).
+pub fn get_raw(doc: Str, path: Str) -> Str? {
+  let b = doc.bytes()
+  let res = scan_get(b, path)
+  if !res.exists {
+    return None
+  }
+  if res.raw_end > res.raw_start {
+    Some(res.raw_bytes(b).to_str_lossy())
+  } else if res.str_val != "" {
+    Some(res.str_val)
+  } else {
+    None
+  }
+}
+
+/// Returns all raw JSON values matched by a `#` / `#(...)#` path.
+pub fn get_raw_list(doc: Str, path: Str) -> List[Str] {
+  let b = doc.bytes()
+  let res = scan_get(b, path)
+  var out: List[Str] = []
+  for item in res.items {
+    out.push(item.raw_bytes(b).to_str_lossy())
+  }
+  out
+}
+
+/// Reports whether `doc` starts with a syntactically valid root JSON token.
+pub fn is_valid(doc: Str) -> Bool {
+  is_valid_bytes(doc.bytes())
+}
+
+fn is_valid_bytes(b: Bytes) -> Bool {
+  let root = scan_parse(b)
+  if !root.exists {
+    return false
+  }
+  let rest = skip_ws(b, root.raw_end)
+  rest == b.len()
+}
+
+// ---- internal encoding and mutation engine ----
+
+fn encode_json_val(v: JsonVal) -> (Bytes, Bool) ! SjsonErr {
+  match v {
+    Null => Ok((b"null", false))
+    Bool(b) => Ok((if b { b"true" } else { b"false" }, false))
+    Int(n) => Ok(("${n}".bytes(), false))
+    Float(f) => {
+      if f.is_nan() {
+        return Err(SjsonErr.InvalidFloat(msg: "json: unsupported value: NaN"))
+      }
+      if f.is_inf() {
+        return Err(SjsonErr.InvalidFloat(msg: "json: unsupported value: +/-Inf"))
+      }
+      let s = f.to_fixed(-1)
+      Ok((s.bytes(), false))
+    }
+    Str(s) => Ok((s.bytes(), true))
+    Bytes(b) => Ok((b, true))
+    Raw(raw) => Ok((raw.bytes(), false))
+    Array(items) => {
+      var out = BytesBuilder.new()
+      out.write_byte('[')
+      for (i, item) in items.indexed() {
+        if i > 0 {
+          out.write_byte(',')
+        }
+        let (iraw, is_str) = encode_json_val(item)?
+        if is_str {
+          append_stringify(out, iraw)
+        } else {
+          out.write(iraw)
+        }
+      }
+      out.write_byte(']')
+      Ok((out.freeze(), false))
+    }
+    Object(fields) => {
+      var out = BytesBuilder.new()
+      out.write_byte('{')
+      for (i, (k, fv)) in fields.indexed() {
+        if i > 0 {
+          out.write_byte(',')
+        }
+        append_stringify(out, k.bytes())
+        out.write_byte(':')
+        let (fraw, is_str) = encode_json_val(fv)?
+        if is_str {
+          append_stringify(out, fraw)
+        } else {
+          out.write(fraw)
+        }
+      }
+      out.write_byte('}')
+      Ok((out.freeze(), false))
+    }
+  }
+}
+
+fn must_marshal_string(s: Bytes) -> Bool {
+  for c in s {
+    if c < ' ' || c > 0x7f || c == '"' || c == '\\' {
+      return true
+    }
+  }
+  false
+}
+
+fn append_stringify(var buf: BytesBuilder, s: Bytes) {
+  if must_marshal_string(s) {
+    buf.write(json.encode(s.to_str_lossy()))
+    return
+  }
+  buf.write_byte('"')
+  buf.write(s)
+  buf.write_byte('"')
+}
+
+fn trim_ws_bytes(b: Bytes) -> Bytes {
+  var lo = 0
+  var hi = b.len()
+  while lo < hi && b[lo] <= ' ' {
+    lo += 1
+  }
+  while hi > lo && b[hi - 1] <= ' ' {
+    hi -= 1
+  }
+  b[lo..hi]
+}
+
+fn count_preceding_backslashes(b: Bytes, idx: Int) -> Int {
+  var count = 0
+  var j = idx - 1
+  while j >= 0 && b[j] == '\\' {
+    count += 1
+    j -= 1
+  }
+  count
+}
+
+// Deletes the preceding key or comma before a deleted JSON value.
+fn delete_tail_item(buf: Bytes) -> (Bytes, Bool) {
+  var i = buf.len() - 1
+  while i >= 0 {
+    let c = buf[i]
+    if c == '[' {
+      return (buf, true)
+    }
+    if c == ',' {
+      return (buf[0..i], false)
+    }
+    if c == ':' {
+      i -= 1
+      while i >= 0 {
+        if buf[i] == '"' {
+          i -= 1
+          while i >= 0 {
+            if buf[i] == '"' {
+              if count_preceding_backslashes(buf, i) % 2 == 1 {
+                i -= 1
+                continue
+              }
+              i -= 1
+              while i >= 0 {
+                if buf[i] == '{' {
+                  return (buf[0..i + 1], true)
+                }
+                if buf[i] == ',' {
+                  return (buf[0..i], false)
+                }
+                i -= 1
+              }
+              break
+            }
+            i -= 1
+          }
+          break
+        }
+        i -= 1
+      }
+      break
+    }
+    i -= 1
+  }
+  (buf, false)
+}
+
+fn append_build(var buf: BytesBuilder, is_array: Bool, paths: List[PathResult], idx: Int, raw: Bytes, stringify: Bool) -> () ! SjsonErr {
+  if !is_array {
+    append_stringify(buf, paths[idx].part.bytes())
+    buf.write_byte(':')
+  }
+  if idx + 1 < paths.len() {
+    let next = paths[idx + 1]
+    let (n, numeric) = atoui(next)
+    if numeric || (!next.force && next.part == "-1") {
+      buf.write_byte('[')
+      if n > MAX_PAD {
+        return Err(SjsonErr.PadLimitExceeded(key: next.part, have: 0, limit: MAX_PAD))
+      }
+      for _ in 0..n {
+        buf.write(b"null,")
+      }
+      append_build(buf, true, paths, idx + 1, raw, stringify)?
+      buf.write_byte(']')
+    } else {
+      buf.write_byte('{')
+      append_build(buf, false, paths, idx + 1, raw, stringify)?
+      buf.write_byte('}')
+    }
+  } else {
+    if stringify {
+      append_stringify(buf, raw)
+    } else {
+      buf.write(raw)
+    }
+  }
+  Ok(())
+}
+
+enum RawOutcome {
+  Updated(data: Bytes)
+  NoChange
+}
+
+fn append_raw_paths(jbytes: Bytes, paths: List[PathResult], idx: Int, raw: Bytes, stringify: Bool, del: Bool) -> RawOutcome ! SjsonErr {
+  let p = paths[idx]
+  var res = ScanSpan{}
+  var found = false
+  if del && p.part == "-1" && !p.force {
+    let root = scan_parse(jbytes)
+    if root.is_array(jbytes) {
+      let elems = scan_array_elements(jbytes, root)
+      if !elems.is_empty() {
+        res = elems[elems.len() - 1]
+        found = true
+      }
+    }
+  }
+  if !found {
+    res = scan_get(jbytes, p.gpart)
+  }
+
+  if res.exists && res.index > 0 {
+    var out = BytesBuilder.with_capacity(jbytes.len() + raw.len() + 16)
+    if idx + 1 < paths.len() {
+      out.write(jbytes[0..res.index])
+      let sub_raw = res.raw_bytes(jbytes)
+      match append_raw_paths(sub_raw, paths, idx + 1, raw, stringify, del)? {
+        Updated(sub_out) => out.write(sub_out)
+        NoChange => return Ok(RawOutcome.NoChange)
+      }
+      out.write(jbytes[res.raw_end..])
+      return Ok(RawOutcome.Updated(out.freeze()))
+    }
+
+    let prefix = jbytes[0..res.index]
+    var exidx = 0
+    if del {
+      let (trimmed_prefix, del_next_comma) = delete_tail_item(prefix)
+      out.write(trimmed_prefix)
+      if del_next_comma {
+        var pos = res.raw_end
+        while pos < jbytes.len() {
+          if jbytes[pos] <= ' ' {
+            pos += 1
+            continue
+          }
+          if jbytes[pos] == ',' {
+            exidx = (pos - res.raw_end) + 1
+          }
+          break
+        }
+      }
+    } else {
+      out.write(prefix)
+      if stringify {
+        append_stringify(out, raw)
+      } else {
+        out.write(raw)
+      }
+    }
+    out.write(jbytes[res.raw_end + exidx..])
+    return Ok(RawOutcome.Updated(out.freeze()))
+  }
+
+  if del {
+    return Ok(RawOutcome.NoChange)
+  }
+
+  let (n, numeric) = atoui(p)
+  var is_empty = true
+  for c in jbytes {
+    if c > ' ' {
+      is_empty = false
+      break
+    }
+  }
+  var cur_bytes = jbytes
+  if is_empty {
+    cur_bytes = if numeric { b"[]" } else { b"{}" }
+  }
+  var jsres = scan_parse(cur_bytes)
+  if !jsres.exists || !(jsres.kind is ScanKind.Json) {
+    cur_bytes = if numeric { b"[]" } else { b"{}" }
+    jsres = scan_parse(cur_bytes)
+  }
+  let raw_span = jsres.raw_bytes(cur_bytes)
+  if raw_span.is_empty() {
+    return Err(SjsonErr.InvalidContainer)
+  }
+
+  var comma = false
+  var ci = 1
+  while ci < raw_span.len() {
+    let ch = raw_span[ci]
+    if ch <= ' ' {
+      ci += 1
+      continue
+    }
+    if ch == '}' || ch == ']' {
+      break
+    }
+    comma = true
+    break
+  }
+
+  let first = raw_span[0]
+  if first == '{' {
+    var end = raw_span.len() - 1
+    while end > 0 && raw_span[end] != '}' {
+      end -= 1
+    }
+    var out = BytesBuilder.with_capacity(raw_span.len() + raw.len() + 32)
+    out.write(raw_span[0..end])
+    if comma {
+      out.write_byte(',')
+    }
+    append_build(out, false, paths, idx, raw, stringify)?
+    out.write_byte('}')
+    return Ok(RawOutcome.Updated(out.freeze()))
+  }
+
+  if first == '[' {
+    var append_it = false
+    if !numeric {
+      if p.part == "-1" && !p.force {
+        append_it = true
+      } else {
+        return Err(SjsonErr.NonNumericArrayKey(key: p.part))
+      }
+    }
+    var out = BytesBuilder.with_capacity(raw_span.len() + raw.len() + 32)
+    if append_it {
+      var njson = trim_ws_bytes(raw_span)
+      if !njson.is_empty() && njson[njson.len() - 1] == ']' {
+        njson = njson[0..njson.len() - 1]
+      }
+      out.write(njson)
+      if comma {
+        out.write_byte(',')
+      }
+      append_build(out, true, paths, idx, raw, stringify)?
+      out.write_byte(']')
+      return Ok(RawOutcome.Updated(out.freeze()))
+    }
+
+    out.write_byte('[')
+    let elems = scan_array_elements(cur_bytes, jsres)
+    for (ei, elem) in elems.indexed() {
+      if ei > 0 {
+        out.write_byte(',')
+      }
+      out.write(elem.raw_bytes(cur_bytes))
+    }
+    let grow = n - elems.len()
+    if grow > MAX_PAD {
+      return Err(SjsonErr.PadLimitExceeded(key: p.part, have: elems.len(), limit: MAX_PAD))
+    }
+    if elems.is_empty() {
+      for _ in 0..grow {
+        out.write(b"null,")
+      }
+    } else {
+      for _ in 0..grow {
+        out.write(b",null")
+      }
+      if comma {
+        out.write_byte(',')
+      }
+    }
+    append_build(out, true, paths, idx, raw, stringify)?
+    out.write_byte(']')
+    return Ok(RawOutcome.Updated(out.freeze()))
+  }
+
+  Err(SjsonErr.InvalidContainer)
+}
+
+fn set_complex_path(jbytes_in: Bytes, path: Str, raw: Bytes, stringify: Bool) -> Bytes {
+  var jbytes = jbytes_in
+  let res = scan_get(jbytes, path)
+  if !res.exists || (res.index == 0 && res.indexes.is_empty()) {
+    return jbytes
+  }
+  if res.index > 0 {
+    var out = BytesBuilder.with_capacity(jbytes.len() + raw.len() + 16)
+    out.write(jbytes[0..res.index])
+    if stringify {
+      append_stringify(out, raw)
+    } else {
+      out.write(raw)
+    }
+    out.write(jbytes[res.raw_end..])
+    return out.freeze()
+  }
+  if !res.indexes.is_empty() {
+    var pairs: List[(Int, ScanSpan)] = []
+    for i in 0..res.indexes.len() {
+      pairs.push((res.indexes[i], res.items[i]))
+    }
+    pairs.sort_in_place_by_desc(fn(p) { p.0 })
+    for (idx, item) in pairs {
+      let item_len = item.raw_end - item.raw_start
+      var out = BytesBuilder.with_capacity(jbytes.len() + raw.len() + 16)
+      out.write(jbytes[0..idx])
+      if stringify {
+        append_stringify(out, raw)
+      } else {
+        out.write(raw)
+      }
+      out.write(jbytes[idx + item_len..])
+      jbytes = out.freeze()
+    }
+  }
+  jbytes
+}
+
+fn set_raw_inner(jbytes: Bytes, path: Str, raw: Bytes, stringify: Bool, del: Bool, opts: Options) -> Bytes ! SjsonErr {
+  if !del && opts.optimistic && is_optimistic_path(path) {
+    let res = scan_get(jbytes, path)
+    if res.exists && res.index > 0 {
+      let old_len = res.raw_end - res.index
+      var sz = jbytes.len() - old_len + raw.len()
+      if stringify {
+        sz += 2
+      }
+      if opts.replace_in_place && sz <= jbytes.len() && (!stringify || !must_marshal_string(raw)) {
+        let tail = jbytes[res.raw_end..].clone()
+        var b = jbytes.into_builder()
+        var pos = res.index
+        if stringify {
+          b.put(pos, b"\"")
+          pos += 1
+          b.put(pos, raw)
+          pos += raw.len()
+          b.put(pos, b"\"")
+          pos += 1
+        } else {
+          b.put(pos, raw)
+          pos += raw.len()
+        }
+        b.put(pos, tail)
+        return Ok(b.freeze()[0..sz].clone())
+      }
+      var out = BytesBuilder.with_capacity(sz + 8)
+      out.write(jbytes[0..res.index])
+      if stringify {
+        append_stringify(out, raw)
+      } else {
+        out.write(raw)
+      }
+      out.write(jbytes[res.raw_end..])
+      return Ok(out.freeze())
+    }
+  }
+
+  var paths: List[PathResult] = []
+  let (first, first_simple) = parse_path(path)
+  var simple = first_simple
+  if simple {
+    var r = first
+    paths.push(r)
+    while r.more {
+      let (next_r, next_simple) = parse_path(r.path)
+      if !next_simple {
+        simple = false
+        break
+      }
+      r = next_r
+      paths.push(r)
+    }
+  }
+  if !simple {
+    if del {
+      return Err(SjsonErr.CannotDeleteComplexPath)
+    }
+    return Ok(set_complex_path(jbytes, path, raw, stringify))
+  }
+  match append_raw_paths(jbytes, paths, 0, raw, stringify, del)? {
+    Updated(out) => Ok(out)
+    NoChange => Ok(jbytes)
+  }
+}

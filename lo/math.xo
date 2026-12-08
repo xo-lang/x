@@ -1,0 +1,316 @@
+// Numeric ranges, clamping, sums, products, means, and mode helpers.
+
+/// Creates a list of `element_num` integers starting at 0 (stepping down if negative).
+pub fn range(element_num: Int) -> List[Int] {
+  let step = if element_num < 0 { -1 } else { 1 }
+  let length = element_num * step
+  var result: List[Int] = []
+  var i = 0
+  var val = 0
+  while i < length {
+    result.push(val)
+    i += 1
+    val += step
+  }
+  result
+}
+
+/// Creates a list of `element_num` integers starting at `start`.
+pub fn range_from(start: Int, element_num: Int) -> List[Int] {
+  let step = if element_num < 0 { -1 } else { 1 }
+  let length = element_num * step
+  var result: List[Int] = []
+  var i = 0
+  var val = start
+  while i < length {
+    result.push(val)
+    i += 1
+    val += step
+  }
+  result
+}
+
+/// Float counterpart to `range_from`.
+pub fn range_from_f(start: Float, element_num: Int) -> List[Float] {
+  let step = if element_num < 0 { -1.0 } else { 1.0 }
+  let length = if element_num < 0 { -element_num } else { element_num }
+  var result: List[Float] = []
+  var i = 0
+  var val = start
+  while i < length {
+    result.push(val)
+    i += 1
+    val += step
+  }
+  result
+}
+
+/// Creates an integer range progressing from `start` up to (excluding) `end` by `step`.
+/// Returns `[]` when `step == 0`, `start == end`, or `step` moves away from `end`.
+pub fn range_with_steps(start: Int, end: Int, step: Int) -> List[Int] {
+  if start == end || step == 0 {
+    return []
+  }
+  var result: List[Int] = []
+  if start < end {
+    if step < 0 {
+      return []
+    }
+    var i = start
+    while i < end {
+      result.push(i)
+      i += step
+    }
+    return result
+  }
+  if step > 0 {
+    return []
+  }
+  var i = start
+  while i > end {
+    result.push(i)
+    i += step
+  }
+  result
+}
+
+/// Float counterpart to `range_with_steps`.
+pub fn range_with_steps_f(start: Float, end: Float, step: Float) -> List[Float] {
+  if start == end || step == 0.0 {
+    return []
+  }
+  var result: List[Float] = []
+  if start < end {
+    if step < 0.0 {
+      return []
+    }
+    var i = start
+    while i < end {
+      result.push(i)
+      i += step
+    }
+    return result
+  }
+  if step > 0.0 {
+    return []
+  }
+  var i = start
+  while i > end {
+    result.push(i)
+    i += step
+  }
+  result
+}
+
+/// Clamps `value` within the inclusive bounds `[min_val, max_val]`.
+pub fn clamp[T: Ord](value: T, min_val: T, max_val: T) -> T {
+  if value < min_val {
+    return min_val
+  }
+  if value > max_val {
+    return max_val
+  }
+  value
+}
+
+/// Returns the sum of integers in `collection` (0 if empty).
+pub fn sum(collection: List[Int]) -> Int {
+  var total = 0
+  for x in collection {
+    total += x
+  }
+  total
+}
+
+/// Returns the sum of floats in `collection` (0.0 if empty).
+pub fn sum_f(collection: List[Float]) -> Float {
+  var total = 0.0
+  for x in collection {
+    total += x
+  }
+  total
+}
+
+/// Sums integer values produced by `iteratee` over `collection`.
+pub fn sum_by[T, fx: Effects](collection: List[T], iteratee: fn(T) -> Int uses fx) -> Int uses fx {
+  var total = 0
+  for x in collection {
+    total += iteratee(x)
+  }
+  total
+}
+
+/// Sums float values produced by `iteratee` over `collection`.
+pub fn sum_by_f[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Float uses fx,
+) -> Float uses fx {
+  var total = 0.0
+  for x in collection {
+    total += iteratee(x)
+  }
+  total
+}
+
+/// Fallible counterpart to `sum_by`. Stops and returns the first error encountered.
+pub fn sum_by_err[T, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Int ! E uses fx,
+) -> Int ! E uses fx {
+  var total = 0
+  for x in collection {
+    total += iteratee(x)?
+  }
+  Ok(total)
+}
+
+/// Returns the product of integers in `collection` (1 if empty).
+pub fn product(collection: List[Int]) -> Int {
+  var total = 1
+  for x in collection {
+    total *= x
+  }
+  total
+}
+
+/// Returns the product of floats in `collection` (1.0 if empty).
+pub fn product_f(collection: List[Float]) -> Float {
+  var total = 1.0
+  for x in collection {
+    total *= x
+  }
+  total
+}
+
+/// Multiplies integer values produced by `iteratee` over `collection`.
+pub fn product_by[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Int uses fx,
+) -> Int uses fx {
+  var total = 1
+  for x in collection {
+    total *= iteratee(x)
+  }
+  total
+}
+
+/// Multiplies float values produced by `iteratee` over `collection`.
+pub fn product_by_f[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Float uses fx,
+) -> Float uses fx {
+  var total = 1.0
+  for x in collection {
+    total *= iteratee(x)
+  }
+  total
+}
+
+/// Fallible counterpart to `product_by`.
+pub fn product_by_err[T, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Int ! E uses fx,
+) -> Int ! E uses fx {
+  var total = 1
+  for x in collection {
+    total *= iteratee(x)?
+  }
+  Ok(total)
+}
+
+/// Computes the integer mean (floor toward zero) of `collection` (0 if empty).
+pub fn mean(collection: List[Int]) -> Int {
+  let n = collection.len()
+  if n == 0 {
+    return 0
+  }
+  sum(collection) / n
+}
+
+/// Computes the floating-point mean of `collection` (0.0 if empty).
+pub fn mean_f(collection: List[Float]) -> Float {
+  let n = collection.len()
+  if n == 0 {
+    return 0.0
+  }
+  sum_f(collection) / Float(n)
+}
+
+/// Computes the integer mean of values produced by `iteratee`.
+pub fn mean_by[T, fx: Effects](collection: List[T], iteratee: fn(T) -> Int uses fx) -> Int uses fx {
+  let n = collection.len()
+  if n == 0 {
+    return 0
+  }
+  sum_by(collection, iteratee) / n
+}
+
+/// Computes the floating-point mean of values produced by `iteratee`.
+pub fn mean_by_f[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Float uses fx,
+) -> Float uses fx {
+  let n = collection.len()
+  if n == 0 {
+    return 0.0
+  }
+  sum_by_f(collection, iteratee) / Float(n)
+}
+
+/// Fallible counterpart to `mean_by`.
+pub fn mean_by_err[T, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Int ! E uses fx,
+) -> Int ! E uses fx {
+  let n = collection.len()
+  if n == 0 {
+    return Ok(0)
+  }
+  Ok(sum_by_err(collection, iteratee)? / n)
+}
+
+/// Returns the most frequent element(s) in `collection`, preserving tie order.
+pub fn mode[T: Hash](collection: List[T]) -> List[T] {
+  if collection.is_empty() {
+    return []
+  }
+  var freq: Map[T, Int] = {}
+  var out: List[T] = []
+  var max_freq = 0
+  for item in collection {
+    let next = (freq.get(item) ?? 0) + 1
+    freq[item] = next
+    if next > max_freq {
+      max_freq = next
+      out = [item]
+    } else if next == max_freq {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Float mode preserving NaN non-equality semantics cleanly.
+pub fn mode_f(collection: List[Float]) -> List[Float] {
+  if collection.is_empty() {
+    return []
+  }
+  var out: List[Float] = []
+  var max_freq = 0
+  for i in 0..collection.len() {
+    let item = collection[i]
+    var count = 0
+    for j in 0..=i {
+      if collection[j] == item {
+        count += 1
+      }
+    }
+    if count > max_freq {
+      max_freq = count
+      out = [item]
+    } else if count == max_freq {
+      out.push(item)
+    }
+  }
+  out
+}

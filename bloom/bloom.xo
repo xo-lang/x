@@ -1,0 +1,375 @@
+// Package bloom provides data structures and methods for creating Bloom filters,
+// faithfully ported from github.com/bits-and-blooms/bloom/v3.
+
+use std/binary
+use std/json
+
+/// Error returned by `BloomFilter` operations and codecs.
+pub enum BloomErr {
+  MismatchM(left: Int, right: Int)
+  MismatchK(left: Int, right: Int)
+  InvalidBinary(msg: Str)
+  UnexpectedEof
+  InvalidJson(msg: Str)
+} derive Eq, Debug
+
+/// Returns the human-readable error message.
+pub fn (e: BloomErr) display() -> Str {
+  match e {
+    MismatchM(left, right) => "m's don't match: ${left} != ${right}"
+    MismatchK(left, right) => "k's don't match: ${left} != ${right}"
+    InvalidBinary(msg) => msg
+    UnexpectedEof => "unexpected EOF"
+    InvalidJson(msg) => msg
+  }
+}
+
+/// A Bloom filter backed by a `BitSet` and MurmurHash3 128-bit double hashing.
+pub struct BloomFilter {
+  m: Int = 0
+  hashes as "k": Int = 0
+  b: BitSet = BitSet{}
+} derive Eq, Debug, Json
+
+/// Creates a new `BloomFilter` with `m` bits and `k` hash functions,
+/// clamping `m` and `k` to at least 1.
+pub fn new(m: Int, k: Int) -> BloomFilter {
+  BloomFilter{
+    m: m.max(1),
+    hashes: k.max(1),
+    b: bitset_new(m.max(0)),
+  }
+}
+
+/// Creates a new `BloomFilter` with `data.len() * 64` bits and `k` hash functions.
+pub fn from(data: List[UInt64], k: Int) -> BloomFilter {
+  from_with_m(data, data.len() * 64, k)
+}
+
+/// Creates a new `BloomFilter` with capacity `m` bits, `k` hash functions,
+/// and initial word slice `data`.
+pub fn from_with_m(data: List[UInt64], m: Int, k: Int) -> BloomFilter {
+  BloomFilter{
+    m: m.max(0),
+    hashes: k.max(0),
+    b: bitset_from(data),
+  }
+}
+
+/// Estimates optimal `(m, k)` parameters for `n` expected items and false
+/// positive probability `p`.
+pub fn estimate_parameters(n: Int, p: Float) -> (Int, Int) {
+  let ln2 = Float.ln2
+  let nf = Float(n)
+  let mf = (-1.0 * nf * p.log() / ln2.pow(2.0)).ceil()
+  let kf = (ln2 * mf / nf).ceil()
+  (Int(mf), Int(kf))
+}
+
+/// Creates a new `BloomFilter` sized for `n` items with false positive rate `fp`.
+pub fn new_with_estimates(n: Int, fp: Float) -> BloomFilter {
+  let (m, k) = estimate_parameters(n, fp)
+  new(m, k)
+}
+
+/// Empirically estimates the false positive rate for a filter with `m` bits
+/// and `k` hash functions after inserting `n` sequential 32-bit big-endian keys.
+pub fn estimate_false_positive_rate(m: Int, k: Int, n: Int) -> Float {
+  let rounds = 100000
+  var f = new(m, k)
+  for i in 0..n {
+    f.add(binary.u32_be(i))
+  }
+  var fp = 0
+  for i in 0..rounds {
+    if f.contains(binary.u32_be(i + n + 1)) {
+      fp += 1
+    }
+  }
+  Float(fp) / Float(rounds)
+}
+
+/// Returns a list of `k` raw 64-bit hash locations representing `data`.
+pub fn locations(data: Bytes, k: Int) -> List[UInt64] {
+  let count = k.max(0)
+  var locs = List[UInt64].with_capacity(count)
+  let h = base_hashes(data)
+  for i in 0..count {
+    locs.push(UInt64.from_bits(location_bits(h, i)))
+  }
+  locs
+}
+
+/// Returns the capacity `m` (in bits) of the Bloom filter.
+pub fn (f: BloomFilter) cap() -> Int {
+  f.m
+}
+
+/// Returns the number of hash functions `k` used by the Bloom filter.
+pub fn (f: BloomFilter) k() -> Int {
+  f.hashes
+}
+
+/// Returns a copy of the underlying `BitSet`.
+pub fn (f: BloomFilter) bit_set() -> BitSet {
+  f.b
+}
+
+/// Inserts `data` into the Bloom filter.
+pub fn (var f: BloomFilter) add(data: Bytes) {
+  let h = base_hashes(data)
+  for i in 0..f.hashes {
+    f.b.set(f.location(h, i))
+  }
+}
+
+/// Inserts UTF-8 string `data` into the Bloom filter.
+pub fn (var f: BloomFilter) add_string(data: Str) {
+  f.add(data.bytes())
+}
+
+// `test` is a reserved keyword in Xo, so `contains` / `test_bytes` stand in for Go's `Test`.
+
+/// Reports whether `data` may be in the Bloom filter (`false` means definitely absent).
+pub fn (f: BloomFilter) contains(data: Bytes) -> Bool {
+  let h = base_hashes(data)
+  for i in 0..f.hashes {
+    if !f.b.contains(f.location(h, i)) {
+      return false
+    }
+  }
+  true
+}
+
+/// Reports whether `data` may be in the Bloom filter (alias of `contains`,
+/// corresponding to Go's `BloomFilter.Test`).
+pub fn (f: BloomFilter) test_bytes(data: Bytes) -> Bool {
+  f.contains(data)
+}
+
+/// Reports whether UTF-8 string `data` may be in the Bloom filter.
+pub fn (f: BloomFilter) test_string(data: Str) -> Bool {
+  f.contains(data.bytes())
+}
+
+/// Reports whether all locations in `locs` (modulo `cap()`) are set.
+pub fn (f: BloomFilter) test_locations(locs: List[UInt64]) -> Bool {
+  for loc in locs {
+    let (_, bit) = (0).div_wide_unsigned(loc.to_bits(), f.m)
+    if !f.b.contains(bit) {
+      return false
+    }
+  }
+  true
+}
+
+/// Equivalent to `test_bytes(data)` followed by unconditional `add(data)`.
+pub fn (var f: BloomFilter) test_and_add(data: Bytes) -> Bool {
+  var present = true
+  let h = base_hashes(data)
+  for i in 0..f.hashes {
+    let l = f.location(h, i)
+    if !f.b.contains(l) {
+      present = false
+    }
+    f.b.set(l)
+  }
+  present
+}
+
+/// Equivalent to `test_string(data)` followed by unconditional `add_string(data)`.
+pub fn (var f: BloomFilter) test_and_add_string(data: Str) -> Bool {
+  f.test_and_add(data.bytes())
+}
+
+/// Equivalent to `test_bytes(data)` followed by `add(data)` only when absent.
+pub fn (var f: BloomFilter) test_or_add(data: Bytes) -> Bool {
+  var present = true
+  let h = base_hashes(data)
+  for i in 0..f.hashes {
+    let l = f.location(h, i)
+    if !f.b.contains(l) {
+      present = false
+      f.b.set(l)
+    }
+  }
+  present
+}
+
+/// Equivalent to `test_string(data)` followed by `add_string(data)` only when absent.
+pub fn (var f: BloomFilter) test_or_add_string(data: Str) -> Bool {
+  f.test_or_add(data.bytes())
+}
+
+/// Clears all bits in the Bloom filter.
+pub fn (var f: BloomFilter) clear_all() {
+  f.b.clear_all()
+}
+
+/// Returns an independent copy of `f`.
+pub fn (f: BloomFilter) copy() -> BloomFilter {
+  BloomFilter{
+    m: f.m,
+    hashes: f.hashes,
+    b: f.b.clone(),
+  }
+}
+
+/// Returns an independent copy of `f` (alias of `copy()`).
+pub fn (f: BloomFilter) clone() -> BloomFilter {
+  f.copy()
+}
+
+/// Merges `other` into `f` via bitwise union; fails if `m` or `k` differs.
+pub fn (var f: BloomFilter) merge(other: BloomFilter) -> () ! BloomErr {
+  if f.m != other.m {
+    return Err(BloomErr.MismatchM(left: f.m, right: other.m))
+  }
+  if f.hashes != other.hashes {
+    return Err(BloomErr.MismatchK(left: f.hashes, right: other.hashes))
+  }
+  f.b.in_place_union(other.b)
+  Ok(())
+}
+
+/// Reports whether `f` and `other` have equal `m`, `k`, and underlying bitsets.
+pub fn (f: BloomFilter) equal(other: BloomFilter) -> Bool {
+  f.m == other.m && f.hashes == other.hashes && f.b.equal(other.b)
+}
+
+/// Estimates the number of items inserted into the filter from its set bit count.
+/// Returns `0` when empty and `UInt32.max` when saturated or overflowing `UInt32`.
+pub fn (f: BloomFilter) approximated_size() -> UInt32 {
+  let x = Float(f.b.count())
+  if x == 0.0 {
+    return 0
+  }
+  let m = Float(f.cap())
+  let k = Float(f.k())
+  if x >= m {
+    return UInt32.max
+  }
+  let size = -1.0 * m / k * (1.0 - x / m).log() / Float.e.log()
+  if size.is_nan() || size > Float(UInt32.max) {
+    return UInt32.max
+  }
+  UInt32((size + 0.5).floor())
+}
+
+/// Writes the binary representation of `f` into `w` and returns the byte count.
+pub fn (f: BloomFilter) write_to(var w: BytesBuilder) -> Int ! BloomErr {
+  w.write_be(f.m, 8)
+  w.write_be(f.hashes, 8)
+  let bitset_bytes = f.b.write_to(w)
+  Ok(16 + bitset_bytes)
+}
+
+/// Reads a binary `BloomFilter` from `data` starting at offset `at`, returning
+/// `(bytes_read, filter)`.
+pub fn read_from(data: Bytes, at: Int = 0) -> (Int, BloomFilter) ! BloomErr {
+  if at < 0 || at > data.len() {
+    return Err(BloomErr.UnexpectedEof)
+  }
+  if data.len() - at < 16 {
+    return Err(BloomErr.UnexpectedEof)
+  }
+  let m = binary.get_u64_be(data, at)
+  let k = binary.get_u64_be(data, at + 8)
+  if m < 0 || k < 0 {
+    return Err(BloomErr.InvalidBinary(msg: "bloom: header dimensions exceed signed 64-bit integer"))
+  }
+  let (bitset_bytes, bs) = bitset_read_from(data, at: at + 16).map_err(map_bitset_err)?
+  Ok((16 + bitset_bytes, BloomFilter{m: m, hashes: k, b: bs}))
+}
+
+/// Reads a binary `BloomFilter` from `data` starting at offset `at` into `f`,
+/// returning the number of bytes read.
+pub fn (var f: BloomFilter) read_into(data: Bytes, at: Int = 0) -> Int ! BloomErr {
+  let (n, parsed) = read_from(data, at: at)?
+  f.m = parsed.m
+  f.hashes = parsed.hashes
+  f.b = parsed.b
+  Ok(n)
+}
+
+/// Encodes `f` into its binary wire format.
+pub fn (f: BloomFilter) marshal_binary() -> Bytes {
+  var w = BytesBuilder.with_capacity(16 + f.b.binary_storage_size())
+  w.write_be(f.m, 8)
+  w.write_be(f.hashes, 8)
+  let _ = f.b.write_to(w)
+  w.freeze()
+}
+
+/// Replaces `f` with the binary-encoded filter in `data`.
+pub fn (var f: BloomFilter) unmarshal_binary(data: Bytes) -> () ! BloomErr {
+  let _ = f.read_into(data, at: 0)?
+  Ok(())
+}
+
+/// Decodes a `BloomFilter` from its binary wire format.
+pub fn from_binary(data: Bytes) -> BloomFilter ! BloomErr {
+  let (_, parsed) = read_from(data, at: 0)?
+  Ok(parsed)
+}
+
+/// Encodes `f` as a JSON string matching `bits-and-blooms/bloom`.
+pub fn (f: BloomFilter) to_json() -> Str {
+  json.encode_str(f)
+}
+
+/// Encodes `f` as JSON bytes matching `bits-and-blooms/bloom`.
+pub fn (f: BloomFilter) marshal_json() -> Bytes {
+  json.encode(f)
+}
+
+/// Decodes a `BloomFilter` from a JSON string.
+pub fn from_json(s: Str) -> BloomFilter ! BloomErr {
+  let parsed = json.decode_str[BloomFilter](s).map_err(fn(e) { BloomErr.InvalidJson(msg: e.display()) })?
+  if parsed.m < 0 || parsed.hashes < 0 {
+    return Err(BloomErr.InvalidJson(msg: "bloom: negative m or k in JSON"))
+  }
+  Ok(parsed)
+}
+
+/// Decodes a `BloomFilter` from JSON bytes.
+pub fn from_json_bytes(data: Bytes) -> BloomFilter ! BloomErr {
+  let parsed = json.decode[BloomFilter](data).map_err(fn(e) { BloomErr.InvalidJson(msg: e.display()) })?
+  if parsed.m < 0 || parsed.hashes < 0 {
+    return Err(BloomErr.InvalidJson(msg: "bloom: negative m or k in JSON"))
+  }
+  Ok(parsed)
+}
+
+/// Replaces `f` by decoding JSON bytes from `data`.
+pub fn (var f: BloomFilter) unmarshal_json(data: Bytes) -> () ! BloomErr {
+  let parsed = from_json_bytes(data)?
+  f.m = parsed.m
+  f.hashes = parsed.hashes
+  f.b = parsed.b
+  Ok(())
+}
+
+fn map_bitset_err(e: BitSetErr) -> BloomErr {
+  match e {
+    UnexpectedEof => BloomErr.UnexpectedEof
+    InvalidBinary(msg) => BloomErr.InvalidBinary(msg: msg)
+    InvalidJson(msg) => BloomErr.InvalidJson(msg: msg)
+  }
+}
+
+fn base_hashes(data: Bytes) -> (Int, Int, Int, Int) {
+  sum256_bits(data)
+}
+
+fn location_bits(h: (Int, Int, Int, Int), i: Int) -> Int {
+  let h_even_odd = if (i & 1) == 0 { h.0 } else { h.1 }
+  let step_idx = ((i + (i & 1)) & 3) >> 1
+  let h_step = if step_idx == 0 { h.2 } else { h.3 }
+  h_even_odd.wrapping_add(i.wrapping_mul(h_step))
+}
+
+fn (f: BloomFilter) location(h: (Int, Int, Int, Int), i: Int) -> Int {
+  let (_, bit) = (0).div_wide_unsigned(location_bits(h, i), f.m)
+  bit
+}

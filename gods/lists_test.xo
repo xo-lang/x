@@ -1,0 +1,259 @@
+use std/json
+
+test "gods comparators and get_sorted_values" {
+  expect(int_cmp(1, 2)) == Ordering.Less
+  expect(int_cmp(2, 2)) == Ordering.Equal
+  expect(int_cmp(3, 2)) == Ordering.Greater
+  expect(str_cmp("a", "b")) == Ordering.Less
+  expect(float_cmp(1.5, 2.5)) == Ordering.Less
+  expect(time_cmp(Time.from_unix(10), Time.from_unix(20))) == Ordering.Less
+
+  let rev = reverse_cmp(int_cmp)
+  expect(rev(1, 2)) == Ordering.Greater
+
+  let al = array_list_from([3, 1, 4, 1, 5, 9, 2])
+  let c: Container[Int] = al
+  expect(get_sorted_values[Int](c)) == [1, 1, 2, 3, 4, 5, 9]
+  expect(get_sorted_values_with[Int](c, reverse_cmp(int_cmp))) == [9, 5, 4, 3, 2, 1, 1]
+}
+
+test "ArrayList core operations, sort, swap, insert, set, contains, json" {
+  var list = array_list[Int]()
+  expect(list.empty()) == true
+  expect(list.size()) == 0
+
+  list.add([1, 2, 3])
+  expect(list.empty()) == false
+  expect(list.size()) == 3
+  expect(list.get(0)) == Some(1)
+  expect(list.get(2)) == Some(3)
+  expect(list.get(3)) == None
+  expect(list.get(-1)) == None
+  expect(list.index_of(2)) == 1
+  expect(list.index_of(99)) == -1
+  expect(list.contains([])) == true
+  expect(list.contains([1, 3])) == true
+  expect(list.contains([1, 99])) == false
+
+  list.insert(0, [10, 20])
+  expect(list.values()) == [10, 20, 1, 2, 3]
+  list.insert(5, [30])
+  expect(list.values()) == [10, 20, 1, 2, 3, 30]
+  list.insert(99, [999]) // out of range no-op
+  expect(list.size()) == 6
+
+  list.set(0, 5)
+  list.set(6, 40) // index == size appends
+  list.set(99, 999)
+  expect(list.values()) == [5, 20, 1, 2, 3, 30, 40]
+
+  list.swap(0, 6)
+  expect(list.values()) == [40, 20, 1, 2, 3, 30, 5]
+  list.swap(0, 99) // out of bounds no-op
+  expect(list.values()) == [40, 20, 1, 2, 3, 30, 5]
+
+  list.sort(int_cmp)
+  expect(list.values()) == [1, 2, 3, 5, 20, 30, 40]
+
+  list.remove(2)
+  expect(list.values()) == [1, 2, 5, 20, 30, 40]
+  list.remove(99)
+  expect(list.size()) == 6
+
+  let encoded = array_list_to_json(list)
+  expect(encoded.to_str() ?? "") == "[1,2,5,20,30,40]"
+  let decoded = array_list_from_json[Int](encoded)?
+  expect(decoded.values()) == [1, 2, 5, 20, 30, 40]
+  expect(array_list_from_json[Int](b"not-json").is_err()) == true
+
+  list.clear()
+  expect(list.empty()) == true
+  expect(list.size()) == 0
+}
+
+test "ArrayList iterator & enumerable" {
+  let list = array_list_from(["a", "b", "c", "d"])
+  var it = list.iterator()
+  var fwd: List[(Int, Str)] = []
+  while it.next() {
+    fwd.push((it.index(), it.value()))
+  }
+  expect(fwd) == [(0, "a"), (1, "b"), (2, "c"), (3, "d")]
+  expect(it.next()) == false
+
+  var rev: List[(Int, Str)] = []
+  while it.prev() {
+    rev.push((it.index(), it.value()))
+  }
+  expect(rev) == [(3, "d"), (2, "c"), (1, "b"), (0, "a")]
+  expect(it.prev()) == false
+
+  expect(it.first()) == true
+  expect(it.value()) == "a"
+  expect(it.last()) == true
+  expect(it.value()) == "d"
+  it.begin()
+  expect(it.next_to(fn(i, v) { i >= 1 && v == "c" })) == true
+  expect(it.index()) == 2
+  expect(it.prev_to(fn(_i, v) { v == "a" })) == true
+  expect(it.index()) == 0
+
+  let seen = Mutex[List[Str]].new([])
+  list.each(fn(i, v) {
+    seen.with(fn(var xs) { xs.push("${i}:${v}") })
+  })
+  expect(seen.with_read(fn(xs) { xs })) == ["0:a", "1:b", "2:c", "3:d"]
+  expect(list.map[Str](fn(_i, v) { v + "!" }).values()) == ["a!", "b!", "c!", "d!"]
+  expect(list.filter(fn(i, _v) { i % 2 == 0 }).values()) == ["a", "c"]
+  expect(list.any(fn(_i, v) { v == "c" })) == true
+  expect(list.any(fn(_i, v) { v == "z" })) == false
+  expect(list.all(fn(_i, v) { v.len() == 1 })) == true
+  expect(list.find(fn(_i, v) { v == "b" })) == Some((1, "b"))
+  expect(list.find(fn(_i, v) { v == "z" })) == None
+}
+
+test "DoublyLinkedList & SinglyLinkedList operations, arena reuse, iterators, json" {
+  var dll = doubly_linked_list[Str]()
+  dll.add(["b"])
+  dll.prepend(["a"])
+  dll.append(["c", "d"])
+  expect(dll.values()) == ["a", "b", "c", "d"]
+  expect(dll.size()) == 4
+  expect(dll.get(0)) == Some("a")
+  expect(dll.get(3)) == Some("d")
+  expect(dll.get(4)) == None
+
+  dll.prepend(["x", "y"])
+  expect(dll.values()) == ["x", "y", "a", "b", "c", "d"]
+  dll.remove(1)
+  dll.remove(4)
+  expect(dll.values()) == ["x", "a", "b", "c"]
+  dll.insert(2, ["m", "n"])
+  expect(dll.values()) == ["x", "a", "m", "n", "b", "c"]
+  dll.set(1, "A")
+  dll.swap(0, 5)
+  expect(dll.values()) == ["c", "A", "m", "n", "b", "x"]
+  dll.sort(str_cmp)
+  expect(dll.values()) == ["A", "b", "c", "m", "n", "x"]
+  expect(dll.index_of("m")) == 3
+  expect(dll.contains(["A", "x"])) == true
+  expect(dll.contains(["A", "z"])) == false
+
+  // Arena free-list stress: repeatedly prepend/append/remove so nodes are recycled without leaks
+  var k = 0
+  while k < 30 {
+    dll.remove(0)
+    dll.add(["z${k}"])
+    k += 1
+  }
+  expect(dll.size()) == 6
+
+  // Iterator forward & backward
+  var it = dll.iterator()
+  var fvals: List[Str] = []
+  while it.next() {
+    fvals.push(it.value())
+  }
+  expect(fvals) == dll.values()
+  var rvals: List[Str] = []
+  while it.prev() {
+    rvals.push(it.value())
+  }
+  expect(rvals.len()) == 6
+  expect(rvals[0]) == dll.get(5).or_fault("tail")
+  expect(rvals[5]) == dll.get(0).or_fault("head")
+
+  expect(dll.any(fn(_i, v) { v == "z29" })) == true
+  expect(dll.all(fn(_i, v) { !v.is_empty() })) == true
+  let found = dll.find(fn(_i, v) { v == "z25" })
+  expect(found.is_some()) == true
+
+  let dll_json = doubly_linked_list_to_json(dll)
+  let dll_rt = doubly_linked_list_from_json[Str](dll_json)?
+  expect(dll_rt.values()) == dll.values()
+
+  // SinglyLinkedList
+  var sll = singly_linked_list_from(["b", "c"])
+  sll.prepend(["a"])
+  sll.insert(2, ["x"])
+  sll.set(1, "B")
+  sll.swap(0, 3)
+  expect(sll.values()) == ["c", "B", "x", "a"]
+  sll.sort(str_cmp)
+  expect(sll.values()) == ["B", "a", "c", "x"]
+  expect(sll.contains(["B", "x"])) == true
+  sll.remove(0)
+  expect(sll.values()) == ["a", "c", "x"]
+  sll.clear()
+  expect(sll.empty()) == true
+}
+
+test "ArrayStack & LinkedStack LIFO, iterators, json, interface" {
+  var as_st = array_stack[Int]()
+  var ls_st = linked_stack[Int]()
+
+  expect(as_st.empty()) == true
+  expect(ls_st.empty()) == true
+  expect(as_st.pop()) == None
+  expect(ls_st.pop()) == None
+
+  as_st.push(1)
+  as_st.push(2)
+  as_st.push(3)
+  ls_st.push(1)
+  ls_st.push(2)
+  ls_st.push(3)
+
+  expect(as_st.values()) == [3, 2, 1]
+  expect(ls_st.values()) == [3, 2, 1]
+  expect(as_st.peek()) == Some(3)
+  expect(ls_st.peek()) == Some(3)
+
+  // Iterators walk LIFO order (0 == top)
+  var it1 = as_st.iterator()
+  var got1: List[(Int, Int)] = []
+  while it1.next() {
+    got1.push((it1.index(), it1.value()))
+  }
+  expect(got1) == [(0, 3), (1, 2), (2, 1)]
+  expect(it1.prev_to(fn(_i, v) { v == 2 })) == true
+  expect(it1.value()) == 2
+
+  var it2 = ls_st.iterator()
+  var got2: List[Int] = []
+  while it2.next() {
+    got2.push(it2.value())
+  }
+  expect(got2) == [3, 2, 1]
+  expect(it2.last()) == true
+  expect(it2.value()) == 1
+  expect(it2.first()) == true
+  expect(it2.value()) == 3
+
+  // JSON roundtrip
+  let j1 = array_stack_to_json(as_st)
+  let j2 = linked_stack_to_json(ls_st)
+  expect(j1.to_str() ?? "") == "[3,2,1]"
+  expect(j2.to_str() ?? "") == "[3,2,1]"
+  let as_rt = array_stack_from_json[Int](j1)?
+  let ls_rt = linked_stack_from_json[Int](j2)?
+  expect(as_rt.values()) == [3, 2, 1]
+  expect(ls_rt.values()) == [3, 2, 1]
+
+  expect(as_st.pop()) == Some(3)
+  expect(as_st.pop()) == Some(2)
+  expect(as_st.pop()) == Some(1)
+  expect(as_st.pop()) == None
+  expect(ls_st.pop()) == Some(3)
+  expect(ls_st.size()) == 2
+  ls_st.clear()
+  expect(ls_st.empty()) == true
+
+  // Dynamic Stack[Int] interface satisfaction
+  var iface: Stack[Int] = array_stack[Int]()
+  iface.push(42)
+  expect(iface.peek()) == Some(42)
+  expect(iface.pop()) == Some(42)
+  expect(iface.empty()) == true
+  let _ = json.encode(j1)
+}

@@ -1,0 +1,662 @@
+// CommonMark + GFM Abstract Syntax Tree represented as a cycle-free arena inside Document.
+
+/// Tree traversal control status returned by `walk` callbacks.
+pub enum WalkStatus {
+  Continue
+  SkipChildren
+  Stop
+}
+
+/// Discriminator for every built-in and GFM AST node type.
+pub enum NodeKind {
+  Document
+  Heading
+  Blockquote
+  CodeBlock
+  FencedCodeBlock
+  HtmlBlock
+  List
+  ListItem
+  Paragraph
+  TextBlock
+  ThematicBreak
+  Table
+  TableHeader
+  TableBody
+  TableRow
+  TableCell
+  Text
+  String
+  CodeSpan
+  Emphasis
+  Strong
+  Strikethrough
+  Link
+  Image
+  AutoLink
+  RawHtml
+  LinkLabelState
+  Delimiter
+  TaskCheckBox
+}
+
+/// Distinguishes ATX (`#`) vs Setext (`===`/`---`) headings.
+pub enum HeadingKind {
+  Atx
+  Setext
+}
+
+/// CommonMark HTML block types 1 through 7.
+pub enum HtmlBlockType {
+  Type1
+  Type2
+  Type3
+  Type4
+  Type5
+  Type6
+  Type7
+}
+
+/// Distinguishes `<https://...>` URL autolinks from `<user@host>` email autolinks.
+pub enum AutoLinkType {
+  Url
+  Email
+}
+
+/// GFM table column alignment.
+pub enum Alignment {
+  None
+  Left
+  Right
+  Center
+}
+
+/// Returns the CSS/HTML alignment name (`"left"`, `"right"`, `"center"`, `"none"`).
+pub fn (a: Alignment) str() -> Str {
+  match a {
+    Alignment.Left => "left"
+    Alignment.Right => "right"
+    Alignment.Center => "center"
+    Alignment.None => "none"
+  }
+}
+
+/// An HTML attribute attached to an AST node (e.g. `id`, `class`, `style`).
+pub struct Attribute {
+  pub name: Str
+  pub value: Str
+}
+
+/// A resolved link reference definition (`[label]: destination "title"`).
+pub struct LinkReference {
+  pub label: Str
+  pub destination: Str
+  pub title: Str
+}
+
+/// Payload for an inline `Text` node.
+pub struct TextNodeData {
+  pub segment: Segment
+  pub soft_line_break: Bool
+  pub hard_line_break: Bool
+  pub raw: Bool
+  pub escaped: Bool
+  pub merge: Bool
+}
+
+/// Payload for a temporary `Delimiter` node used by emphasis/strikethrough resolution.
+pub struct DelimiterData {
+  pub char: UInt8
+  pub length: Int
+  pub original_length: Int
+  pub can_open: Bool
+  pub can_close: Bool
+  pub prev_delim: Int
+  pub next_delim: Int
+  pub segment: Segment
+}
+
+/// Variant-specific data attached to an AST node.
+pub enum NodeDetail {
+  None
+  HeadingData(level: Int, kind: HeadingKind)
+  FencedCodeBlockData(info_seg: Segment, has_info: Bool)
+  HtmlBlockData(block_type: HtmlBlockType, has_closure: Bool, closure_line: Segment, closed_at_open: Bool)
+  ListData(marker: UInt8, is_tight: Bool, start: Int, is_ordered: Bool)
+  ListItemData(offset: Int)
+  TextData(data: TextNodeData)
+  StringData(value: Str, is_raw: Bool, is_code: Bool)
+  LinkData(destination: Str, title: Str, is_image: Bool)
+  AutoLinkData(link_type: AutoLinkType, label: Segment, protocol: Str, url_str: Str, label_str: Str)
+  RawHtmlData(segments: List[Segment])
+  Delimiter(data: DelimiterData)
+  TaskCheckBoxData(is_checked: Bool)
+  TableData(alignments: List[Alignment])
+  TableCellData(alignment: Alignment)
+}
+
+/// A single node stored inside `Document`'s flat node arena.
+/// All tree links (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`)
+/// are `Int` indices (`-1` means none), avoiding reference-count cycles.
+pub struct NodeData {
+  pub id: Int
+  pub kind: NodeKind
+  pub parent: Int
+  pub first_child: Int
+  pub last_child: Int
+  pub prev_sibling: Int
+  pub next_sibling: Int
+  pub blank_previous_lines: Bool
+  pub lines: List[Segment]
+  pub attrs: List[Attribute]
+  pub detail: NodeDetail
+}
+
+/// Arena-backed CommonMark/GFM AST document root (node `0`).
+pub struct Document {
+  pub nodes: List[NodeData]
+  pub source: Bytes
+  pub link_refs: Map[Str, LinkReference]
+}
+
+/// Allocates a new `Document` with normalized `source` and root node id `0`.
+pub fn new_document(source: Bytes) -> Document {
+  let root = NodeData{
+    id: 0,
+    kind: NodeKind.Document,
+    parent: -1,
+    first_child: -1,
+    last_child: -1,
+    prev_sibling: -1,
+    next_sibling: -1,
+    blank_previous_lines: false,
+    lines: [],
+    attrs: [],
+    detail: NodeDetail.None,
+  }
+  Document{
+    nodes: [root],
+    source: source,
+    link_refs: {},
+  }
+}
+
+/// Allocates a detached node of `kind` and `detail` and returns its node id.
+pub fn (var d: Document) alloc_node(kind: NodeKind, detail: NodeDetail) -> Int {
+  let id = d.nodes.len()
+  d.nodes.push(NodeData{
+    id: id,
+    kind: kind,
+    parent: -1,
+    first_child: -1,
+    last_child: -1,
+    prev_sibling: -1,
+    next_sibling: -1,
+    blank_previous_lines: false,
+    lines: [],
+    attrs: [],
+    detail: detail,
+  })
+  id
+}
+
+/// Allocates a `Text` node with the given segment.
+pub fn (var d: Document) new_text(seg: Segment) -> Int {
+  d.alloc_node(NodeKind.Text, NodeDetail.TextData(TextNodeData{
+    segment: seg,
+    soft_line_break: false,
+    hard_line_break: false,
+    raw: false,
+    escaped: false,
+    merge: true,
+  }))
+}
+
+/// Allocates a non-merging escaped `Text` node covering a single escaped byte.
+pub fn (var d: Document) new_escaped_text(seg: Segment) -> Int {
+  d.alloc_node(NodeKind.Text, NodeDetail.TextData(TextNodeData{
+    segment: seg,
+    soft_line_break: false,
+    hard_line_break: false,
+    raw: false,
+    escaped: true,
+    merge: false,
+  }))
+}
+
+/// Allocates a `String` node.
+pub fn (var d: Document) new_string(value: Str) -> Int {
+  d.alloc_node(NodeKind.String, NodeDetail.StringData(value: value, is_raw: false, is_code: false))
+}
+
+/// Detaches `child` from its current parent (if attached) without freeing it.
+pub fn (var d: Document) detach(child: Int) {
+  let p = d.nodes[child].parent
+  if p < 0 {
+    return
+  }
+  let prev = d.nodes[child].prev_sibling
+  let nxt = d.nodes[child].next_sibling
+  if prev >= 0 {
+    d.nodes[prev].next_sibling = nxt
+  } else {
+    d.nodes[p].first_child = nxt
+  }
+  if nxt >= 0 {
+    d.nodes[nxt].prev_sibling = prev
+  } else {
+    d.nodes[p].last_child = prev
+  }
+  d.nodes[child].parent = -1
+  d.nodes[child].prev_sibling = -1
+  d.nodes[child].next_sibling = -1
+}
+
+/// Appends `child` as the last child of `parent`.
+pub fn (var d: Document) append_child(parent: Int, child: Int) {
+  if d.nodes[child].parent >= 0 {
+    d.detach(child)
+  }
+  let last = d.nodes[parent].last_child
+  d.nodes[child].parent = parent
+  d.nodes[child].prev_sibling = last
+  d.nodes[child].next_sibling = -1
+  if last >= 0 {
+    d.nodes[last].next_sibling = child
+  } else {
+    d.nodes[parent].first_child = child
+  }
+  d.nodes[parent].last_child = child
+}
+
+/// Removes `child` from `parent`.
+pub fn (var d: Document) remove_child(parent: Int, child: Int) {
+  if d.nodes[child].parent != parent {
+    return
+  }
+  d.detach(child)
+}
+
+/// Inserts `new_child` immediately before `target` under `parent`.
+pub fn (var d: Document) insert_before(parent: Int, target: Int, new_child: Int) {
+  if d.nodes[target].parent != parent {
+    return
+  }
+  if d.nodes[new_child].parent >= 0 {
+    d.detach(new_child)
+  }
+  let prev = d.nodes[target].prev_sibling
+  d.nodes[new_child].parent = parent
+  d.nodes[new_child].prev_sibling = prev
+  d.nodes[new_child].next_sibling = target
+  d.nodes[target].prev_sibling = new_child
+  if prev >= 0 {
+    d.nodes[prev].next_sibling = new_child
+  } else {
+    d.nodes[parent].first_child = new_child
+  }
+}
+
+/// Inserts `new_child` immediately after `target` under `parent`.
+pub fn (var d: Document) insert_after(parent: Int, target: Int, new_child: Int) {
+  if d.nodes[target].parent != parent {
+    return
+  }
+  if d.nodes[new_child].parent >= 0 {
+    d.detach(new_child)
+  }
+  let nxt = d.nodes[target].next_sibling
+  d.nodes[new_child].parent = parent
+  d.nodes[new_child].prev_sibling = target
+  d.nodes[new_child].next_sibling = nxt
+  d.nodes[target].next_sibling = new_child
+  if nxt >= 0 {
+    d.nodes[nxt].prev_sibling = new_child
+  } else {
+    d.nodes[parent].last_child = new_child
+  }
+}
+
+/// Replaces `old_child` under `parent` with `new_child`.
+pub fn (var d: Document) replace_child(parent: Int, old_child: Int, new_child: Int) {
+  if d.nodes[old_child].parent != parent {
+    return
+  }
+  if d.nodes[new_child].parent >= 0 {
+    d.detach(new_child)
+  }
+  let prev = d.nodes[old_child].prev_sibling
+  let nxt = d.nodes[old_child].next_sibling
+  d.nodes[new_child].parent = parent
+  d.nodes[new_child].prev_sibling = prev
+  d.nodes[new_child].next_sibling = nxt
+  if prev >= 0 {
+    d.nodes[prev].next_sibling = new_child
+  } else {
+    d.nodes[parent].first_child = new_child
+  }
+  if nxt >= 0 {
+    d.nodes[nxt].prev_sibling = new_child
+  } else {
+    d.nodes[parent].last_child = new_child
+  }
+  d.nodes[old_child].parent = -1
+  d.nodes[old_child].prev_sibling = -1
+  d.nodes[old_child].next_sibling = -1
+}
+
+/// Removes all children from `parent`.
+pub fn (var d: Document) remove_children(parent: Int) {
+  var c = d.nodes[parent].first_child
+  while c >= 0 {
+    let nxt = d.nodes[c].next_sibling
+    d.nodes[c].parent = -1
+    d.nodes[c].prev_sibling = -1
+    d.nodes[c].next_sibling = -1
+    c = nxt
+  }
+  d.nodes[parent].first_child = -1
+  d.nodes[parent].last_child = -1
+}
+
+/// Merges `text_id` into `parent`'s last child if compatible, or appends it.
+pub fn (var d: Document) merge_or_append_text(parent: Int, seg: Segment) {
+  let last = d.nodes[parent].last_child
+  if last >= 0 && d.nodes[last].kind == NodeKind.Text {
+    match d.nodes[last].detail {
+      NodeDetail.TextData(td) => {
+        if td.merge &&
+          !td.soft_line_break &&
+          !td.hard_line_break &&
+          !td.raw &&
+          !td.escaped &&
+          td.segment.stop == seg.start &&
+          seg.padding == 0 {
+          d.nodes[last].detail = NodeDetail.TextData(TextNodeData{
+            segment: segment_with_padding(td.segment.start, seg.stop, td.segment.padding),
+            soft_line_break: false,
+            hard_line_break: false,
+            raw: false,
+            escaped: false,
+            merge: true,
+          })
+          return
+        }
+      }
+      _ => ()
+    }
+  }
+  let nid = d.new_text(seg)
+  d.append_child(parent, nid)
+}
+
+/// Returns the number of direct children of `id`.
+pub fn (d: Document) child_count(id: Int) -> Int {
+  var c = d.nodes[id].first_child
+  var count = 0
+  while c >= 0 {
+    count += 1
+    c = d.nodes[c].next_sibling
+  }
+  count
+}
+
+/// Returns true if node `id` has at least one child.
+pub fn (d: Document) has_children(id: Int) -> Bool {
+  d.nodes[id].first_child >= 0
+}
+
+/// Returns a list of direct child node IDs of `id`.
+pub fn (d: Document) children(id: Int) -> List[Int] {
+  var out: List[Int] = []
+  var c = d.nodes[id].first_child
+  while c >= 0 {
+    out.push(c)
+    c = d.nodes[c].next_sibling
+  }
+  out
+}
+
+/// Appends a line segment to `id`.
+pub fn (var d: Document) append_line(id: Int, seg: Segment) {
+  d.nodes[id].lines.push(seg)
+}
+
+/// Sets or updates an HTML attribute on node `id`.
+pub fn (var d: Document) set_attr(id: Int, name: Str, value: Str) {
+  var i = 0
+  let n = d.nodes[id].attrs.len()
+  while i < n {
+    if d.nodes[id].attrs[i].name == name {
+      d.nodes[id].attrs[i].value = value
+      return
+    }
+    i += 1
+  }
+  d.nodes[id].attrs.push(Attribute{name: name, value: value})
+}
+
+/// Retrieves an attribute value on node `id` by name.
+pub fn (d: Document) get_attr(id: Int, name: Str) -> Str? {
+  for a in d.nodes[id].attrs {
+    if a.name == name {
+      return Some(a.value)
+    }
+  }
+  None
+}
+
+/// Registers a link reference definition on the root `Document` if not already defined.
+/// Per CommonMark 4.7, the first matching definition wins.
+pub fn (var d: Document) add_link_ref(key: Str, ref_def: LinkReference) {
+  if d.link_refs.get(key).is_none() {
+    d.link_refs.put(key, ref_def)
+  }
+}
+
+/// Looks up a normalized link reference key on the root `Document`.
+pub fn (d: Document) find_link_ref(key: Str) -> LinkReference? {
+  d.link_refs.get(key)
+}
+
+/// Returns true if `kind` represents a block-level AST node.
+pub fn (k: NodeKind) is_block() -> Bool {
+  match k {
+    NodeKind.Document | NodeKind.Heading | NodeKind.Blockquote | NodeKind.CodeBlock | NodeKind.FencedCodeBlock | NodeKind.HtmlBlock | NodeKind.List | NodeKind.ListItem | NodeKind.Paragraph | NodeKind.TextBlock | NodeKind.ThematicBreak | NodeKind.Table | NodeKind.TableHeader | NodeKind.TableBody | NodeKind.TableRow | NodeKind.TableCell => true
+    NodeKind.Text | NodeKind.String | NodeKind.CodeSpan | NodeKind.Emphasis | NodeKind.Strong | NodeKind.Strikethrough | NodeKind.Link | NodeKind.Image | NodeKind.AutoLink | NodeKind.RawHtml | NodeKind.LinkLabelState | NodeKind.Delimiter | NodeKind.TaskCheckBox => false
+  }
+}
+
+/// Returns true if node `id` represents a block whose children are raw lines (not inline-parsed).
+pub fn (k: NodeKind) has_raw_lines() -> Bool {
+  match k {
+    NodeKind.CodeBlock | NodeKind.FencedCodeBlock | NodeKind.HtmlBlock => true
+    _ => false
+  }
+}
+
+/// Returns the concatenated UTF-8 text contained inside a node's subtree (e.g. for heading IDs or plain text).
+pub fn (d: Document) text_content(id: Int) -> Str {
+  var bb = BytesBuilder.new()
+  d.append_text_content(id, bb)
+  bb.freeze().to_str_lossy()
+}
+
+fn (d: Document) append_text_content(id: Int, var bb: BytesBuilder) {
+  let node = d.nodes[id]
+  match node.detail {
+    NodeDetail.TextData(td) => {
+      let raw = td.segment.value(d.source)
+      if td.escaped || td.raw {
+        bb.write(raw)
+      } else {
+        bb.write(decode_markdown(raw, true, true))
+      }
+      if td.soft_line_break || td.hard_line_break {
+        bb.write_byte('\n')
+      }
+    }
+    NodeDetail.StringData(value, _, _) => bb.write_str(value)
+    NodeDetail.AutoLinkData(_, _, _, _, label_str) => bb.write_str(label_str)
+    _ => ()
+  }
+  var c = node.first_child
+  while c >= 0 {
+    d.append_text_content(c, bb)
+    c = d.nodes[c].next_sibling
+  }
+}
+
+fn is_info_space(c: UInt8) -> Bool {
+  is_space(c) || c == 0x0B || c == 0x0C
+}
+
+/// Returns the decoded info string and optional language token of a `FencedCodeBlock`.
+pub fn (d: Document) fenced_code_language(id: Int) -> (Str, Bool) {
+  match d.nodes[id].detail {
+    NodeDetail.FencedCodeBlockData(info_seg, has_info) => {
+      if !has_info {
+        return ("", false)
+      }
+      let raw = decode_markdown(info_seg.value(d.source), true, true)
+      var st = 0
+      while st < raw.len() && is_info_space(raw[st]) {
+        st += 1
+      }
+      let trimmed = raw[st..]
+      if trimmed.is_empty() {
+        return ("", false)
+      }
+      var i = 0
+      while i < trimmed.len() && !is_info_space(trimmed[i]) {
+        i += 1
+      }
+      if i == 0 {
+        return ("", false)
+      }
+      (trimmed[..i].to_str_lossy(), true)
+    }
+    _ => ("", false)
+  }
+}
+
+/// Walks the subtree rooted at `root` depth-first, calling `visitor(doc, node_id, entering)` on entry and exit.
+pub fn (d: Document) walk[E, fx: Effects](
+  root: Int,
+  visitor: fn(Document, Int, Bool) -> WalkStatus ! E uses fx,
+) -> WalkStatus ! E uses fx {
+  let s = visitor(d, root, true)?
+  if s == WalkStatus.Stop {
+    return WalkStatus.Stop
+  }
+  if s != WalkStatus.SkipChildren {
+    var c = d.nodes[root].first_child
+    while c >= 0 {
+      let nxt = d.nodes[c].next_sibling
+      let cs = d.walk(c, visitor)?
+      if cs == WalkStatus.Stop {
+        return WalkStatus.Stop
+      }
+      c = nxt
+    }
+  }
+  visitor(d, root, false)
+}
+
+/// Returns a human-readable AST dump matching goldmark's hierarchical node dump format.
+pub fn (d: Document) dump(id: Int = 0, level: Int = 0) -> Str {
+  var sb = StrBuilder.new()
+  d.dump_node(id, level, sb)
+  sb.freeze()
+}
+
+fn (k: NodeKind) name() -> Str {
+  match k {
+    NodeKind.Document => "Document"
+    NodeKind.Heading => "Heading"
+    NodeKind.Blockquote => "Blockquote"
+    NodeKind.CodeBlock => "CodeBlock"
+    NodeKind.FencedCodeBlock => "FencedCodeBlock"
+    NodeKind.HtmlBlock => "HtmlBlock"
+    NodeKind.List => "List"
+    NodeKind.ListItem => "ListItem"
+    NodeKind.Paragraph => "Paragraph"
+    NodeKind.TextBlock => "TextBlock"
+    NodeKind.ThematicBreak => "ThematicBreak"
+    NodeKind.Table => "Table"
+    NodeKind.TableHeader => "TableHeader"
+    NodeKind.TableBody => "TableBody"
+    NodeKind.TableRow => "TableRow"
+    NodeKind.TableCell => "TableCell"
+    NodeKind.Text => "Text"
+    NodeKind.String => "String"
+    NodeKind.CodeSpan => "CodeSpan"
+    NodeKind.Emphasis => "Emphasis"
+    NodeKind.Strong => "Strong"
+    NodeKind.Strikethrough => "Strikethrough"
+    NodeKind.Link => "Link"
+    NodeKind.Image => "Image"
+    NodeKind.AutoLink => "AutoLink"
+    NodeKind.RawHtml => "RawHtml"
+    NodeKind.LinkLabelState => "LinkLabelState"
+    NodeKind.Delimiter => "Delimiter"
+    NodeKind.TaskCheckBox => "TaskCheckBox"
+  }
+}
+
+fn (d: Document) dump_node(id: Int, level: Int, var sb: StrBuilder) {
+  var i = 0
+  while i < level {
+    sb.write("    ")
+    i += 1
+  }
+  let node = d.nodes[id]
+  sb.write(node.kind.name())
+  sb.write(" {")
+  var fields: List[Str] = []
+  match node.detail {
+    NodeDetail.HeadingData(lvl, _) => fields.push("Level: ${lvl}")
+    NodeDetail.ListData(marker, is_tight, start, is_ordered) => {
+      let m = Bytes.from_list([marker]).to_str_lossy()
+      fields.push("Marker: \"${m}\"")
+      fields.push("IsTight: ${is_tight}")
+      if is_ordered {
+        fields.push("Start: ${start}")
+      }
+    }
+    NodeDetail.ListItemData(off) => fields.push("Offset: ${off}")
+    NodeDetail.TextData(td) => fields.push("Value: ${td.segment.str(d.source).quote()}")
+    NodeDetail.StringData(v, _, _) => fields.push("Value: ${v.quote()}")
+    NodeDetail.LinkData(dest, title, _) => {
+      fields.push("Destination: ${dest.quote()}")
+      if !title.is_empty() {
+        fields.push("Title: ${title.quote()}")
+      }
+    }
+    NodeDetail.AutoLinkData(_, _, _, url_str, _) => fields.push("URL: ${url_str.quote()}")
+    NodeDetail.TaskCheckBoxData(checked) => fields.push("IsChecked: ${checked}")
+    NodeDetail.TableCellData(align) => fields.push("Alignment: ${align.str()}")
+    NodeDetail.None | NodeDetail.FencedCodeBlockData(_, _) | NodeDetail.HtmlBlockData(_, _, _, _) | NodeDetail.RawHtmlData(_) | NodeDetail.Delimiter(_) | NodeDetail.TableData(_) => ()
+  }
+  if node.kind.is_block() && node.kind != NodeKind.Document {
+    let text_body = segments_value(node.lines, d.source).to_str_lossy()
+    if !text_body.is_empty() {
+      fields.push("RawText: ${text_body.quote()}")
+    }
+  }
+  sb.write(fields.join(", "))
+  if node.first_child >= 0 {
+    sb.write("\n")
+    var c = node.first_child
+    while c >= 0 {
+      d.dump_node(c, level + 1, sb)
+      c = d.nodes[c].next_sibling
+    }
+    var j = 0
+    while j < level {
+      sb.write("    ")
+      j += 1
+    }
+  }
+  sb.write("}\n")
+}

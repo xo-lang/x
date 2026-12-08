@@ -1,0 +1,912 @@
+// Comprehensive test suite for the MessagePack module.
+
+fn hx(s: Str) -> Bytes {
+  Bytes.from_hex(s) ?? fault("invalid test hex ${s}")
+}
+
+fn repeat_byte(b: UInt8, n: Int) -> Bytes {
+  var out = BytesBuilder.with_capacity(n)
+  for _ in 0..n {
+    out.write_byte(b)
+  }
+  out.freeze()
+}
+
+fn must_marshal(v: MsgValue) -> Bytes {
+  marshal(v) ?? e => fault("marshal failed: ${e.display()}")
+}
+
+fn must_unmarshal(b: Bytes) -> MsgValue {
+  unmarshal(b) ?? e => fault("unmarshal failed: ${e.display()}")
+}
+
+test "codes classification helpers and constants" {
+  expect(is_fixed_num(UInt8(0x00))) == true
+  expect(is_fixed_num(POS_FIX_NUM_HIGH)) == true
+  expect(is_fixed_num(UInt8(0x80))) == false
+  expect(is_fixed_num(UInt8(0xdf))) == false
+  expect(is_fixed_num(NEG_FIX_NUM_LOW)) == true
+  expect(is_fixed_num(UInt8(0xff))) == true
+
+  expect(Int(decode_fix_num(UInt8(0x00)))) == 0
+  expect(Int(decode_fix_num(UInt8(0x7f)))) == 127
+  expect(Int(decode_fix_num(UInt8(0xe0)))) == -32
+  expect(Int(decode_fix_num(UInt8(0xff)))) == -1
+
+  expect(is_fixed_map(FIX_MAP_LOW)) == true
+  expect(is_fixed_map(FIX_MAP_HIGH)) == true
+  expect(is_fixed_map(UInt8(0x90))) == false
+  expect(is_map(FIX_MAP_LOW)) == true
+  expect(is_map(MAP16)) == true
+  expect(is_map(MAP32)) == true
+  expect(is_map(ARRAY16)) == false
+
+  expect(is_fixed_array(FIX_ARRAY_LOW)) == true
+  expect(is_fixed_array(FIX_ARRAY_HIGH)) == true
+  expect(is_fixed_array(UInt8(0xa0))) == false
+  expect(is_array(FIX_ARRAY_LOW)) == true
+  expect(is_array(ARRAY16)) == true
+  expect(is_array(ARRAY32)) == true
+  expect(is_array(MAP16)) == false
+
+  expect(is_fixed_str(FIX_STR_LOW)) == true
+  expect(is_fixed_str(FIX_STR_HIGH)) == true
+  expect(is_fixed_str(NIL)) == false
+  expect(is_str(FIX_STR_LOW)) == true
+  expect(is_str(STR8)) == true
+  expect(is_str(STR16)) == true
+  expect(is_str(STR32)) == true
+  expect(is_str(BIN8)) == false
+
+  expect(is_bin(BIN8)) == true
+  expect(is_bin(BIN16)) == true
+  expect(is_bin(BIN32)) == true
+  expect(is_bin(STR8)) == false
+
+  expect(is_fixed_ext(FIX_EXT1)) == true
+  expect(is_fixed_ext(FIX_EXT16)) == true
+  expect(is_fixed_ext(EXT8)) == false
+  expect(is_ext(FIX_EXT4)) == true
+  expect(is_ext(EXT8)) == true
+  expect(is_ext(EXT16)) == true
+  expect(is_ext(EXT32)) == true
+  expect(is_ext(UInt8(0xc1))) == false
+  expect(Int(TIME_EXT_ID)) == -1
+}
+
+test "nil and bool roundtrip and wire bytes" {
+  expect(must_marshal(MsgValue.Nil).to_hex()) == "c0"
+  expect(must_marshal(MsgValue.Bool(b: false)).to_hex()) == "c2"
+  expect(must_marshal(MsgValue.Bool(b: true)).to_hex()) == "c3"
+
+  expect(must_unmarshal(hx("c0"))) == MsgValue.Nil
+  expect(must_unmarshal(hx("c2"))) == MsgValue.Bool(b: false)
+  expect(must_unmarshal(hx("c3"))) == MsgValue.Bool(b: true)
+
+  var d = new_decoder(hx("c0c2c3"))
+  d.decode_nil() ?? e => fault(e.display())
+  expect(d.decode_bool() ?? e => fault(e.display())) == false
+  expect(d.decode_bool() ?? e => fault(e.display())) == true
+  expect(d.remaining()) == 0
+}
+
+test "signed integer boundary wire encodings and roundtrips" {
+  let rows: List[(Int64, Str)] = [
+    (Int64(-9223372036854775807 - 1), "d38000000000000000"),
+    (Int64(-2147483649), "d3ffffffff7fffffff"),
+    (Int64(-2147483648), "d280000000"),
+    (Int64(-2147483647), "d280000001"),
+    (Int64(-32769), "d2ffff7fff"),
+    (Int64(-32768), "d18000"),
+    (Int64(-32767), "d18001"),
+    (Int64(-129), "d1ff7f"),
+    (Int64(-128), "d080"),
+    (Int64(-127), "d081"),
+    (Int64(-33), "d0df"),
+    (Int64(-32), "e0"),
+    (Int64(-31), "e1"),
+    (Int64(-1), "ff"),
+    (Int64(0), "00"),
+    (Int64(1), "01"),
+    (Int64(126), "7e"),
+    (Int64(127), "7f"),
+    (Int64(128), "cc80"),
+    (Int64(254), "ccfe"),
+    (Int64(255), "ccff"),
+    (Int64(256), "cd0100"),
+    (Int64(65534), "cdfffe"),
+    (Int64(65535), "cdffff"),
+    (Int64(65536), "ce00010000"),
+    (Int64(4294967294), "cefffffffe"),
+    (Int64(4294967295), "ceffffffff"),
+    (Int64(4294967296), "cf0000000100000000"),
+    (Int64(9223372036854775806), "cf7ffffffffffffffe"),
+    (Int64(9223372036854775807), "cf7fffffffffffffff"),
+  ]
+  for r in rows {
+    let enc = must_marshal(MsgValue.Int(n: r.0))
+    expect("${r.0}: ${enc.to_hex()}") == "${r.0}: ${r.1}"
+
+    var d = new_decoder(enc)
+    let got = d.decode_int64() ?? e => fault(e.display())
+    expect(got) == r.0
+    expect(d.remaining()) == 0
+
+    let v = must_unmarshal(enc)
+    expect(v.to_int()) == Some(Int(r.0))
+  }
+}
+
+test "unsigned integer boundary wire encodings and UInt64.max" {
+  let rows: List[(UInt64, Str)] = [
+    (UInt64(0), "00"),
+    (UInt64(127), "7f"),
+    (UInt64(128), "cc80"),
+    (UInt64(255), "ccff"),
+    (UInt64(256), "cd0100"),
+    (UInt64(65535), "cdffff"),
+    (UInt64(65536), "ce00010000"),
+    (UInt64(4294967295), "ceffffffff"),
+    (UInt64(4294967296), "cf0000000100000000"),
+    (UInt64(9223372036854775807), "cf7fffffffffffffff"),
+    (UInt64.from_bits(-9223372036854775807 - 1), "cf8000000000000000"),
+    (UInt64.max, "cfffffffffffffffff"),
+  ]
+  for r in rows {
+    let enc = must_marshal(MsgValue.UInt(n: r.0))
+    expect("${r.0}: ${enc.to_hex()}") == "${r.0}: ${r.1}"
+
+    let v = must_unmarshal(enc)
+    if r.0 <= UInt64(127) {
+      expect(v) == MsgValue.Int(n: Int64(r.0))
+    } else {
+      expect(v) == MsgValue.UInt(n: r.0)
+    }
+    expect(v.to_uint()) == Some(r.0)
+
+    let enc_nc = marshal_with(MsgValue.UInt(n: r.0), compact_ints: false) ?? e => fault(e.display())
+    expect(must_unmarshal(enc_nc)) == MsgValue.UInt(n: r.0)
+
+    var d = new_decoder(enc)
+    let got = d.decode_uint64() ?? e => fault(e.display())
+    expect(got) == r.0
+    expect(d.remaining()) == 0
+  }
+  expect(must_unmarshal(hx("cfffffffffffffffff")).to_int()) == None
+  expect(must_unmarshal(hx("cfffffffffffffffff")).to_uint()) == Some(UInt64.max)
+}
+
+test "compact vs non-compact integer modes and typed int decoders" {
+  let b_nc = marshal_with(MsgValue.Int(n: Int64(42)), compact_ints: false) ?? e => fault(e.display())
+  expect(b_nc.to_hex()) == "d3000000000000002a"
+  let u_nc = marshal_with(MsgValue.UInt(n: UInt64(42)), compact_ints: false) ?? e => fault(e.display())
+  expect(u_nc.to_hex()) == "cf000000000000002a"
+
+  let b_c = marshal_with(MsgValue.Int(n: Int64(42)), compact_ints: true) ?? e => fault(e.display())
+  expect(b_c.to_hex()) == "2a"
+
+  var e = new_encoder(compact_ints: false)
+  e.encode_int8_cond(Int8(-5))
+  e.encode_int16_cond(Int16(-5))
+  e.encode_int32_cond(Int32(-5))
+  e.encode_int64_cond(Int64(-5))
+  e.encode_uint8_cond(UInt8(5))
+  e.encode_uint16_cond(UInt16(5))
+  e.encode_uint32_cond(UInt32(5))
+  e.encode_uint64_cond(UInt64(5))
+  e.set_use_compact_ints(true)
+  e.encode_int8_cond(Int8(-5))
+  e.encode_uint64_cond(UInt64(5))
+  let wire = e.freeze()
+  expect(wire.to_hex()) == "d0fbd1fffbd2fffffffbd3fffffffffffffffbcc05cd0005ce00000005cf0000000000000005fb05"
+
+  var d = new_decoder(wire)
+  expect(d.decode_int8() ?? err => fault(err.display())) == Int8(-5)
+  expect(d.decode_int16() ?? err => fault(err.display())) == Int16(-5)
+  expect(d.decode_int32() ?? err => fault(err.display())) == Int32(-5)
+  expect(d.decode_int64() ?? err => fault(err.display())) == Int64(-5)
+  expect(d.decode_uint8() ?? err => fault(err.display())) == UInt8(5)
+  expect(d.decode_uint16() ?? err => fault(err.display())) == UInt16(5)
+  expect(d.decode_uint32() ?? err => fault(err.display())) == UInt32(5)
+  expect(d.decode_uint64() ?? err => fault(err.display())) == UInt64(5)
+  expect(d.decode_int() ?? err => fault(err.display())) == -5
+  expect(d.decode_uint() ?? err => fault(err.display())) == UInt64(5)
+  expect(d.remaining()) == 0
+}
+
+test "float32 and float64 encoding, decoding, special values, and use_compact_floats" {
+  let f32_rows: List[(Float32, Str)] = [
+    (Float32(0.1), "ca3dcccccd"),
+    (Float32(-0.1), "cabdcccccd"),
+    (Float32(1.5), "ca3fc00000"),
+    (Float32(0.0), "ca00000000"),
+    (Float32(-0.0), "ca80000000"),
+    (Float32.max, "ca7f7fffff"),
+    (Float32.smallest_nonzero, "ca00000001"),
+  ]
+  for r in f32_rows {
+    let enc = must_marshal(MsgValue.Float32(f: r.0))
+    expect(enc.to_hex()) == r.1
+    let dec = must_unmarshal(enc)
+    match dec {
+      MsgValue.Float32(got) => expect(got.to_bits()) == r.0.to_bits()
+      _ => fault("expected Float32")
+    }
+    var d = new_decoder(enc)
+    expect((d.decode_float32() ?? err => fault(err.display())).to_bits()) == r.0.to_bits()
+    var d64 = new_decoder(enc)
+    expect(d64.decode_float64() ?? err => fault(err.display())) == Float(r.0)
+  }
+
+  let f64_rows: List[(Float, Str)] = [
+    (0.1, "cb3fb999999999999a"),
+    (-0.2, "cbbfc999999999999a"),
+    (1.5, "cb3ff8000000000000"),
+    (0.0, "cb0000000000000000"),
+    (-0.0, "cb8000000000000000"),
+    (Float.inf, "cb7ff0000000000000"),
+    (-Float.inf, "cbfff0000000000000"),
+    (Float.max, "cb7fefffffffffffff"),
+    (Float.smallest_nonzero, "cb0000000000000001"),
+  ]
+  for r in f64_rows {
+    let enc = must_marshal(MsgValue.Float64(f: r.0))
+    expect(enc.to_hex()) == r.1
+    let dec = must_unmarshal(enc)
+    match dec {
+      MsgValue.Float64(got) => expect(got.to_bits()) == r.0.to_bits()
+      _ => fault("expected Float64")
+    }
+  }
+
+  let nan_enc = must_marshal(MsgValue.Float64(f: Float.nan))
+  expect(nan_enc.to_hex()) == "cb7ff8000000000001"
+  match must_unmarshal(nan_enc) {
+    MsgValue.Float64(got) => expect(got.is_nan()) == true
+    _ => fault("expected Float64 NaN")
+  }
+
+  // use_compact_floats edge cases (must never fault on NaN, Inf, or out-of-Int64 floats)
+  let c0 = marshal_with(MsgValue.Float64(f: 0.0), compact_floats: true) ?? err => fault(err.display())
+  expect(c0.to_hex()) == "00"
+  let c42 = marshal_with(MsgValue.Float64(f: 42.0), compact_floats: true) ?? err => fault(err.display())
+  expect(c42.to_hex()) == "2a"
+  let cm3 = marshal_with(MsgValue.Float64(f: -3.0), compact_floats: true) ?? err => fault(err.display())
+  expect(cm3.to_hex()) == "fd"
+  let c3f32 = marshal_with(MsgValue.Float32(f: Float32(3.0)), compact_floats: true) ?? err => fault(err.display())
+  expect(c3f32.to_hex()) == "03"
+  let c15 = marshal_with(MsgValue.Float64(f: 1.5), compact_floats: true) ?? err => fault(err.display())
+  expect(c15.to_hex()) == "cb3ff8000000000000"
+  let c1e30 = marshal_with(MsgValue.Float64(f: 1e30), compact_floats: true) ?? err => fault(err.display())
+  expect(c1e30.to_hex()) == "cb46293e5939a08cea"
+  let c2p63 = marshal_with(MsgValue.Float64(f: 9223372036854775808.0), compact_floats: true) ?? err => fault(err.display())
+  expect(c2p63.to_hex()) == "cb43e0000000000000"
+  let cm2p63 = marshal_with(MsgValue.Float64(f: -9223372036854775808.0), compact_floats: true) ?? err => fault(err.display())
+  expect(cm2p63.to_hex()) == "d38000000000000000"
+  let cnan = marshal_with(MsgValue.Float64(f: Float.nan), compact_floats: true) ?? err => fault(err.display())
+  expect(cnan.to_hex()) == "cb7ff8000000000001"
+  let cinf = marshal_with(MsgValue.Float64(f: Float.inf), compact_floats: true) ?? err => fault(err.display())
+  expect(cinf.to_hex()) == "cb7ff0000000000000"
+  let cninf = marshal_with(MsgValue.Float64(f: -Float.inf), compact_floats: true) ?? err => fault(err.display())
+  expect(cninf.to_hex()) == "cbfff0000000000000"
+
+  let cf32_2p63 = marshal_with(MsgValue.Float32(f: Float32(9223372036854775808.0)), compact_floats: true) ?? err => fault(err.display())
+  expect(cf32_2p63.to_hex()) == "ca5f000000"
+  let cf32_nan = marshal_with(MsgValue.Float32(f: Float32(Float.nan)), compact_floats: true) ?? err => fault(err.display())
+  expect(must_unmarshal(cf32_nan).to_float()?.is_nan()) == true
+}
+
+test "strings and binary payloads across size boundaries and multi-byte UTF-8" {
+  let str_cases: List[(Str, Str)] = [
+    ("", "a0"),
+    ("a", "a161"),
+    ("hello", "a568656c6c6f"),
+    ("x".repeat(31), "bf" + "78".repeat(31)),
+    ("x".repeat(32), "d920" + "78".repeat(32)),
+    ("x".repeat(255), "d9ff" + "78".repeat(255)),
+    ("x".repeat(256), "da0100" + "78".repeat(256)),
+    ("x".repeat(65535), "daffff" + "78".repeat(65535)),
+    ("x".repeat(65536), "db00010000" + "78".repeat(65536)),
+    ("héllo 🌍 日本語", "b5" + "héllo 🌍 日本語".bytes().to_hex()),
+  ]
+  for r in str_cases {
+    let enc = must_marshal(MsgValue.Str(s: r.0))
+    expect(enc.to_hex()) == r.1
+    expect(must_unmarshal(enc)) == MsgValue.Str(s: r.0)
+    var d = new_decoder(enc)
+    expect(d.decode_str() ?? err => fault(err.display())) == r.0
+  }
+
+  let bin_cases: List[(Bytes, Str)] = [
+    (b"", "c400"),
+    (b"\x00", "c40100"),
+    (repeat_byte(UInt8(0x78), 31), "c41f" + "78".repeat(31)),
+    (repeat_byte(UInt8(0x78), 32), "c420" + "78".repeat(32)),
+    (repeat_byte(UInt8(0x78), 255), "c4ff" + "78".repeat(255)),
+    (repeat_byte(UInt8(0x78), 256), "c50100" + "78".repeat(256)),
+    (repeat_byte(UInt8(0x78), 65535), "c5ffff" + "78".repeat(65535)),
+    (repeat_byte(UInt8(0x78), 65536), "c600010000" + "78".repeat(65536)),
+  ]
+  for r in bin_cases {
+    let enc = must_marshal(MsgValue.Bin(b: r.0))
+    expect(enc.to_hex()) == r.1
+    expect(must_unmarshal(enc)) == MsgValue.Bin(b: r.0)
+    var d = new_decoder(enc)
+    expect(d.decode_bytes() ?? err => fault(err.display())) == r.0
+  }
+}
+
+test "arrays and maps across size boundaries and sort_map_keys" {
+  // 0, 15, 16 arrays
+  let arr0 = must_marshal(MsgValue.Array(items: []))
+  expect(arr0.to_hex()) == "90"
+  expect(must_unmarshal(arr0)) == MsgValue.Array(items: [])
+
+  var items15: List[MsgValue] = []
+  for i in 0..15 {
+    items15.push(from_int(i))
+  }
+  let arr15 = must_marshal(MsgValue.Array(items: items15))
+  expect(arr15[0]) == UInt8(0x9f)
+  expect(must_unmarshal(arr15)) == MsgValue.Array(items: items15)
+
+  var items16: List[MsgValue] = []
+  for i in 0..16 {
+    items16.push(from_int(i))
+  }
+  let arr16 = must_marshal(MsgValue.Array(items: items16))
+  expect(arr16[0]) == ARRAY16
+  expect(arr16[1]) == UInt8(0x00)
+  expect(arr16[2]) == UInt8(0x10)
+  expect(must_unmarshal(arr16)) == MsgValue.Array(items: items16)
+
+  // 0, 15, 16 maps
+  let map0 = must_marshal(MsgValue.Map(entries: []))
+  expect(map0.to_hex()) == "80"
+  expect(must_unmarshal(map0)) == MsgValue.Map(entries: [])
+
+  var m15: List[(MsgValue, MsgValue)] = []
+  for i in 0..15 {
+    m15.push((MsgValue.Str(s: "k${i}"), from_int(i)))
+  }
+  let map15 = must_marshal(MsgValue.Map(entries: m15))
+  expect(map15[0]) == UInt8(0x8f)
+  expect(must_unmarshal(map15)) == MsgValue.Map(entries: m15)
+
+  var m16: List[(MsgValue, MsgValue)] = []
+  for i in 0..16 {
+    m16.push((MsgValue.Str(s: "k${i}"), from_int(i)))
+  }
+  let map16 = must_marshal(MsgValue.Map(entries: m16))
+  expect(map16[0]) == MAP16
+  expect(map16[1]) == UInt8(0x00)
+  expect(map16[2]) == UInt8(0x10)
+  expect(must_unmarshal(map16)) == MsgValue.Map(entries: m16)
+
+  // sort_map_keys produces identical canonical output regardless of entry order
+  let m_a = MsgValue.Map(entries: [
+    (MsgValue.Str(s: "d"), MsgValue.Str(s: "d")),
+    (MsgValue.Str(s: "b"), MsgValue.Str(s: "b")),
+    (MsgValue.Str(s: "aa"), MsgValue.Str(s: "aa")),
+    (MsgValue.Str(s: "a"), MsgValue.Str(s: "a")),
+    (MsgValue.Str(s: "c"), MsgValue.Str(s: "c")),
+  ])
+  let m_b = MsgValue.Map(entries: [
+    (MsgValue.Str(s: "c"), MsgValue.Str(s: "c")),
+    (MsgValue.Str(s: "a"), MsgValue.Str(s: "a")),
+    (MsgValue.Str(s: "d"), MsgValue.Str(s: "d")),
+    (MsgValue.Str(s: "aa"), MsgValue.Str(s: "aa")),
+    (MsgValue.Str(s: "b"), MsgValue.Str(s: "b")),
+  ])
+  let enc_a = marshal_with(m_a, sort_map_keys: true) ?? err => fault(err.display())
+  let enc_b = marshal_with(m_b, sort_map_keys: true) ?? err => fault(err.display())
+  expect(enc_a) == enc_b
+  let dec_sorted = must_unmarshal(enc_a)
+  expect(dec_sorted) == MsgValue.Map(entries: [
+    (MsgValue.Str(s: "a"), MsgValue.Str(s: "a")),
+    (MsgValue.Str(s: "aa"), MsgValue.Str(s: "aa")),
+    (MsgValue.Str(s: "b"), MsgValue.Str(s: "b")),
+    (MsgValue.Str(s: "c"), MsgValue.Str(s: "c")),
+    (MsgValue.Str(s: "d"), MsgValue.Str(s: "d")),
+  ])
+
+  // Nil arrays/maps decode length as -1
+  var dn = new_decoder(hx("c0c0c0"))
+  expect(dn.decode_array_len() ?? err => fault(err.display())) == -1
+  expect(dn.decode_map_len() ?? err => fault(err.display())) == -1
+  expect(dn.decode_bytes_len() ?? err => fault(err.display())) == -1
+}
+
+test "extensions across FixExt1..16 and Ext8..16 and Timestamp ext -1" {
+  let ext_cases: List[(Int8, Bytes, UInt8)] = [
+    (Int8(1), b"\xaa", FIX_EXT1),
+    (Int8(2), b"\xaa\xbb", FIX_EXT2),
+    (Int8(-2), b"\x01\x02\x03\x04", FIX_EXT4),
+    (Int8(127), repeat_byte(UInt8(0x11), 8), FIX_EXT8),
+    (Int8(-128), repeat_byte(UInt8(0x22), 16), FIX_EXT16),
+    (Int8(7), b"", EXT8),
+    (Int8(7), b"\x01\x02\x03", EXT8),
+    (Int8(7), repeat_byte(UInt8(0x33), 255), EXT8),
+    (Int8(7), repeat_byte(UInt8(0x44), 256), EXT16),
+  ]
+  for c in ext_cases {
+    let enc = must_marshal(MsgValue.Ext(tag: c.0, data: c.1))
+    expect(enc[0]) == c.2
+    expect(must_unmarshal(enc)) == MsgValue.Ext(tag: c.0, data: c.1)
+    var d = new_decoder(enc)
+    let (tag, payload) = d.decode_ext() ?? err => fault(err.display())
+    expect(tag) == c.0
+    expect(payload) == c.1
+  }
+
+  // Standard MessagePack Timestamp wire vectors (4-byte, 8-byte, 12-byte)
+  let t0 = must_marshal(MsgValue.Timestamp(sec: Int64(0), nsec: Int32(0)))
+  expect(t0.to_hex()) == "d6ff00000000"
+  expect(must_unmarshal(t0)) == MsgValue.Timestamp(sec: Int64(0), nsec: Int32(0))
+
+  let t1 = must_marshal(MsgValue.Timestamp(sec: Int64(1), nsec: Int32(1)))
+  expect(t1.to_hex()) == "d7ff0000000400000001"
+  expect(must_unmarshal(t1)) == MsgValue.Timestamp(sec: Int64(1), nsec: Int32(1))
+
+  // Go zero time (-62135596800, 0) -> 12-byte ext8
+  let tzero = must_marshal(MsgValue.Timestamp(sec: Int64(-62135596800), nsec: Int32(0)))
+  expect(tzero.to_hex()) == "c70cff00000000fffffff1886e0900"
+  expect(must_unmarshal(tzero)) == MsgValue.Timestamp(sec: Int64(-62135596800), nsec: Int32(0))
+  expect(must_unmarshal(tzero).to_time()) == None
+
+  // Pre-1970 and post-2514 timestamps
+  let t_neg1 = MsgValue.Timestamp(sec: Int64(-1), nsec: Int32(999999999))
+  let enc_neg1 = must_marshal(t_neg1)
+  expect(enc_neg1[0]) == EXT8
+  expect(must_unmarshal(enc_neg1)) == t_neg1
+  expect(t_neg1.to_time()) == Some(Time.from_unix_nanos(-1))
+
+  let t_future = MsgValue.Timestamp(sec: Int64(17179869184), nsec: Int32(123))
+  let enc_future = must_marshal(t_future)
+  expect(enc_future[0]) == EXT8
+  expect(must_unmarshal(enc_future)) == t_future
+  expect(t_future.to_time()) == None
+
+  // Time roundtrips including Int.min and Int.max nanoseconds
+  let times = [
+    Time.UNIX_EPOCH,
+    Time.from_unix_nanos(-1),
+    Time.from_unix_nanos(1700000000123456789),
+    Time.from_unix_nanos(-9223372036854775807 - 1),
+    Time.from_unix_nanos(9223372036854775807),
+  ]
+  for tm in times {
+    var e = new_encoder()
+    e.encode_time(tm) ?? err => fault(err.display())
+    let wire = e.freeze()
+    var d = new_decoder(wire)
+    let got = d.decode_time() ?? err => fault(err.display())
+    expect(got) == tm
+    expect(from_time(tm).to_time()) == Some(tm)
+  }
+
+  // Legacy [sec, nsec] array and RFC3339 string in decode_time
+  let legacy = must_marshal(MsgValue.Array(items: [from_int(1700000000), from_int(42)]))
+  var dl = new_decoder(legacy)
+  expect(dl.decode_time() ?? err => fault(err.display())) == Time.from_unix_nanos(1700000000 * 1000000000 + 42)
+
+  let rfc = must_marshal(MsgValue.Str(s: "2024-01-02T03:04:05.000000006Z"))
+  var dr = new_decoder(rfc)
+  expect(dr.decode_time() ?? err => fault(err.display())) == Time.parse_rfc3339("2024-01-02T03:04:05.000000006Z")?
+}
+
+test "MsgValue accessors get, at, to_int, to_uint, to_float, kind_name" {
+  let obj = MsgValue.Map(entries: [
+    (MsgValue.Str(s: "name"), MsgValue.Str(s: "alice")),
+    (MsgValue.Str(s: "age"), from_int(30)),
+    (MsgValue.Str(s: "age"), from_int(31)),
+    (MsgValue.Str(s: "scores"), MsgValue.Array(items: [from_int(10), MsgValue.Float64(f: 9.5)])),
+  ])
+  expect(obj.get("name")) == Some(MsgValue.Str(s: "alice"))
+  expect(obj.get("age")) == Some(from_int(31))
+  expect(obj.get("missing")) == None
+  expect(obj.at(0)) == None
+
+  let scores = obj.get("scores")?
+  expect(scores.at(0)?.to_int()) == Some(10)
+  expect(scores.at(1)?.to_float()) == Some(9.5)
+  expect(scores.at(2)) == None
+  expect(scores.at(-1)) == None
+  expect(scores.get("x")) == None
+  expect(from_int(-5).to_uint()) == None
+  expect(from_int(5).to_uint()) == Some(UInt64(5))
+  expect(MsgValue.Nil.kind_name()) == "nil"
+}
+
+test "Encoder bytes/freeze/reset and Decoder streaming, peek_code, skip, decode_raw" {
+  var e = new_encoder()
+  e.encode_int(1)
+  let b1 = e.bytes()
+  expect(b1.to_hex()) == "01"
+  e.encode_str("hi")
+  let b2 = e.bytes()
+  expect(b1.to_hex()) == "01"
+  expect(b2.to_hex()) == "01a26869"
+  expect(e.len()) == 4
+  let b3 = e.freeze()
+  expect(b3) == b2
+  expect(e.len()) == 0
+  e.encode_bool(true)
+  e.reset()
+  expect(e.len()) == 0
+  e.encode_bool(false)
+  expect(e.freeze().to_hex()) == "c2"
+
+  // Streaming multiple values + unmarshal_prefix + skip + decode_raw + peek_code
+  let m1 = MsgValue.Map(entries: [(MsgValue.Str(s: "a"), MsgValue.Array(items: [from_int(1), from_int(2)]))])
+  let m2 = MsgValue.Str(s: "second")
+  let m3 = MsgValue.Ext(tag: Int8(4), data: b"\xde\xad")
+  var se = new_encoder()
+  se.encode_value(m1) ?? err => fault(err.display())
+  se.encode_value(m2) ?? err => fault(err.display())
+  se.encode_value(m3) ?? err => fault(err.display())
+  let stream = se.freeze()
+
+  let (p1, used1) = unmarshal_prefix(stream) ?? err => fault(err.display())
+  expect(p1) == m1
+  expect(used1) == must_marshal(m1).len()
+
+  var d = new_decoder(stream)
+  expect(d.peek_code() ?? err => fault(err.display())) == UInt8(0x81)
+  let raw1 = d.decode_raw() ?? err => fault(err.display())
+  expect(raw1) == must_marshal(m1)
+  expect(d.peek_code() ?? err => fault(err.display())) == UInt8(0xa6)
+  d.skip() ?? err => fault(err.display())
+  expect(d.decode_value() ?? err => fault(err.display())) == m3
+  expect(d.remaining()) == 0
+
+  // ByteBuffer incremental streaming (byte-by-byte and multi-frame)
+  var bb = ByteBuffer.new()
+  var got_stream: List[MsgValue] = []
+  for i in 0..stream.len() {
+    bb.write(stream[i..i + 1])
+    let step = try_decode_from_buffer(bb) ?? err => fault(err.display())
+    if i + 1 == used1 {
+      expect(step) == Some(m1)
+    } else if i + 1 < used1 {
+      expect(step) == None
+    }
+    if let Some(v) = step {
+      got_stream.push(v)
+    }
+  }
+  expect(got_stream) == [m1, m2, m3]
+  expect(bb.len()) == 0
+  expect(try_decode_from_buffer(bb) ?? err => fault(err.display())) == None
+
+  // decode_from_buffer leaves incomplete frame unconsumed until rest arrives
+  let enc_m2 = must_marshal(m2)
+  var bb_partial = ByteBuffer.new()
+  bb_partial.write(enc_m2[0..2])
+  expect(decode_from_buffer(bb_partial)) == Err(DecodeError.UnexpectedEof)
+  expect(bb_partial.len()) == 2
+  bb_partial.write(enc_m2[2..enc_m2.len()])
+  expect(decode_from_buffer(bb_partial) ?? err => fault(err.display())) == m2
+  expect(bb_partial.len()) == 0
+
+  // Decoder.feed incremental chunks & new_decoder_from_buffer
+  var inc = new_decoder(stream[0..2])
+  expect(inc.decode_value() is Err(DecodeError.UnexpectedEof)) == true
+  var inc2 = new_decoder(b"")
+  inc2.feed(stream[0..3])
+  inc2.feed(stream[3..stream.len()])
+  expect(inc2.decode_value() ?? err => fault(err.display())) == m1
+  expect(inc2.decode_value() ?? err => fault(err.display())) == m2
+
+  var bb2 = ByteBuffer.new()
+  bb2.write(must_marshal(m2))
+  var d_from_bb = new_decoder_from_buffer(bb2)
+  expect(bb2.len()) == 0
+  expect(d_from_bb.decode_value() ?? err => fault(err.display())) == m2
+}
+
+test "query paths, wildcards, missing keys, out-of-range indices, and query errors" {
+  let doc = MsgValue.Map(entries: [
+    (
+      MsgValue.Str(s: "a"),
+      MsgValue.Map(entries: [
+        (MsgValue.Str(s: "b"), MsgValue.Array(items: [MsgValue.Str(s: "first"), MsgValue.Str(s: "second")])),
+      ]),
+    ),
+    (
+      MsgValue.Str(s: "users"),
+      MsgValue.Array(items: [
+        MsgValue.Map(entries: [
+          (from_int(99), MsgValue.Bool(b: true)),
+          (MsgValue.Str(s: "name"), MsgValue.Str(s: "alice")),
+          (MsgValue.Str(s: "age"), from_int(30)),
+        ]),
+        MsgValue.Map(entries: [
+          (MsgValue.Str(s: "role"), MsgValue.Str(s: "admin")),
+          (MsgValue.Str(s: "name"), MsgValue.Str(s: "bob")),
+        ]),
+        MsgValue.Map(entries: [
+          (MsgValue.Str(s: "role"), MsgValue.Str(s: "guest")),
+        ]),
+      ]),
+    ),
+    (
+      MsgValue.Str(s: "groups"),
+      MsgValue.Array(items: [
+        MsgValue.Map(entries: [
+          (
+            MsgValue.Str(s: "members"),
+            MsgValue.Array(items: [
+              MsgValue.Map(entries: [(MsgValue.Str(s: "id"), from_int(1))]),
+              MsgValue.Map(entries: [(MsgValue.Str(s: "id"), from_int(2))]),
+            ]),
+          ),
+        ]),
+        MsgValue.Map(entries: [
+          (
+            MsgValue.Str(s: "members"),
+            MsgValue.Array(items: [
+              MsgValue.Map(entries: [(MsgValue.Str(s: "id"), from_int(3))]),
+            ]),
+          ),
+        ]),
+      ]),
+    ),
+    (MsgValue.Str(s: "leaf"), from_int(42)),
+  ])
+  let wire = must_marshal(doc)
+
+  expect(query(wire, "a.b.0") ?? err => fault(err.display())) == [MsgValue.Str(s: "first")]
+  expect(query(wire, "a.b.1") ?? err => fault(err.display())) == [MsgValue.Str(s: "second")]
+  expect(query(wire, "users.*.name") ?? err => fault(err.display())) == [
+    MsgValue.Str(s: "alice"),
+    MsgValue.Str(s: "bob"),
+  ]
+  expect(query(wire, "groups.*.members.*.id") ?? err => fault(err.display())) == [
+    from_int(1),
+    from_int(2),
+    from_int(3),
+  ]
+
+  // Missing key and out-of-range array index return empty results
+  expect(query(wire, "missing") ?? err => fault(err.display())) == []
+  expect(query(wire, "a.b.5") ?? err => fault(err.display())) == []
+  expect(query(wire, "users.9.name") ?? err => fault(err.display())) == []
+
+  // Non-container errors
+  expect(query(wire, "leaf.sub") is Err(DecodeError.TypeMismatch(..))) == true
+  expect(query(wire, "users.0.age.x") is Err(DecodeError.TypeMismatch(..))) == true
+
+  // Invalid query syntax / indices
+  expect(query(wire, "") is Err(DecodeError.InvalidQuery(_))) == true
+  expect(query(wire, ".a") is Err(DecodeError.InvalidQuery(_))) == true
+  expect(query(wire, "a.") is Err(DecodeError.InvalidQuery(_))) == true
+  expect(query(wire, "a..b") is Err(DecodeError.InvalidQuery(_))) == true
+  expect(query(wire, "a.b.foo") is Err(DecodeError.InvalidQuery(_))) == true
+  expect(query(wire, "a.b.-1") is Err(DecodeError.InvalidQuery(_))) == true
+}
+
+test "error cases: EOF, hostile lengths, trailing data, invalid UTF-8, 0xc1, overflow, ext len, depth" {
+  // Empty and truncated inputs
+  expect(unmarshal(b"")) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("d0"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("d20001"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("a56162"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("9201"))) == Err(DecodeError.UnexpectedEof)
+
+  // Hostile large length headers must return UnexpectedEof without allocating
+  expect(unmarshal(hx("c60fffffff"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("db0fffffff"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("dd0fffffff"))) == Err(DecodeError.UnexpectedEof)
+  expect(unmarshal(hx("df0fffffff"))) == Err(DecodeError.UnexpectedEof)
+
+  // Trailing data
+  expect(unmarshal(hx("0102"))) == Err(DecodeError.TrailingData(pos: 1))
+
+  // Invalid UTF-8 under strict_utf8 vs non-strict
+  let bad_utf8 = hx("a2ffff")
+  expect(unmarshal(bad_utf8)) == Err(DecodeError.InvalidUtf8)
+  var d_loose = new_decoder(bad_utf8, strict_utf8: false)
+  match d_loose.decode_value() {
+    Ok(MsgValue.Str(s)) => expect(s.len() > 0) == true
+    other => fault("unexpected result: ${other:?}")
+  }
+
+  // Unused / invalid wire code 0xc1
+  expect(unmarshal(hx("c1")) is Err(DecodeError.InvalidCode(..))) == true
+
+  // Integer overflows on typed decoders
+  var du1 = new_decoder(must_marshal(from_int(-1)))
+  expect(du1.decode_uint64() is Err(DecodeError.Overflow(_))) == true
+
+  var di64 = new_decoder(must_marshal(MsgValue.UInt(n: UInt64.max)))
+  expect(di64.decode_int64() is Err(DecodeError.Overflow(_))) == true
+
+  var di8 = new_decoder(must_marshal(from_int(128)))
+  expect(di8.decode_int8() is Err(DecodeError.Overflow(_))) == true
+
+  var di8_lo = new_decoder(must_marshal(from_int(-129)))
+  expect(di8_lo.decode_int8() is Err(DecodeError.Overflow(_))) == true
+
+  var di16 = new_decoder(must_marshal(from_int(32768)))
+  expect(di16.decode_int16() is Err(DecodeError.Overflow(_))) == true
+
+  var di32 = new_decoder(must_marshal(from_int(2147483648)))
+  expect(di32.decode_int32() is Err(DecodeError.Overflow(_))) == true
+
+  var du8 = new_decoder(must_marshal(from_int(256)))
+  expect(du8.decode_uint8() is Err(DecodeError.Overflow(_))) == true
+
+  var du16 = new_decoder(must_marshal(from_int(65536)))
+  expect(du16.decode_uint16() is Err(DecodeError.Overflow(_))) == true
+
+  var du32 = new_decoder(must_marshal(from_int(4294967296)))
+  expect(du32.decode_uint32() is Err(DecodeError.Overflow(_))) == true
+
+  // Invalid ext length for timestamp (fixext1 with tag -1, or 5 bytes ext8 with tag -1)
+  expect(unmarshal(hx("d4ff00")) is Err(DecodeError.InvalidExtLen(_))) == true
+  expect(unmarshal(hx("c705ff0102030405")) is Err(DecodeError.InvalidExtLen(_))) == true
+
+  // Out-of-range timestamp nanoseconds (>= 10^9)
+  // 8-byte: nsec = 1000000000 (0x3b9aca00) << 34 | 0 = 0xee6b280000000000
+  expect(unmarshal(hx("d7ffee6b280000000000")) is Err(DecodeError.InvalidTimestamp(_))) == true
+  // 12-byte: nsec = 1000000000, sec = 0
+  expect(unmarshal(hx("c70cff3b9aca000000000000000000")) is Err(DecodeError.InvalidTimestamp(_))) == true
+
+  // Invalid timestamp encoding on encode_timestamp
+  var et = new_encoder()
+  expect(et.encode_timestamp(Int64(0), Int32(1000000000)) is Err(DecodeError.InvalidTimestamp(_))) == true
+  expect(et.encode_timestamp(Int64(0), Int32(-1)) is Err(DecodeError.InvalidTimestamp(_))) == true
+
+  // Deep nesting limit in decode_value, skip, and query
+  // [[1]] has depth 2
+  let nested2 = hx("919101")
+  var d_ok = new_decoder(nested2, max_depth: 2)
+  expect(d_ok.decode_value() ?? err => fault(err.display())) == MsgValue.Array(items: [MsgValue.Array(items: [from_int(1)])])
+
+  var d_shallow = new_decoder(nested2, max_depth: 1)
+  expect(d_shallow.decode_value() is Err(DecodeError.LimitExceeded(_))) == true
+
+  var d_skip = new_decoder(nested2, max_depth: 1)
+  expect(d_skip.skip() is Err(DecodeError.LimitExceeded(_))) == true
+
+  var d_query = new_decoder(nested2, max_depth: 1)
+  expect(d_query.query("0.0") is Err(DecodeError.LimitExceeded(_))) == true
+
+  // Display texts are non-empty and informative
+  expect(DecodeError.UnexpectedEof.display()) == "msgpack: unexpected EOF"
+  expect(DecodeError.InvalidCode(code: UInt8(0xc1), ctx: "decoding value").display()) == "msgpack: invalid code=0xc1 decoding value"
+  expect(DecodeError.InvalidUtf8.display()) == "msgpack: invalid UTF-8 string"
+  expect(DecodeError.Overflow(ctx: "decoding int8").display()) == "msgpack: overflow decoding int8"
+  expect(DecodeError.TypeMismatch(expected: "map or array", got: "nil").display()) == "msgpack: expected map or array, got nil"
+  expect(DecodeError.InvalidExtLen(len: 5).display()) == "msgpack: invalid ext len=5"
+  expect(DecodeError.InvalidTimestamp(msg: "bad").display()) == "msgpack: invalid timestamp: bad"
+  expect(DecodeError.InvalidQuery(msg: "bad").display()) == "msgpack: invalid query: bad"
+  expect(DecodeError.LimitExceeded(msg: "deep").display()) == "msgpack: limit exceeded: deep"
+  expect(DecodeError.TrailingData(pos: 3).display()) == "msgpack: trailing data at offset 3"
+}
+
+test "sort_map_keys across heterogeneous MsgValue key types" {
+  let keys: List[(MsgValue, MsgValue)] = [
+    (MsgValue.Timestamp(sec: Int64(10), nsec: Int32(0)), from_int(11)),
+    (MsgValue.Ext(tag: Int8(1), data: b"\x02"), from_int(10)),
+    (MsgValue.Map(entries: [(MsgValue.Str(s: "a"), from_int(1))]), from_int(9)),
+    (MsgValue.Array(items: [from_int(2)]), from_int(8)),
+    (MsgValue.Bin(b: b"\x01\x02"), from_int(7)),
+    (MsgValue.Str(s: "z"), from_int(6)),
+    (MsgValue.Float64(f: Float.nan), from_int(5)),
+    (MsgValue.Float32(f: Float32(1.5)), from_int(4)),
+    (MsgValue.UInt(n: UInt64(200)), from_int(3)),
+    (from_int(-5), from_int(2)),
+    (MsgValue.Bool(b: true), from_int(1)),
+    (MsgValue.Nil, from_int(0)),
+  ]
+  let rev = keys.reverse()
+  let b1 = marshal_with(MsgValue.Map(entries: keys), sort_map_keys: true) ?? err => fault(err.display())
+  let b2 = marshal_with(MsgValue.Map(entries: rev), sort_map_keys: true) ?? err => fault(err.display())
+  expect(b1) == b2
+  let decoded = must_unmarshal(b1)
+  match decoded {
+    MsgValue.Map(entries) => {
+      expect(entries.len()) == 12
+      expect(entries[0].0) == MsgValue.Nil
+      expect(entries[0].1) == from_int(0)
+      expect(entries[11].0) == MsgValue.Timestamp(sec: Int64(10), nsec: Int32(0))
+      expect(entries[11].1) == from_int(11)
+    }
+    _ => fault("expected Map")
+  }
+}
+
+test "low-level encoder/decoder methods, setters, feed_buffer, and streaming query" {
+  var e = new_encoder()
+  e.set_use_compact_floats(true)
+  e.set_sort_map_keys(true)
+  e.encode_array_len(2) ?? err => fault(err.display())
+  e.encode_str_len(2) ?? err => fault(err.display())
+  // write raw bytes via encode_ext / encode_bytes_len / fixed-width writers
+  var e2 = new_encoder()
+  e2.encode_uint8(UInt8(1))
+  e2.encode_uint16(UInt16(2))
+  e2.encode_uint32(UInt32(3))
+  e2.encode_uint64(UInt64(4))
+  e2.encode_int8(Int8(-1))
+  e2.encode_int16(Int16(-2))
+  e2.encode_int32(Int32(-3))
+  e2.encode_int64(Int64(-4))
+  e2.encode_bytes_len(1) ?? err => fault(err.display())
+  e2.encode_ext(Int8(3), b"\x09\x0a") ?? err => fault(err.display())
+  e2.encode_map_len(0) ?? err => fault(err.display())
+
+  var d2 = new_decoder(e2.freeze())
+  expect(d2.decode_uint8() ?? err => fault(err.display())) == UInt8(1)
+  expect(d2.decode_uint16() ?? err => fault(err.display())) == UInt16(2)
+  expect(d2.decode_uint32() ?? err => fault(err.display())) == UInt32(3)
+  expect(d2.decode_uint64() ?? err => fault(err.display())) == UInt64(4)
+  expect(d2.decode_int8() ?? err => fault(err.display())) == Int8(-1)
+  expect(d2.decode_int16() ?? err => fault(err.display())) == Int16(-2)
+  expect(d2.decode_int32() ?? err => fault(err.display())) == Int32(-3)
+  expect(d2.decode_int64() ?? err => fault(err.display())) == Int64(-4)
+  expect(d2.decode_bytes_len() ?? err => fault(err.display())) == 1
+  expect(d2.decode_ext() ?? err => fault(err.display())) == (Int8(3), b"\x09\x0a")
+  expect(d2.decode_map_len() ?? err => fault(err.display())) == 0
+  expect(d2.remaining()) == 0
+
+  // Encoder length overflow checks
+  var e_err = new_encoder()
+  expect(e_err.encode_array_len(-1) is Err(DecodeError.Overflow(_))) == true
+  expect(e_err.encode_map_len(-1) is Err(DecodeError.Overflow(_))) == true
+  expect(e_err.encode_str_len(-1) is Err(DecodeError.Overflow(_))) == true
+  expect(e_err.encode_bytes_len(-1) is Err(DecodeError.Overflow(_))) == true
+  expect(e_err.encode_ext_header(Int8(1), -1) is Err(DecodeError.InvalidExtLen(_))) == true
+
+  // Decoder setters, feed_buffer, and float decode from integers/nil
+  var bb = ByteBuffer.new()
+  bb.write(must_marshal(MsgValue.Nil))
+  bb.write(must_marshal(from_int(-42)))
+  bb.write(must_marshal(MsgValue.UInt(n: UInt64.max)))
+  var df = new_decoder(b"")
+  df.set_max_depth(32)
+  df.set_strict_utf8(true)
+  df.set_alloc_limit(1024)
+  df.feed_buffer(bb)
+  expect(bb.len()) == 0
+  expect(df.decode_float32() ?? err => fault(err.display())) == Float32(0.0)
+  expect(df.decode_float64() ?? err => fault(err.display())) == -42.0
+  expect(df.decode_float64() ?? err => fault(err.display())) == Float(UInt64.max)
+  expect(df.remaining()) == 0
+
+  // Large Array16/Map16 query + consecutive streaming query + mid-path nil TypeMismatch
+  var arr20: List[MsgValue] = []
+  for i in 0..20 {
+    arr20.push(MsgValue.Map(entries: [(MsgValue.Str(s: "id"), from_int(i))]))
+  }
+  let doc1 = MsgValue.Map(entries: [
+    (MsgValue.Str(s: "items"), MsgValue.Array(items: arr20)),
+    (MsgValue.Str(s: "empty"), MsgValue.Nil),
+  ])
+  let doc2 = MsgValue.Map(entries: [(MsgValue.Str(s: "next"), MsgValue.Str(s: "ok"))])
+  var qs = new_encoder()
+  qs.encode_value(doc1) ?? err => fault(err.display())
+  qs.encode_value(doc2) ?? err => fault(err.display())
+  var dq = new_decoder(qs.freeze())
+  expect(dq.query("items.19.id") ?? err => fault(err.display())) == [from_int(19)]
+  expect(dq.query("next") ?? err => fault(err.display())) == [MsgValue.Str(s: "ok")]
+  expect(dq.remaining()) == 0
+
+  expect(query(must_marshal(doc1), "empty.x")) == Err(DecodeError.TypeMismatch(expected: "map or array", got: "nil"))
+
+  // Verify kind_name across all 12 variants
+  expect(MsgValue.Nil.kind_name()) == "nil"
+  expect(MsgValue.Bool(b: true).kind_name()) == "bool"
+  expect(from_int(1).kind_name()) == "int"
+  expect(from_uint(UInt64(1)).kind_name()) == "uint"
+  expect(MsgValue.Float32(f: Float32(1.0)).kind_name()) == "float32"
+  expect(MsgValue.Float64(f: 1.0).kind_name()) == "float64"
+  expect(MsgValue.Str(s: "").kind_name()) == "str"
+  expect(MsgValue.Bin(b: b"").kind_name()) == "bin"
+  expect(MsgValue.Array(items: []).kind_name()) == "array"
+  expect(MsgValue.Map(entries: []).kind_name()) == "map"
+  expect(MsgValue.Ext(tag: Int8(1), data: b"").kind_name()) == "ext"
+  expect(MsgValue.Timestamp(sec: Int64(0), nsec: Int32(0)).kind_name()) == "timestamp"
+}

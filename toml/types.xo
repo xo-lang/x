@@ -1,0 +1,629 @@
+// TOML 1.0 core data model: TomlDateTime, TomlValue, TomlType, and Key.
+
+/// A TOML 1.0 date, time, local datetime, or offset datetime.
+///
+/// Local variants preserve their exact wall-clock fields with no timezone shift.
+pub enum TomlDateTime {
+  OffsetDateTime(
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    nanos: Int,
+    offset_minutes: Int,
+  )
+  LocalDateTime(
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    nanos: Int,
+  )
+  LocalDate(year: Int, month: Int, day: Int)
+  LocalTime(hour: Int, minute: Int, second: Int, nanos: Int)
+} derive Debug, Eq, Hash
+
+/// Returns the toml-test type tag (`"datetime"`, `"datetime-local"`,
+/// `"date-local"`, or `"time-local"`).
+pub fn (dt: TomlDateTime) kind_tag() -> Str {
+  match dt {
+    OffsetDateTime(..) => "datetime"
+    LocalDateTime(..) => "datetime-local"
+    LocalDate(..) => "date-local"
+    LocalTime(..) => "time-local"
+  }
+}
+
+/// Formats `dt` in RFC 3339 / ISO 8601 wall-clock form.
+pub fn (dt: TomlDateTime) display() -> Str {
+  match dt {
+    OffsetDateTime(year: y, month: mo, day: d, hour: h, minute: mi, second: s, nanos: ns, offset_minutes: off) => {
+      let base = format_date_part(y, mo, d) + "T" + format_time_part(h, mi, s, ns)
+      base + format_offset_part(off)
+    }
+    LocalDateTime(year: y, month: mo, day: d, hour: h, minute: mi, second: s, nanos: ns) => {
+      format_date_part(y, mo, d) + "T" + format_time_part(h, mi, s, ns)
+    }
+    LocalDate(year: y, month: mo, day: d) => format_date_part(y, mo, d)
+    LocalTime(hour: h, minute: mi, second: s, nanos: ns) => format_time_part(h, mi, s, ns)
+  }
+}
+
+/// Parses a TOML 1.0 datetime literal (`OffsetDateTime`, `LocalDateTime`,
+/// `LocalDate`, or `LocalTime`). Returns `None` if invalid.
+pub fn parse_toml_datetime(raw: Str) -> TomlDateTime? {
+  let b = raw.bytes()
+  let n = b.len()
+  if n < 5 {
+    return None
+  }
+  // Distinguish time-only ("HH:MM:SS...") from date-prefixed ("YYYY-MM-DD...")
+  if n >= 8 && b[2] == 0x3a {
+    let (h, mi, s, ns, consumed) = parse_time_prefix(b, 0)?
+    if consumed != n {
+      return None
+    }
+    return Some(TomlDateTime.LocalTime(hour: h, minute: mi, second: s, nanos: ns))
+  }
+  // Must start with YYYY-MM-DD (10 bytes)
+  if n < 10 {
+    return None
+  }
+  let (y, mo, d) = parse_date_prefix(b)?
+  if n == 10 {
+    return Some(TomlDateTime.LocalDate(year: y, month: mo, day: d))
+  }
+  // Separator at index 10 must be 'T', 't', or ' '
+  let sep = b[10]
+  if sep != 0x54 && sep != 0x74 && sep != 0x20 {
+    return None
+  }
+  let (h, mi, s, ns, after_time) = parse_time_prefix(b, 11)?
+  if after_time == n {
+    return Some(
+      TomlDateTime.LocalDateTime(
+        year: y,
+        month: mo,
+        day: d,
+        hour: h,
+        minute: mi,
+        second: s,
+        nanos: ns,
+      ),
+    )
+  }
+  let off = parse_offset_exact(b, after_time)?
+  Some(
+    TomlDateTime.OffsetDateTime(
+      year: y,
+      month: mo,
+      day: d,
+      hour: h,
+      minute: mi,
+      second: s,
+      nanos: ns,
+      offset_minutes: off,
+    ),
+  )
+}
+
+fn parse_fixed_digits(b: Bytes, start: Int, count: Int) -> Int? {
+  if start + count > b.len() {
+    return None
+  }
+  var val = 0
+  for i in start..(start + count) {
+    let ch = b[i]
+    if ch < 0x30 || ch > 0x39 {
+      return None
+    }
+    val = val * 10 + Int(ch - 0x30)
+  }
+  Some(val)
+}
+
+fn is_leap_year(y: Int) -> Bool {
+  (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: Int, m: Int) -> Int {
+  match m {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+    4 | 6 | 9 | 11 => 30
+    2 => if is_leap_year(y) { 29 } else { 28 }
+    _ => 0
+  }
+}
+
+fn parse_date_prefix(b: Bytes) -> (Int, Int, Int)? {
+  if b.len() < 10 {
+    return None
+  }
+  if b[4] != 0x2d || b[7] != 0x2d {
+    return None
+  }
+  let y = parse_fixed_digits(b, 0, 4)?
+  let mo = parse_fixed_digits(b, 5, 2)?
+  let d = parse_fixed_digits(b, 8, 2)?
+  if mo < 1 || mo > 12 {
+    return None
+  }
+  let dim = days_in_month(y, mo)
+  if d < 1 || d > dim {
+    return None
+  }
+  Some((y, mo, d))
+}
+
+fn parse_time_prefix(b: Bytes, start: Int) -> (Int, Int, Int, Int, Int)? {
+  if start + 8 > b.len() {
+    return None
+  }
+  if b[start + 2] != 0x3a || b[start + 5] != 0x3a {
+    return None
+  }
+  let h = parse_fixed_digits(b, start, 2)?
+  let mi = parse_fixed_digits(b, start + 3, 2)?
+  let s = parse_fixed_digits(b, start + 6, 2)?
+  if h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 60 {
+    return None
+  }
+  var pos = start + 8
+  var nanos = 0
+  if pos < b.len() && b[pos] == 0x2e {
+    pos += 1
+    let frac_start = pos
+    var scale = 100000000
+    while pos < b.len() && b[pos] >= 0x30 && b[pos] <= 0x39 {
+      if scale > 0 {
+        nanos += Int(b[pos] - 0x30) * scale
+        scale = scale / 10
+      }
+      pos += 1
+    }
+    if pos == frac_start {
+      // Trailing '.' with no fractional digits is invalid.
+      return None
+    }
+  }
+  Some((h, mi, s, nanos, pos))
+}
+
+fn parse_offset_exact(b: Bytes, start: Int) -> Int? {
+  let n = b.len()
+  if start >= n {
+    return None
+  }
+  let first = b[start]
+  if first == 0x5a || first == 0x7a {
+    if start + 1 != n {
+      return None
+    }
+    return Some(0)
+  }
+  if first != 0x2b && first != 0x2d {
+    return None
+  }
+  if start + 6 != n || b[start + 3] != 0x3a {
+    return None
+  }
+  let oh = parse_fixed_digits(b, start + 1, 2)?
+  let om = parse_fixed_digits(b, start + 4, 2)?
+  if oh < 0 || oh > 23 || om < 0 || om > 59 {
+    return None
+  }
+  let total = oh * 60 + om
+  if first == 0x2d {
+    Some(-total)
+  } else {
+    Some(total)
+  }
+}
+
+fn format_date_part(y: Int, mo: Int, d: Int) -> Str {
+  "${y:04}-${mo:02}-${d:02}"
+}
+
+fn format_time_part(h: Int, mi: Int, s: Int, nanos: Int) -> Str {
+  let base = "${h:02}:${mi:02}:${s:02}"
+  if nanos == 0 {
+    return base
+  }
+  let frac_full = "${nanos:09}"
+  let fb = frac_full.bytes()
+  var end = fb.len()
+  while end > 0 && fb[end - 1] == 0x30 {
+    end -= 1
+  }
+  let frac = fb[0..end].to_str_lossy()
+  "${base}.${frac}"
+}
+
+fn format_offset_part(off_mins: Int) -> Str {
+  if off_mins == 0 {
+    return "Z"
+  }
+  let sign = if off_mins < 0 { "-" } else { "+" }
+  let abs_m = off_mins.abs()
+  let oh = abs_m / 60
+  let om = abs_m % 60
+  "${sign}${oh:02}:${om:02}"
+}
+
+/// Compares two `TomlDateTime` values semantically (converting `OffsetDateTime`
+/// values to UTC instants for offset comparison, and comparing local variants
+/// directly by wall-clock fields).
+pub fn datetime_equal(a: TomlDateTime, b: TomlDateTime) -> Bool {
+  match (a, b) {
+    (OffsetDateTime(year: ya, month: ma, day: da, hour: ha, minute: mia, second: sa, nanos: nsa, offset_minutes: oa), OffsetDateTime(year: yb, month: mb, day: db, hour: hb, minute: mib, second: sb, nanos: nsb, offset_minutes: ob)) => {
+      if nsa != nsb {
+        return false
+      }
+      utc_seconds(ya, ma, da, ha, mia, sa, oa) == utc_seconds(yb, mb, db, hb, mib, sb, ob)
+    }
+    _ => a == b
+  }
+}
+
+fn utc_seconds(y: Int, m: Int, d: Int, h: Int, mi: Int, s: Int, off_mins: Int) -> Int {
+  let days = civil_days(y, m, d)
+  ((days * 86400) + (h * 3600) + (mi * 60) + s) - (off_mins * 60)
+}
+
+// Howard Hinnant's civil-from-days algorithm (proleptic Gregorian).
+fn civil_days(y_in: Int, m: Int, d: Int) -> Int {
+  let y = if m <= 2 { y_in - 1 } else { y_in }
+  let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+  let yoe = y - era * 400
+  let mp = if m > 2 { m - 3 } else { m + 9 }
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+}
+
+/// Dynamic AST representation of a decoded TOML 1.0 value.
+pub enum TomlValue {
+  Bool(v: Bool)
+  Int(v: Int)
+  Float(v: Float)
+  Str(v: Str)
+  DateTime(v: TomlDateTime)
+  Array(items: List[TomlValue])
+  Table(entries: Map[Str, TomlValue])
+  ArrayOfTables(items: List[Map[Str, TomlValue]])
+} derive Debug, Eq
+
+/// Returns the `TomlType` tag corresponding to `v`.
+pub fn (v: TomlValue) toml_type() -> TomlType {
+  match v {
+    Bool(_) => TomlType.Bool
+    Int(_) => TomlType.Integer
+    Float(_) => TomlType.Float
+    Str(_) => TomlType.String
+    DateTime(_) => TomlType.Datetime
+    Array(_) => TomlType.Array
+    Table(_) => TomlType.Hash
+    ArrayOfTables(_) => TomlType.ArrayHash
+  }
+}
+
+/// Looks up `key` when `v` is a `TomlValue.Table`.
+pub fn (v: TomlValue) get(key: Str) -> TomlValue? {
+  if let TomlValue.Table(entries) = v {
+    entries.get(key)
+  } else {
+    None
+  }
+}
+
+/// Returns the `Bool` payload if `v` is `TomlValue.Bool`.
+pub fn (v: TomlValue) as_bool() -> Bool? {
+  if let TomlValue.Bool(b) = v {
+    Some(b)
+  } else {
+    None
+  }
+}
+
+/// Returns the `Int` payload if `v` is `TomlValue.Int`.
+pub fn (v: TomlValue) as_int() -> Int? {
+  if let TomlValue.Int(n) = v {
+    Some(n)
+  } else {
+    None
+  }
+}
+
+/// Returns the `Float` payload if `v` is `TomlValue.Float`.
+pub fn (v: TomlValue) as_float() -> Float? {
+  if let TomlValue.Float(f) = v {
+    Some(f)
+  } else {
+    None
+  }
+}
+
+/// Returns the `Str` payload if `v` is `TomlValue.Str`.
+pub fn (v: TomlValue) as_str() -> Str? {
+  if let TomlValue.Str(s) = v {
+    Some(s)
+  } else {
+    None
+  }
+}
+
+/// Returns the `TomlDateTime` payload if `v` is `TomlValue.DateTime`.
+pub fn (v: TomlValue) as_datetime() -> TomlDateTime? {
+  if let TomlValue.DateTime(dt) = v {
+    Some(dt)
+  } else {
+    None
+  }
+}
+
+/// Returns the `List[TomlValue]` payload if `v` is `TomlValue.Array`.
+pub fn (v: TomlValue) as_array() -> List[TomlValue]? {
+  if let TomlValue.Array(items) = v {
+    Some(items)
+  } else {
+    None
+  }
+}
+
+/// Returns the `Map[Str, TomlValue]` payload if `v` is `TomlValue.Table`.
+pub fn (v: TomlValue) as_table() -> Map[Str, TomlValue]? {
+  if let TomlValue.Table(entries) = v {
+    Some(entries)
+  } else {
+    None
+  }
+}
+
+/// Returns the `List[Map[Str, TomlValue]]` payload if `v` is `TomlValue.ArrayOfTables`.
+pub fn (v: TomlValue) as_array_of_tables() -> List[Map[Str, TomlValue]]? {
+  if let TomlValue.ArrayOfTables(items) = v {
+    Some(items)
+  } else {
+    None
+  }
+}
+
+/// Compares two `TomlValue` trees for equality, treating `NaN == NaN` as true,
+/// `OffsetDateTime` instants by UTC instant, and `Array` of tables vs
+/// `ArrayOfTables` as semantically equivalent when checking decoded values.
+pub fn toml_value_equal(a: TomlValue, b: TomlValue) -> Bool {
+  match (a, b) {
+    (Bool(x), Bool(y)) => x == y
+    (Int(x), Int(y)) => x == y
+    (Float(x), Float(y)) => {
+      if x.is_nan() && y.is_nan() {
+        return true
+      }
+      x == y
+    }
+    (Str(x), Str(y)) => x == y
+    (DateTime(x), DateTime(y)) => datetime_equal(x, y)
+    (Array(xs), Array(ys)) => {
+      if xs.len() != ys.len() {
+        return false
+      }
+      for i in 0..xs.len() {
+        if !toml_value_equal(xs[i], ys[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Table(xs), Table(ys)) => table_equal(xs, ys)
+    (ArrayOfTables(xs), ArrayOfTables(ys)) => {
+      if xs.len() != ys.len() {
+        return false
+      }
+      for i in 0..xs.len() {
+        if !table_equal(xs[i], ys[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Array(xs), ArrayOfTables(ys)) => {
+      if xs.len() != ys.len() {
+        return false
+      }
+      for i in 0..xs.len() {
+        if let TomlValue.Table(m) = xs[i] {
+          if !table_equal(m, ys[i]) {
+            return false
+          }
+        } else {
+          return false
+        }
+      }
+      true
+    }
+    (ArrayOfTables(xs), Array(ys)) => toml_value_equal(TomlValue.Array(ys), TomlValue.ArrayOfTables(xs))
+    _ => false
+  }
+}
+
+fn table_equal(xs: Map[Str, TomlValue], ys: Map[Str, TomlValue]) -> Bool {
+  if xs.len() != ys.len() {
+    return false
+  }
+  for (k, xv) in xs {
+    let yv = ys.get(k) ?? return false
+    if !toml_value_equal(xv, yv) {
+      return false
+    }
+  }
+  true
+}
+
+/// TOML metadata type classification matching `BurntSushi/toml`.
+pub enum TomlType {
+  Integer
+  Float
+  Datetime
+  String
+  Bool
+  Array
+  Hash
+  ArrayHash
+} derive Debug, Eq
+
+/// Returns the canonical `BurntSushi/toml` type name (`"Integer"`, `"Hash"`, etc.).
+pub fn (t: TomlType) type_string() -> Str {
+  match t {
+    Integer => "Integer"
+    Float => "Float"
+    Datetime => "Datetime"
+    String => "String"
+    Bool => "Bool"
+    Array => "Array"
+    Hash => "Hash"
+    ArrayHash => "ArrayHash"
+  }
+}
+
+/// Implements `Display` for `TomlType`.
+pub fn (t: TomlType) display() -> Str {
+  t.type_string()
+}
+
+/// Represents a hierarchical TOML key (e.g. `["a", "b.c", "d"]`).
+pub type Key struct(List[Str])
+
+/// Returns all segments of the key.
+pub fn (k: Key) parts() -> List[Str] {
+  k.0
+}
+
+/// Returns the number of segments in the key.
+pub fn (k: Key) len() -> Int {
+  k.0.len()
+}
+
+/// Reports whether the key has zero segments.
+pub fn (k: Key) is_empty() -> Bool {
+  k.0.is_empty()
+}
+
+/// Returns a new `Key` with `piece` appended.
+pub fn (k: Key) add(piece: Str) -> Key {
+  var next = k.0.clone()
+  next.push(piece)
+  Key(next)
+}
+
+/// Returns a `Key` containing all segments except the last.
+pub fn (k: Key) parent() -> Key
+  requires k.0.len() > 0
+{
+  Key(k.0[0..(k.0.len() - 1)].clone())
+}
+
+/// Returns the last segment of the key.
+pub fn (k: Key) last() -> Str
+  requires k.0.len() > 0
+{
+  k.0[k.0.len() - 1]
+}
+
+/// Formats segment `i` as a bare key if possible, or as a double-quoted key.
+pub fn (k: Key) maybe_quoted(i: Int) -> Str {
+  format_key_segment(k.0[i])
+}
+
+/// Formats the full dotted key, quoting empty or non-bare segments.
+pub fn (k: Key) display() -> Str {
+  if k.0.is_empty() {
+    return ""
+  }
+  var sb = StrBuilder.new()
+  for (i, seg) in k.0.indexed() {
+    if i > 0 {
+      sb.write(".")
+    }
+    sb.write(format_key_segment(seg))
+  }
+  sb.freeze()
+}
+
+/// Formats a single key segment as bare if valid, or double-quoted otherwise.
+pub fn format_key_segment(seg: Str) -> Str {
+  if seg == "" {
+    return "\"\""
+  }
+  if is_bare_key_str(seg) {
+    return seg
+  }
+  "\"" + dbl_quoted_escape(seg) + "\""
+}
+
+/// Reports whether `s` is non-empty and consists solely of TOML bare key bytes.
+pub fn is_bare_key_str(s: Str) -> Bool {
+  let b = s.bytes()
+  if b.is_empty() {
+    return false
+  }
+  for c in b {
+    if !is_bare_key_byte(c) {
+      return false
+    }
+  }
+  true
+}
+
+/// Reports whether `b` is a valid TOML 1.0 bare key ASCII byte (`A-Za-z0-9_-`).
+pub fn is_bare_key_byte(b: UInt8) -> Bool {
+  (b >= 0x41 && b <= 0x5a) ||
+    (b >= 0x61 && b <= 0x7a) ||
+    (b >= 0x30 && b <= 0x39) ||
+    b == 0x5f ||
+    b == 0x2d
+}
+
+/// Escapes `s` for TOML double-quoted strings and quoted keys.
+pub fn dbl_quoted_escape(s: Str) -> Str {
+  let b = s.bytes()
+  var bb = BytesBuilder.with_capacity(b.len())
+  var copy_from = 0
+  var i = 0
+  while i < b.len() {
+    let ch = b[i]
+    let esc = match ch {
+      0x22 => "\\\""
+      0x5c => "\\\\"
+      0x08 => "\\b"
+      0x09 => "\\t"
+      0x0a => "\\n"
+      0x0c => "\\f"
+      0x0d => "\\r"
+      _ => {
+        if ch < 0x20 || ch == 0x7f {
+          "\\u00" + Int(ch).to_str_width(2, base: 16, zero: true)
+        } else {
+          ""
+        }
+      }
+    }
+    if esc != "" {
+      if i > copy_from {
+        bb.write(b[copy_from..i])
+      }
+      bb.write_str(esc)
+      i += 1
+      copy_from = i
+    } else {
+      i += 1
+    }
+  }
+  if copy_from < b.len() {
+    bb.write(b[copy_from..b.len()])
+  }
+  bb.freeze().to_str_lossy()
+}

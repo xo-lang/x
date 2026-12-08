@@ -1,0 +1,574 @@
+/// Typed `FlagValue` implementations modeled after `peterbourgon/ff/v4/ffval`.
+
+/// A boolean flag value defaulting to `false` unless `default_val` is set.
+pub struct BoolValue {
+  default_val: Bool = false
+  current: Bool = false
+  set_flag: Bool = false
+}
+
+/// Creates a `BoolValue` with the given default value.
+pub fn bool_value(default_val: Bool = false) -> BoolValue {
+  BoolValue{default_val: default_val, current: default_val, set_flag: false}
+}
+
+/// Returns the current boolean value.
+pub fn (v: BoolValue) get() -> Bool {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: BoolValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: BoolValue) set(s: Str) -> () ! FfErr {
+  let b = Bool.parse(s) ?? return Err(FfErr.InvalidValue("parse error: invalid bool ${s}"))
+  v.current = b
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: BoolValue) to_str() -> Str {
+  if v.current { "true" } else { "false" }
+}
+
+pub fn (v: BoolValue) is_bool_flag() -> Bool {
+  true
+}
+
+pub fn (v: BoolValue) get_placeholder() -> Str {
+  "BOOL"
+}
+
+pub fn (var v: BoolValue) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// A string flag value.
+pub struct StrValue {
+  default_val: Str = ""
+  current: Str = ""
+  set_flag: Bool = false
+}
+
+/// Creates a `StrValue` with the given default value.
+pub fn str_value(default_val: Str = "") -> StrValue {
+  StrValue{default_val: default_val, current: default_val, set_flag: false}
+}
+
+/// Returns the current string value.
+pub fn (v: StrValue) get() -> Str {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: StrValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: StrValue) set(s: Str) -> () ! FfErr {
+  v.current = s
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: StrValue) to_str() -> Str {
+  v.current
+}
+
+pub fn (v: StrValue) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: StrValue) get_placeholder() -> Str {
+  "STRING"
+}
+
+pub fn (var v: StrValue) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// An integer flag value (parsed via `Int.parse_base(..., 0)` or decimal `Int.parse`).
+pub struct IntValue {
+  default_val: Int = 0
+  current: Int = 0
+  set_flag: Bool = false
+}
+
+/// Creates an `IntValue` with the given default value.
+pub fn int_value(default_val: Int = 0) -> IntValue {
+  IntValue{default_val: default_val, current: default_val, set_flag: false}
+}
+
+/// Returns the current integer value.
+pub fn (v: IntValue) get() -> Int {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: IntValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: IntValue) set(s: Str) -> () ! FfErr {
+  let n = Int.parse(s) ?? return Err(FfErr.InvalidValue("parse error: invalid int ${s}"))
+  v.current = n
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: IntValue) to_str() -> Str {
+  "${v.current}"
+}
+
+pub fn (v: IntValue) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: IntValue) get_placeholder() -> Str {
+  "INT"
+}
+
+pub fn (var v: IntValue) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// A 64-bit floating point flag value.
+pub struct FloatValue {
+  default_val: Float = 0.0
+  current: Float = 0.0
+  set_flag: Bool = false
+}
+
+/// Creates a `FloatValue` with the given default value.
+pub fn float_value(default_val: Float = 0.0) -> FloatValue {
+  FloatValue{default_val: default_val, current: default_val, set_flag: false}
+}
+
+/// Returns the current float value.
+pub fn (v: FloatValue) get() -> Float {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: FloatValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: FloatValue) set(s: Str) -> () ! FfErr {
+  let x = Float.parse(s) ?? return Err(FfErr.InvalidValue("parse error: invalid float ${s}"))
+  v.current = x
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: FloatValue) to_str() -> Str {
+  v.current.to_general(-1)
+}
+
+pub fn (v: FloatValue) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: FloatValue) get_placeholder() -> Str {
+  "FLOAT64"
+}
+
+pub fn (var v: FloatValue) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// A `Duration` flag value parsed using Go `time.ParseDuration` syntax.
+pub struct DurationValue {
+  default_val: Duration = 0s
+  current: Duration = 0s
+  set_flag: Bool = false
+}
+
+/// Creates a `DurationValue` with the given default duration.
+pub fn duration_value(default_val: Duration = 0s) -> DurationValue {
+  DurationValue{default_val: default_val, current: default_val, set_flag: false}
+}
+
+/// Returns the current duration value.
+pub fn (v: DurationValue) get() -> Duration {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: DurationValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: DurationValue) set(s: Str) -> () ! FfErr {
+  let d = Duration.parse(s) ?? err => {
+    return Err(FfErr.InvalidValue("parse error: ${err.display()}"))
+  }
+  v.current = d
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: DurationValue) to_str() -> Str {
+  "${v.current}"
+}
+
+pub fn (v: DurationValue) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: DurationValue) get_placeholder() -> Str {
+  "DURATION"
+}
+
+pub fn (var v: DurationValue) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// Generic `FlagValue` backed by custom `parse_fn` and `format_fn` callbacks, mirroring `ffval.Value[T]`.
+pub struct ScalarValue[T] {
+  pub parse_fn: fn(Str) -> T ! FfErr
+  pub format_fn: fn(T) -> Str
+  pub default_val: T
+  pub placeholder_name: Str = ""
+  pub bool_flag: Bool = false
+  current: T
+  set_flag: Bool = false
+}
+
+/// Creates a `ScalarValue[T]` with a parser, formatter, and default value.
+pub fn new_scalar_value[T](parse_fn: fn(Str) -> T ! FfErr, format_fn: fn(T) -> Str, default_val: T, placeholder_name: Str = "", bool_flag: Bool = false) -> ScalarValue[T] {
+  ScalarValue[T]{
+    parse_fn: parse_fn,
+    format_fn: format_fn,
+    default_val: default_val,
+    placeholder_name: placeholder_name,
+    bool_flag: bool_flag,
+    current: default_val,
+    set_flag: false,
+  }
+}
+
+/// Returns the current typed value.
+pub fn (v: ScalarValue[T]) get() -> T {
+  v.current
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: ScalarValue[T]) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: ScalarValue[T]) set(s: Str) -> () ! FfErr {
+  let f = v.parse_fn
+  let parsed = f(s)?
+  v.current = parsed
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: ScalarValue[T]) to_str() -> Str {
+  let f = v.format_fn
+  f(v.current)
+}
+
+pub fn (v: ScalarValue[T]) is_bool_flag() -> Bool {
+  v.bool_flag
+}
+
+pub fn (v: ScalarValue[T]) get_placeholder() -> Str {
+  v.placeholder_name
+}
+
+pub fn (var v: ScalarValue[T]) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// Repeatable list flag value where every `set` appends to an ordered list, mirroring `ffval.List[T]`.
+pub struct ListValue[T] {
+  pub parse_fn: fn(Str) -> T ! FfErr
+  pub format_fn: fn(T) -> Str
+  pub placeholder_name: Str = "STRING"
+  items: List[T] = []
+  set_flag: Bool = false
+}
+
+/// Creates a `ListValue[T]` with item parser and formatter functions.
+pub fn new_list_value[T](parse_fn: fn(Str) -> T ! FfErr, format_fn: fn(T) -> Str, placeholder_name: Str = "STRING") -> ListValue[T] {
+  ListValue[T]{
+    parse_fn: parse_fn,
+    format_fn: format_fn,
+    placeholder_name: placeholder_name,
+    items: [],
+    set_flag: false,
+  }
+}
+
+/// Creates a `ListValue[Str]` for repeatable string flags (`ffval.StringList`).
+pub fn str_list_value() -> ListValue[Str] {
+  new_list_value(fn(s: Str) -> Str ! FfErr { Ok(s) }, fn(s: Str) -> Str { s }, "STRING")
+}
+
+/// Returns all collected items in insertion order.
+pub fn (v: ListValue[T]) get() -> List[T] {
+  v.items
+}
+
+/// Returns `true` if at least one value has been added since construction or last `reset`.
+pub fn (v: ListValue[T]) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: ListValue[T]) set(s: Str) -> () ! FfErr {
+  let f = v.parse_fn
+  let item = f(s)?
+  v.items.push(item)
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: ListValue[T]) to_str() -> Str {
+  let f = v.format_fn
+  var parts: List[Str] = []
+  for item in v.items {
+    parts.push(f(item))
+  }
+  parts.join(", ")
+}
+
+pub fn (v: ListValue[T]) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: ListValue[T]) get_placeholder() -> Str {
+  v.placeholder_name
+}
+
+pub fn (var v: ListValue[T]) reset() -> () ! FfErr {
+  v.items = []
+  v.set_flag = false
+  Ok(())
+}
+
+/// Unique ordered list flag value mirroring `ffval.UniqueList[T]`.
+pub struct UniqueListValue[T: Eq] {
+  pub parse_fn: fn(Str) -> T ! FfErr
+  pub format_fn: fn(T) -> Str
+  pub placeholder_name: Str = "STRING"
+  pub err_duplicate: FfErr? = None
+  items: List[T] = []
+  set_flag: Bool = false
+}
+
+/// Creates a `UniqueListValue[T]` that deduplicates values (silently dropping duplicates unless `err_duplicate` is set).
+pub fn new_unique_list_value[T: Eq](parse_fn: fn(Str) -> T ! FfErr, format_fn: fn(T) -> Str, placeholder_name: Str = "STRING", err_duplicate: FfErr? = None) -> UniqueListValue[T] {
+  UniqueListValue[T]{
+    parse_fn: parse_fn,
+    format_fn: format_fn,
+    placeholder_name: placeholder_name,
+    err_duplicate: err_duplicate,
+    items: [],
+    set_flag: false,
+  }
+}
+
+/// Creates a `UniqueListValue[Str]` (`ffval.StringSet`).
+pub fn str_set_value(err_duplicate: FfErr? = None) -> UniqueListValue[Str] {
+  new_unique_list_value(fn(s: Str) -> Str ! FfErr { Ok(s) }, fn(s: Str) -> Str { s }, "STRING", err_duplicate)
+}
+
+/// Returns all unique items in first-seen order.
+pub fn (v: UniqueListValue[T]) get() -> List[T] {
+  v.items
+}
+
+/// Returns `true` if `set` has succeeded at least once since construction or last `reset`.
+pub fn (v: UniqueListValue[T]) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: UniqueListValue[T]) set(s: Str) -> () ! FfErr {
+  let f = v.parse_fn
+  let item = f(s)?
+  for existing in v.items {
+    if item == existing {
+      if let Some(dup_err) = v.err_duplicate {
+        return Err(dup_err)
+      }
+      return Ok(())
+    }
+  }
+  v.items.push(item)
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: UniqueListValue[T]) to_str() -> Str {
+  let f = v.format_fn
+  var parts: List[Str] = []
+  for item in v.items {
+    parts.push(f(item))
+  }
+  parts.join(", ")
+}
+
+pub fn (v: UniqueListValue[T]) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: UniqueListValue[T]) get_placeholder() -> Str {
+  v.placeholder_name
+}
+
+pub fn (var v: UniqueListValue[T]) reset() -> () ! FfErr {
+  v.items = []
+  v.set_flag = false
+  Ok(())
+}
+
+/// Fixed-set enumeration flag value mirroring `ffval.Enum[T]`.
+pub struct EnumValue[T: Eq] {
+  pub parse_fn: fn(Str) -> T ! FfErr
+  pub format_fn: fn(T) -> Str
+  pub valid: List[T]
+  pub default_val: T
+  pub placeholder_name: Str = "STRING"
+  current: T
+  set_flag: Bool = false
+}
+
+/// Creates an `EnumValue[T]` accepting only values in `valid` (must be non-empty; faults otherwise).
+pub fn new_enum_value[T: Eq](parse_fn: fn(Str) -> T ! FfErr, format_fn: fn(T) -> Str, valid: List[T], default_opt: T? = None, placeholder_name: Str = "STRING") -> EnumValue[T] {
+  if valid.is_empty() {
+    fault("no valid values provided")
+  }
+  var def = valid[0]
+  if let Some(cand) = default_opt {
+    for v in valid {
+      if cand == v {
+        def = cand
+        break
+      }
+    }
+  }
+  EnumValue[T]{
+    parse_fn: parse_fn,
+    format_fn: format_fn,
+    valid: valid,
+    default_val: def,
+    placeholder_name: placeholder_name,
+    current: def,
+    set_flag: false,
+  }
+}
+
+/// Creates a string enum flag value whose default is `valid[0]`.
+pub fn str_enum_value(valid: List[Str], default_opt: Str? = None) -> EnumValue[Str] {
+  new_enum_value(
+    fn(s: Str) -> Str ! FfErr { Ok(s) },
+    fn(s: Str) -> Str { s },
+    valid,
+    default_opt,
+    "STRING",
+  )
+}
+
+/// Returns the current enum value.
+pub fn (v: EnumValue[T]) get() -> T {
+  v.current
+}
+
+/// Returns the default enum value (`valid[0]` if no valid override was given).
+pub fn (v: EnumValue[T]) get_default_val() -> T {
+  v.default_val
+}
+
+/// Returns `true` if `set` has succeeded since construction or last `reset`.
+pub fn (v: EnumValue[T]) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: EnumValue[T]) set(s: Str) -> () ! FfErr {
+  let f = v.parse_fn
+  let parsed = f(s)?
+  for allowed in v.valid {
+    if parsed == allowed {
+      v.current = parsed
+      v.set_flag = true
+      return Ok(())
+    }
+  }
+  Err(FfErr.InvalidValue(s))
+}
+
+pub fn (v: EnumValue[T]) to_str() -> Str {
+  let f = v.format_fn
+  f(v.current)
+}
+
+pub fn (v: EnumValue[T]) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: EnumValue[T]) get_placeholder() -> Str {
+  v.placeholder_name
+}
+
+pub fn (var v: EnumValue[T]) reset() -> () ! FfErr {
+  v.current = v.default_val
+  v.set_flag = false
+  Ok(())
+}
+
+/// Function-backed flag value mirroring `ffval.Func`.
+pub struct FuncValue {
+  pub callback: fn(Str) -> () ! FfErr
+  set_flag: Bool = false
+}
+
+/// Creates a `FuncValue` invoking `callback` whenever the flag is set.
+pub fn func_value(callback: fn(Str) -> () ! FfErr) -> FuncValue {
+  FuncValue{callback: callback, set_flag: false}
+}
+
+/// Returns `true` if `set` has been called since construction or last `reset`.
+pub fn (v: FuncValue) is_set() -> Bool {
+  v.set_flag
+}
+
+pub fn (var v: FuncValue) set(s: Str) -> () ! FfErr {
+  let f = v.callback
+  f(s)?
+  v.set_flag = true
+  Ok(())
+}
+
+pub fn (v: FuncValue) to_str() -> Str {
+  ""
+}
+
+pub fn (v: FuncValue) is_bool_flag() -> Bool {
+  false
+}
+
+pub fn (v: FuncValue) get_placeholder() -> Str {
+  "FUNC"
+}
+
+pub fn (var v: FuncValue) reset() -> () ! FfErr {
+  v.set_flag = false
+  Ok(())
+}

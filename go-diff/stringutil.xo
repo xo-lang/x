@@ -1,0 +1,258 @@
+// String, byte, UTF-8 alignment, and rune-index encoding utilities for go-diff.
+
+use std/url
+
+const UNICODE_INVALID_RANGE_START: Int = 0xD800
+const UNICODE_INVALID_RANGE_END: Int = 0xDFFF
+const UNICODE_INVALID_RANGE_DELTA: Int = UNICODE_INVALID_RANGE_END - UNICODE_INVALID_RANGE_START + 1
+const UNICODE_RANGE_MAX: Int = 0x10FFFF
+
+const ONE_BYTE_BITS: Int = 7
+const TWO_BYTE_BITS: Int = 11
+const THREE_BYTE_BITS: Int = 16
+const FOUR_BYTE_BITS: Int = 21
+
+const UNESCAPER: Replacer = Replacer.new([
+  ("%21", "!"),
+  ("%7E", "~"),
+  ("%27", "'"),
+  ("%28", "("),
+  ("%29", ")"),
+  ("%3B", ";"),
+  ("%2F", "/"),
+  ("%3F", "?"),
+  ("%3A", ":"),
+  ("%40", "@"),
+  ("%26", "&"),
+  ("%3D", "="),
+  ("%2B", "+"),
+  ("%24", "$"),
+  ("%2C", ","),
+  ("%23", "#"),
+  ("%2A", "*"),
+])
+
+/// Byte-level first index of `pattern` in `s` starting at byte offset `i`, or -1.
+fn index_of(s: Str, pattern: Str, i: Int) -> Int {
+  index_of_bytes(s.bytes(), pattern.bytes(), i)
+}
+
+fn index_of_bytes(b: Bytes, pat: Bytes, i: Int) -> Int {
+  if i > b.len() - 1 {
+    if pat.is_empty() && i <= b.len() {
+      return if i < 0 { 0 } else { i }
+    }
+    return -1
+  }
+  if i <= 0 {
+    return b.find(pat) ?? -1
+  }
+  match b[i..].find(pat) {
+    Some(idx) => idx + i
+    None => -1
+  }
+}
+
+/// Byte-level last index of `pattern` in `s` ending at or before rune starting at `i`, or -1.
+fn last_index_of(s: Str, pattern: Str, i: Int) -> Int {
+  last_index_of_bytes(s.bytes(), pattern.bytes(), i)
+}
+
+fn last_index_of_bytes(b: Bytes, pat: Bytes, i: Int) -> Int {
+  if i < 0 {
+    return -1
+  }
+  if i >= b.len() {
+    return b.rfind(pat) ?? -1
+  }
+  let (_, size) = b.decode_rune(i)
+  let end = if i + size > b.len() { b.len() } else { i + size }
+  b[..end].rfind(pat) ?? -1
+}
+
+/// Index of `pattern` in `target` starting at rune index `i`, or -1.
+fn runes_index_of(target: List[Rune], pattern: List[Rune], i: Int) -> Int {
+  if i > target.len() - 1 {
+    return -1
+  }
+  if i <= 0 {
+    return runes_index(target, pattern)
+  }
+  let ind = runes_index_from(target, pattern, i)
+  ind
+}
+
+/// First index of `pattern` in `target`, or -1.
+fn runes_index(target: List[Rune], pattern: List[Rune]) -> Int {
+  runes_index_from(target, pattern, 0)
+}
+
+fn runes_index_from(target: List[Rune], pattern: List[Rune], start: Int) -> Int {
+  let plen = pattern.len()
+  let last = target.len() - plen
+  if plen == 0 {
+    return if start <= target.len() { start } else { -1 }
+  }
+  var i = start
+  while i <= last {
+    var ok = true
+    var j = 0
+    while j < plen {
+      if target[i + j] != pattern[j] {
+        ok = false
+        break
+      }
+      j += 1
+    }
+    if ok {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn int_array_to_string(ns: List[Int]) -> Str {
+  if ns.is_empty() {
+    return ""
+  }
+  var b = BytesBuilder.with_capacity(ns.len() * 3)
+  for n in ns {
+    b.write_rune(int_to_rune(n))
+  }
+  b.freeze().to_str() ?? ""
+}
+
+/// Encodes an integer in `0..=1112060` into a unique Unicode scalar `Rune`.
+fn int_to_rune(i: Int) -> Rune {
+  if i < 0 {
+    fault("The integer ${i} is negative for int_to_rune()")
+  }
+  if i < (1 << ONE_BYTE_BITS) {
+    return Rune(i)
+  }
+  if i < (1 << TWO_BYTE_BITS) {
+    return Rune(i)
+  }
+  if i < ((1 << THREE_BYTE_BITS) - UNICODE_INVALID_RANGE_DELTA - 3) {
+    let cp = if i >= UNICODE_INVALID_RANGE_START {
+      i + UNICODE_INVALID_RANGE_DELTA
+    } else {
+      i
+    }
+    return Rune(cp)
+  }
+  if i < ((1 << FOUR_BYTE_BITS) - UNICODE_INVALID_RANGE_DELTA - 3) {
+    let cp = i + UNICODE_INVALID_RANGE_DELTA + 3
+    if cp > UNICODE_RANGE_MAX {
+      fault("The integer ${i} is too large for int_to_rune()")
+    }
+    return Rune(cp)
+  }
+  fault("The integer ${i} is too large for int_to_rune()")
+}
+
+/// Decodes a `Rune` produced by `int_to_rune` back to its integer index.
+fn rune_to_int(r: Rune) -> Int {
+  let cp = Int(r)
+  if cp < (1 << ONE_BYTE_BITS) {
+    return cp
+  }
+  if cp < (1 << TWO_BYTE_BITS) {
+    return cp
+  }
+  if cp <= 0xFFFF {
+    if cp >= UNICODE_INVALID_RANGE_END {
+      return cp - UNICODE_INVALID_RANGE_DELTA
+    }
+    return cp
+  }
+  cp - UNICODE_INVALID_RANGE_DELTA - 3
+}
+
+/// Backs byte index `idx` up to the nearest UTF-8 rune start byte.
+fn align_rune_start(s: Str, idx: Int) -> Int {
+  let b = s.bytes()
+  if idx <= 0 || idx >= b.len() {
+    return idx
+  }
+  var pos = idx
+  while pos > 0 && (b[pos] & 0xC0) == 0x80 {
+    pos -= 1
+  }
+  pos
+}
+
+/// Advances byte index `idx` forward to the next UTF-8 rune start byte.
+fn align_rune_end(s: Str, idx: Int) -> Int {
+  let b = s.bytes()
+  var pos = idx
+  while pos > 0 && pos < b.len() && (b[pos] & 0xC0) == 0x80 {
+    pos += 1
+  }
+  pos
+}
+
+/// Decodes the last rune ending at byte offset `end` (0 < end <= b.len()), returning `(rune, size)`.
+fn decode_last_rune(b: Bytes, end: Int) -> (Rune, Int) {
+  if end <= 0 {
+    return ('\u{FFFD}', 0)
+  }
+  var start = end - 1
+  var steps = 0
+  while start > 0 && steps < 3 && (b[start] & 0xC0) == 0x80 {
+    start -= 1
+    steps += 1
+  }
+  let (r, size) = b.decode_rune(start)
+  if start + size != end {
+    return ('\u{FFFD}', 1)
+  }
+  (r, size)
+}
+
+/// Encodes `s` with Go's `url.QueryEscape` + `+`->` ` + `UNESCAPER` (diff/patch wire encoding).
+fn dmp_escape(s: Str) -> Str {
+  UNESCAPER.replace(url.query_escape(s).replace("+", " "))
+}
+
+fn is_hex_byte(c: UInt8) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn hex_val(c: UInt8) -> Int {
+  let v = Int(c)
+  if v <= 57 {
+    v - 48
+  } else if v <= 70 {
+    v - 55
+  } else {
+    v - 87
+  }
+}
+
+/// Decodes percent-escaped token as UTF-8, matching Go's `url.QueryUnescape` + `utf8.ValidString`.
+fn dmp_unescape(s: Str) -> Str ! DiffErr {
+  let normalized = s.replace("+", "%2b")
+  let b = normalized.bytes()
+  var out = BytesBuilder.with_capacity(b.len())
+  var i = 0
+  while i < b.len() {
+    if b[i] == 37 {
+      if i + 2 >= b.len() || !is_hex_byte(b[i + 1]) || !is_hex_byte(b[i + 2]) {
+        let end = if i + 3 < b.len() { i + 3 } else { b.len() }
+        return Err(DiffErr.InvalidEscape(msg: "invalid URL escape ${b[i..end].quote()}"))
+      }
+      out.write_byte(UInt8(hex_val(b[i + 1]) * 16 + hex_val(b[i + 2])))
+      i += 3
+    } else {
+      out.write_byte(b[i])
+      i += 1
+    }
+  }
+  let raw = out.freeze()
+  match raw.to_str() {
+    Some(text) => Ok(text)
+    None => Err(DiffErr.InvalidUtf8(msg: raw.quote()))
+  }
+}

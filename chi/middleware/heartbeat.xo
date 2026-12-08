@@ -1,0 +1,18 @@
+// Health-check heartbeat endpoint middleware matching heartbeat.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Intercepts `GET` and `HEAD` requests matching `endpoint` (case-insensitive)
+/// and responds immediately with `200 OK`, `Content-Type: text/plain`, body `"."`.
+pub fn heartbeat(endpoint: Str) -> routectx.Middleware {
+  let target = endpoint.to_lower()
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if (req.method == "GET" || req.method == "HEAD") && req.url.path.to_lower() == target {
+        return http.text(200, ".").with_header("Content-Type", "text/plain")
+      }
+      next(req)
+    }
+  }
+}

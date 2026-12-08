@@ -1,0 +1,488 @@
+// Built-in @modifiers and static JSON literal (!) execution.
+
+fn is_stock_modifier(name: Str) -> Bool {
+  name == "pretty" ||
+    name == "ugly" ||
+    name == "reverse" ||
+    name == "this" ||
+    name == "flatten" ||
+    name == "join" ||
+    name == "valid" ||
+    name == "keys" ||
+    name == "values" ||
+    name == "tostr" ||
+    name == "fromstr" ||
+    name == "group" ||
+    name == "dig"
+}
+
+fn run_stock_modifier(name: Str, json: Str, arg: Str, mods: Modifiers) -> Str? {
+  if name == "pretty" {
+    return Some(mod_pretty(json, arg))
+  }
+  if name == "ugly" {
+    return Some(mod_ugly(json, arg))
+  }
+  if name == "reverse" {
+    return Some(mod_reverse(json, arg))
+  }
+  if name == "this" {
+    return Some(mod_this(json, arg))
+  }
+  if name == "flatten" {
+    return Some(mod_flatten(json, arg))
+  }
+  if name == "join" {
+    return Some(mod_join(json, arg))
+  }
+  if name == "valid" {
+    return Some(mod_valid(json, arg))
+  }
+  if name == "keys" {
+    return Some(mod_keys(json, arg))
+  }
+  if name == "values" {
+    return Some(mod_values(json, arg))
+  }
+  if name == "tostr" {
+    return Some(mod_tostr(json, arg))
+  }
+  if name == "fromstr" {
+    return Some(mod_fromstr(json, arg))
+  }
+  if name == "group" {
+    return Some(mod_group(json, arg))
+  }
+  if name == "dig" {
+    return Some(mod_dig(json, arg, mods))
+  }
+  None
+}
+
+fn exec_modifier(json: Str, path: Str, mods: Modifiers) -> (Str, Str, Bool) {
+  let pb = path.bytes()
+  var name = pb[1..pb.len()].to_str_lossy()
+  var path_out = ""
+  var has_args = false
+  var i = 1
+  while i < pb.len() {
+    let c = pb[i]
+    if c == ':' {
+      path_out = pb[(i + 1)..pb.len()].to_str_lossy()
+      name = pb[1..i].to_str_lossy()
+      has_args = path_out.len() > 0
+      break
+    }
+    if c == '|' || c == '.' {
+      path_out = pb[i..pb.len()].to_str_lossy()
+      name = pb[1..i].to_str_lossy()
+      break
+    }
+    i += 1
+  }
+  let arg_res = if has_args {
+    let pob = path_out.bytes()
+    var args = ""
+    var parsed_args = false
+    if pob[0] == '{' || pob[0] == '[' || pob[0] == '"' {
+      let res = parse(path_out)
+      if res.exists() {
+        args = squash(path_out)
+        path_out = pob[args.len()..pob.len()].to_str_lossy()
+        parsed_args = true
+      }
+    }
+    if !parsed_args {
+      var k = 0
+      while k < pob.len() {
+        let kc = pob[k]
+        if kc == '|' {
+          break
+        }
+        if kc == '{' || kc == '[' || kc == '"' || kc == '(' {
+          let end = squash_end(pob, k)
+          k = end - 1
+        }
+        k += 1
+      }
+      args = pob[0..k].to_str_lossy()
+      path_out = pob[k..pob.len()].to_str_lossy()
+    }
+    args
+  } else {
+    ""
+  }
+  if let Some(out) = run_stock_modifier(name, json, arg_res, mods) {
+    return (path_out, out, true)
+  }
+  if let Some(f) = mods.get_custom(name) {
+    return (path_out, f(json, arg_res), true)
+  }
+  (path_out, "", false)
+}
+
+fn exec_static(path: Str) -> (Str, Str, Bool) {
+  let pb = path.bytes()
+  var name = pb[1..pb.len()].to_str_lossy()
+  let nb = name.bytes()
+  if nb.len() > 0 {
+    let c = nb[0]
+    if c == '{' || c == '[' || c == '"' || c == '+' || c == '-' || (c >= '0' && c <= '9') {
+      let (_, res) = parse_squash(nb, 0)
+      let path_out = nb[res.len()..nb.len()].to_str_lossy()
+      return (path_out, res, true)
+    }
+  }
+  var path_out = ""
+  var i = 1
+  while i < pb.len() {
+    if pb[i] == '|' || pb[i] == '.' {
+      path_out = pb[i..pb.len()].to_str_lossy()
+      name = pb[1..i].to_str_lossy()
+      break
+    }
+    i += 1
+  }
+  let low = name.to_lower()
+  if low == "true" || low == "false" || low == "null" || low == "nan" || low == "inf" {
+    return (path_out, name, true)
+  }
+  (path_out, "", false)
+}
+
+fn unwrap(json0: Str) -> Str {
+  var json = trim_ws(json0)
+  let jb = json.bytes()
+  if jb.len() >= 2 && (jb[0] == '[' || jb[0] == '{') {
+    json = trim_ws(jb[1..(jb.len() - 1)].to_str_lossy())
+  }
+  json
+}
+
+fn clean_ws(s: Str) -> Str {
+  let b = s.bytes()
+  var has_non_ws = false
+  for i in 0..b.len() {
+    let c = b[i]
+    if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+      has_non_ws = true
+      break
+    }
+  }
+  if !has_non_ws {
+    return s
+  }
+  var out = BytesBuilder.new()
+  for i in 0..b.len() {
+    let c = b[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+      out.write_byte(c)
+    }
+  }
+  out.freeze().to_str_lossy()
+}
+
+fn mod_pretty(json: Str, arg: Str) -> Str {
+  if arg.len() > 0 {
+    var opts = PrettyOptions{}
+    var it = new_entry_iter(parse(arg))
+    for (k, v) in it {
+      match k.str() {
+        "sortKeys" => opts = opts with {sort_keys: v.bool()}
+        "indent" => opts = opts with {indent: clean_ws(v.str())}
+        "prefix" => opts = opts with {prefix: clean_ws(v.str())}
+        "width" => opts = opts with {width: v.int()}
+        _ => ()
+      }
+    }
+    return pretty_options(json.bytes(), opts).to_str_lossy()
+  }
+  pretty(json.bytes()).to_str_lossy()
+}
+
+fn mod_this(json: Str, _arg: Str) -> Str { json }
+
+fn mod_ugly(json: Str, _arg: Str) -> Str {
+  ugly(json.bytes()).to_str_lossy()
+}
+
+fn mod_reverse(json: Str, _arg: Str) -> Str {
+  let res = parse(json)
+  if res.is_array() {
+    var values: List[Res] = []
+    var it = new_entry_iter(res)
+    for (_, v) in it {
+      values.push(v)
+    }
+    var out = BytesBuilder.with_capacity(json.len())
+    out.write_byte('[')
+    var idx = values.len() - 1
+    var first = true
+    while idx >= 0 {
+      if !first {
+        out.write_byte(',')
+      }
+      first = false
+      out.write_str(values[idx].raw)
+      idx -= 1
+    }
+    out.write_byte(']')
+    return out.freeze().to_str_lossy()
+  }
+  if res.is_object() {
+    var pairs: List[(Res, Res)] = []
+    var it = new_entry_iter(res)
+    for (k, v) in it {
+      pairs.push((k, v))
+    }
+    var out = BytesBuilder.with_capacity(json.len())
+    out.write_byte('{')
+    var idx = pairs.len() - 1
+    var first = true
+    while idx >= 0 {
+      if !first {
+        out.write_byte(',')
+      }
+      first = false
+      let (k, v) = pairs[idx]
+      out.write_str(k.raw)
+      out.write_byte(':')
+      out.write_str(v.raw)
+      idx -= 1
+    }
+    out.write_byte('}')
+    return out.freeze().to_str_lossy()
+  }
+  json
+}
+
+fn mod_flatten(json: Str, arg: Str) -> Str {
+  let res = parse(json)
+  if !res.is_array() {
+    return json
+  }
+  var deep = false
+  if arg != "" {
+    var arg_it = new_entry_iter(parse(arg))
+    for (k, v) in arg_it {
+      if k.str() == "deep" {
+        deep = v.bool()
+      }
+    }
+  }
+  var out = BytesBuilder.new()
+  out.write_byte('[')
+  var idx = 0
+  var it = new_entry_iter(res)
+  for (_, v) in it {
+    let raw0 = if v.is_array() {
+      if deep { unwrap(mod_flatten(v.raw, arg)) } else { unwrap(v.raw) }
+    } else {
+      v.raw
+    }
+    let raw = raw0.trim()
+    if raw.len() > 0 {
+      if idx > 0 {
+        out.write_byte(',')
+      }
+      out.write_str(raw)
+      idx += 1
+    }
+  }
+  out.write_byte(']')
+  out.freeze().to_str_lossy()
+}
+
+fn mod_keys(json: Str, _arg: Str) -> Str {
+  let v = parse(json)
+  if !v.exists() {
+    return "[]"
+  }
+  let obj = v.is_object()
+  var out = BytesBuilder.new()
+  out.write_byte('[')
+  var i = 0
+  var it = new_entry_iter(v)
+  for (k, _) in it {
+    if i > 0 {
+      out.write_byte(',')
+    }
+    if obj {
+      out.write_str(k.raw)
+    } else {
+      out.write(b"null")
+    }
+    i += 1
+  }
+  out.write_byte(']')
+  out.freeze().to_str_lossy()
+}
+
+fn mod_values(json: Str, _arg: Str) -> Str {
+  let v = parse(json)
+  if !v.exists() {
+    return "[]"
+  }
+  if v.is_array() {
+    return json
+  }
+  var out = BytesBuilder.new()
+  out.write_byte('[')
+  var i = 0
+  var it = new_entry_iter(v)
+  for (_, val) in it {
+    if i > 0 {
+      out.write_byte(',')
+    }
+    out.write_str(val.raw)
+    i += 1
+  }
+  out.write_byte(']')
+  out.freeze().to_str_lossy()
+}
+
+fn mod_join(json: Str, arg: Str) -> Str {
+  let res = parse(json)
+  if !res.is_array() {
+    return json
+  }
+  var preserve = false
+  if arg != "" {
+    var arg_it = new_entry_iter(parse(arg))
+    for (k, v) in arg_it {
+      if k.str() == "preserve" {
+        preserve = v.bool()
+      }
+    }
+  }
+  var out = BytesBuilder.new()
+  out.write_byte('{')
+  if preserve {
+    var idx = 0
+    var it = new_entry_iter(res)
+    for (_, val) in it {
+      if !val.is_object() {
+        continue
+      }
+      let uw = unwrap(val.raw)
+      if uw.len() > 0 {
+        if idx > 0 {
+          out.write_byte(',')
+        }
+        out.write_str(uw)
+        idx += 1
+      }
+    }
+  } else {
+    var keys: List[Res] = []
+    var kvals: Map[Str, Res] = {}
+    var it = new_entry_iter(res)
+    for (_, val) in it {
+      if !val.is_object() {
+        continue
+      }
+      var obj_it = new_entry_iter(val)
+      for (k, v) in obj_it {
+        let ks = k.str()
+        if !kvals.contains(ks) {
+          keys.push(k)
+        }
+        kvals.put(ks, v)
+      }
+    }
+    for i in 0..keys.len() {
+      if i > 0 {
+        out.write_byte(',')
+      }
+      let k = keys[i]
+      out.write_str(k.raw)
+      out.write_byte(':')
+      let v = kvals.get_or_fault(k.str(), "key inserted during join")
+      out.write_str(v.raw)
+    }
+  }
+  out.write_byte('}')
+  out.freeze().to_str_lossy()
+}
+
+fn mod_valid(json: Str, _arg: Str) -> Str {
+  if !valid(json) {
+    return ""
+  }
+  json
+}
+
+fn mod_fromstr(json: Str, _arg: Str) -> Str {
+  if !valid(json) {
+    return ""
+  }
+  parse(json).str()
+}
+
+fn mod_tostr(text: Str, _arg: Str) -> Str {
+  json_string(text)
+}
+
+fn mod_group(json: Str, _arg: Str) -> Str {
+  let res = parse(json)
+  if !res.is_object() {
+    return ""
+  }
+  var all: List[Str] = []
+  var it = new_entry_iter(res)
+  for (key, val) in it {
+    if !val.is_array() {
+      continue
+    }
+    var idx = 0
+    var arr_it = new_entry_iter(val)
+    for (_, elem) in arr_it {
+      if idx == all.len() {
+        all.push("")
+      }
+      all.set(idx, all[idx] + "," + key.raw + ":" + elem.raw)
+      idx += 1
+    }
+  }
+  var out = BytesBuilder.new()
+  out.write_byte('[')
+  for i in 0..all.len() {
+    if i > 0 {
+      out.write_byte(',')
+    }
+    out.write_byte('{')
+    let item = all[i].bytes()
+    out.write(item[1..item.len()])
+    out.write_byte('}')
+  }
+  out.write_byte(']')
+  out.freeze().to_str_lossy()
+}
+
+fn parse_recursive_descent(var all: List[Res], parent: Res, path: Str, mods: Modifiers) {
+  let res = parent.get(path, modifiers: mods)
+  if res.exists() {
+    all.push(res)
+  }
+  if parent.is_array() || parent.is_object() {
+    var it = new_entry_iter(parent)
+    for (_, val) in it {
+      parse_recursive_descent(all, val, path, mods)
+    }
+  }
+}
+
+fn mod_dig(json: Str, arg: Str, mods: Modifiers) -> Str {
+  var all: List[Res] = []
+  parse_recursive_descent(all, parse(json), arg, mods)
+  var out = BytesBuilder.new()
+  out.write_byte('[')
+  for i in 0..all.len() {
+    if i > 0 {
+      out.write_byte(',')
+    }
+    out.write_str(all[i].raw)
+  }
+  out.write_byte(']')
+  out.freeze().to_str_lossy()
+}

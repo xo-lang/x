@@ -1,0 +1,1234 @@
+// C-compatible LZ4 block encoders (`CompressorCCompat` and `CompressorCCompatHC`),
+// ported faithfully from lz4 1.10.0 via pierrec/lz4/v4/internal/lz4block.
+
+const CCOMPAT_HASH_LOG: Int = 12
+const CCOMPAT_MF_LIMIT: Int = 12
+const CCOMPAT_MIN_LENGTH: Int = 13
+const CCOMPAT_LAST_LITERALS: Int = 5
+const CCOMPAT_SKIP_TRIGGER: Int = 6
+const CCOMPAT_U16_LIMIT: Int = 65547
+const CCOMPAT_MAX_INPUT: Int = 0x7e000000
+const CCOMPAT_DISTANCE_MAX: Int = 65535
+const CCOMPAT_ACCELERATION_MAX: Int = 65537
+const CCOMPAT_TABLE_SIZE: Int = 8192
+
+const CCOMPAT_HASH4_PRIME: Int = 2654435761
+const CCOMPAT_HASH5_PRIME: Int = 889523592379
+
+/// Reference-compatible fast LZ4 block compressor matching `LZ4_compress_fast` (lz4 1.10.0).
+pub struct CompressorCCompat {
+  /// Acceleration factor (>= 1; higher trades compression ratio for speed).
+  pub acceleration: Int
+  table: List[Int]
+  gen: Int
+}
+
+/// Creates a new `CompressorCCompat` with the given `acceleration` (default `1`).
+pub fn new_compressor_ccompat(acceleration: Int = 1) -> CompressorCCompat {
+  CompressorCCompat{
+    acceleration: acceleration,
+    table: List[Int].filled(CCOMPAT_TABLE_SIZE, 0),
+    gen: 1,
+  }
+}
+
+fn (var c: CompressorCCompat) reset_table() {
+  if c.table.len() != CCOMPAT_TABLE_SIZE {
+    c.table = List[Int].filled(CCOMPAT_TABLE_SIZE, 0)
+    c.gen = 1
+  } else {
+    c.gen += 1
+    if c.gen > 1 << 30 {
+      for i in 0..CCOMPAT_TABLE_SIZE {
+        c.table.set(i, 0)
+      }
+      c.gen = 1
+    }
+  }
+}
+
+fn (c: CompressorCCompat) get_entry(idx: Int) -> Int {
+  let e = c.table[idx]
+  if (e >> 32) == c.gen {
+    e & MASK32
+  } else {
+    0
+  }
+}
+
+fn (var c: CompressorCCompat) set_entry(idx: Int, pos: Int) {
+  c.table.set(idx, (c.gen << 32) | (pos & MASK32))
+}
+
+fn ccompat_hash(v: Int, is_u16: Bool) -> Int {
+  if is_u16 {
+    v.wrapping_shl(32).wrapping_mul(CCOMPAT_HASH4_PRIME).shr_logical(64 - (CCOMPAT_HASH_LOG + 1))
+  } else {
+    v.wrapping_shl(24).wrapping_mul(CCOMPAT_HASH5_PRIME).shr_logical(64 - CCOMPAT_HASH_LOG)
+  }
+}
+
+fn count_match_ccompat(src: Bytes, in0: Int, match0: Int, limit: Int) -> Int {
+  var inp = in0
+  var m = match0
+  while inp + 8 <= limit {
+    let diff = load64_le(src, m) ^ load64_le(src, inp)
+    if diff != 0 {
+      return inp + (diff.trailing_zeros() >> 3) - in0
+    }
+    inp += 8
+    m += 8
+  }
+  if inp + 4 <= limit && load32_le(src, m) == load32_le(src, inp) {
+    inp += 4
+    m += 4
+  }
+  if inp + 2 <= limit && load16_le(src, m) == load16_le(src, inp) {
+    inp += 2
+    m += 2
+  }
+  if inp < limit && src[m] == src[inp] {
+    inp += 1
+  }
+  inp - in0
+}
+
+/// Compresses `src` using the C-compatible fast algorithm (`LZ4_compress_fast`).
+pub fn compress_block_ccompat(src: Bytes, acceleration: Int = 1) -> Bytes {
+  var c = new_compressor_ccompat(acceleration)
+  c.compress_block(src)
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using the C-compatible fast algorithm.
+pub fn compress_block_ccompat_into(src: Bytes, max_dst_len: Int, acceleration: Int = 1) -> Bytes? ! Lz4Err {
+  var c = new_compressor_ccompat(acceleration)
+  c.compress_block_into(src, max_dst_len)
+}
+
+/// Compresses `src` using `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: CompressorCCompat) compress_block(src: Bytes) -> Bytes {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_into(src, bound) {
+    Ok(Some(out)) => out
+    _ => b""
+  }
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using `c`.
+///
+/// Returns `Ok(None)` when the output does not fit in `max_dst_len`.
+pub fn (var c: CompressorCCompat) compress_block_into(src: Bytes, max_dst_len: Int) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  var accel = c.acceleration
+  if accel < 1 {
+    accel = 1
+  } else if accel > CCOMPAT_ACCELERATION_MAX {
+    accel = CCOMPAT_ACCELERATION_MAX
+  }
+  if src.is_empty() {
+    if max_dst_len == 0 {
+      return Ok(None)
+    }
+    return Ok(Some(b"\x00"))
+  }
+  if src.len() > CCOMPAT_MAX_INPUT {
+    var fast = new_compressor()
+    return fast.compress_block_into(src, max_dst_len)
+  }
+
+  let is_u16 = src.len() < CCOMPAT_U16_LIMIT
+  c.reset_table()
+  let limited = max_dst_len < compress_block_bound(src.len())
+  let cap_hint = if max_dst_len < src.len() { max_dst_len } else { src.len() + 16 }
+  var dst = BytesBuilder.with_capacity(if cap_hint > 0 { cap_hint } else { 0 })
+
+  var anchor = 0
+  var ip = 0
+  let mf_limit_plus_one = src.len() - CCOMPAT_MF_LIMIT + 1
+  let match_limit = src.len() - CCOMPAT_LAST_LITERALS
+
+  if src.len() >= CCOMPAT_MIN_LENGTH {
+    c.set_entry(ccompat_hash(load64_le(src, 0), is_u16) & (CCOMPAT_TABLE_SIZE - 1), 0)
+    ip = 1
+    var forward_v = load64_le(src, ip)
+    var forward_h = ccompat_hash(forward_v, is_u16)
+
+    while true {
+      var forward_ip = ip
+      var step = 1
+      var search_match_nb = accel << CCOMPAT_SKIP_TRIGGER
+      var match_pos = 0
+      var found_match = false
+
+      while true {
+        let h = forward_h
+        let cur = forward_ip
+        let cur_v = forward_v & MASK32
+        let tidx = h & (CCOMPAT_TABLE_SIZE - 1)
+        let match_index = c.get_entry(tidx)
+        ip = forward_ip
+        forward_ip += step
+        step = search_match_nb >> CCOMPAT_SKIP_TRIGGER
+        search_match_nb += 1
+        if forward_ip > mf_limit_plus_one {
+          break
+        }
+        match_pos = match_index
+        forward_v = load64_le(src, forward_ip)
+        forward_h = ccompat_hash(forward_v, is_u16)
+        c.set_entry(tidx, cur)
+        if match_index + CCOMPAT_DISTANCE_MAX < cur {
+          continue
+        }
+        if load32_le(src, match_pos) == cur_v {
+          found_match = true
+          break
+        }
+      }
+      if !found_match {
+        break
+      }
+
+      while ip > anchor && match_pos > 0 && src[ip - 1] == src[match_pos - 1] {
+        ip -= 1
+        match_pos -= 1
+      }
+
+      let lit_length = ip - anchor
+      var token_pos = dst.len()
+      var tok_val = if lit_length >= 15 { 0xf0 } else { lit_length << 4 }
+      if limited && token_pos + 1 + lit_length + 8 + lit_length / 255 > max_dst_len {
+        return Ok(None)
+      }
+      dst.write_byte(UInt8(tok_val))
+      if lit_length >= 15 {
+        var l = lit_length - 15
+        while l >= 255 {
+          dst.write_byte(UInt8(255))
+          l -= 255
+        }
+        dst.write_byte(UInt8(l))
+      }
+      if lit_length > 0 {
+        dst.write(src[anchor..anchor + lit_length])
+      }
+
+      var end_chunk = false
+      while true {
+        let offset = ip - match_pos
+        dst.write_byte(UInt8(offset & 0xff))
+        dst.write_byte(UInt8((offset >> 8) & 0xff))
+
+        let match_code = count_match_ccompat(src, ip + MIN_MATCH, match_pos + MIN_MATCH, match_limit)
+        ip += match_code + MIN_MATCH
+        if limited && dst.len() + 6 + (match_code + 240) / 255 > max_dst_len {
+          return Ok(None)
+        }
+        if match_code >= 15 {
+          dst.put_le(token_pos, tok_val + 15, 1)
+          var mc = match_code - 15
+          while mc >= 255 {
+            dst.write_byte(UInt8(255))
+            mc -= 255
+          }
+          dst.write_byte(UInt8(mc))
+        } else {
+          dst.put_le(token_pos, tok_val + match_code, 1)
+        }
+        anchor = ip
+
+        if ip >= mf_limit_plus_one {
+          end_chunk = true
+          break
+        }
+
+        c.set_entry(ccompat_hash(load64_le(src, ip - 2), is_u16) & (CCOMPAT_TABLE_SIZE - 1), ip - 2)
+
+        let v = load64_le(src, ip)
+        let h_next = ccompat_hash(v, is_u16) & (CCOMPAT_TABLE_SIZE - 1)
+        let next_idx = c.get_entry(h_next)
+        c.set_entry(h_next, ip)
+        if next_idx + CCOMPAT_DISTANCE_MAX >= ip && load32_le(src, next_idx) == (v & MASK32) {
+          token_pos = dst.len()
+          tok_val = 0
+          dst.write_byte(UInt8(0))
+          match_pos = next_idx
+          continue
+        }
+        break
+      }
+
+      if end_chunk {
+        break
+      }
+      ip += 1
+      forward_v = load64_le(src, ip)
+      forward_h = ccompat_hash(forward_v, is_u16)
+    }
+  }
+
+  let last_run = src.len() - anchor
+  if limited && dst.len() + last_run + 1 + (last_run + 255 - 15) / 255 > max_dst_len {
+    return Ok(None)
+  }
+  if last_run >= 15 {
+    dst.write_byte(UInt8(0xf0))
+    var acc = last_run - 15
+    while acc >= 255 {
+      dst.write_byte(UInt8(255))
+      acc -= 255
+    }
+    dst.write_byte(UInt8(acc))
+  } else {
+    dst.write_byte(UInt8(last_run << 4))
+  }
+  if last_run > 0 {
+    dst.write(src[anchor..anchor + last_run])
+  }
+  Ok(Some(dst.freeze()))
+}
+
+// ---------------------------------------------------------------------------
+// CompressorCCompatHC (lz4hc.c from lz4 1.10.0)
+
+const HC_ML_BITS: Int = 4
+const HC_ML_MASK: Int = 15
+const HC_RUN_MASK: Int = 15
+const HC_HASH_LOG: Int = 15
+const HC_HASH_TAB_SIZE: Int = 32768
+const HC_MID_HASH_LOG: Int = 14
+const HC_MID_HASH_SIZE: Int = 16384
+const HC_OPTIMAL_ML: Int = 18
+const HC_OPT_NUM: Int = 4096
+const HC_TRAILING_LITS: Int = 3
+const HC_LEVEL_DEFAULT: Int = 9
+const HC_LEVEL_MAX: Int = 12
+const HC_INDEX_RESET: Int = 1073741824
+
+const HC_STRAT_MID: Int = 0
+const HC_STRAT_CHAIN: Int = 1
+const HC_STRAT_OPT: Int = 2
+
+const HC_REP_UNTESTED: Int = 0
+const HC_REP_NOT: Int = 1
+const HC_REP_CONFIRMED: Int = 2
+
+struct HcLevelConfig {
+  strat: Int
+  nb_searches: Int
+  target_length: Int
+}
+
+const HC_LEVELS: List[HcLevelConfig] = [
+  HcLevelConfig{strat: HC_STRAT_MID, nb_searches: 2, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_MID, nb_searches: 2, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_MID, nb_searches: 2, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 4, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 8, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 16, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 32, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 64, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 128, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_CHAIN, nb_searches: 256, target_length: 16},
+  HcLevelConfig{strat: HC_STRAT_OPT, nb_searches: 96, target_length: 64},
+  HcLevelConfig{strat: HC_STRAT_OPT, nb_searches: 512, target_length: 128},
+  HcLevelConfig{strat: HC_STRAT_OPT, nb_searches: 16384, target_length: HC_OPT_NUM},
+]
+
+struct HcOptimal {
+  price: Int
+  off: Int
+  mlen: Int
+  litlen: Int
+}
+
+struct HcMatch {
+  off: Int
+  len: Int
+  back: Int
+}
+
+/// Reference-compatible high-compression LZ4 block compressor matching `LZ4_compress_HC` (lz4 1.10.0).
+pub struct CompressorCCompatHC {
+  /// C library compression level (`CCompatLevel2..=CCompatLevel12`, or `Fast` for 9, `CCompatFast` for 2).
+  pub level: CompressionLevel
+  hash_table: List[Int]
+  chain_table: List[Int]
+  next_idx: Int
+  opt: List[HcOptimal]
+}
+
+/// Creates a new `CompressorCCompatHC` at `level` (default `CCompatLevel9`).
+pub fn new_compressor_ccompat_hc(level: CompressionLevel = CompressionLevel.CCompatLevel9) -> CompressorCCompatHC {
+  CompressorCCompatHC{
+    level: level,
+    hash_table: List[Int].filled(HC_HASH_TAB_SIZE, 0),
+    chain_table: List[Int].filled(WIN_SIZE, 0),
+    next_idx: 0,
+    opt: [],
+  }
+}
+
+/// Compresses `src` using C-compatible HC compression at `level` (`2..=12`, `0 -> 9`, `1 -> 2`).
+pub fn compress_block_ccompat_hc(src: Bytes, level: CompressionLevel = CompressionLevel.CCompatLevel9) -> Bytes ! Lz4Err {
+  var c = new_compressor_ccompat_hc(level)
+  c.compress_block(src)
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using C-compatible HC compression.
+pub fn compress_block_ccompat_hc_into(src: Bytes, max_dst_len: Int, level: CompressionLevel = CompressionLevel.CCompatLevel9) -> Bytes? ! Lz4Err {
+  var c = new_compressor_ccompat_hc(level)
+  c.compress_block_into(src, max_dst_len)
+}
+
+/// Compresses `src` using `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: CompressorCCompatHC) compress_block(src: Bytes) -> Bytes ! Lz4Err {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_into(src, bound)? {
+    Some(out) => Ok(out)
+    None => Ok(b"")
+  }
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using `c`.
+pub fn (var c: CompressorCCompatHC) compress_block_into(src: Bytes, max_dst_len: Int) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let code = c.level.code()
+  if code > HC_LEVEL_MAX {
+    return Err(Lz4Err.OptionInvalidCompressionLevel)
+  }
+  var lv = code
+  if lv < 1 {
+    lv = HC_LEVEL_DEFAULT
+  } else if lv > HC_LEVEL_MAX {
+    lv = HC_LEVEL_MAX
+  }
+  if src.len() > CCOMPAT_MAX_INPUT {
+    var fast = new_compressor()
+    return fast.compress_block_into(src, max_dst_len)
+  }
+
+  if c.hash_table.len() != HC_HASH_TAB_SIZE {
+    c.hash_table = List[Int].filled(HC_HASH_TAB_SIZE, 0)
+    c.chain_table = List[Int].filled(WIN_SIZE, 0)
+    c.next_idx = 0
+  }
+
+  var base = c.next_idx
+  if base > HC_INDEX_RESET {
+    for i in 0..HC_HASH_TAB_SIZE {
+      c.hash_table.set(i, 0)
+    }
+    base = 0
+  }
+  base += WIN_SIZE
+  c.next_idx = base + src.len()
+
+  if src.is_empty() {
+    if max_dst_len == 0 {
+      return Ok(None)
+    }
+    return Ok(Some(b"\x00"))
+  }
+
+  let limited = max_dst_len < compress_block_bound(src.len())
+  let cap_hint = if max_dst_len < src.len() { max_dst_len } else { src.len() + 16 }
+  var h = HcCtx{
+    hash_table: c.hash_table,
+    chain_table: c.chain_table,
+    src: src,
+    dst: BytesBuilder.with_capacity(if cap_hint > 0 { cap_hint } else { 0 }),
+    max_dst_len: max_dst_len,
+    base: base,
+    next_to_update: base,
+    limited: limited,
+    opt: c.opt,
+  }
+  // Drop caller struct references before mutating lists in the inner loop.
+  c.hash_table = []
+  c.chain_table = []
+  c.opt = []
+
+  let cfg = HC_LEVELS[lv]
+  var res: Bytes? = None
+  if cfg.strat == HC_STRAT_MID {
+    res = h.compress_mid()
+  } else if cfg.strat == HC_STRAT_CHAIN {
+    res = h.compress_hash_chain(cfg.nb_searches)
+  } else {
+    if h.opt.len() != HC_OPT_NUM + HC_TRAILING_LITS {
+      h.opt = List[HcOptimal].filled(HC_OPT_NUM + HC_TRAILING_LITS, HcOptimal{price: 0, off: 0, mlen: 0, litlen: 0})
+    }
+    res = h.compress_optimal(cfg.nb_searches, cfg.target_length, lv >= HC_LEVEL_MAX)
+  }
+
+  c.hash_table = h.hash_table
+  c.chain_table = h.chain_table
+  c.opt = h.opt
+  Ok(res)
+}
+
+struct HcCtx {
+  hash_table: List[Int]
+  chain_table: List[Int]
+  src: Bytes
+  dst: BytesBuilder
+  max_dst_len: Int
+  base: Int
+  next_to_update: Int
+  limited: Bool
+  opt: List[HcOptimal]
+}
+
+fn ccompat_hc_hash(v: Int) -> Int {
+  ((v & MASK32).wrapping_mul(2654435761) & MASK32).shr_logical(32 - HC_HASH_LOG)
+}
+
+fn hc_mid_hash4(v: Int) -> Int {
+  ((v & MASK32).wrapping_mul(2654435761) & MASK32).shr_logical(32 - HC_MID_HASH_LOG)
+}
+
+fn hc_mid_hash7(v: Int) -> Int {
+  v.wrapping_shl(8).wrapping_mul(58295818150454627).shr_logical(64 - HC_MID_HASH_LOG)
+}
+
+fn (var h: HcCtx) insert(ip: Int) {
+  var idx = h.next_to_update
+  var p = idx - h.base
+  while p < ip {
+    let hv = ccompat_hc_hash(load32_le(h.src, p))
+    var dist = idx - h.hash_table[hv]
+    if dist > CCOMPAT_DISTANCE_MAX {
+      dist = CCOMPAT_DISTANCE_MAX
+    }
+    h.chain_table.set(idx & WIN_MASK, dist)
+    h.hash_table.set(hv, idx)
+    idx += 1
+    p += 1
+  }
+  h.next_to_update = ip + h.base
+}
+
+fn (h: HcCtx) count_pattern(ip0: Int, i_end: Int, pattern: Int) -> Int {
+  var ip = ip0
+  var p = (pattern & MASK32) | ((pattern & MASK32).wrapping_shl(32))
+  while ip < i_end - 7 {
+    let diff = load64_le(h.src, ip) ^ p
+    if diff != 0 {
+      return ip + (diff.trailing_zeros() >> 3) - ip0
+    }
+    ip += 8
+  }
+  while ip < i_end && Int(h.src[ip]) == (p & 0xff) {
+    ip += 1
+    p = p.shr_logical(8)
+  }
+  ip - ip0
+}
+
+fn (h: HcCtx) reverse_count_pattern(ip0: Int, i_low: Int, pattern: Int) -> Int {
+  var ip = ip0
+  while ip >= i_low + 4 && load32_le(h.src, ip - 4) == pattern {
+    ip -= 4
+  }
+  var shift = 24
+  while ip > i_low && Int(h.src[ip - 1]) == ((pattern >> shift) & 0xff) {
+    ip -= 1
+    shift -= 8
+  }
+  ip0 - ip
+}
+
+fn (var h: HcCtx) get_wider_match(ip: Int, i_low_limit: Int, i_high_limit: Int, longest0: Int, max_nb_attempts: Int, pattern_analysis: Bool, chain_swap: Bool) -> HcMatch {
+  let prefix_idx = h.base
+  let ip_index = ip + prefix_idx
+  var lowest_match_index = prefix_idx
+  if prefix_idx + CCOMPAT_DISTANCE_MAX + 1 <= ip_index {
+    lowest_match_index = ip_index - CCOMPAT_DISTANCE_MAX
+  }
+  let look_back_length = ip - i_low_limit
+  var nb_attempts = max_nb_attempts
+  var match_chain_pos = 0
+  let pattern = load32_le(h.src, ip)
+  var repeat = HC_REP_UNTESTED
+  var src_pattern_length = 0
+  var longest = longest0
+  var offset = 0
+  var s_back = 0
+
+  h.insert(ip)
+  let first_cand = h.hash_table[ccompat_hc_hash(pattern)]
+  var match_index = first_cand
+  var tail = load16_le(h.src, i_low_limit + longest - 1)
+  var tail_off = longest - 1 - look_back_length
+
+  while match_index >= lowest_match_index && nb_attempts > 0 {
+    var match_length = 0
+    nb_attempts -= 1
+    let match_ptr = match_index - prefix_idx
+    if load16_le(h.src, match_ptr + tail_off) == tail && load32_le(h.src, match_ptr) == pattern {
+      var back = 0
+      if look_back_length != 0 {
+        let lim1 = i_low_limit - ip
+        let lim2 = 0 - match_ptr
+        let min_back = if lim1 > lim2 { lim1 } else { lim2 }
+        var done_back = false
+        while back - min_back > 3 {
+          let v = load32_le(h.src, ip + back - 4) ^ load32_le(h.src, match_ptr + back - 4)
+          if v != 0 {
+            back -= ((v & MASK32).leading_zeros() - 32) >> 3
+            done_back = true
+            break
+          }
+          back -= 4
+        }
+        if !done_back {
+          while back > min_back && h.src[ip + back - 1] == h.src[match_ptr + back - 1] {
+            back -= 1
+          }
+        }
+      }
+
+      var inp = ip + MIN_MATCH
+      var m = match_ptr + MIN_MATCH
+      var done_fwd = false
+      while inp + 8 <= i_high_limit {
+        let diff = load64_le(h.src, m) ^ load64_le(h.src, inp)
+        if diff != 0 {
+          inp += diff.trailing_zeros() >> 3
+          done_fwd = true
+          break
+        }
+        inp += 8
+        m += 8
+      }
+      if !done_fwd {
+        if inp + 4 <= i_high_limit && load32_le(h.src, m) == load32_le(h.src, inp) {
+          inp += 4
+          m += 4
+        }
+        if inp + 2 <= i_high_limit && load16_le(h.src, m) == load16_le(h.src, inp) {
+          inp += 2
+          m += 2
+        }
+        if inp < i_high_limit && h.src[m] == h.src[inp] {
+          inp += 1
+        }
+      }
+
+      match_length = inp - ip - back
+      if match_length > longest {
+        longest = match_length
+        offset = ip_index - match_index
+        s_back = back
+        tail = load16_le(h.src, i_low_limit + longest - 1)
+        tail_off = longest - 1 - look_back_length
+      }
+    }
+
+    if chain_swap && match_length == longest && match_index + longest <= ip_index {
+      let k_trigger = 4
+      var distance_to_next_match = 1
+      let end_pos = longest - MIN_MATCH + 1
+      var pos = 0
+      var step = 1
+      var accel = 1 << k_trigger
+      while pos < end_pos {
+        let candidate_dist = h.chain_table[(match_index + pos) & WIN_MASK]
+        step = accel >> k_trigger
+        accel += 1
+        if candidate_dist > distance_to_next_match {
+          distance_to_next_match = candidate_dist
+          match_chain_pos = pos
+          accel = 1 << k_trigger
+        }
+        pos += step
+      }
+      if distance_to_next_match > 1 {
+        match_index -= distance_to_next_match
+        continue
+      }
+    }
+
+    let dist_next_match = h.chain_table[match_index & WIN_MASK]
+    if pattern_analysis && dist_next_match == 1 && match_chain_pos == 0 {
+      let match_candidate_idx = match_index - 1
+      if repeat == HC_REP_UNTESTED {
+        if (pattern & 0xffff) == (pattern >> 16) && (pattern & 0xff) == (pattern >> 24) {
+          repeat = HC_REP_CONFIRMED
+          src_pattern_length = h.count_pattern(ip + 4, i_high_limit, pattern) + 4
+        } else {
+          repeat = HC_REP_NOT
+        }
+      }
+      if repeat == HC_REP_CONFIRMED && match_candidate_idx >= lowest_match_index {
+        let match_ptr2 = match_candidate_idx - prefix_idx
+        if load32_le(h.src, match_ptr2) == pattern {
+          let forward_pattern_length = h.count_pattern(match_ptr2 + 4, i_high_limit, pattern) + 4
+          var back_length = h.reverse_count_pattern(match_ptr2, 0, pattern)
+          let clamped = if match_candidate_idx - back_length > lowest_match_index {
+            match_candidate_idx - back_length
+          } else {
+            lowest_match_index
+          }
+          back_length = match_candidate_idx - clamped
+          let current_segment_length = back_length + forward_pattern_length
+          if current_segment_length >= src_pattern_length && forward_pattern_length <= src_pattern_length {
+            match_index = match_candidate_idx + forward_pattern_length - src_pattern_length
+          } else {
+            match_index = match_candidate_idx - back_length
+            if look_back_length == 0 {
+              let max_ml = if current_segment_length < src_pattern_length {
+                current_segment_length
+              } else {
+                src_pattern_length
+              }
+              if longest < max_ml {
+                if ip_index - match_index > CCOMPAT_DISTANCE_MAX {
+                  break
+                }
+                longest = max_ml
+                offset = ip_index - match_index
+                tail = load16_le(h.src, i_low_limit + longest - 1)
+                tail_off = longest - 1 - look_back_length
+              }
+              match_index -= h.chain_table[match_index & WIN_MASK]
+            }
+          }
+          continue
+        }
+      }
+    }
+
+    match_index -= h.chain_table[(match_index + match_chain_pos) & WIN_MASK]
+  }
+
+  HcMatch{off: offset, len: longest, back: s_back}
+}
+
+fn (var h: HcCtx) find_longer_match(ip: Int, i_high_limit: Int, min_len: Int, nb_searches: Int) -> HcMatch {
+  let m = h.get_wider_match(ip, ip, i_high_limit, min_len, nb_searches, true, true)
+  if m.len <= min_len {
+    return HcMatch{off: 0, len: 0, back: 0}
+  }
+  m
+}
+
+fn (var h: HcCtx) encode_sequence(ip: Int, anchor: Int, match_length: Int, offset: Int) -> Bool {
+  let length = ip - anchor
+  let token_pos = h.dst.len()
+  if h.limited && token_pos + 1 + length / 255 + length + 8 > h.max_dst_len {
+    return false
+  }
+  var tok_val = if length >= HC_RUN_MASK { HC_RUN_MASK << HC_ML_BITS } else { length << HC_ML_BITS }
+  h.dst.write_byte(UInt8(tok_val))
+  if length >= HC_RUN_MASK {
+    var l = length - HC_RUN_MASK
+    while l >= 255 {
+      h.dst.write_byte(UInt8(255))
+      l -= 255
+    }
+    h.dst.write_byte(UInt8(l))
+  }
+  if length > 0 {
+    h.dst.write(h.src[anchor..ip])
+  }
+
+  h.dst.write_byte(UInt8(offset & 0xff))
+  h.dst.write_byte(UInt8((offset >> 8) & 0xff))
+
+  let m_ext = match_length - MIN_MATCH
+  if h.limited && h.dst.len() + m_ext / 255 + 6 > h.max_dst_len {
+    return false
+  }
+  if m_ext >= HC_ML_MASK {
+    h.dst.put_le(token_pos, tok_val + HC_ML_MASK, 1)
+    var rem = m_ext - HC_ML_MASK
+    while rem >= 255 {
+      h.dst.write_byte(UInt8(255))
+      rem -= 255
+    }
+    h.dst.write_byte(UInt8(rem))
+  } else {
+    h.dst.put_le(token_pos, tok_val + m_ext, 1)
+  }
+  true
+}
+
+fn (var h: HcCtx) encode_last_literals(anchor: Int) -> Bytes? {
+  let last_run_size = h.src.len() - anchor
+  if h.limited && h.dst.len() + 1 + (last_run_size + 255 - HC_RUN_MASK) / 255 + last_run_size > h.max_dst_len {
+    return None
+  }
+  if last_run_size >= HC_RUN_MASK {
+    h.dst.write_byte(UInt8(HC_RUN_MASK << HC_ML_BITS))
+    var acc = last_run_size - HC_RUN_MASK
+    while acc >= 255 {
+      h.dst.write_byte(UInt8(255))
+      acc -= 255
+    }
+    h.dst.write_byte(UInt8(acc))
+  } else {
+    h.dst.write_byte(UInt8(last_run_size << HC_ML_BITS))
+  }
+  if last_run_size > 0 {
+    h.dst.write(h.src[anchor..anchor + last_run_size])
+  }
+  Some(h.dst.freeze())
+}
+
+fn (var h: HcCtx) compress_mid() -> Bytes? {
+  var ip = 0
+  var anchor = 0
+  let mflimit = h.src.len() - CCOMPAT_MF_LIMIT
+  let matchlimit = h.src.len() - CCOMPAT_LAST_LITERALS
+  let prefix_idx = h.base
+  let ilimit_idx = h.src.len() - 8 + prefix_idx
+
+  if h.src.len() < CCOMPAT_MIN_LENGTH {
+    return h.encode_last_literals(anchor)
+  }
+
+  while ip <= mflimit {
+    let ip_index = ip + prefix_idx
+    let v = load32_le(h.src, ip)
+    var match_length = 0
+    var match_distance = 0
+    var do_encode = false
+
+    let h8 = HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip))
+    let pos8 = h.hash_table[h8]
+    h.hash_table.set(h8, ip_index)
+    if pos8 >= prefix_idx && ip_index - pos8 <= CCOMPAT_DISTANCE_MAX {
+      let m = pos8 - prefix_idx
+      if load32_le(h.src, m) == v {
+        match_length = count_match_ccompat(h.src, ip, m, matchlimit)
+        match_distance = ip_index - pos8
+        do_encode = true
+      }
+    }
+
+    if !do_encode {
+      let h4 = hc_mid_hash4(v)
+      let pos4 = h.hash_table[h4]
+      h.hash_table.set(h4, ip_index)
+      if pos4 >= prefix_idx && ip_index - pos4 <= CCOMPAT_DISTANCE_MAX {
+        let m = pos4 - prefix_idx
+        if load32_le(h.src, m) == v {
+          match_length = count_match_ccompat(h.src, ip, m, matchlimit)
+          match_distance = ip_index - pos4
+          let h8b = HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip + 1))
+          let pos8b = h.hash_table[h8b]
+          let m2_distance = ip_index + 1 - pos8b
+          if pos8b >= prefix_idx && m2_distance <= CCOMPAT_DISTANCE_MAX && ip < mflimit {
+            let m2 = pos8b - prefix_idx
+            if load32_le(h.src, m2) == load32_le(h.src, ip + 1) {
+              let ml2 = count_match_ccompat(h.src, ip + 1, m2, matchlimit)
+              if ml2 > match_length {
+                h.hash_table.set(h8b, ip_index + 1)
+                ip += 1
+                match_length = ml2
+                match_distance = m2_distance
+              }
+            }
+          }
+          do_encode = true
+        }
+      }
+    }
+
+    if !do_encode {
+      ip += 1 + ((ip - anchor) >> 9)
+      continue
+    }
+
+    while ip > anchor && ip > match_distance && h.src[ip - 1] == h.src[ip - match_distance - 1] {
+      ip -= 1
+      match_length += 1
+    }
+
+    h.hash_table.set(HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip + 1)), ip_index + 1)
+    h.hash_table.set(HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip + 2)), ip_index + 2)
+    h.hash_table.set(hc_mid_hash4(load32_le(h.src, ip + 1)), ip_index + 1)
+
+    if !h.encode_sequence(ip, anchor, match_length, match_distance) {
+      return None
+    }
+    ip += match_length
+    anchor = ip
+
+    let end_match_idx = ip + prefix_idx
+    if end_match_idx - 2 < ilimit_idx {
+      if ip > 5 {
+        h.hash_table.set(HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip - 5)), end_match_idx - 5)
+      }
+      h.hash_table.set(HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip - 3)), end_match_idx - 3)
+      h.hash_table.set(HC_MID_HASH_SIZE + hc_mid_hash7(load64_le(h.src, ip - 2)), end_match_idx - 2)
+      h.hash_table.set(hc_mid_hash4(load32_le(h.src, ip - 2)), end_match_idx - 2)
+      h.hash_table.set(hc_mid_hash4(load32_le(h.src, ip - 1)), end_match_idx - 1)
+    }
+  }
+
+  h.encode_last_literals(anchor)
+}
+
+fn (var h: HcCtx) compress_hash_chain(max_nb_attempts: Int) -> Bytes? {
+  let pattern_analysis = max_nb_attempts > 128
+  var ip = 0
+  var anchor = 0
+  let mflimit = h.src.len() - CCOMPAT_MF_LIMIT
+  let matchlimit = h.src.len() - CCOMPAT_LAST_LITERALS
+
+  if h.src.len() < CCOMPAT_MIN_LENGTH {
+    return h.encode_last_literals(anchor)
+  }
+
+  while ip <= mflimit {
+    var m1 = h.get_wider_match(ip, ip, matchlimit, MIN_MATCH - 1, max_nb_attempts, pattern_analysis, false)
+    if m1.len < MIN_MATCH {
+      ip += 1
+      continue
+    }
+
+    var start0 = ip
+    var m0 = m1
+
+    while true {
+      var start2 = 0
+      var m2 = HcMatch{off: 0, len: 0, back: 0}
+      if ip + m1.len <= mflimit {
+        start2 = ip + m1.len - 2
+        m2 = h.get_wider_match(start2, ip, matchlimit, m1.len, max_nb_attempts, pattern_analysis, false)
+        start2 += m2.back
+      }
+
+      if m2.len <= m1.len {
+        if !h.encode_sequence(ip, anchor, m1.len, m1.off) {
+          return None
+        }
+        ip += m1.len
+        anchor = ip
+        break
+      }
+
+      if start0 < ip && start2 < ip + m0.len {
+        ip = start0
+        m1 = m0
+      }
+
+      if start2 - ip < 3 {
+        ip = start2
+        m1 = m2
+        continue
+      }
+
+      var back_to_search2 = false
+      while true {
+        if start2 - ip < HC_OPTIMAL_ML {
+          var new_ml = if m1.len < HC_OPTIMAL_ML { m1.len } else { HC_OPTIMAL_ML }
+          if ip + new_ml > start2 + m2.len - MIN_MATCH {
+            new_ml = start2 - ip + m2.len - MIN_MATCH
+          }
+          let correction = new_ml - (start2 - ip)
+          if correction > 0 {
+            start2 += correction
+            m2.len -= correction
+          }
+        }
+
+        var start3 = 0
+        var m3 = HcMatch{off: 0, len: 0, back: 0}
+        if start2 + m2.len <= mflimit {
+          start3 = start2 + m2.len - 3
+          m3 = h.get_wider_match(start3, start2, matchlimit, m2.len, max_nb_attempts, pattern_analysis, false)
+          start3 += m3.back
+        }
+
+        if m3.len <= m2.len {
+          if start2 < ip + m1.len {
+            m1.len = start2 - ip
+          }
+          if !h.encode_sequence(ip, anchor, m1.len, m1.off) {
+            return None
+          }
+          ip = start2
+          anchor = ip
+          if !h.encode_sequence(ip, anchor, m2.len, m2.off) {
+            return None
+          }
+          ip += m2.len
+          anchor = ip
+          break
+        }
+
+        if start3 < ip + m1.len + 3 {
+          if start3 >= ip + m1.len {
+            if start2 < ip + m1.len {
+              let correction = ip + m1.len - start2
+              start2 += correction
+              m2.len -= correction
+              if m2.len < MIN_MATCH {
+                start2 = start3
+                m2 = m3
+              }
+            }
+            if !h.encode_sequence(ip, anchor, m1.len, m1.off) {
+              return None
+            }
+            anchor = ip + m1.len
+            ip = start3
+            m1 = m3
+            start0 = start2
+            m0 = m2
+            back_to_search2 = true
+            break
+          }
+          start2 = start3
+          m2 = m3
+          continue
+        }
+
+        if start2 < ip + m1.len {
+          if start2 - ip < HC_OPTIMAL_ML {
+            var new_m1 = if m1.len < HC_OPTIMAL_ML { m1.len } else { HC_OPTIMAL_ML }
+            if ip + new_m1 > start2 + m2.len - MIN_MATCH {
+              new_m1 = start2 - ip + m2.len - MIN_MATCH
+            }
+            m1.len = new_m1
+            let correction = m1.len - (start2 - ip)
+            if correction > 0 {
+              start2 += correction
+              m2.len -= correction
+            }
+          } else {
+            m1.len = start2 - ip
+          }
+        }
+        if !h.encode_sequence(ip, anchor, m1.len, m1.off) {
+          return None
+        }
+        anchor = ip + m1.len
+        ip = start2
+        m1 = m2
+        start2 = start3
+        m2 = m3
+      }
+
+      if !back_to_search2 {
+        break
+      }
+    }
+  }
+
+  h.encode_last_literals(anchor)
+}
+
+fn hc_literals_price(litlen: Int) -> Int {
+  var price = litlen
+  if litlen >= HC_RUN_MASK {
+    price += 1 + (litlen - HC_RUN_MASK) / 255
+  }
+  price
+}
+
+fn hc_sequence_base_price(litlen: Int) -> Int {
+  3 + hc_literals_price(litlen)
+}
+
+fn hc_match_len_price(mlen: Int) -> Int {
+  if mlen >= HC_ML_MASK + MIN_MATCH {
+    1 + (mlen - (HC_ML_MASK + MIN_MATCH)) / 255
+  } else {
+    0
+  }
+}
+
+fn (var h: HcCtx) compress_optimal(nb_searches: Int, sufficient_len0: Int, full_update: Bool) -> Bytes? {
+  var ip = 0
+  var anchor = 0
+  let mflimit = h.src.len() - CCOMPAT_MF_LIMIT
+  let matchlimit = h.src.len() - CCOMPAT_LAST_LITERALS
+  let sufficient_len = if sufficient_len0 < HC_OPT_NUM - 1 { sufficient_len0 } else { HC_OPT_NUM - 1 }
+
+  while ip <= mflimit {
+    let llen = ip - anchor
+    let first_match = h.find_longer_match(ip, matchlimit, MIN_MATCH - 1, nb_searches)
+    if first_match.len == 0 {
+      ip += 1
+      continue
+    }
+
+    if first_match.len > sufficient_len {
+      if !h.encode_sequence(ip, anchor, first_match.len, first_match.off) {
+        return None
+      }
+      ip += first_match.len
+      anchor = ip
+      continue
+    }
+
+    for r_pos in 0..MIN_MATCH {
+      h.opt.set(r_pos, HcOptimal{
+        mlen: 1,
+        off: 0,
+        litlen: llen + r_pos,
+        price: hc_literals_price(llen + r_pos),
+      })
+    }
+    let base_price0 = hc_sequence_base_price(llen)
+    for mlen in MIN_MATCH..=first_match.len {
+      h.opt.set(mlen, HcOptimal{
+        mlen: mlen,
+        off: first_match.off,
+        litlen: llen,
+        price: base_price0 + hc_match_len_price(mlen),
+      })
+    }
+    var last_match_pos = first_match.len
+    for add_lit in 1..=HC_TRAILING_LITS {
+      h.opt.set(last_match_pos + add_lit, HcOptimal{
+        mlen: 1,
+        off: 0,
+        litlen: add_lit,
+        price: h.opt[last_match_pos].price + hc_literals_price(add_lit),
+      })
+    }
+
+    var best_mlen = 0
+    var best_off = 0
+    var cur = 1
+    var immediate = false
+    while cur < last_match_pos {
+      let cur_ptr = ip + cur
+      if cur_ptr > mflimit {
+        break
+      }
+      if full_update {
+        if h.opt[cur + 1].price <= h.opt[cur].price && h.opt[cur + MIN_MATCH].price < h.opt[cur].price + 3 {
+          cur += 1
+          continue
+        }
+      } else if h.opt[cur + 1].price <= h.opt[cur].price {
+        cur += 1
+        continue
+      }
+
+      let new_match = if full_update {
+        h.find_longer_match(cur_ptr, matchlimit, MIN_MATCH - 1, nb_searches)
+      } else {
+        h.find_longer_match(cur_ptr, matchlimit, last_match_pos - cur, nb_searches)
+      }
+      if new_match.len == 0 {
+        cur += 1
+        continue
+      }
+
+      if new_match.len > sufficient_len || new_match.len + cur >= HC_OPT_NUM {
+        best_mlen = new_match.len
+        best_off = new_match.off
+        last_match_pos = cur + 1
+        immediate = true
+        break
+      }
+
+      let base_litlen = h.opt[cur].litlen
+      for litlen in 1..MIN_MATCH {
+        let price = h.opt[cur].price - hc_literals_price(base_litlen) + hc_literals_price(base_litlen + litlen)
+        let pos = cur + litlen
+        if price < h.opt[pos].price {
+          h.opt.set(pos, HcOptimal{
+            mlen: 1,
+            off: 0,
+            litlen: base_litlen + litlen,
+            price: price,
+          })
+        }
+      }
+
+      var ll = 0
+      var base_price = h.opt[cur].price
+      if h.opt[cur].mlen == 1 {
+        ll = h.opt[cur].litlen
+        base_price = if cur > ll { h.opt[cur - ll].price } else { 0 }
+      }
+      base_price += hc_sequence_base_price(ll)
+      for ml in MIN_MATCH..=new_match.len {
+        let pos = cur + ml
+        let price = base_price + hc_match_len_price(ml)
+        if pos > last_match_pos + HC_TRAILING_LITS || price <= h.opt[pos].price {
+          if ml == new_match.len && last_match_pos < pos {
+            last_match_pos = pos
+          }
+          h.opt.set(pos, HcOptimal{
+            mlen: ml,
+            off: new_match.off,
+            litlen: ll,
+            price: price,
+          })
+        }
+      }
+      for add_lit in 1..=HC_TRAILING_LITS {
+        h.opt.set(last_match_pos + add_lit, HcOptimal{
+          mlen: 1,
+          off: 0,
+          litlen: add_lit,
+          price: h.opt[last_match_pos].price + hc_literals_price(add_lit),
+        })
+      }
+      cur += 1
+    }
+
+    if !immediate {
+      best_mlen = h.opt[last_match_pos].mlen
+      best_off = h.opt[last_match_pos].off
+      cur = last_match_pos - best_mlen
+    }
+
+    // Reverse traversal to pick shortest path.
+    var candidate_pos = cur
+    var selected_match_length = best_mlen
+    var selected_offset = best_off
+    while true {
+      let prev = h.opt[candidate_pos]
+      let next_match_length = prev.mlen
+      let next_offset = prev.off
+      h.opt.set(candidate_pos, HcOptimal{
+        mlen: selected_match_length,
+        off: selected_offset,
+        litlen: prev.litlen,
+        price: prev.price,
+      })
+      selected_match_length = next_match_length
+      selected_offset = next_offset
+      if next_match_length > candidate_pos {
+        break
+      }
+      candidate_pos -= next_match_length
+    }
+
+    // Encode sequences in forward order.
+    var r_pos = 0
+    while r_pos < last_match_pos {
+      let opt_entry = h.opt[r_pos]
+      let ml = opt_entry.mlen
+      let off = opt_entry.off
+      if ml == 1 {
+        ip += 1
+        r_pos += 1
+        continue
+      }
+      r_pos += ml
+      if !h.encode_sequence(ip, anchor, ml, off) {
+        return None
+      }
+      ip += ml
+      anchor = ip
+    }
+  }
+
+  h.encode_last_literals(anchor)
+}

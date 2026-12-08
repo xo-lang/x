@@ -1,0 +1,230 @@
+// Package doublestar implements pattern matching and globbing with `**`
+// (doublestar) directory recursion and `{a,b}` brace alternations.
+//
+// Faithful Xo 0.58 port of github.com/bmatcuk/doublestar/v4.
+
+/// Error returned by doublestar validation, matching, and globbing operations.
+pub enum GlobErr {
+  /// Pattern syntax error (matches Go's `ErrBadPattern`).
+  BadPattern
+  /// Pattern references a static prefix that does not exist when
+  /// `fail_on_pattern_not_exist` is enabled.
+  PatternNotExist
+  /// Filesystem I/O or permission error (returned when `fail_on_io_errors` is
+  /// enabled).
+  Io(msg: Str)
+} derive Eq, Hash
+
+/// Human-readable description matching Go's `doublestar` error messages.
+pub fn (e: GlobErr) display() -> Str {
+  match e {
+    GlobErr.BadPattern => "syntax error in pattern"
+    GlobErr.PatternNotExist => "pattern does not exist"
+    GlobErr.Io(msg) => msg
+  }
+}
+
+/// Action returned by a `glob_walk` visitor callback.
+pub enum WalkAction {
+  /// Continue walking into children and subsequent entries.
+  Continue
+  /// Skip descending into the current directory (if a directory), or skip the
+  /// remaining entries in the parent directory (if a file), matching `SkipDir`.
+  SkipDir
+  /// Stop the entire walk immediately.
+  Stop
+} derive Eq
+
+/// Metadata for a filesystem entry yielded during globbing and walking.
+pub struct DirEntry {
+  pub name: Str
+  pub path: Str
+  pub is_dir: Bool
+  pub is_symlink: Bool = false
+  pub is_hidden: Bool = false
+} derive Eq, Display
+
+/// Abstract filesystem interface for `glob` and `glob_walk`.
+///
+/// Implementations report missing directories/paths via `None` (distinct from
+/// `Err(GlobErr.Io(...))` for I/O or permission failures), allowing deterministic
+/// testing with both mock filesystems and `XoFs` over `Fs`.
+pub interface FileSystem[fx: Effects] {
+  fn read_dir(self, dir: Str) -> List[DirEntry]? ! GlobErr uses fx
+  fn stat(self, path: Str) -> DirEntry? ! GlobErr uses fx
+}
+
+/// `FileSystem` adapter backed by a standard `Fs` capability.
+pub struct XoFs {
+  pub fs: Fs
+}
+
+/// Reads directory entries using `Fs.read_dir`, mapping `FsErr.NotFound` to
+/// `None`.
+pub fn (x: XoFs) read_dir(dir: Str) -> List[DirEntry]? ! GlobErr uses fs.read {
+  match x.fs.read_dir(dir) {
+    Ok(entries) => {
+      var out: List[DirEntry] = []
+      for fi in entries {
+        out.push(DirEntry{
+          name: fi.name,
+          path: fi.path,
+          is_dir: fi.is_dir,
+          is_symlink: fi.is_symlink,
+          is_hidden: fi.name.starts_with("."),
+        })
+      }
+      Ok(Some(out))
+    }
+    Err(FsErr.NotFound(_)) => Ok(None)
+    Err(e) => Err(GlobErr.Io(e.display()))
+  }
+}
+
+/// Stats `path` using `Fs.stat` (following symlinks), mapping missing targets
+/// to `None`.
+pub fn (x: XoFs) stat(path: Str) -> DirEntry? ! GlobErr uses fs.read {
+  match x.fs.stat(path) {
+    Ok(Some(fi)) => Ok(Some(DirEntry{
+      name: fi.name,
+      path: fi.path,
+      is_dir: fi.is_dir,
+      is_symlink: fi.is_symlink,
+      is_hidden: fi.name.starts_with("."),
+    }))
+    Ok(None) => Ok(None)
+    Err(FsErr.NotFound(_)) => Ok(None)
+    Err(e) => Err(GlobErr.Io(e.display()))
+  }
+}
+
+/// Options controlling `glob` and `glob_walk` behavior.
+pub struct GlobOptions {
+  pub case_insensitive: Bool = false
+  pub fail_on_io_errors: Bool = false
+  pub fail_on_pattern_not_exist: Bool = false
+  pub files_only: Bool = false
+  pub no_follow: Bool = false
+  pub no_hidden: Bool = false
+} derive Eq
+
+/// Returns default `GlobOptions` with all flags disabled.
+pub fn default_options() -> GlobOptions {
+  GlobOptions{}
+}
+
+/// Enables case-insensitive pattern matching.
+pub fn (o: GlobOptions) with_case_insensitive(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: enabled,
+    fail_on_io_errors: o.fail_on_io_errors,
+    fail_on_pattern_not_exist: o.fail_on_pattern_not_exist,
+    files_only: o.files_only,
+    no_follow: o.no_follow,
+    no_hidden: o.no_hidden,
+  }
+}
+
+/// Enables returning filesystem I/O errors instead of ignoring them.
+pub fn (o: GlobOptions) with_fail_on_io_errors(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: o.case_insensitive,
+    fail_on_io_errors: enabled,
+    fail_on_pattern_not_exist: o.fail_on_pattern_not_exist,
+    files_only: o.files_only,
+    no_follow: o.no_follow,
+    no_hidden: o.no_hidden,
+  }
+}
+
+/// Enables returning `GlobErr.PatternNotExist` when the non-meta pattern
+/// prefix does not exist.
+pub fn (o: GlobOptions) with_fail_on_pattern_not_exist(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: o.case_insensitive,
+    fail_on_io_errors: o.fail_on_io_errors,
+    fail_on_pattern_not_exist: enabled,
+    files_only: o.files_only,
+    no_follow: o.no_follow,
+    no_hidden: o.no_hidden,
+  }
+}
+
+/// Restricts results to non-directory entries (and unfollowed symlinks when
+/// `no_follow` is also set).
+pub fn (o: GlobOptions) with_files_only(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: o.case_insensitive,
+    fail_on_io_errors: o.fail_on_io_errors,
+    fail_on_pattern_not_exist: o.fail_on_pattern_not_exist,
+    files_only: enabled,
+    no_follow: o.no_follow,
+    no_hidden: o.no_hidden,
+  }
+}
+
+/// Disables following symbolic links during traversal.
+pub fn (o: GlobOptions) with_no_follow(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: o.case_insensitive,
+    fail_on_io_errors: o.fail_on_io_errors,
+    fail_on_pattern_not_exist: o.fail_on_pattern_not_exist,
+    files_only: o.files_only,
+    no_follow: enabled,
+    no_hidden: o.no_hidden,
+  }
+}
+
+/// Skips hidden files and directories unless matched explicitly.
+pub fn (o: GlobOptions) with_no_hidden(enabled: Bool = true) -> GlobOptions {
+  GlobOptions{
+    case_insensitive: o.case_insensitive,
+    fail_on_io_errors: o.fail_on_io_errors,
+    fail_on_pattern_not_exist: o.fail_on_pattern_not_exist,
+    files_only: o.files_only,
+    no_follow: o.no_follow,
+    no_hidden: enabled,
+  }
+}
+
+/// Formats enabled options concisely for debugging (parallels `GoString`).
+pub fn (o: GlobOptions) display() -> Str {
+  var parts: List[Str] = []
+  if o.case_insensitive {
+    parts.push("WithCaseInsensitive")
+  }
+  if o.fail_on_io_errors {
+    parts.push("WithFailOnIOErrors")
+  }
+  if o.fail_on_pattern_not_exist {
+    parts.push("WithFailOnPatternNotExist")
+  }
+  if o.files_only {
+    parts.push("WithFilesOnly")
+  }
+  if o.no_follow {
+    parts.push("WithNoFollow")
+  }
+  if o.no_hidden {
+    parts.push("WithNoHidden")
+  }
+  if parts.is_empty() {
+    return "opts: none"
+  }
+  "opts: " + parts.join(", ")
+}
+
+fn (o: GlobOptions) handle_pattern_not_exist(can_fail: Bool) -> () ! GlobErr {
+  if can_fail && o.fail_on_pattern_not_exist {
+    return Err(GlobErr.PatternNotExist)
+  }
+  Ok(())
+}
+
+/// Returns the OS native path separator (`'\\'` on Windows, `'/'` elsewhere).
+pub fn os_path_separator() -> Rune {
+  if target.os == TargetOs.Windows {
+    return '\\'
+  }
+  '/'
+}

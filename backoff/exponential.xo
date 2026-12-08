@@ -1,0 +1,140 @@
+// ExponentialBackOff implementation ported from cenkalti/backoff.
+
+/// Default initial interval before the first retry (500ms).
+pub const DEFAULT_INITIAL_INTERVAL: Duration = 500ms
+
+/// Default randomization factor for jitter (0.5 => [0.5x, 1.5x]).
+pub const DEFAULT_RANDOMIZATION_FACTOR: Float = 0.5
+
+/// Default multiplier applied to the interval after each retry (1.5).
+pub const DEFAULT_MULTIPLIER: Float = 1.5
+
+/// Default maximum interval between retries (60s).
+pub const DEFAULT_MAX_INTERVAL: Duration = 60s
+
+/// Default maximum total elapsed time before stopping (15m).
+pub const DEFAULT_MAX_ELAPSED_TIME: Duration = 15m
+
+/// An exponential backoff policy that increases the retry interval after each
+/// attempt using randomization jitter and injectable `Clock` and `Rand`.
+///
+/// Randomized interval = retry_interval * (random value in [1 - randomization_factor, 1 + randomization_factor]).
+/// `max_interval` caps `current_interval`, not the randomized interval.
+/// When `max_elapsed_time > 0s`, `next_back_off` returns `STOP` once elapsed time
+/// plus the next delay would exceed `max_elapsed_time`.
+pub struct ExponentialBackOff[cfx: Effects, rfx: Effects] {
+  pub initial_interval: Duration = DEFAULT_INITIAL_INTERVAL
+  pub randomization_factor: Float = DEFAULT_RANDOMIZATION_FACTOR
+  pub multiplier: Float = DEFAULT_MULTIPLIER
+  pub max_interval: Duration = DEFAULT_MAX_INTERVAL
+  pub max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME
+  pub clock: Clock[cfx]
+  pub rand: Rand[rfx]
+  pub current_interval: Duration = 0s
+  pub start_time: Time? = None
+}
+
+/// Creates a new `ExponentialBackOff` with default parameters (or custom
+/// overrides via named arguments) and initializes its clock start time.
+pub fn new_exponential_back_off[cfx: Effects, rfx: Effects](
+  clock: Clock[cfx],
+  rand: Rand[rfx],
+  initial_interval: Duration = DEFAULT_INITIAL_INTERVAL,
+  randomization_factor: Float = DEFAULT_RANDOMIZATION_FACTOR,
+  multiplier: Float = DEFAULT_MULTIPLIER,
+  max_interval: Duration = DEFAULT_MAX_INTERVAL,
+  max_elapsed_time: Duration = DEFAULT_MAX_ELAPSED_TIME,
+) -> ExponentialBackOff[cfx, rfx] uses cfx {
+  var b = ExponentialBackOff{
+    initial_interval: initial_interval,
+    randomization_factor: randomization_factor,
+    multiplier: multiplier,
+    max_interval: max_interval,
+    max_elapsed_time: max_elapsed_time,
+    clock: clock,
+    rand: rand,
+  }
+  b.reset()
+  b
+}
+
+/// Resets the interval back to `initial_interval` and restarts `start_time`.
+pub fn (var b: ExponentialBackOff[cfx, rfx]) reset() uses cfx {
+  b.current_interval = b.initial_interval
+  b.start_time = Some(b.clock.now())
+}
+
+/// Returns the elapsed time since `reset` was called (or since the first
+/// `next_back_off` call if `reset` was not called), measured on `b.clock`.
+pub fn (b: ExponentialBackOff[cfx, rfx]) get_elapsed_time() -> Duration uses cfx {
+  match b.start_time {
+    Some(st) => b.clock.since(st)
+    None => 0s
+  }
+}
+
+/// Calculates the next randomized backoff interval and advances `current_interval`.
+/// Returns `STOP` if `max_elapsed_time > 0s` and waiting the next interval would
+/// exceed `max_elapsed_time`.
+pub fn (var b: ExponentialBackOff[cfx, rfx]) next_back_off() -> Duration uses (cfx, rfx) {
+  if b.current_interval == 0s {
+    b.current_interval = b.initial_interval
+  }
+  if b.start_time is None {
+    b.start_time = Some(b.clock.now())
+  }
+  let elapsed = b.get_elapsed_time()
+  let r = if b.randomization_factor == 0.0 { 0.0 } else { b.rand.float() }
+  let next = get_random_value_from_interval(b.randomization_factor, r, b.current_interval)
+  b.increment_current_interval()
+  if b.max_elapsed_time > 0s {
+    if elapsed >= b.max_elapsed_time || next > b.max_elapsed_time - elapsed {
+      return STOP
+    }
+  }
+  next
+}
+
+/// Increments `current_interval` by multiplying it with `multiplier`,
+/// capping at `max_interval` to prevent overflow.
+fn (var b: ExponentialBackOff[cfx, rfx]) increment_current_interval() {
+  if b.multiplier <= 0.0 {
+    b.current_interval = b.max_interval
+    return
+  }
+  let cur_f = Float(b.current_interval.nanos())
+  let max_f = Float(b.max_interval.nanos())
+  if cur_f >= max_f / b.multiplier {
+    b.current_interval = b.max_interval
+  } else {
+    b.current_interval = nanos_to_duration(cur_f * b.multiplier)
+  }
+}
+
+/// Returns a random duration from `[current_interval * (1 - randomization_factor),
+/// current_interval * (1 + randomization_factor)]` using `random` in `[0, 1)`.
+pub fn get_random_value_from_interval(randomization_factor: Float, random: Float, current_interval: Duration) -> Duration {
+  if randomization_factor == 0.0 {
+    return current_interval
+  }
+  let c = Float(current_interval.nanos())
+  let delta = randomization_factor * c
+  let min_interval = c - delta
+  let max_interval = c + delta
+  let value = min_interval + (random * (max_interval - min_interval + 1.0))
+  nanos_to_duration(value)
+}
+
+/// Converts float nanoseconds to `Duration`, clamping at `Int.max` and `Int.min`.
+fn nanos_to_duration(x: Float) -> Duration {
+  if x.is_nan() {
+    return Duration.from_nanos(0)
+  }
+  if x >= 9223372036854775807.0 {
+    return Duration.from_nanos(Int.max)
+  }
+  if x <= -9223372036854775808.0 {
+    return Duration.from_nanos(Int.min)
+  }
+  Duration.from_nanos(Int(x))
+}

@@ -1,0 +1,193 @@
+// Port of golang.org/x/sync/singleflight to Xo 0.58.
+use std/task
+
+/// Holds the result of a singleflight execution delivered over a channel.
+pub struct FlightResult[V, E] {
+  /// The result (`Ok(v)` or `Err(e)`) returned by the executed function.
+  pub val: Result[V, E]
+  /// Whether the result was shared across more than one caller.
+  pub shared: Bool
+}
+
+enum FlightOutcome[V, E] {
+  Done(res: Result[V, E])
+  Faulted(msg: Str)
+  RunnerCanceled
+}
+
+struct CallEntry[V, E] {
+  id: Int
+  dups: Int = 0
+  waiters: List[Chan[(FlightOutcome[V, E], Bool)]] = []
+  chans: List[Chan[FlightResult[V, E]]] = []
+}
+
+struct SingleflightState[K: Hash, V, E] {
+  next_id: Int = 1
+  calls: Map[K, Int] = {}
+  inflight: Map[Int, CallEntry[V, E]] = {}
+}
+
+enum JoinOrStart[V, E] {
+  Wait(ch: Chan[(FlightOutcome[V, E], Bool)])
+  Run(id: Int)
+}
+
+/// Provides a duplicate function call suppression mechanism keyed by `K`.
+///
+/// Copies share the same synchronized flight table.
+pub struct Singleflight[K: Hash, V, E] {
+  st: Mutex[SingleflightState[K, V, E]]
+}
+
+/// Creates a new `Singleflight` duplicate-call suppression group.
+pub fn new_singleflight[K: Hash, V, E]() -> Singleflight[K, V, E] {
+  Singleflight[K, V, E]{
+    st: Mutex[SingleflightState[K, V, E]].new(SingleflightState[K, V, E]{}),
+  }
+}
+
+/// Executes `f` once for concurrent calls sharing the same `key`.
+///
+/// Returns `(value, shared)` on success or propagates `Err(e)` on failure.
+/// If the runner faults inside `task.isolate`, the key is cleaned up and all
+/// waiting callers fault with the same message rather than hanging.
+pub fn (sf: Singleflight[K, V, E]) do_call[fx: Effects](key: K, f: fn() -> V ! E uses fx) -> (V, Bool) ! E uses fx {
+  while true {
+    let step = sf.st.with(fn(var st) -> JoinOrStart[V, E] {
+      if let Some(id) = st.calls.get(key) {
+        let w = Chan[(FlightOutcome[V, E], Bool)].new(cap: 1)
+        st.inflight.update(id, CallEntry{id: id}, fn(var c) {
+          c.dups += 1
+          c.waiters.push(w)
+        })
+        return JoinOrStart.Wait(w)
+      }
+      let id = st.next_id
+      st.next_id += 1
+      st.calls.put(key, id)
+      st.inflight.put(id, CallEntry{id: id})
+      JoinOrStart.Run(id)
+    })
+    match step {
+      JoinOrStart.Wait(w) => {
+        match w.recv() {
+          Some((FlightOutcome.Done(Ok(v)), shared)) => return (v, shared)
+          Some((FlightOutcome.Done(Err(e)), _)) => return Err(e)
+          Some((FlightOutcome.Faulted(msg), _)) => fault(msg)
+          Some((FlightOutcome.RunnerCanceled, _)) => continue
+          None => fault("singleflight: waiter channel closed unexpectedly")
+        }
+      }
+      JoinOrStart.Run(id) => {
+        let (outcome, shared) = sf.run_isolated(key, id, f)
+        match outcome {
+          FlightOutcome.Done(Ok(v)) => return (v, shared)
+          FlightOutcome.Done(Err(e)) => return Err(e)
+          FlightOutcome.Faulted(msg) => fault(msg)
+          FlightOutcome.RunnerCanceled => fault("singleflight: runner canceled unexpectedly")
+        }
+      }
+    }
+  }
+  fault("singleflight: unreachable")
+}
+
+/// Like `do_call`, but spawns the work on `tg` (if not already in flight) and
+/// immediately returns a 1-buffered channel that will receive `FlightResult[V, E]`.
+///
+/// The channel is never closed unless the underlying execution faults or is canceled.
+pub fn (sf: Singleflight[K, V, E]) do_chan[fx: Effects](
+  tg: task.Group,
+  key: K,
+  f: fn() -> V ! E uses fx,
+) -> Chan[FlightResult[V, E]] uses fx {
+  let ch = Chan[FlightResult[V, E]].new(cap: 1)
+  let spawn_id = sf.st.with(fn(var st) -> Int? {
+    if let Some(id) = st.calls.get(key) {
+      st.inflight.update(id, CallEntry{id: id}, fn(var c) {
+        c.dups += 1
+        c.chans.push(ch)
+      })
+      return None
+    }
+    let id = st.next_id
+    st.next_id += 1
+    st.calls.put(key, id)
+    st.inflight.put(id, CallEntry{id: id, chans: [ch]})
+    Some(id)
+  })
+  if let Some(id) = spawn_id {
+    tg.spawn(fn() {
+      let (outcome, _) = sf.run_isolated(key, id, f)
+      if let FlightOutcome.Faulted(msg) = outcome {
+        fault(msg)
+      }
+    })
+  }
+  ch
+}
+
+/// Removes `key` from the in-flight map so future calls for `key` run independently
+/// without disrupting callers already waiting on the previous flight.
+pub fn (sf: Singleflight[K, V, E]) forget(key: K) {
+  sf.st.with(fn(var st) {
+    let _ = st.calls.remove(key)
+  })
+}
+
+fn (sf: Singleflight[K, V, E]) run_isolated[fx: Effects](
+  key: K,
+  id: Int,
+  f: fn() -> V ! E uses fx,
+) -> (FlightOutcome[V, E], Bool) uses fx {
+  var finished = false
+  defer {
+    if !finished {
+      let _ = sf.finish_call(key, id, FlightOutcome.RunnerCanceled)
+    }
+  }
+  let isolated = task.isolate(f)
+  let outcome = match isolated {
+    Ok(v) => FlightOutcome.Done(Ok(v))
+    Err(task.Isolated.Failed(e)) => FlightOutcome.Done(Err(e))
+    Err(task.Isolated.Faulted(info)) => FlightOutcome.Faulted(info.msg)
+  }
+  let shared = sf.finish_call(key, id, outcome)
+  finished = true
+  (outcome, shared)
+}
+
+fn (sf: Singleflight[K, V, E]) finish_call(
+  key: K,
+  id: Int,
+  outcome: FlightOutcome[V, E],
+) -> Bool {
+  let (waiters, chans, shared) = sf.st.with(fn(var st) -> (List[Chan[(FlightOutcome[V, E], Bool)]], List[Chan[FlightResult[V, E]]], Bool) {
+    if let Some(cur_id) = st.calls.get(key) {
+      if cur_id == id {
+        let _ = st.calls.remove(key)
+      }
+    }
+    match st.inflight.remove(id) {
+      Some(entry) => (entry.waiters, entry.chans, entry.dups > 0)
+      None => ([], [], false)
+    }
+  })
+  for w in waiters {
+    let _ = w.try_send((outcome, shared))
+  }
+  match outcome {
+    FlightOutcome.Done(res) => {
+      for ch in chans {
+        let _ = ch.try_send(FlightResult{val: res, shared: shared})
+      }
+    }
+    FlightOutcome.Faulted(_) | FlightOutcome.RunnerCanceled => {
+      for ch in chans {
+        ch.close()
+      }
+    }
+  }
+  shared
+}

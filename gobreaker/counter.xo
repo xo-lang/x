@@ -1,0 +1,210 @@
+// Request counters and sliding-window rolling counters for gobreaker.
+
+/// Counts holds the numbers of requests and their successes, failures, and exclusions.
+/// A circuit breaker clears internal counts either on state transitions or at
+/// closed-state intervals (or incrementally across buckets when `bucket_period > 0s`).
+pub struct Counts {
+  pub requests: Int = 0
+  pub total_successes: Int = 0
+  pub total_failures: Int = 0
+  pub total_exclusions: Int = 0
+  pub consecutive_successes: Int = 0
+  pub consecutive_failures: Int = 0
+} derive Display
+
+/// Returns the number of non-excluded requests (`requests - total_exclusions`, clamped at 0).
+pub fn (c: Counts) valid_requests() -> Int {
+  if c.requests < c.total_exclusions {
+    return 0
+  }
+  c.requests - c.total_exclusions
+}
+
+fn (var c: Counts) on_request() { c.requests += 1 }
+
+fn (var c: Counts) on_success() {
+  c.total_successes += 1
+  c.consecutive_successes += 1
+  c.consecutive_failures = 0
+}
+
+fn (var c: Counts) on_failure() {
+  c.total_failures += 1
+  c.consecutive_failures += 1
+  c.consecutive_successes = 0
+}
+
+fn (var c: Counts) on_exclusion() { c.total_exclusions += 1 }
+
+fn (var c: Counts) clear() {
+  c.requests = 0
+  c.total_successes = 0
+  c.total_failures = 0
+  c.total_exclusions = 0
+  c.consecutive_successes = 0
+  c.consecutive_failures = 0
+}
+
+struct RollingCounts {
+  counts: Counts = Counts{}
+  age: Int = 0
+  buckets: List[Counts]
+}
+
+fn new_rolling_counts(num_buckets: Int) -> RollingCounts {
+  let n = if num_buckets < 0 { 0 } else { num_buckets }
+  RollingCounts{counts: Counts{}, age: 0, buckets: List[Counts].filled(n, Counts{})}
+}
+
+fn (rc: RollingCounts) index(age: Int) -> Int {
+  let n = rc.buckets.len()
+  if n == 0 {
+    return 0
+  }
+  age % n
+}
+
+fn (rc: RollingCounts) current() -> Int { rc.index(rc.age) }
+
+fn (var rc: RollingCounts) on_request() {
+  rc.counts.on_request()
+  if !rc.buckets.is_empty() {
+    let idx = rc.current()
+    rc.buckets[idx].on_request()
+  }
+}
+
+fn (var rc: RollingCounts) on_success(age: Int) {
+  if age > rc.age {
+    return
+  }
+  if rc.age - age < rc.buckets.len() {
+    rc.counts.on_success()
+    let idx = rc.index(age)
+    rc.buckets[idx].on_success()
+  }
+}
+
+fn (var rc: RollingCounts) on_failure(age: Int) {
+  if age > rc.age {
+    return
+  }
+  if rc.age - age < rc.buckets.len() {
+    rc.counts.on_failure()
+    let idx = rc.index(age)
+    rc.buckets[idx].on_failure()
+  }
+}
+
+fn (var rc: RollingCounts) on_exclusion(age: Int) {
+  if age > rc.age {
+    return
+  }
+  if rc.age - age < rc.buckets.len() {
+    rc.counts.on_exclusion()
+    let idx = rc.index(age)
+    rc.buckets[idx].on_exclusion()
+  }
+}
+
+fn (var rc: RollingCounts) clear() {
+  rc.counts.clear()
+  rc.age = 0
+  for i in 0..rc.buckets.len() {
+    rc.buckets[i].clear()
+  }
+}
+
+fn (var rc: RollingCounts) roll() {
+  rc.age += 1
+  if rc.buckets.is_empty() {
+    return
+  }
+  let cur = rc.current()
+  rc.subtract(cur)
+  rc.buckets[cur].clear()
+}
+
+fn (var rc: RollingCounts) subtract(oldest_idx: Int) {
+  let length = rc.buckets.len()
+  if length == 0 {
+    return
+  }
+  let oldest = ((oldest_idx % length) + length) % length
+  let bucket = rc.buckets[oldest]
+
+  var total_successes = bucket.consecutive_successes
+  for i in 1..length {
+    let idx = (oldest + i) % length
+    total_successes += rc.buckets[idx].total_successes
+  }
+  if rc.counts.consecutive_successes == total_successes {
+    if rc.counts.consecutive_successes > bucket.consecutive_successes {
+      rc.counts.consecutive_successes -= bucket.consecutive_successes
+    } else {
+      rc.counts.consecutive_successes = 0
+    }
+  }
+
+  var total_failures = bucket.consecutive_failures
+  for i in 1..length {
+    let idx = (oldest + i) % length
+    total_failures += rc.buckets[idx].total_failures
+  }
+  if rc.counts.consecutive_failures == total_failures {
+    if rc.counts.consecutive_failures > bucket.consecutive_failures {
+      rc.counts.consecutive_failures -= bucket.consecutive_failures
+    } else {
+      rc.counts.consecutive_failures = 0
+    }
+  }
+
+  if rc.counts.requests > bucket.requests {
+    rc.counts.requests -= bucket.requests
+  } else {
+    rc.counts.requests = 0
+  }
+
+  if rc.counts.total_successes > bucket.total_successes {
+    rc.counts.total_successes -= bucket.total_successes
+  } else {
+    rc.counts.total_successes = 0
+  }
+
+  if rc.counts.total_failures > bucket.total_failures {
+    rc.counts.total_failures -= bucket.total_failures
+  } else {
+    rc.counts.total_failures = 0
+  }
+
+  if rc.counts.total_exclusions > bucket.total_exclusions {
+    rc.counts.total_exclusions -= bucket.total_exclusions
+  } else {
+    rc.counts.total_exclusions = 0
+  }
+}
+
+fn (var rc: RollingCounts) grow(age: Int) {
+  if age <= rc.age {
+    return
+  }
+  let diff = age - rc.age
+  if diff >= rc.buckets.len() {
+    rc.clear()
+    rc.age = age
+  } else {
+    for _ in 0..diff {
+      rc.roll()
+    }
+  }
+}
+
+fn (rc: RollingCounts) bucket_at(index: Int) -> Counts {
+  let bucket_len = rc.buckets.len()
+  if bucket_len == 0 {
+    return Counts{}
+  }
+  let idx = ((index % bucket_len) + bucket_len) % bucket_len
+  let bucket_idx = (rc.current() + idx) % bucket_len
+  rc.buckets[bucket_idx]
+}

@@ -1,0 +1,31 @@
+// Tests for DeleteBuilder ported from delete_test.go.
+use std/task
+
+test "delete builder full query to_sql" {
+  let b = delete("")
+    .prefix("WITH prefix AS ?", [sql_int(0)])
+    .from("a")
+    .where("b = ?", [sql_int(1)])
+    .order_by(["c"])
+    .limit(2)
+    .offset(3)
+    .suffix("RETURNING ?", [sql_int(4)])
+
+  let (sql_str, args) = b.to_sql()?
+  expect(sql_str) == "WITH prefix AS ? DELETE FROM a WHERE b = ? ORDER BY c LIMIT 2 OFFSET 3 RETURNING ?"
+  expect(args) == [sql_int(0), sql_int(1), sql_int(4)]
+}
+
+test "delete builder error cases, must_sql fault, and placeholders" {
+  expect(delete("").to_sql() is Err(_))
+  let iso = task.isolate(fn() -> (Str, List[SqlVal]) {
+    delete("").must_sql()
+  })
+  expect(iso is Err(_))
+
+  let b = delete("test").where("x = ? AND y = ?", [sql_int(1), sql_int(2)])
+  let (s1, _) = b.placeholder_format(QUESTION).to_sql()?
+  expect(s1) == "DELETE FROM test WHERE x = ? AND y = ?"
+  let (s2, _) = b.placeholder_format(DOLLAR).to_sql()?
+  expect(s2) == "DELETE FROM test WHERE x = $1 AND y = $2"
+}

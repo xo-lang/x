@@ -1,0 +1,23 @@
+// Tests for index encoding/decoding ported from sergi/go-diff/diffmatchpatch/index_test.go.
+
+test "index conversion roundtrips all scalar ranges and boundaries" {
+  let total = RUNE_MAX_CODE - (RUNE_SKIP_END - RUNE_SKIP_START)
+  var indexes: List[Int] = List.with_capacity(5000)
+  // Sample across the whole 0..total space plus dense boundary bands around surrogate gap and max
+  for i in 0..2000 {
+    indexes.push(i)
+  }
+  for i in (RUNE_SKIP_START - 100)..(RUNE_SKIP_START + 100) {
+    indexes.push(i)
+  }
+  var step = 0
+  while step < total {
+    indexes.push(step)
+    step += 337
+  }
+  for i in (total - 200)..total {
+    indexes.push(i)
+  }
+  let indexes2 = string_to_index(indexes_to_string(indexes))
+  expect(indexes2) == indexes
+}

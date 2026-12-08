@@ -1,0 +1,296 @@
+// LIFO stack implementations: `ArrayStack[T]` (backed by `ArrayList[T]`)
+// and `LinkedStack[T]` (backed by `SinglyLinkedList[T]`), with iterators and JSON codecs.
+
+use std/json
+
+// ============================================================================
+// ArrayStack[T]
+// ============================================================================
+
+/// LIFO stack backed by `ArrayList[T]`.
+pub struct ArrayStack[T: Eq] {
+  list: ArrayList[T]
+}
+
+/// Stateful bidirectional iterator over `ArrayStack[T]` in LIFO order (`index 0 == top`).
+pub struct ArrayStackIterator[T: Eq] {
+  stack: ArrayStack[T]
+  idx: Int
+}
+
+/// Creates a new empty `ArrayStack[T]`.
+pub fn array_stack[T: Eq]() -> ArrayStack[T] {
+  ArrayStack[T]{list: array_list[T]()}
+}
+
+/// Pushes `value` onto the top of the stack.
+pub fn (var self: ArrayStack[T]) push(value: T) {
+  self.list.push(value)
+}
+
+/// Removes and returns the top element, or `None` if empty.
+pub fn (var self: ArrayStack[T]) pop() -> T? {
+  let n = self.list.size()
+  if n == 0 {
+    return None
+  }
+  let v = self.list.get(n - 1)
+  self.list.remove(n - 1)
+  v
+}
+
+/// Returns the top element without removing it, or `None` if empty.
+pub fn (self: ArrayStack[T]) peek() -> T? {
+  let n = self.list.size()
+  if n == 0 {
+    return None
+  }
+  self.list.get(n - 1)
+}
+
+/// Returns `true` if empty.
+pub fn (self: ArrayStack[T]) empty() -> Bool { self.list.empty() }
+
+/// Returns the number of elements in the stack.
+pub fn (self: ArrayStack[T]) size() -> Int { self.list.size() }
+
+/// Removes all elements from the stack.
+pub fn (var self: ArrayStack[T]) clear() { self.list.clear() }
+
+/// Returns all elements in LIFO order (top first).
+pub fn (self: ArrayStack[T]) values() -> List[T] {
+  let n = self.list.size()
+  var out = List[T].with_capacity(n)
+  var i = n
+  while i > 0 {
+    i -= 1
+    out.push(self.list.elements[i])
+  }
+  out
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: ArrayStack[T]) display() -> Str {
+  "ArrayStack\n" + join_display_values(self.values())
+}
+
+/// Encodes `ArrayStack[T]` to JSON array (LIFO order matching Go `gods` `Values()`).
+pub fn array_stack_to_json[T: Json](s: ArrayStack[T]) -> Bytes {
+  json.encode(s.values())
+}
+
+/// Decodes JSON array into `ArrayStack[T]`.
+pub fn array_stack_from_json[T: Json](data: Bytes) -> ArrayStack[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var st = array_stack[T]()
+  var i = items.len()
+  while i > 0 {
+    i -= 1
+    st.push(items[i])
+  }
+  st
+}
+
+/// Returns a stateful bidirectional iterator starting before the top element.
+pub fn (self: ArrayStack[T]) iterator() -> ArrayStackIterator[T] {
+  ArrayStackIterator[T]{stack: self, idx: -1}
+}
+
+/// Advances to next element (toward bottom of stack).
+pub fn (var it: ArrayStackIterator[T]) next() -> Bool {
+  if it.idx < it.stack.size() {
+    it.idx += 1
+  }
+  it.idx >= 0 && it.idx < it.stack.size()
+}
+
+/// Moves backward to previous element (toward top of stack).
+pub fn (var it: ArrayStackIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.idx >= 0 && it.idx < it.stack.size()
+}
+
+/// Returns current element.
+pub fn (it: ArrayStackIterator[T]) value() -> T {
+  let pos = it.stack.size() - 1 - it.idx
+  it.stack.list.elements[pos]
+}
+
+/// Returns current LIFO index (`0 == top`).
+pub fn (it: ArrayStackIterator[T]) index() -> Int { it.idx }
+
+/// Resets iterator to one-before-first.
+pub fn (var it: ArrayStackIterator[T]) begin() { it.idx = -1 }
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: ArrayStackIterator[T]) end() { it.idx = it.stack.size() }
+
+/// Moves to first (top) element.
+pub fn (var it: ArrayStackIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last (bottom) element.
+pub fn (var it: ArrayStackIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: ArrayStackIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: ArrayStackIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+// ============================================================================
+// LinkedStack[T]
+// ============================================================================
+
+/// LIFO stack backed by `SinglyLinkedList[T]`.
+pub struct LinkedStack[T: Eq] {
+  list: SinglyLinkedList[T]
+}
+
+/// Stateful bidirectional iterator over `LinkedStack[T]` in LIFO order.
+pub struct LinkedStackIterator[T: Eq] {
+  vals: List[T]
+  idx: Int
+}
+
+/// Creates a new empty `LinkedStack[T]`.
+pub fn linked_stack[T: Eq]() -> LinkedStack[T] {
+  LinkedStack[T]{list: singly_linked_list[T]()}
+}
+
+/// Pushes `value` onto the top of the stack in O(1).
+pub fn (var self: LinkedStack[T]) push(value: T) {
+  self.list.prepend([value])
+}
+
+/// Removes and returns the top element in O(1), or `None` if empty.
+pub fn (var self: LinkedStack[T]) pop() -> T? {
+  let v = self.list.get(0)
+  self.list.remove(0)
+  v
+}
+
+/// Returns the top element without removing it, or `None` if empty.
+pub fn (self: LinkedStack[T]) peek() -> T? {
+  self.list.get(0)
+}
+
+/// Returns `true` if empty.
+pub fn (self: LinkedStack[T]) empty() -> Bool { self.list.empty() }
+
+/// Returns the number of elements.
+pub fn (self: LinkedStack[T]) size() -> Int { self.list.size() }
+
+/// Removes all elements.
+pub fn (var self: LinkedStack[T]) clear() { self.list.clear() }
+
+/// Returns all elements in LIFO order (top first).
+pub fn (self: LinkedStack[T]) values() -> List[T] { self.list.values() }
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: LinkedStack[T]) display() -> Str {
+  "LinkedStack\n" + join_display_values(self.values())
+}
+
+/// Encodes `LinkedStack[T]` to JSON array.
+pub fn linked_stack_to_json[T: Json](s: LinkedStack[T]) -> Bytes {
+  json.encode(s.values())
+}
+
+/// Decodes JSON array into `LinkedStack[T]`.
+pub fn linked_stack_from_json[T: Json](data: Bytes) -> LinkedStack[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var st = linked_stack[T]()
+  var i = items.len()
+  while i > 0 {
+    i -= 1
+    st.push(items[i])
+  }
+  st
+}
+
+/// Returns a stateful bidirectional iterator starting before the top element.
+pub fn (self: LinkedStack[T]) iterator() -> LinkedStackIterator[T] {
+  LinkedStackIterator[T]{vals: self.list.values(), idx: -1}
+}
+
+/// Advances to next element.
+pub fn (var it: LinkedStackIterator[T]) next() -> Bool {
+  if it.idx < it.vals.len() {
+    it.idx += 1
+  }
+  it.idx >= 0 && it.idx < it.vals.len()
+}
+
+/// Moves backward to previous element.
+pub fn (var it: LinkedStackIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.idx >= 0 && it.idx < it.vals.len()
+}
+
+/// Returns current element.
+pub fn (it: LinkedStackIterator[T]) value() -> T { it.vals[it.idx] }
+
+/// Returns current LIFO index (`0 == top`).
+pub fn (it: LinkedStackIterator[T]) index() -> Int { it.idx }
+
+/// Resets iterator to one-before-first.
+pub fn (var it: LinkedStackIterator[T]) begin() { it.idx = -1 }
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: LinkedStackIterator[T]) end() { it.idx = it.vals.len() }
+
+/// Moves to first (top) element.
+pub fn (var it: LinkedStackIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last (bottom) element.
+pub fn (var it: LinkedStackIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: LinkedStackIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: LinkedStackIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}

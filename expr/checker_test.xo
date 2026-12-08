@@ -1,0 +1,727 @@
+// Tests for static type checking, environment schemas, optional chaining, pipes,
+// predicates, let scopes, return-type constraints, and diagnostic snippets,
+// ported from checker/checker_test.go.
+
+fn mock_bar_type() -> ExprType {
+  env_struct(
+    "mock.Bar",
+    fields: {"Baz": ExprType.Str},
+  )
+}
+
+fn mock_foo_type() -> ExprType {
+  let bar_t = mock_bar_type()
+  env_struct(
+    "mock.Foo",
+    fields: {"Bar": bar_t},
+    methods: {
+      "Method": FuncSig{ret: bar_t},
+      "VariadicMethod": FuncSig{params: [ExprType.Array(elem: ExprType.Str)], ret: ExprType.Bool, variadic: true},
+    },
+  )
+}
+
+fn mock_embed_type() -> ExprType {
+  env_struct(
+    "mock.Embed",
+    fields: {
+      "EmbedString": ExprType.Str,
+      "EmbedPointerEmbedInt": ExprType.Int,
+    },
+    methods: {
+      "EmbedMethod": FuncSig{params: [ExprType.Int], ret: ExprType.Str},
+    },
+  )
+}
+
+fn mock_env_config(expect: ExpectType? = None, strict: Bool = true) -> CheckConfig {
+  let bar_t = mock_bar_type()
+  let foo_t = mock_foo_type()
+  let embed_t = mock_embed_type()
+
+  let funcs: Map[Str, FuncSig] = {
+    "Func": FuncSig{ret: ExprType.Int},
+    "FuncFoo": FuncSig{params: [foo_t], ret: ExprType.Int},
+    "FuncParam": FuncSig{params: [ExprType.Bool, ExprType.Int, ExprType.Str], ret: ExprType.Bool},
+    "FuncParamAny": FuncSig{params: [ExprType.Any], ret: ExprType.Bool},
+    "FuncTyped": FuncSig{params: [ExprType.Str], ret: ExprType.Str},
+    "Fast": FuncSig{params: [ExprType.Any, ExprType.Str], ret: ExprType.Bool},
+    "Variadic": FuncSig{params: [ExprType.Int, ExprType.Array(elem: ExprType.Int)], ret: ExprType.Bool, variadic: true},
+    "NilFn": FuncSig{ret: ExprType.Nil},
+    "BoolFn": FuncSig{ret: ExprType.Bool},
+    "IntFn": FuncSig{ret: ExprType.Int},
+  }
+
+  let fields: Map[Str, ExprType] = {
+    "Nil": ExprType.Nil,
+    "Any": ExprType.Any,
+    "Bool": ExprType.Bool,
+    "BoolPtr": ExprType.Optional(inner: ExprType.Bool),
+    "Int": ExprType.Int,
+    "Int64": ExprType.Int,
+    "Int32": ExprType.Int,
+    "Uint32": ExprType.Int,
+    "IntPtr": ExprType.Optional(inner: ExprType.Int),
+    "IntPtrPtr": ExprType.Optional(inner: ExprType.Optional(inner: ExprType.Int)),
+    "Float": ExprType.Float,
+    "FloatPtr": ExprType.Optional(inner: ExprType.Float),
+    "String": ExprType.Str,
+    "StringPtr": ExprType.Optional(inner: ExprType.Str),
+    "Time": ExprType.Time,
+    "Duration": ExprType.Duration,
+    "Foo": foo_t,
+    "Bar": bar_t,
+    "Embed": embed_t,
+    "EmbedString": ExprType.Str,
+    "EmbedPointerEmbedInt": ExprType.Int,
+    "ArrayOfAny": ExprType.Array(elem: ExprType.Any),
+    "ArrayOfInt": ExprType.Array(elem: ExprType.Int),
+    "ArrayOfString": ExprType.Array(elem: ExprType.Str),
+    "ArrayOfFoo": ExprType.Array(elem: foo_t),
+    "MapOfAny": ExprType.Map(key: ExprType.Str, val: ExprType.Any, fields: {}, strict: false),
+    "MapOfFoo": ExprType.Map(key: ExprType.Str, val: foo_t, fields: {}, strict: false),
+    "MapIntAny": ExprType.Map(key: ExprType.Int, val: ExprType.Any, fields: {}, strict: false),
+    "Func": ExprType.Func(sig: funcs.get_or_fault("Func", "test fn defined")),
+    "FuncFoo": ExprType.Func(sig: funcs.get_or_fault("FuncFoo", "test fn defined")),
+    "FuncParam": ExprType.Func(sig: funcs.get_or_fault("FuncParam", "test fn defined")),
+    "FuncParamAny": ExprType.Func(sig: funcs.get_or_fault("FuncParamAny", "test fn defined")),
+    "FuncTyped": ExprType.Func(sig: funcs.get_or_fault("FuncTyped", "test fn defined")),
+    "Fast": ExprType.Func(sig: funcs.get_or_fault("Fast", "test fn defined")),
+    "Variadic": ExprType.Func(sig: funcs.get_or_fault("Variadic", "test fn defined")),
+    "NilFn": ExprType.Func(sig: funcs.get_or_fault("NilFn", "test fn defined")),
+    "BoolFn": ExprType.Func(sig: funcs.get_or_fault("BoolFn", "test fn defined")),
+    "IntFn": ExprType.Func(sig: funcs.get_or_fault("IntFn", "test fn defined")),
+    "EmbedMethod": ExprType.Func(sig: FuncSig{params: [ExprType.Int], ret: ExprType.Str}),
+  }
+
+  let env = env_struct("mock.Env", fields: fields)
+  var overridden: Map[Str, Bool] = {}
+  for (k, _) in funcs {
+    overridden[k] = true
+  }
+  let _ = overridden
+
+  CheckConfig{
+    env: env,
+    strict: strict,
+    expect: expect,
+    expect_any: true,
+    functions: funcs,
+  }
+}
+
+fn check_expr(input: Str, config: CheckConfig = CheckConfig{}) -> (Tree, ExprType) ! ExprError {
+  var overridden: Map[Str, Bool] = {}
+  for (k, _) in config.functions {
+    overridden[k] = true
+  }
+  let tree = parse_with_config(
+    input,
+    ParseConfig{
+      overridden: overridden,
+      disabled: config.disabled,
+      disable_if_operator: config.disable_if_operator,
+      max_nodes: config.max_nodes,
+    },
+  )?
+  check(tree, config)
+}
+
+test "checker valid expressions" {
+  let valid: List[Str] = [
+    "nil == nil",
+    "nil == IntPtr",
+    "nil in ArrayOfFoo",
+    "!Bool",
+    "!BoolPtr == Bool",
+    "'a' == 'b' + 'c'",
+    "'foo' contains 'bar'",
+    "'foo' endsWith 'bar'",
+    "'foo' startsWith 'bar'",
+    "(1 == 1) || (String matches Any)",
+    "Int % Int > 1",
+    "Int + Int + Int > 0",
+    "Int == Any",
+    "Int in Int..Int",
+    "IntPtrPtr + 1 > 0",
+    "1 + 2 + Int64 > 0",
+    "Int64 % 1 > 0",
+    "IntPtr == Int",
+    "FloatPtr == 1 + 2.",
+    "1 + 2 + Float + 3 + 4 < 0",
+    "1 + Int + Float == 0.5",
+    "-1 + +1 == 0",
+    "1 / 2 == 0",
+    "2**3 + 1 != 0",
+    "2^3 + 1 != 0",
+    "Float == 1",
+    "Float < 1.0",
+    "Float <= 1.0",
+    "Float > 1.0",
+    "Float >= 1.0",
+    "\"a\" < \"b\"",
+    "String + (true ? String : String) == ''",
+    "(Any ? nil : '') == ''",
+    "(Any ? 0 : nil) == 0",
+    "(Any ? nil : nil) == nil",
+    "!(Any ? Foo : Foo.Bar).Anything",
+    "Int in ArrayOfInt",
+    "Int not in ArrayOfAny",
+    "String in ArrayOfAny",
+    "String in ArrayOfString",
+    "String in Foo",
+    "String in MapOfFoo",
+    "String matches 'ok'",
+    "String matches Any",
+    "String not matches Any",
+    "StringPtr == nil",
+    "[1, 2, 3] == []",
+    "len([]) > 0",
+    "Any matches Any",
+    "!Any.Things.Contains.Any",
+    "!ArrayOfAny[0].next.goes['any thing']",
+    "ArrayOfFoo[0].Bar.Baz == ''",
+    "ArrayOfFoo[0:10][0].Bar.Baz == ''",
+    "!ArrayOfAny[Any]",
+    "Bool && Any",
+    "FuncParam(true, 1, 'str')",
+    "FuncParamAny(nil)",
+    "!Fast(Any, String)",
+    "Foo.Method().Baz == ''",
+    "Foo.Bar == MapOfAny.id.Bar",
+    "Foo.Bar.Baz == ''",
+    "MapOfFoo['any'].Bar.Baz == ''",
+    "Func() == 0",
+    "FuncFoo(Foo) > 1",
+    "Any() > 0",
+    "Embed.EmbedString == ''",
+    "EmbedString == ''",
+    "EmbedMethod(0) == ''",
+    "Embed.EmbedMethod(0) == ''",
+    "{id: Foo.Bar.Baz, 'str': String} == {}",
+    "Variadic(0, 1, 2) || Variadic(0)",
+    "count(1..30, {# % 3 == 0}) > 0",
+    "map(1..3, {#}) == [1,2,3]",
+    "map(1..3, #index) == [0,1,2]",
+    "map(filter(ArrayOfFoo, {.Bar.Baz != ''}), {.Bar}) == []",
+    "filter(Any, {.AnyMethod()})[0] == ''",
+    "Time == Time",
+    "Any == Time",
+    "Any != Time",
+    "Any > Time",
+    "Any >= Time",
+    "Any < Time",
+    "Any <= Time",
+    "Any - Time > Duration",
+    "Any == Any",
+    "Any != Any",
+    "Any > Any",
+    "Any >= Any",
+    "Any < Any",
+    "Any <= Any",
+    "Any - Any < Duration",
+    "Time == Any",
+    "Time != Any",
+    "Time > Any",
+    "Time >= Any",
+    "Time < Any",
+    "Time <= Any",
+    "Time - Any == Duration",
+    "Time + Duration == Time",
+    "Duration + Time == Time",
+    "Duration + Any == Time",
+    "Any + Duration == Time",
+    "Any.A?.B == nil",
+    "(Any.Bool ?? Bool) > 0",
+    "Bool ?? Bool",
+    "let foo = 1; foo == 1",
+    "(Embed).EmbedPointerEmbedInt > 0",
+    "(true ? [1] : [[1]])[0][0] == 1",
+    "Foo.VariadicMethod('a', 'b', 'c')",
+  ]
+  let cfg = mock_env_config(expect: Some(ExpectType.Bool))
+  for code in valid {
+    match check_expr(code, cfg) {
+      Ok(_) => {}
+      Err(e) => fault("valid expression failed (${code}): ${e.display()}")
+    }
+  }
+}
+
+test "checker error diagnostics with snippet carets" {
+  let cases: List[(Str, Str)] = [
+    (
+      "Foo.Bar.Not",
+      "type mock.Bar has no field Not (1:9)\n | Foo.Bar.Not\n | ........^",
+    ),
+    (
+      "Noo",
+      "unknown name Noo (1:1)\n | Noo\n | ^",
+    ),
+    (
+      "Foo()",
+      "mock.Foo is not callable (1:1)\n | Foo()\n | ^",
+    ),
+    (
+      "Foo['bar']",
+      "type mock.Foo has no field bar (1:4)\n | Foo['bar']\n | ...^",
+    ),
+    (
+      "Foo.Method(42)",
+      "too many arguments to call Method (1:5)\n | Foo.Method(42)\n | ....^",
+    ),
+    (
+      "Foo.Bar()",
+      "mock.Bar is not callable (1:5)\n | Foo.Bar()\n | ....^",
+    ),
+    (
+      "Foo.Bar.Not()",
+      "type mock.Bar has no method Not (1:9)\n | Foo.Bar.Not()\n | ........^",
+    ),
+    (
+      "ArrayOfFoo[0].Not",
+      "type mock.Foo has no field Not (1:15)\n | ArrayOfFoo[0].Not\n | ..............^",
+    ),
+    (
+      "ArrayOfFoo[Not]",
+      "unknown name Not (1:12)\n | ArrayOfFoo[Not]\n | ...........^",
+    ),
+    (
+      "Not[0]",
+      "unknown name Not (1:1)\n | Not[0]\n | ^",
+    ),
+    (
+      "Not.Bar",
+      "unknown name Not (1:1)\n | Not.Bar\n | ^",
+    ),
+    (
+      "ArrayOfFoo.Not",
+      "array elements can only be selected using an integer (got string) (1:12)\n | ArrayOfFoo.Not\n | ...........^",
+    ),
+    (
+      "FuncParam(true)",
+      "not enough arguments to call FuncParam (1:1)\n | FuncParam(true)\n | ^",
+    ),
+    (
+      "MapOfFoo['str'].Not",
+      "type mock.Foo has no field Not (1:17)\n | MapOfFoo['str'].Not\n | ................^",
+    ),
+    (
+      "Bool && IntPtr",
+      "invalid operation: && (mismatched types bool and int) (1:6)\n | Bool && IntPtr\n | .....^",
+    ),
+    (
+      "No ? Any.Bool : Any.Not",
+      "unknown name No (1:1)\n | No ? Any.Bool : Any.Not\n | ^",
+    ),
+    (
+      "Any.Cond ? No : Any.Not",
+      "unknown name No (1:12)\n | Any.Cond ? No : Any.Not\n | ...........^",
+    ),
+    (
+      "Any.Cond ? Any.Bool : No",
+      "unknown name No (1:23)\n | Any.Cond ? Any.Bool : No\n | ......................^",
+    ),
+    (
+      "MapOfAny ? Any : Any",
+      "non-bool expression (type map[string]any) used as condition (1:1)\n | MapOfAny ? Any : Any\n | ^",
+    ),
+    (
+      "String matches Int",
+      "invalid operation: matches (mismatched types string and int) (1:8)\n | String matches Int\n | .......^",
+    ),
+    (
+      "Int matches String",
+      "invalid operation: matches (mismatched types int and string) (1:5)\n | Int matches String\n | ....^",
+    ),
+    (
+      "String contains Int",
+      "invalid operation: contains (mismatched types string and int) (1:8)\n | String contains Int\n | .......^",
+    ),
+    (
+      "Int contains String",
+      "invalid operation: contains (mismatched types int and string) (1:5)\n | Int contains String\n | ....^",
+    ),
+    (
+      "!Not",
+      "unknown name Not (1:2)\n | !Not\n | .^",
+    ),
+    (
+      "Not == Any",
+      "unknown name Not (1:1)\n | Not == Any\n | ^",
+    ),
+    (
+      "[Not]",
+      "unknown name Not (1:2)\n | [Not]\n | .^",
+    ),
+    (
+      "{id: Not}",
+      "unknown name Not (1:6)\n | {id: Not}\n | .....^",
+    ),
+    (
+      "(nil).Foo",
+      "type nil has no field Foo (1:7)\n | (nil).Foo\n | ......^",
+    ),
+    (
+      "(nil)['Foo']",
+      "type nil has no field Foo (1:6)\n | (nil)['Foo']\n | .....^",
+    ),
+    (
+      "1 and false",
+      "invalid operation: and (mismatched types int and bool) (1:3)\n | 1 and false\n | ..^",
+    ),
+    (
+      "true or 0",
+      "invalid operation: or (mismatched types bool and int) (1:6)\n | true or 0\n | .....^",
+    ),
+    (
+      "not IntPtr",
+      "invalid operation: not (mismatched type int) (1:1)\n | not IntPtr\n | ^",
+    ),
+    (
+      "len(Not)",
+      "unknown name Not (1:5)\n | len(Not)\n | ....^",
+    ),
+    (
+      "Int < Bool",
+      "invalid operation: < (mismatched types int and bool) (1:5)\n | Int < Bool\n | ....^",
+    ),
+    (
+      "Int > Bool",
+      "invalid operation: > (mismatched types int and bool) (1:5)\n | Int > Bool\n | ....^",
+    ),
+    (
+      "Int >= Bool",
+      "invalid operation: >= (mismatched types int and bool) (1:5)\n | Int >= Bool\n | ....^",
+    ),
+    (
+      "Int <= Bool",
+      "invalid operation: <= (mismatched types int and bool) (1:5)\n | Int <= Bool\n | ....^",
+    ),
+    (
+      "Int + Bool",
+      "invalid operation: + (mismatched types int and bool) (1:5)\n | Int + Bool\n | ....^",
+    ),
+    (
+      "Int - Bool",
+      "invalid operation: - (mismatched types int and bool) (1:5)\n | Int - Bool\n | ....^",
+    ),
+    (
+      "Int * Bool",
+      "invalid operation: * (mismatched types int and bool) (1:5)\n | Int * Bool\n | ....^",
+    ),
+    (
+      "Int / Bool",
+      "invalid operation: / (mismatched types int and bool) (1:5)\n | Int / Bool\n | ....^",
+    ),
+    (
+      "Int % Bool",
+      "invalid operation: % (mismatched types int and bool) (1:5)\n | Int % Bool\n | ....^",
+    ),
+    (
+      "Int ** Bool",
+      "invalid operation: ** (mismatched types int and bool) (1:5)\n | Int ** Bool\n | ....^",
+    ),
+    (
+      "Int .. Bool",
+      "invalid operation: .. (mismatched types int and bool) (1:5)\n | Int .. Bool\n | ....^",
+    ),
+    (
+      "Any > Foo",
+      "invalid operation: > (mismatched types any and mock.Foo) (1:5)\n | Any > Foo\n | ....^",
+    ),
+    (
+      "'str' in String",
+      "invalid operation: in (mismatched types string and string) (1:7)\n | 'str' in String\n | ......^",
+    ),
+    (
+      "1 in Foo",
+      "invalid operation: in (mismatched types int and mock.Foo) (1:3)\n | 1 in Foo\n | ..^",
+    ),
+    (
+      "1 + ''",
+      "invalid operation: + (mismatched types int and string) (1:3)\n | 1 + ''\n | ..^",
+    ),
+    (
+      "all(ArrayOfFoo, {#.Method() < 0})",
+      "invalid operation: < (mismatched types mock.Bar and int) (1:29)\n | all(ArrayOfFoo, {#.Method() < 0})\n | ............................^",
+    ),
+    (
+      "Variadic()",
+      "not enough arguments to call Variadic (1:1)\n | Variadic()\n | ^",
+    ),
+    (
+      "ArrayOfFoo[Foo]",
+      "array elements can only be selected using an integer (got mock.Foo) (1:12)\n | ArrayOfFoo[Foo]\n | ...........^",
+    ),
+    (
+      "ArrayOfFoo[Bool:]",
+      "non-integer slice index bool (1:12)\n | ArrayOfFoo[Bool:]\n | ...........^",
+    ),
+    (
+      "ArrayOfFoo[1:Bool]",
+      "non-integer slice index bool (1:14)\n | ArrayOfFoo[1:Bool]\n | .............^",
+    ),
+    (
+      "Bool[:]",
+      "cannot slice bool (1:5)\n | Bool[:]\n | ....^",
+    ),
+    (
+      "len(42)",
+      "invalid argument for len (type int) (1:1)\n | len(42)\n | ^",
+    ),
+    (
+      "MapOfAny[0]",
+      "cannot use int to get an element from map[string]any (1:10)\n | MapOfAny[0]\n | .........^",
+    ),
+    (
+      "1 /* one */ + \"2\"",
+      "invalid operation: + (mismatched types int and string) (1:13)\n | 1 /* one */ + \"2\"\n | ............^",
+    ),
+    (
+      ".0 in MapOfFoo",
+      "cannot use float64 as type string in map key (1:4)\n | .0 in MapOfFoo\n | ...^",
+    ),
+    (
+      "1/2 in MapIntAny",
+      "cannot use float64 as type int in map key (1:5)\n | 1/2 in MapIntAny\n | ....^",
+    ),
+    (
+      "0.5 in ArrayOfFoo",
+      "cannot use float64 as type mock.Foo in array (1:5)\n | 0.5 in ArrayOfFoo\n | ....^",
+    ),
+    (
+      "let map = 42; map",
+      "cannot redeclare builtin map (1:5)\n | let map = 42; map\n | ....^",
+    ),
+    (
+      "let len = 42; len",
+      "cannot redeclare builtin len (1:5)\n | let len = 42; len\n | ....^",
+    ),
+    (
+      "let Float = 42; Float",
+      "cannot redeclare Float (1:5)\n | let Float = 42; Float\n | ....^",
+    ),
+    (
+      "let foo = 1; let foo = 2; foo",
+      "cannot redeclare variable foo (1:18)\n | let foo = 1; let foo = 2; foo\n | .................^",
+    ),
+    (
+      "map(1..9, #unknown)",
+      "unknown pointer #unknown (1:11)\n | map(1..9, #unknown)\n | ..........^",
+    ),
+    (
+      "42 in [\"a\", \"b\", \"c\"]",
+      "cannot use int as type string in array (1:4)\n | 42 in [\"a\", \"b\", \"c\"]\n | ...^",
+    ),
+    (
+      "1..3 | filter(# > 1) | filter(# == \"str\")",
+      "invalid operation: == (mismatched types int and string) (1:33)\n | 1..3 | filter(# > 1) | filter(# == \"str\")\n | ................................^",
+    ),
+    (
+      "1..3 | map(\"str\") | filter(# > 1)",
+      "invalid operation: > (mismatched types string and int) (1:30)\n | 1..3 | map(\"str\") | filter(# > 1)\n | .............................^",
+    ),
+    (
+      "1; 2 + true; 3",
+      "invalid operation: + (mismatched types int and bool) (1:6)\n | 1; 2 + true; 3\n | .....^",
+    ),
+    (
+      "$env()",
+      "mock.Env is not callable (1:1)\n | $env()\n | ^",
+    ),
+  ]
+
+  let cfg = mock_env_config()
+  for (code, want) in cases {
+    match check_expr(code, cfg) {
+      Ok(_) => fault("expected check error for: ${code}")
+      Err(e) => expect(e.display()) == want
+    }
+  }
+}
+
+test "checker builtin, regex, and pointer messages" {
+  let cfg = mock_env_config()
+  let msg_cases: List[(Str, Str)] = [
+    ("Variadic(0, '')", "cannot use string as argument (type int) to call Variadic"),
+    ("count(1, {#})", "builtin count takes only array (got int)"),
+    ("count(ArrayOfInt, {#})", "predicate should return boolean (got int)"),
+    ("all(ArrayOfInt, {# + 1})", "predicate should return boolean (got int)"),
+    ("filter(ArrayOfFoo, {.Bar.Baz})", "predicate should return boolean (got string)"),
+    ("find(ArrayOfFoo, {.Bar.Baz})", "predicate should return boolean (got string)"),
+    ("map(1, {2})", "builtin map takes only array (got int)"),
+    ("any(42, {#})", "builtin any takes only array (got int)"),
+    ("filter(42, {#})", "builtin filter takes only array (got int)"),
+    ("FuncTyped(42)", "cannot use int as argument (type string) to call FuncTyped"),
+    ("repeat(\"0\", 1/0)", "cannot use float64 as argument (type int) to call repeat"),
+    ("get(false, 2)", "type bool does not support indexing"),
+    ("get(1..2, 0.5)", "non-integer slice index float64"),
+    ("trimPrefix(nil)", "cannot use nil as argument (type string) to call trimPrefix"),
+    ("\"foo\" matches \"[+\"", "invalid regexp"),
+    ("len + 1", "invalid operation: +"),
+    ("string.A", "has no field A"),
+  ]
+  for (code, substr) in msg_cases {
+    match check_expr(code, cfg) {
+      Ok(_) => fault("expected check error for: ${code}")
+      Err(e) => {
+        if !e.message().contains(substr) {
+          fault("for ${code}, expected message containing '${substr}', got '${e.message()}'")
+        }
+      }
+    }
+  }
+
+  let ptr_tree = Tree{
+    node: Node{kind: NodeKind.PointerNode(name: "")},
+    source: new_source("#"),
+  }
+  match check(ptr_tree, CheckConfig{}) {
+    Ok(_) => fault("expected pointer error outside predicate")
+    Err(e) => expect(e.message().contains("cannot use pointer accessor outside predicate")) == true
+  }
+}
+
+test "checker return type constraints and options" {
+  let t1 = parse("1 + 2")?
+  match check(t1, CheckConfig{expect: Some(ExpectType.Bool)}) {
+    Ok(_) => fault("expected error for ExpectType.Bool on int")
+    Err(e) => expect(e.message()) == "expected bool, but got int"
+  }
+
+  let t2 = parse("true")?
+  match check(t2, CheckConfig{expect: Some(ExpectType.Int)}) {
+    Ok(_) => fault("expected error for ExpectType.Int on bool")
+    Err(e) => expect(e.message()) == "expected int, but got bool"
+  }
+
+  let t3 = parse("true")?
+  match check(t3, CheckConfig{expect: Some(ExpectType.Float)}) {
+    Ok(_) => fault("expected error for ExpectType.Float on bool")
+    Err(e) => expect(e.message()) == "expected float64, but got bool"
+  }
+
+  // Float + Int promotes to Float
+  let (_, sum_t) = check_expr("Int + Float", mock_env_config())?
+  expect(sum_t) == ExprType.Float
+
+  // Nil returns Nil cleanly
+  let (_, nil_t) = check_expr("null", CheckConfig{env: env_map(fields: {"null": ExprType.Nil}, strict: true), strict: true})?
+  expect(nil_t) == ExprType.Nil
+
+  // WarnOnAny (`expect_any: false`) rejects Any return type when expecting Bool/Int
+  let any_tree = parse("Any")?
+  let any_cfg = CheckConfig{
+    env: env_struct("E", fields: {"Any": ExprType.Any}),
+    strict: true,
+    expect: Some(ExpectType.Bool),
+    expect_any: false,
+  }
+  match check(any_tree, any_cfg) {
+    Ok(_) => fault("expected error when expect_any is false")
+    Err(e) => expect(e.message()) == "expected bool, but got any"
+  }
+
+  // AllowUndefinedVariables (`strict: false`)
+  let undef_env = env_struct("E", fields: {"A": ExprType.Int})
+  let (_, _) = check_expr("Any + fn()", CheckConfig{env: undef_env, strict: false})?
+  let (_, _) = check_expr("Not?.A.B == nil", CheckConfig{env: env_struct("E", fields: {}), strict: false})?
+}
+
+test "checker custom functions, overloads, and $env" {
+  let add_sig = FuncSig{
+    overloads: [
+      FuncOverload{params: [ExprType.Int], ret: ExprType.Int},
+      FuncOverload{params: [ExprType.Int, ExprType.Int], ret: ExprType.Int},
+      FuncOverload{params: [ExprType.Int, ExprType.Int, ExprType.Int], ret: ExprType.Int},
+      FuncOverload{params: [ExprType.Array(elem: ExprType.Int)], ret: ExprType.Int, variadic: true},
+    ],
+  }
+  let cfg = CheckConfig{
+    functions: {
+      "add": add_sig,
+      "anyfn": FuncSig{params: [ExprType.Array(elem: ExprType.Any)], ret: ExprType.Any, variadic: true},
+    },
+  }
+  for code in ["add(1)", "add(1, 2)", "add(1, 2, 3)", "add(1, 2, 3, 4)"] {
+    let (_, rt) = check_expr(code, cfg)?
+    expect(rt) == ExprType.Int
+  }
+  match check_expr("add(1, '2')", cfg) {
+    Ok(_) => fault("expected overload mismatch error")
+    Err(e) => expect(e.message().contains("cannot use string as argument (type int) to call add")) == true
+  }
+  let (_, any_rt) = check_expr("anyfn(1, 2, 3)", cfg)?
+  expect(any_rt) == ExprType.Any
+
+  // Builtins called with nil fail statically
+  for bcode in ["len(nil)", "abs(nil)", "int(nil)", "float(nil)"] {
+    expect(check_expr(bcode, CheckConfig{}).is_err()) == true
+  }
+
+  // $env indexing preserves map field types
+  let env_map_t = env_map(
+    fields: {"num": ExprType.Int, "str": ExprType.Str, "name": ExprType.Str},
+    strict: true,
+  )
+  let (_, t_str) = check_expr("$env['str']", CheckConfig{env: env_map_t, strict: true})?
+  expect(t_str) == ExprType.Str
+  let (_, t_num) = check_expr("$env['num']", CheckConfig{env: env_map_t, strict: true})?
+  expect(t_num) == ExprType.Int
+  let (_, t_dyn) = check_expr("$env[name]", CheckConfig{env: env_map_t, strict: true})?
+  expect(t_dyn) == ExprType.Any
+}
+
+test "checker nested map schemas and strict extra keys" {
+  let foo_schema = env_map(
+    key: ExprType.Str,
+    val: ExprType.Any,
+    fields: {
+      "bar": env_map(key: ExprType.Str, val: ExprType.Str, strict: false),
+    },
+    strict: true,
+  )
+  let env_schema = env_map(
+    key: ExprType.Str,
+    val: ExprType.Any,
+    fields: {
+      "foo": foo_schema,
+      "arr": env_array(env_map(fields: {"value": ExprType.Str}, strict: true)),
+    },
+    strict: false,
+  )
+  let cfg = CheckConfig{env: env_schema, strict: true}
+
+  for ok_code in ["unknown", "[unknown + 42, another_unknown + \"foo\"]", "foo.bar.unknown"] {
+    expect(check_expr(ok_code, cfg).is_ok()) == true
+  }
+
+  let err_cases: List[(Str, Str)] = [
+    ("foo.bar.baz > 0", "invalid operation: > (mismatched types string and int)"),
+    ("foo.unknown.baz", "unknown field unknown (1:5)"),
+    ("foo.bar.unknown + 42", "invalid operation: + (mismatched types string and int)"),
+    ("[foo] | map(.unknown)", "unknown field unknown"),
+    ("[foo] | map(.bar) | filter(.baz)", "predicate should return boolean (got string)"),
+    ("arr | filter(.value > 0)", "invalid operation: > (mismatched types string and int)"),
+    ("arr | filter(.value contains \"a\") | filter(.value == 0)", "invalid operation: == (mismatched types string and int)"),
+  ]
+  for (code, substr) in err_cases {
+    match check_expr(code, cfg) {
+      Ok(_) => fault("expected error for: ${code}")
+      Err(e) => expect(e.display().contains(substr)) == true
+    }
+  }
+}
+
+test "checker predicate accumulators and #index" {
+  let cfg = mock_env_config()
+  let (_, t_cnt) = check_expr("count(1..10, # > 5)", cfg)?
+  expect(t_cnt) == ExprType.Int
+
+  let (_, t_sum) = check_expr("reduce(1..5, #acc + #, 0)", cfg)?
+  expect(t_sum) == ExprType.Int
+
+  let (_, t_grp) = check_expr("groupBy(ArrayOfFoo, .Bar.Baz)", cfg)?
+  expect(t_grp) == ExprType.Map(key: ExprType.Str, val: ExprType.Array(elem: mock_foo_type()), fields: {}, strict: false)
+}

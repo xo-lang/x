@@ -1,0 +1,340 @@
+// INI Section handle and section-level query/mutation methods.
+
+/// A section within an INI `File`.
+///
+/// Missing sections returned by `File.section` read as empty without mutating the `File`
+/// until a mutation is performed on the section or one of its keys.
+pub struct Section {
+  state: Mutex[FileData]
+  sec_name: Str
+  index: Int
+  id: Int
+}
+
+/// Returns the section's normalized name.
+pub fn (s: Section) name() -> Str {
+  s.sec_name
+}
+
+/// Returns the comment lines preceding the section header (with comment symbols).
+pub fn (s: Section) comment() -> Str {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 { "" } else { st.sections[idx].comment }
+  })
+}
+
+/// Sets the comment lines written before the section header, adding the section if missing.
+pub fn (s: Section) set_comment(comment: Str) {
+  s.state.with(fn(var st) {
+    if let Ok(idx) = attach_section(st, s.sec_name, s.index, s.id) {
+      st.sections[idx].comment = comment
+    }
+  })
+}
+
+/// Returns the trimmed raw body if this section was marked as unparseable, else `""`.
+pub fn (s: Section) body() -> Str {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 { "" } else { st.sections[idx].raw_body.trim() }
+  })
+}
+
+/// Updates the body text when this section is a raw section (no-op otherwise).
+pub fn (s: Section) set_body(body: Str) {
+  s.state.with(fn(var st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx >= 0 && st.sections[idx].is_raw_section {
+      st.sections[idx].raw_body = body
+    }
+  })
+}
+
+/// Creates or updates a key in this section (adding shadow value when `allow_shadows` is enabled).
+pub fn (s: Section) new_key(name: Str, val: Str) -> Key ! IniErr {
+  if name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  let res: Result[Key, IniErr] = s.state.with(fn(var st) {
+    let existing_sec = validate_section_attach(st, s.sec_name, s.index, s.id) ?? e => return Err(e)
+    let norm = normalize_key_name(st.options, name)
+    if existing_sec >= 0 {
+      if let Some(existing_k) = st.sections[existing_sec].by_name.get(norm) {
+        let kd = st.sections[existing_sec].keys[existing_k]
+        if st.options.allow_shadows && (kd.is_auto_increment || kd.is_boolean_type) {
+          return Err(IniErr.ShadowOnAutoOrBool)
+        }
+      }
+    }
+    let sec_idx = ensure_section_attached_unvalidated(st, s.sec_name, s.index, existing_sec)
+    let k_idx = add_key_unvalidated(st, sec_idx, name, val)
+    let sec = st.sections[sec_idx]
+    let kd = sec.keys[k_idx]
+    Ok(Key{state: s.state, sec_name: sec.name, sec_index: s.index, sec_id: sec.id, key_name: kd.name, id: kd.id})
+  })
+  res
+}
+
+/// Creates a boolean key (`name` without `= value`, value `"true"`) in this section.
+pub fn (s: Section) new_boolean_key(name: Str) -> Key ! IniErr {
+  if name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  let res: Result[Key, IniErr] = s.state.with(fn(var st) {
+    let existing_sec = validate_section_attach(st, s.sec_name, s.index, s.id) ?? e => return Err(e)
+    let norm = normalize_key_name(st.options, name)
+    if existing_sec >= 0 {
+      if let Some(existing_k) = st.sections[existing_sec].by_name.get(norm) {
+        let kd = st.sections[existing_sec].keys[existing_k]
+        if st.options.allow_shadows && (kd.is_auto_increment || kd.is_boolean_type) {
+          return Err(IniErr.ShadowOnAutoOrBool)
+        }
+      }
+    }
+    let sec_idx = ensure_section_attached_unvalidated(st, s.sec_name, s.index, existing_sec)
+    let k_idx = add_boolean_key_unvalidated(st, sec_idx, name)
+    let sec = st.sections[sec_idx]
+    let kd = sec.keys[k_idx]
+    Ok(Key{state: s.state, sec_name: sec.name, sec_index: s.index, sec_id: sec.id, key_name: kd.name, id: kd.id})
+  })
+  res
+}
+
+/// Returns the key named `name` in this section or an ancestor section (`[parent.child]`), failing if missing.
+pub fn (s: Section) get_key(name: Str) -> Key ! IniErr {
+  let res: Result[Key, IniErr] = s.state.with_read(fn(st) {
+    let norm = normalize_key_name(st.options, name)
+    let s_idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    let found = if s_idx >= 0 {
+      find_key_with_parents(st, s_idx, norm)
+    } else {
+      find_key_in_parents_by_name(st, s.sec_name, norm)
+    }
+    match found {
+      Some((owner_s, owner_k)) => {
+        let sec = st.sections[owner_s]
+        let kd = sec.keys[owner_k]
+        Ok(Key{state: s.state, sec_name: sec.name, sec_index: 0, sec_id: sec.id, key_name: kd.name, id: kd.id})
+      }
+      None => Err(IniErr.KeyNotFound(section: s.sec_name, key: norm))
+    }
+  })
+  res
+}
+
+/// Reports whether `name` exists in this section or an ancestor section.
+pub fn (s: Section) has_key(name: Str) -> Bool {
+  s.get_key(name).is_ok()
+}
+
+/// Reports whether any key directly in this section currently has raw value `value`.
+pub fn (s: Section) has_value(value: Str) -> Bool {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 {
+      return false
+    }
+    for k in st.sections[idx].keys {
+      if k.value == value {
+        return true
+      }
+    }
+    false
+  })
+}
+
+/// Returns the key named `name` (inheriting from parent sections if present), or a lazy missing `Key` handle.
+pub fn (s: Section) key(name: Str) -> Key {
+  if let Ok(k) = s.get_key(name) {
+    return k
+  }
+  s.state.with_read(fn(st) {
+    let norm = if name == "" { "" } else { normalize_key_name(st.options, name) }
+    Key{state: s.state, sec_name: s.sec_name, sec_index: s.index, sec_id: s.id, key_name: norm, id: -1}
+  })
+}
+
+/// Returns all keys directly defined in this section in order.
+pub fn (s: Section) keys() -> List[Key] {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 {
+      return []
+    }
+    let sec = st.sections[idx]
+    var out = List[Key].with_capacity(sec.keys.len())
+    for k in sec.keys {
+      out.push(Key{state: s.state, sec_name: sec.name, sec_index: s.index, sec_id: sec.id, key_name: k.name, id: k.id})
+    }
+    out
+  })
+}
+
+/// Returns all keys defined in ancestor sections (`[parent]` for `[parent.child]`), closest parent first.
+pub fn (s: Section) parent_keys() -> List[Key] {
+  s.state.with_read(fn(st) {
+    var out: List[Key] = []
+    let delim = st.options.child_section_delimiter
+    var sname = s.sec_name
+    while {
+      match sname.rfind(delim) {
+        Some(i) => {
+          sname = sname[0..i]
+          if let Some(idxs) = st.by_name.get(sname) {
+            if !idxs.is_empty() {
+              let psec = st.sections[idxs[0]]
+              for k in psec.keys {
+                out.push(Key{state: s.state, sec_name: psec.name, sec_index: 0, sec_id: psec.id, key_name: k.name, id: k.id})
+              }
+            }
+          }
+        }
+        None => break
+      }
+    }
+    out
+  })
+}
+
+/// Returns the ordered list of key names directly in this section.
+pub fn (s: Section) key_names() -> List[Str] {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 {
+      return []
+    }
+    var out = List[Str].with_capacity(st.sections[idx].keys.len())
+    for k in st.sections[idx].keys {
+      out.push(k.name)
+    }
+    out
+  })
+}
+
+/// Returns a map of key names to raw values for keys directly in this section.
+pub fn (s: Section) key_values() -> Map[Str, Str] {
+  s.state.with_read(fn(st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 {
+      return {}
+    }
+    var out: Map[Str, Str] = {}
+    for k in st.sections[idx].keys {
+      out.put(k.name, k.value)
+    }
+    out
+  })
+}
+
+/// Deletes the key named `name` from this section (no-op if absent).
+pub fn (s: Section) delete_key(name: Str) {
+  s.state.with(fn(var st) {
+    let idx = find_section_idx(st, s.sec_name, s.index, s.id)
+    if idx < 0 {
+      return
+    }
+    let norm = normalize_key_name(st.options, name)
+    if let Some(k_pos) = st.sections[idx].by_name.get(norm) {
+      let _ = st.sections[idx].keys.remove_at(k_pos)
+      rebuild_section_by_name(st.sections[idx])
+    }
+  })
+}
+
+/// Returns all child sections whose name starts with `<section.name><ChildSectionDelimiter>`.
+pub fn (s: Section) child_sections() -> List[Section] {
+  s.state.with_read(fn(st) {
+    let prefix = s.sec_name + st.options.child_section_delimiter
+    var out: List[Section] = []
+    var seen: Map[Str, Int] = {}
+    for sec in st.sections {
+      let idx = seen.get(sec.name) ?? 0
+      seen.put(sec.name, idx + 1)
+      if sec.name.starts_with(prefix) {
+        out.push(Section{state: s.state, sec_name: sec.name, index: idx, id: sec.id})
+      }
+    }
+    out
+  })
+}
+
+// ---- internal section helpers ----
+
+fn rebuild_section_by_name(var sec: SectionData) {
+  var by: Map[Str, Int] = {}
+  for (i, k) in sec.keys.indexed() {
+    by.put(k.name, i)
+  }
+  sec.by_name = by
+}
+
+fn add_key_unvalidated(var st: FileData, s_idx: Int, raw_name: Str, val: Str) -> Int {
+  let name = normalize_key_name(st.options, raw_name)
+  if let Some(existing_k) = st.sections[s_idx].by_name.get(name) {
+    if st.options.allow_shadows {
+      push_shadow_unvalidated(st.options, st.sections[s_idx].keys[existing_k], val)
+    } else {
+      st.sections[s_idx].keys[existing_k].value = val
+    }
+    return existing_k
+  }
+  let new_id = alloc_id(st)
+  let k_pos = st.sections[s_idx].keys.len()
+  st.sections[s_idx].keys.push(KeyData{id: new_id, name: name, value: val})
+  st.sections[s_idx].by_name.put(name, k_pos)
+  k_pos
+}
+
+fn add_key_direct(var st: FileData, s_idx: Int, raw_name: Str, val: Str) -> Int ! IniErr {
+  if raw_name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  let name = normalize_key_name(st.options, raw_name)
+  if let Some(existing_k) = st.sections[s_idx].by_name.get(name) {
+    if st.options.allow_shadows {
+      add_shadow_to_key(st.options, st.sections[s_idx].keys[existing_k], val)?
+    } else {
+      st.sections[s_idx].keys[existing_k].value = val
+    }
+    return Ok(existing_k)
+  }
+  Ok(add_key_unvalidated(st, s_idx, raw_name, val))
+}
+
+fn add_boolean_key_unvalidated(var st: FileData, s_idx: Int, raw_name: Str) -> Int {
+  let k_pos = add_key_unvalidated(st, s_idx, raw_name, "true")
+  st.sections[s_idx].keys[k_pos].is_boolean_type = true
+  k_pos
+}
+
+fn add_boolean_key_direct(var st: FileData, s_idx: Int, raw_name: Str) -> Int ! IniErr {
+  let k_pos = add_key_direct(st, s_idx, raw_name, "true")?
+  st.sections[s_idx].keys[k_pos].is_boolean_type = true
+  Ok(k_pos)
+}
+
+fn find_key_with_parents(st: FileData, s_idx: Int, norm_key: Str) -> (Int, Int)? {
+  if let Some(k_pos) = st.sections[s_idx].by_name.get(norm_key) {
+    return Some((s_idx, k_pos))
+  }
+  find_key_in_parents_by_name(st, st.sections[s_idx].name, norm_key)
+}
+
+fn find_key_in_parents_by_name(st: FileData, start_name: Str, norm_key: Str) -> (Int, Int)? {
+  let delim = st.options.child_section_delimiter
+  var sname = start_name
+  while {
+    match sname.rfind(delim) {
+      Some(i) => {
+        sname = sname[0..i]
+        if let Some(idxs) = st.by_name.get(sname) {
+          if !idxs.is_empty() {
+            return find_key_with_parents(st, idxs[0], norm_key)
+          }
+        }
+      }
+      None => return None
+    }
+  }
+}

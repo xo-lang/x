@@ -1,0 +1,27 @@
+// Cache-prevention headers middleware matching nocache.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// HTTP epoch string (`Thu, 01 Jan 1970 00:00:00 GMT` / UTC) used for `Expires`.
+pub const EPOCH_HTTP_DATE: Str = "Thu, 01 Jan 1970 00:00:00 UTC"
+
+/// Headers applied by `nocache` to disable downstream and proxy caching.
+pub const NO_CACHE_HEADERS: Map[Str, Str] = {
+  "Expires": EPOCH_HTTP_DATE,
+  "Cache-Control": "no-cache, no-store, no-transform, must-revalidate, private, max-age=0",
+  "Pragma": "no-cache",
+  "X-Accel-Expires": "0",
+}
+
+/// Sets standard cache-control prevention headers on the response.
+pub fn nocache(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    var resp = next(req)
+    for k in NO_CACHE_HEADERS.keys() {
+      let v = NO_CACHE_HEADERS.get_or_fault(k, "key in NO_CACHE_HEADERS")
+      resp = resp.with_header(k, v)
+    }
+    resp
+  }
+}

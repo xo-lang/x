@@ -1,0 +1,463 @@
+// Ordered key-value map backed by `BTree[MapEntry[K, V]]` (matching
+// `tidwall/btree.Map`). Note: Named `BTreeMap` because `Map` is a predeclared
+// builtin type in Xo (`XO0603`).
+
+/// A key-value entry stored inside `BTreeMap[K, V]`.
+pub struct MapEntry[K, V] {
+  /// The entry key, ordered by `K: Ord`.
+  pub key: K
+  /// The associated value.
+  pub val: V
+}
+
+/// An ordered, copy-on-write map from `K: Ord` to `V` backed by `BTree`.
+pub struct BTreeMap[K: Ord, V] {
+  tree: BTree[MapEntry[K, V]]
+}
+
+/// Creates a `BTreeMap[K, V]` with minimum `degree >= 2`, returning
+/// `BTreeErr.InvalidOrder` if `degree < 2`.
+pub fn try_new_map[K: Ord, V](degree: Int = DEFAULT_DEGREE) -> BTreeMap[K, V] ! BTreeErr {
+  let bt = try_new(fn(a: MapEntry[K, V], b: MapEntry[K, V]) -> Bool { a.key < b.key }, degree)?
+  BTreeMap[K, V]{tree: bt}
+}
+
+/// Creates a `BTreeMap[K, V]` with minimum `degree >= 2`. Faults if `degree < 2`.
+pub fn new_map[K: Ord, V](degree: Int = DEFAULT_DEGREE) -> BTreeMap[K, V] {
+  try_new_map(degree).or_fault("btree: invalid degree")
+}
+
+/// Creates a `BTreeMap[K, V]` configured with `max_items >= 2`, returning
+/// `BTreeErr.InvalidOrder` if `max_items < 2`.
+pub fn try_new_map_with_max_items[K: Ord, V](max_items: Int) -> BTreeMap[K, V] ! BTreeErr {
+  let bt = try_with_max_items(
+    max_items,
+    fn(a: MapEntry[K, V], b: MapEntry[K, V]) -> Bool { a.key < b.key },
+  )?
+  BTreeMap[K, V]{tree: bt}
+}
+
+/// Creates a `BTreeMap[K, V]` configured with `max_items >= 2`. Faults if `max_items < 2`.
+pub fn new_map_with_max_items[K: Ord, V](max_items: Int) -> BTreeMap[K, V] {
+  try_new_map_with_max_items(max_items).or_fault("btree: invalid max_items")
+}
+
+fn entry_pair[K, V](entry: MapEntry[K, V]) -> (K, V) {
+  (entry.key, entry.val)
+}
+
+fn entry_pair_opt[K, V](opt: MapEntry[K, V]?) -> (K, V)? {
+  match opt {
+    Some(e) => Some((e.key, e.val))
+    None => None
+  }
+}
+
+fn entry_val_opt[K, V](opt: MapEntry[K, V]?) -> V? {
+  match opt {
+    Some(e) => Some(e.val)
+    None => None
+  }
+}
+
+/// Inserts or replaces `(key, val)`. Returns `Some(previous_val)` if replaced, or `None` if inserted.
+pub fn (var m: BTreeMap[K, V]) set(key: K, val: V) -> V? {
+  entry_val_opt(m.tree.set(MapEntry[K, V]{key: key, val: val}))
+}
+
+/// Inserts `(key, val)` only if `key` is not already present.
+/// Returns `(None, true)` if inserted, or `(Some(existing_val), false)` if `key` exists.
+pub fn (var m: BTreeMap[K, V]) insert(key: K, val: V) -> (V?, Bool) {
+  let (prev, inserted) = m.tree.insert(MapEntry[K, V]{key: key, val: val})
+  (entry_val_opt(prev), inserted)
+}
+
+/// Replaces the value for an existing `key` without inserting if absent.
+/// Returns `Some(previous_val)` if replaced, or `None` if not found.
+pub fn (var m: BTreeMap[K, V]) replace(key: K, val: V) -> V? {
+  entry_val_opt(m.tree.replace(MapEntry[K, V]{key: key, val: val}))
+}
+
+/// Returns the value associated with `key`, or `None` if absent.
+pub fn (m: BTreeMap[K, V]) get(key: K) -> V? {
+  entry_val_opt(m.tree.get_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) }))
+}
+
+/// Alias for `get(key)`.
+pub fn (m: BTreeMap[K, V]) lookup(key: K) -> V? {
+  m.get(key)
+}
+
+/// Returns `true` if `key` exists in the map.
+pub fn (m: BTreeMap[K, V]) contains(key: K) -> Bool {
+  m.tree.contains_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) })
+}
+
+/// Deletes `key` and returns its value, or `None` if absent.
+pub fn (var m: BTreeMap[K, V]) delete(key: K) -> V? {
+  entry_val_opt(m.tree.delete_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) }))
+}
+
+/// Deletes and returns the `(key, val)` pair at `index`, or `None` if out of bounds.
+pub fn (var m: BTreeMap[K, V]) delete_at(index: Int) -> (K, V)? {
+  entry_pair_opt(m.tree.delete_at(index))
+}
+
+/// Checked variant of `delete_at` returning `BTreeErr.OutOfBounds`.
+pub fn (var m: BTreeMap[K, V]) try_delete_at(index: Int) -> (K, V) ! BTreeErr {
+  let e = m.tree.try_delete_at(index)?
+  entry_pair(e)
+}
+
+/// Returns the `(key, val)` pair at `index`, or `None` if out of bounds.
+pub fn (m: BTreeMap[K, V]) get_at(index: Int) -> (K, V)? {
+  entry_pair_opt(m.tree.get_at(index))
+}
+
+/// Checked variant of `get_at` returning `BTreeErr.OutOfBounds`.
+pub fn (m: BTreeMap[K, V]) try_get_at(index: Int) -> (K, V) ! BTreeErr {
+  let e = m.tree.try_get_at(index)?
+  entry_pair(e)
+}
+
+/// Replaces the entry at `index` with `(key, val)` if in bounds and sorted order holds.
+/// Returns `Some((old_key, old_val))` on success, or `None` otherwise.
+pub fn (var m: BTreeMap[K, V]) replace_at(index: Int, key: K, val: V) -> (K, V)? {
+  entry_pair_opt(m.tree.replace_at(index, MapEntry[K, V]{key: key, val: val}))
+}
+
+/// Checked variant of `replace_at` returning `BTreeErr.OutOfBounds` or `BTreeErr.OutOfOrder`.
+pub fn (var m: BTreeMap[K, V]) try_replace_at(index: Int, key: K, val: V) -> (K, V) ! BTreeErr {
+  let e = m.tree.try_replace_at(index, MapEntry[K, V]{key: key, val: val})?
+  entry_pair(e)
+}
+
+/// Inserts `(key, val)` at `index` if in `[0, len()]` and sorted order holds.
+pub fn (var m: BTreeMap[K, V]) insert_at(index: Int, key: K, val: V) -> Bool {
+  m.tree.insert_at(index, MapEntry[K, V]{key: key, val: val})
+}
+
+/// Checked variant of `insert_at` returning `BTreeErr.OutOfBounds` or `BTreeErr.OutOfOrder`.
+pub fn (var m: BTreeMap[K, V]) try_insert_at(index: Int, key: K, val: V) -> () ! BTreeErr {
+  m.tree.try_insert_at(index, MapEntry[K, V]{key: key, val: val})
+}
+
+/// Returns `(index, true)` if `key` is present, or `(insertion_index, false)` otherwise.
+pub fn (m: BTreeMap[K, V]) index_of(key: K) -> (Int, Bool) {
+  m.tree.index_of_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) })
+}
+
+/// Returns the minimum `(key, val)` pair, or `None` if empty.
+pub fn (m: BTreeMap[K, V]) min() -> (K, V)? {
+  entry_pair_opt(m.tree.min())
+}
+
+/// Returns the maximum `(key, val)` pair, or `None` if empty.
+pub fn (m: BTreeMap[K, V]) max() -> (K, V)? {
+  entry_pair_opt(m.tree.max())
+}
+
+/// Alias for `min()`.
+pub fn (m: BTreeMap[K, V]) front() -> (K, V)? {
+  m.min()
+}
+
+/// Alias for `max()`.
+pub fn (m: BTreeMap[K, V]) back() -> (K, V)? {
+  m.max()
+}
+
+/// Removes and returns the minimum `(key, val)` pair, or `None` if empty.
+pub fn (var m: BTreeMap[K, V]) pop_min() -> (K, V)? {
+  entry_pair_opt(m.tree.pop_min())
+}
+
+/// Removes and returns the maximum `(key, val)` pair, or `None` if empty.
+pub fn (var m: BTreeMap[K, V]) pop_max() -> (K, V)? {
+  entry_pair_opt(m.tree.pop_max())
+}
+
+/// Alias for `pop_min()`.
+pub fn (var m: BTreeMap[K, V]) pop_front() -> (K, V)? {
+  m.pop_min()
+}
+
+/// Alias for `pop_max()`.
+pub fn (var m: BTreeMap[K, V]) pop_back() -> (K, V)? {
+  m.pop_max()
+}
+
+/// Pushes `(key, val)` to the front in O(log n) if empty or `key < min_key`.
+pub fn (var m: BTreeMap[K, V]) push_front(key: K, val: V) -> Bool {
+  m.tree.push_front(MapEntry[K, V]{key: key, val: val})
+}
+
+/// Pushes `(key, val)` to the back in O(log n) if empty or `key > max_key`.
+pub fn (var m: BTreeMap[K, V]) push_back(key: K, val: V) -> Bool {
+  m.tree.push_back(MapEntry[K, V]{key: key, val: val})
+}
+
+/// Sets `(key, val)` using `hint` for O(1) amortized sequential performance.
+pub fn (var m: BTreeMap[K, V]) set_hint(key: K, val: V, var hint: PathHint) -> V? {
+  entry_val_opt(m.tree.set_hint(MapEntry[K, V]{key: key, val: val}, hint))
+}
+
+/// Gets the value for `key` using `hint` for O(1) amortized sequential performance.
+pub fn (m: BTreeMap[K, V]) get_hint(key: K, var hint: PathHint) -> V? {
+  entry_val_opt(m.tree.get_hint_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) }, hint))
+}
+
+/// Deletes `key` using `hint` for O(1) amortized sequential performance.
+pub fn (var m: BTreeMap[K, V]) delete_hint(key: K, var hint: PathHint) -> V? {
+  entry_val_opt(m.tree.delete_hint_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(key) }, hint))
+}
+
+/// Returns the first `(key, val)` pair with `key >= pivot`, or `None` if none exists.
+pub fn (m: BTreeMap[K, V]) seek(pivot: K) -> (K, V)? {
+  entry_pair_opt(m.tree.seek_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(pivot) }))
+}
+
+/// Returns the first `(key, val)` pair with `key > pivot`, or `None` if none exists.
+pub fn (m: BTreeMap[K, V]) seek_next(pivot: K) -> (K, V)? {
+  entry_pair_opt(m.tree.seek_next_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(pivot) }))
+}
+
+/// Returns the last `(key, val)` pair with `key < pivot`, or `None` if none exists.
+pub fn (m: BTreeMap[K, V]) seek_prev(pivot: K) -> (K, V)? {
+  entry_pair_opt(m.tree.seek_prev_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(pivot) }))
+}
+
+/// Visits entries in ascending key order starting at `pivot` (or `min()` when `None`).
+pub fn (m: BTreeMap[K, V]) ascend[fx: Effects](pivot: K?, visit: fn(K, V) -> Bool uses fx) uses fx {
+  let cmp: (fn(MapEntry[K, V]) -> Ordering)? = match pivot {
+    Some(p) => Some(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(p) })
+    None => None
+  }
+  m.tree.ascend_by(cmp, fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) })
+}
+
+/// Visits entries in descending key order starting at `pivot` (or `max()` when `None`).
+pub fn (m: BTreeMap[K, V]) descend[fx: Effects](pivot: K?, visit: fn(K, V) -> Bool uses fx) uses fx {
+  let cmp: (fn(MapEntry[K, V]) -> Ordering)? = match pivot {
+    Some(p) => Some(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(p) })
+    None => None
+  }
+  m.tree.descend_by(cmp, fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) })
+}
+
+/// Visits entries with keys in `[greater_or_equal, less_than)` in ascending order.
+pub fn (m: BTreeMap[K, V]) ascend_range[fx: Effects](
+  greater_or_equal: K,
+  less_than: K,
+  visit: fn(K, V) -> Bool uses fx,
+) uses fx {
+  if m.is_empty() || greater_or_equal >= less_than {
+    return
+  }
+  m.tree.ascend_range_by(
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(greater_or_equal) },
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(less_than) },
+    fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) },
+  )
+}
+
+/// Visits entries with keys in `(greater_than, less_or_equal]` in descending order.
+pub fn (m: BTreeMap[K, V]) descend_range[fx: Effects](
+  less_or_equal: K,
+  greater_than: K,
+  visit: fn(K, V) -> Bool uses fx,
+) uses fx {
+  if m.is_empty() || less_or_equal <= greater_than {
+    return
+  }
+  m.tree.descend_range_by(
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(less_or_equal) },
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(greater_than) },
+    fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) },
+  )
+}
+
+/// Visits entries in ascending order starting at `index`.
+pub fn (m: BTreeMap[K, V]) ascend_at[fx: Effects](index: Int, visit: fn(K, V) -> Bool uses fx) uses fx {
+  m.tree.ascend_at(index, fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) })
+}
+
+/// Visits entries in descending order starting at `index`.
+pub fn (m: BTreeMap[K, V]) descend_at[fx: Effects](index: Int, visit: fn(K, V) -> Bool uses fx) uses fx {
+  m.tree.descend_at(index, fn(e: MapEntry[K, V]) -> Bool uses fx { visit(e.key, e.val) })
+}
+
+/// Removes and returns entries whose keys fall in `[min_key, max_key)` (or adjusted by
+/// `min_exclusive` and `max_inclusive`) in ascending key order.
+pub fn (var m: BTreeMap[K, V]) drain(
+  min_key: K,
+  max_key: K,
+  min_exclusive: Bool = false,
+  max_inclusive: Bool = false,
+) -> List[(K, V)] {
+  let raw = m.tree.drain_by(
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(min_key) },
+    fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(max_key) },
+    min_exclusive,
+    max_inclusive,
+  )
+  var out = List[(K, V)].with_capacity(raw.len())
+  for e in raw {
+    out.push((e.key, e.val))
+  }
+  out
+}
+
+/// Removes and returns up to `count` entries starting at `index` in ascending key order.
+pub fn (var m: BTreeMap[K, V]) drain_at(index: Int, count: Int) -> List[(K, V)] {
+  let raw = m.tree.drain_at(index, count)
+  var out = List[(K, V)].with_capacity(raw.len())
+  for e in raw {
+    out.push((e.key, e.val))
+  }
+  out
+}
+
+/// Deletes every entry for which `del(key, val)` returns `true`.
+/// Returns `true` if at least one entry was deleted.
+pub fn (var m: BTreeMap[K, V]) delete_func[fx: Effects](del: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var any_deleted = false
+  var idx = 0
+  while idx < m.len() {
+    if let Some((k, v)) = m.get_at(idx) {
+      if del(k, v) {
+        let _ = m.delete_at(idx)
+        any_deleted = true
+        continue
+      }
+    }
+    idx += 1
+  }
+  any_deleted
+}
+
+/// Creates a bidirectional cursor over an O(1) copy-on-write snapshot of the map.
+pub fn (m: BTreeMap[K, V]) iter() -> MapIter[K, V] {
+  MapIter[K, V]{inner: m.tree.iter()}
+}
+
+/// Bidirectional cursor over an O(1) snapshot of a `BTreeMap[K, V]`.
+pub struct MapIter[K: Ord, V] {
+  inner: Iter[MapEntry[K, V]]
+}
+
+/// Moves the cursor to the first entry. Returns `false` if empty.
+pub fn (var it: MapIter[K, V]) first() -> Bool {
+  it.inner.first()
+}
+
+/// Moves the cursor to the last entry. Returns `false` if empty.
+pub fn (var it: MapIter[K, V]) last() -> Bool {
+  it.inner.last()
+}
+
+/// Advances the cursor to the next entry in ascending key order.
+pub fn (var it: MapIter[K, V]) next() -> Bool {
+  it.inner.next()
+}
+
+/// Moves the cursor backward to the previous entry in descending key order.
+pub fn (var it: MapIter[K, V]) prev() -> Bool {
+  it.inner.prev()
+}
+
+/// Positions the cursor at the first entry with `key >= pivot`.
+pub fn (var it: MapIter[K, V]) seek(pivot: K) -> Bool {
+  it.inner.seek_by(fn(e: MapEntry[K, V]) -> Ordering { e.key.cmp(pivot) })
+}
+
+/// Returns the key at the cursor, or `None` if invalid.
+pub fn (it: MapIter[K, V]) key() -> K? {
+  match it.inner.item() {
+    Some(e) => Some(e.key)
+    None => None
+  }
+}
+
+/// Returns the value at the cursor, or `None` if invalid.
+pub fn (it: MapIter[K, V]) value() -> V? {
+  match it.inner.item() {
+    Some(e) => Some(e.val)
+    None => None
+  }
+}
+
+/// Returns the `(key, val)` pair at the cursor, or `None` if invalid.
+pub fn (it: MapIter[K, V]) entry() -> (K, V)? {
+  entry_pair_opt(it.inner.item())
+}
+
+/// Returns `true` when the cursor points to a valid entry.
+pub fn (it: MapIter[K, V]) valid() -> Bool {
+  it.inner.valid()
+}
+
+/// Returns the 0-based index of the current entry, or `-1` when invalid.
+pub fn (it: MapIter[K, V]) index() -> Int {
+  it.inner.index()
+}
+
+/// Returns all keys in ascending order.
+pub fn (m: BTreeMap[K, V]) keys() -> List[K] {
+  let raw = m.tree.items()
+  var out = List[K].with_capacity(raw.len())
+  for e in raw {
+    out.push(e.key)
+  }
+  out
+}
+
+/// Returns all values in ascending key order.
+pub fn (m: BTreeMap[K, V]) values() -> List[V] {
+  let raw = m.tree.items()
+  var out = List[V].with_capacity(raw.len())
+  for e in raw {
+    out.push(e.val)
+  }
+  out
+}
+
+/// Returns all `(key, val)` pairs in ascending key order.
+pub fn (m: BTreeMap[K, V]) entries() -> List[(K, V)] {
+  let raw = m.tree.items()
+  var out = List[(K, V)].with_capacity(raw.len())
+  for e in raw {
+    out.push((e.key, e.val))
+  }
+  out
+}
+
+/// Returns an O(1) copy-on-write clone of the map.
+pub fn (m: BTreeMap[K, V]) clone() -> BTreeMap[K, V] {
+  m
+}
+
+/// Removes all entries from the map.
+pub fn (var m: BTreeMap[K, V]) clear() {
+  m.tree.clear()
+}
+
+/// Returns the number of entries in the map.
+pub fn (m: BTreeMap[K, V]) len() -> Int {
+  m.tree.len()
+}
+
+/// Returns `true` if the map has no entries.
+pub fn (m: BTreeMap[K, V]) is_empty() -> Bool {
+  m.tree.is_empty()
+}
+
+/// Returns the edge height of the underlying B-tree.
+pub fn (m: BTreeMap[K, V]) height() -> Int {
+  m.tree.height()
+}
+
+/// Verifies all B-tree structural and key-ordering invariants.
+pub fn (m: BTreeMap[K, V]) sane() -> Bool {
+  m.tree.sane()
+}

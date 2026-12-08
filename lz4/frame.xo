@@ -1,0 +1,1190 @@
+// Streaming LZ4 frame encoder (`Writer`), decoder (`Reader`), pull-style encoder
+// (`CompressingReader`), and one-shot frame helpers, ported faithfully from
+// pierrec/lz4/v4.
+
+const HISTORY_WIN_SIZE: Int = 65536
+
+// Compresses a single frame data block and returns `(block_header_word, payload_bytes, block_checksum_opt)`.
+fn compress_frame_block(
+  src: Bytes,
+  is_legacy: Bool,
+  block_checksum: Bool,
+  level: CompressionLevel,
+  dict: Bytes,
+  var fast_comp: Compressor,
+  var hc_comp: CompressorHC,
+  var cc_comp: CompressorCCompat,
+  var chc_comp: CompressorCCompatHC,
+  var dict_comp: DictCompressor,
+) -> (Int, Bytes, Int?) {
+  let max_dst = if is_legacy {
+    LEGACY_BLOCK_BOUND
+  } else if level.code() == 1 || level.is_ccompat_hc() {
+    src.len() - 1
+  } else {
+    src.len()
+  }
+
+  var comp_opt: Bytes? = None
+  if max_dst > 0 || is_legacy {
+    if !dict.is_empty() {
+      match dict_comp.compress_block_into(src, max_dst, dict, level) {
+        Ok(res) => comp_opt = res
+        Err(_) => comp_opt = None
+      }
+    } else if level.code() == 0 {
+      match fast_comp.compress_block_into(src, max_dst) {
+        Ok(res) => comp_opt = res
+        Err(_) => comp_opt = None
+      }
+    } else if level.code() == 1 {
+      match cc_comp.compress_block_into(src, max_dst) {
+        Ok(res) => comp_opt = res
+        Err(_) => comp_opt = None
+      }
+    } else if level.is_ccompat_hc() {
+      chc_comp.level = level
+      match chc_comp.compress_block_into(src, max_dst) {
+        Ok(res) => comp_opt = res
+        Err(_) => comp_opt = None
+      }
+    } else {
+      hc_comp.level = level
+      match hc_comp.compress_block_into(src, max_dst) {
+        Ok(res) => comp_opt = res
+        Err(_) => comp_opt = None
+      }
+    }
+  }
+
+  var payload = src
+  var size_word = src.len() | 0x80000000
+  if let Some(comp) = comp_opt {
+    payload = comp
+    size_word = comp.len() & 0x7fffffff
+  }
+
+  var blk_sum: Int? = None
+  if !is_legacy && block_checksum {
+    blk_sum = Some(checksum_zero(payload))
+  }
+  (size_word, payload, blk_sum)
+}
+
+fn slide_window(window: Bytes, blk: Bytes) -> Bytes {
+  if blk.len() >= HISTORY_WIN_SIZE {
+    return blk[blk.len() - HISTORY_WIN_SIZE..]
+  }
+  let total = window.len() + blk.len()
+  if total <= HISTORY_WIN_SIZE {
+    return window + blk
+  }
+  let keep = HISTORY_WIN_SIZE - blk.len()
+  let start = window.len() - keep
+  window[start..] + blk
+}
+
+// ---------------------------------------------------------------------------
+// Writer
+
+/// Streaming LZ4 frame encoder.
+pub struct Writer {
+  state: StreamState
+  last_err: Lz4Err?
+  sink: ByteWriter?
+  out: BytesWriter
+  descriptor: FrameDescriptor
+  level: CompressionLevel
+  concurrency: Int
+  legacy: Bool
+  dict: Bytes
+  handler: (fn(Int) uses sync)?
+  pending: List[UInt8]
+  block_cap: Int
+  content_checksum: XXHZero
+  content_written: Int
+  fast_comp: Compressor
+  hc_comp: CompressorHC
+  cc_comp: CompressorCCompat
+  chc_comp: CompressorCCompatHC
+  dict_comp: DictCompressor
+}
+
+/// Creates a new `Writer` that writes an LZ4 stream into an internal buffer (read via `w.bytes()`).
+pub fn new_writer() -> Writer {
+  new_writer_internal(None)
+}
+
+/// Creates a new `Writer` that writes an LZ4 stream to `dst`.
+pub fn new_writer_to(dst: ByteWriter) -> Writer {
+  new_writer_internal(Some(dst))
+}
+
+fn new_writer_internal(sink: ByteWriter?) -> Writer {
+  Writer{
+    state: StreamState.NewState,
+    last_err: None,
+    sink: sink,
+    out: new_bytes_writer(),
+    descriptor: new_frame_descriptor(),
+    level: CompressionLevel.Fast,
+    concurrency: 1,
+    legacy: false,
+    dict: b"",
+    handler: None,
+    pending: [],
+    block_cap: BLOCK_SIZE_4MB,
+    content_checksum: new_xxh_zero(),
+    content_written: 0,
+    fast_comp: new_compressor(),
+    hc_comp: new_compressor_hc(CompressionLevel.Level9),
+    cc_comp: new_compressor_ccompat(1),
+    chc_comp: new_compressor_ccompat_hc(CompressionLevel.CCompatLevel9),
+    dict_comp: new_dict_compressor(),
+  }
+}
+
+/// Returns the current lifecycle state of `w`.
+pub fn (w: Writer) stream_state() -> StreamState {
+  w.state
+}
+
+/// Returns the compressed bytes accumulated in the internal buffer (when created via `new_writer()`).
+pub fn (w: Writer) bytes() -> Bytes {
+  w.out.bytes()
+}
+
+/// Returns the external `ByteWriter` sink, if one was supplied via `new_writer_to` or `reset_to`.
+pub fn (w: Writer) writer() -> ByteWriter? {
+  w.sink
+}
+
+fn (var w: Writer) fail(err: Lz4Err) -> Lz4Err {
+  w.state = StreamState.ErrorState
+  w.last_err = Some(err)
+  err
+}
+
+fn (var w: Writer) emit_bytes(data: Bytes) -> () ! Lz4Err {
+  if let Some(s0) = w.sink {
+    w.sink = None
+    var s = s0
+    let res = write_all_to(s, data)
+    w.sink = Some(s)
+    return res
+  }
+  let _ = w.out.write(data)?
+  Ok(())
+}
+
+/// Applies configuration `options` before writing starts (only valid in `NewState`).
+pub fn (var w: Writer) apply(options: List[Lz4Option]) -> () ! Lz4Err {
+  if w.state == StreamState.ErrorState {
+    return Err(w.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if w.state != StreamState.NewState {
+    return Err(w.fail(Lz4Err.OptionClosedOrError))
+  }
+  w.reset_keep_sink()
+  for opt in options {
+    if let Err(e) = w.apply_one(opt) {
+      return Err(w.fail(e))
+    }
+  }
+  Ok(())
+}
+
+fn (var w: Writer) apply_one(opt: Lz4Option) -> () ! Lz4Err {
+  match opt {
+    BlockSize(size) => {
+      w.descriptor.flags.set_block_size_index(size.index())
+      Ok(())
+    }
+    BlockChecksum(enabled) => {
+      w.descriptor.flags.set_block_checksum(enabled)
+      Ok(())
+    }
+    Checksum(enabled) => {
+      w.descriptor.flags.set_content_checksum(enabled)
+      Ok(())
+    }
+    Size(content_size) => {
+      w.descriptor.flags.set_size(content_size != 0)
+      w.descriptor.content_size = content_size
+      Ok(())
+    }
+    Concurrency(n) => {
+      w.concurrency = if n <= 0 { 1 } else { n }
+      Ok(())
+    }
+    CompressionLevel(level) => {
+      if !level.is_valid_stream_level() {
+        return Err(Lz4Err.OptionInvalidCompressionLevel)
+      }
+      if !w.dict.is_empty() && !level.dict_ok() {
+        return Err(Lz4Err.OptionNotApplicable)
+      }
+      w.level = level
+      Ok(())
+    }
+    OnBlockDone(handler) => {
+      w.handler = Some(handler)
+      Ok(())
+    }
+    Legacy(enabled) => {
+      if enabled && !w.dict.is_empty() {
+        return Err(Lz4Err.OptionNotApplicable)
+      }
+      w.legacy = enabled
+      Ok(())
+    }
+    DictionaryID(id) => {
+      let masked = id & MASK32
+      w.descriptor.flags.set_dict_id(masked != 0)
+      w.descriptor.dict_id = masked
+      Ok(())
+    }
+    Dictionary(dict) => {
+      if !dict.is_empty() && (!w.level.dict_ok() || w.legacy) {
+        return Err(Lz4Err.OptionNotApplicable)
+      }
+      w.dict = dict
+      Ok(())
+    }
+  }
+}
+
+fn (var w: Writer) init_frame() -> () ! Lz4Err {
+  if !w.legacy && !w.descriptor.flags.block_size_index().is_valid() {
+    return Err(Lz4Err.OptionInvalidBlockSize)
+  }
+  if w.descriptor.flags.dict_id() && w.dict.is_empty() {
+    return Err(Lz4Err.OptionNotApplicable)
+  }
+  w.block_cap = if w.legacy {
+    BLOCK_SIZE_8MB
+  } else {
+    w.descriptor.flags.block_size_index().bytes()
+  }
+  w.pending = List[UInt8].with_capacity(if w.block_cap < 65536 { w.block_cap } else { 65536 })
+  w.content_checksum.reset()
+  w.content_written = 0
+
+  let magic = if w.legacy { FRAME_MAGIC_LEGACY } else { FRAME_MAGIC }
+  let hdr = w.descriptor.encode(magic)
+  w.emit_bytes(hdr)
+}
+
+fn (var w: Writer) emit_block(src: Bytes) -> () ! Lz4Err {
+  if w.descriptor.flags.content_checksum() {
+    let _ = w.content_checksum.write(src)
+  }
+  w.content_written = w.content_written.wrapping_add(src.len())
+
+  let (size_word, payload, blk_sum) = compress_frame_block(
+    src,
+    w.legacy,
+    w.descriptor.flags.block_checksum(),
+    w.level,
+    w.dict,
+    w.fast_comp,
+    w.hc_comp,
+    w.cc_comp,
+    w.chc_comp,
+    w.dict_comp,
+  )
+
+  var frame_blk = BytesBuilder.with_capacity(payload.len() + 8)
+  frame_blk.write_le(size_word, 4)
+  frame_blk.write(payload)
+  if let Some(csum) = blk_sum {
+    frame_blk.write_le(csum, 4)
+  }
+  w.emit_bytes(frame_blk.freeze())?
+
+  if let Some(cb) = w.handler {
+    cb(payload.len())
+  }
+  Ok(())
+}
+
+/// Compresses and buffers `buf`, returning `buf.len()`.
+pub fn (var w: Writer) write(buf: Bytes) -> Int ! Lz4Err {
+  if w.state == StreamState.ClosedState {
+    return Err(Lz4Err.WriterClosed)
+  }
+  if w.state == StreamState.ErrorState {
+    return Err(w.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if w.state == StreamState.NewState {
+    if let Err(e) = w.init_frame() {
+      return Err(w.fail(e))
+    }
+    w.state = StreamState.WriteState
+  } else if w.state != StreamState.WriteState {
+    return Err(w.fail(Lz4Err.InternalUnhandledState))
+  }
+
+  let zn = w.block_cap
+  var pos = 0
+  let total = buf.len()
+  while pos < total {
+    if w.pending.is_empty() && total - pos >= zn {
+      let chunk = buf[pos..pos + zn]
+      if let Err(e) = w.emit_block(chunk) {
+        return Err(w.fail(e))
+      }
+      pos += zn
+      continue
+    }
+    let space = zn - w.pending.len()
+    let avail = total - pos
+    let take = if avail < space { avail } else { space }
+    for i in 0..take {
+      w.pending.push(buf[pos + i])
+    }
+    pos += take
+    if w.pending.len() == zn {
+      let blk = Bytes.from_list(w.pending)
+      w.pending = List[UInt8].with_capacity(if zn < 65536 { zn } else { 65536 })
+      if let Err(e) = w.emit_block(blk) {
+        return Err(w.fail(e))
+      }
+    }
+  }
+  Ok(total)
+}
+
+/// Reads all bytes from `src` and writes them into `w`, returning the byte count read.
+pub fn (var w: Writer) read_from[R: ByteReader](var src: R) -> Int ! Lz4Err {
+  if w.state == StreamState.ClosedState {
+    return Err(Lz4Err.WriterClosed)
+  }
+  if w.state == StreamState.ErrorState {
+    return Err(w.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if w.state == StreamState.NewState {
+    if let Err(e) = w.init_frame() {
+      return Err(w.fail(e))
+    }
+    w.state = StreamState.WriteState
+  } else if w.state != StreamState.WriteState {
+    return Err(w.fail(Lz4Err.InternalUnhandledState))
+  }
+
+  let zn = w.block_cap
+  var total = 0
+  var stalls = 0
+  while true {
+    let want = zn - w.pending.len()
+    let chunk_res = src.read(want)
+    match chunk_res {
+      Err(e) => return Err(w.fail(e))
+      Ok(None) => return Ok(total)
+      Ok(Some(chunk)) => {
+        if chunk.is_empty() {
+          stalls += 1
+          if stalls > 1024 {
+            return Err(w.fail(Lz4Err.Io("lz4: reader made no progress")))
+          }
+          continue
+        }
+        stalls = 0
+        total += chunk.len()
+        if let Err(e) = w.write(chunk) {
+          return Err(e)
+        }
+      }
+    }
+  }
+  Ok(total)
+}
+
+/// Flushes any pending uncompressed block immediately to the sink.
+pub fn (var w: Writer) flush() -> () ! Lz4Err {
+  if w.state == StreamState.ClosedState {
+    return Ok(())
+  }
+  if w.state == StreamState.ErrorState {
+    return Err(w.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if w.state == StreamState.NewState {
+    if let Err(e) = w.init_frame() {
+      return Err(w.fail(e))
+    }
+    w.state = StreamState.WriteState
+  } else if w.state != StreamState.WriteState {
+    return Err(w.fail(Lz4Err.InternalUnhandledState))
+  }
+
+  if !w.pending.is_empty() {
+    let blk = Bytes.from_list(w.pending)
+    w.pending = List[UInt8].with_capacity(if w.block_cap < 65536 { w.block_cap } else { 65536 })
+    if let Err(e) = w.emit_block(blk) {
+      return Err(w.fail(e))
+    }
+  }
+  Ok(())
+}
+
+/// Flushes any remaining data and writes the frame end mark and optional content checksum.
+pub fn (var w: Writer) close() -> () ! Lz4Err {
+  if w.state == StreamState.ClosedState {
+    return Ok(())
+  }
+  w.flush()?
+  if !w.legacy {
+    if w.descriptor.flags.size() && w.content_written != w.descriptor.content_size {
+      return Err(w.fail(Lz4Err.InvalidContentSize))
+    }
+    var trailer = BytesBuilder.with_capacity(8)
+    trailer.write_le(0, 4)
+    if w.descriptor.flags.content_checksum() {
+      trailer.write_le(w.content_checksum.sum32(), 4)
+    }
+    if let Err(e) = w.emit_bytes(trailer.freeze()) {
+      return Err(w.fail(e))
+    }
+  }
+  w.state = StreamState.ClosedState
+  Ok(())
+}
+
+fn (var w: Writer) reset_keep_sink() {
+  w.state = StreamState.NewState
+  w.last_err = None
+  w.pending = []
+  w.content_checksum.reset()
+  w.content_written = 0
+}
+
+/// Resets `w` to write a fresh LZ4 frame into its internal buffer, preserving options.
+pub fn (var w: Writer) reset() {
+  w.sink = None
+  w.out.reset()
+  w.reset_keep_sink()
+}
+
+/// Resets `w` to write a fresh LZ4 frame into `dst`, preserving options.
+pub fn (var w: Writer) reset_to(dst: ByteWriter) {
+  w.sink = Some(dst)
+  w.out.reset()
+  w.reset_keep_sink()
+}
+
+// ---------------------------------------------------------------------------
+// Reader
+
+/// Streaming LZ4 frame decoder supporting standard, concatenated, skippable,
+/// legacy, linked-block, and dictionary-compressed frames.
+pub struct Reader {
+  state: StreamState
+  last_err: Lz4Err?
+  src: StreamSource
+  header: ParsedFrameHeader
+  block_max_size: Int
+  block_buf_cap: Int
+  cur_block: Bytes
+  cur_pos: Int
+  content_checksum: XXHZero
+  content_read: Int
+  cum: Int
+  window: Bytes
+  preset_dict: Bytes
+  expected_dict_id: Int
+  concurrency: Int
+  handler: (fn(Int) uses sync)?
+}
+
+/// Creates a new `Reader` decoding from `src`.
+pub fn new_reader(src: Bytes) -> Reader {
+  new_reader_from(new_bytes_reader(src))
+}
+
+/// Creates a new `Reader` decoding from any `ByteReader`.
+pub fn new_reader_from(src: ByteReader) -> Reader {
+  Reader{
+    state: StreamState.NewState,
+    last_err: None,
+    src: new_stream_source(src),
+    header: ParsedFrameHeader{
+      magic: 0,
+      is_legacy: false,
+      descriptor: FrameDescriptor{
+        flags: descriptor_flags(0),
+        content_size: 0,
+        dict_id: 0,
+        checksum: 0,
+      },
+    },
+    block_max_size: 0,
+    block_buf_cap: 0,
+    cur_block: b"",
+    cur_pos: 0,
+    content_checksum: new_xxh_zero(),
+    content_read: 0,
+    cum: 0,
+    window: b"",
+    preset_dict: b"",
+    expected_dict_id: 0,
+    concurrency: 1,
+    handler: None,
+  }
+}
+
+/// Returns the current lifecycle state of `r`.
+pub fn (r: Reader) stream_state() -> StreamState {
+  r.state
+}
+
+/// Returns the uncompressed content size declared by the current frame descriptor,
+/// or `0` if omitted or not yet parsed.
+pub fn (r: Reader) size() -> Int {
+  if (r.state == StreamState.ReadState || r.state == StreamState.ClosedState) && r.header.descriptor.flags.size() {
+    return r.header.descriptor.content_size
+  }
+  0
+}
+
+fn (var r: Reader) fail(err: Lz4Err) -> Lz4Err {
+  r.state = StreamState.ErrorState
+  r.last_err = Some(err)
+  err
+}
+
+/// Applies configuration `options` before reading starts (only valid in `NewState`).
+pub fn (var r: Reader) apply(options: List[Lz4Option]) -> () ! Lz4Err {
+  if r.state == StreamState.ErrorState {
+    return Err(r.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if r.state != StreamState.NewState {
+    return Err(r.fail(Lz4Err.OptionClosedOrError))
+  }
+  for opt in options {
+    if let Err(e) = r.apply_one(opt) {
+      return Err(r.fail(e))
+    }
+  }
+  Ok(())
+}
+
+fn (var r: Reader) apply_one(opt: Lz4Option) -> () ! Lz4Err {
+  match opt {
+    Concurrency(n) => {
+      r.concurrency = if n <= 0 { 1 } else { n }
+      Ok(())
+    }
+    OnBlockDone(handler) => {
+      r.handler = Some(handler)
+      Ok(())
+    }
+    Dictionary(dict) => {
+      r.preset_dict = dict
+      r.window = dict
+      Ok(())
+    }
+    DictionaryID(id) => {
+      r.expected_dict_id = id & MASK32
+      Ok(())
+    }
+    BlockSize(_) | BlockChecksum(_) | Checksum(_) | Size(_) | CompressionLevel(_) | Legacy(_) => Err(Lz4Err.OptionNotApplicable)
+  }
+}
+
+fn (var r: Reader) init_frame() -> Bool ! Lz4Err {
+  match parse_frame_header_from_source(r.src)? {
+    None => return Ok(false)
+    Some(hdr) => {
+      if !hdr.is_legacy && hdr.descriptor.flags.dict_id() {
+        if r.preset_dict.is_empty() {
+          return Err(Lz4Err.InvalidFrameDescriptor)
+        }
+        if r.expected_dict_id != 0 && hdr.descriptor.dict_id != r.expected_dict_id {
+          return Err(Lz4Err.InvalidFrameDescriptor)
+        }
+      }
+      r.header = hdr
+      r.content_checksum.reset()
+      r.content_read = 0
+      r.cum = 0
+      r.window = r.preset_dict
+      if hdr.is_legacy {
+        r.block_max_size = BLOCK_SIZE_8MB
+        r.block_buf_cap = LEGACY_BLOCK_BOUND
+      } else {
+        r.block_max_size = hdr.descriptor.flags.block_size_index().bytes()
+        r.block_buf_cap = r.block_max_size
+      }
+      Ok(true)
+    }
+  }
+}
+
+fn (var r: Reader) finish_frame() -> () ! Lz4Err {
+  if r.header.is_legacy {
+    return Ok(())
+  }
+  if r.header.descriptor.flags.content_checksum() {
+    let expected = r.src.read_u32_le_or_eof()? ?? return Err(Lz4Err.UnexpectedEof)
+    if r.content_checksum.sum32() != expected {
+      return Err(Lz4Err.InvalidFrameChecksum)
+    }
+  }
+  let cs = r.header.descriptor.content_size
+  if r.header.descriptor.flags.size() && cs != 0 && r.content_read != cs {
+    return Err(Lz4Err.InvalidContentSize)
+  }
+  Ok(())
+}
+
+// Reads and decodes the next non-empty block (across concatenated frames if needed).
+// Returns `Ok(false)` at clean EOF.
+fn (var r: Reader) next_block() -> Bool ! Lz4Err {
+  while true {
+    let hdr_opt = r.src.read_u32_le_or_eof()?
+    var x = 0
+    match hdr_opt {
+      None => {
+        if !r.header.is_legacy {
+          return Err(Lz4Err.UnexpectedEof)
+        }
+        r.finish_frame()?
+        return Ok(false)
+      }
+      Some(v) => x = v
+    }
+
+    var prefix_byte: Bytes = b""
+    if r.header.is_legacy {
+      while x == FRAME_MAGIC_LEGACY {
+        match r.src.read_u32_le_or_eof()? {
+          None => return Err(Lz4Err.UnexpectedEof)
+          Some(v2) => x = v2
+        }
+      }
+      if x == (r.cum & MASK32) {
+        match r.src.read_exact_or_clean_eof(1)? {
+          None => {
+            r.finish_frame()?
+            if !r.init_frame()? {
+              return Ok(false)
+            }
+            continue
+          }
+          Some(b1) => prefix_byte = b1
+        }
+      }
+    } else if x == 0 {
+      r.finish_frame()?
+      if !r.init_frame()? {
+        return Ok(false)
+      }
+      continue
+    }
+
+    let uncompressed = (x & 0x80000000) != 0
+    let blk_size = x & 0x7fffffff
+    if blk_size > r.block_buf_cap || blk_size < prefix_byte.len() {
+      return Err(Lz4Err.OptionInvalidBlockSize)
+    }
+    let rem_len = blk_size - prefix_byte.len()
+    let rest = if rem_len > 0 { r.src.read_exact(rem_len)? } else { b"" }
+    let blk_data = if prefix_byte.is_empty() { rest } else { prefix_byte + rest }
+
+    var expected_blk_sum = 0
+    if !r.header.is_legacy && r.header.descriptor.flags.block_checksum() {
+      expected_blk_sum = r.src.read_u32_le()?
+    }
+
+    var plain = b""
+    if uncompressed {
+      if blk_data.len() > r.block_max_size {
+        return Err(Lz4Err.InvalidSourceShortBuffer)
+      }
+      plain = blk_data
+    } else {
+      plain = uncompress_block(blk_data, r.block_max_size, r.window)?
+    }
+
+    if !r.header.is_legacy && r.header.descriptor.flags.block_checksum() {
+      if checksum_zero(blk_data) != expected_blk_sum {
+        return Err(Lz4Err.InvalidBlockChecksum)
+      }
+    }
+
+    if r.header.descriptor.flags.content_checksum() {
+      let _ = r.content_checksum.write(plain)
+    }
+    r.content_read = r.content_read.wrapping_add(plain.len())
+    r.cum = r.cum.wrapping_add(plain.len()) & MASK32
+    if !r.header.is_legacy && !r.header.descriptor.flags.block_independence() {
+      r.window = slide_window(r.window, plain)
+    }
+
+    if plain.is_empty() {
+      continue
+    }
+    r.cur_block = plain
+    r.cur_pos = 0
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+fn (var r: Reader) ensure_initialized() -> Bool ! Lz4Err {
+  if r.state == StreamState.ErrorState {
+    return Err(r.last_err ?? Lz4Err.InternalUnhandledState)
+  }
+  if r.state == StreamState.ClosedState {
+    return Ok(false)
+  }
+  if r.state == StreamState.NewState {
+    match r.init_frame() {
+      Err(e) => return Err(r.fail(e))
+      Ok(false) => {
+        r.state = StreamState.ClosedState
+        return Ok(false)
+      }
+      Ok(true) => r.state = StreamState.ReadState
+    }
+  } else if r.state != StreamState.ReadState {
+    return Err(r.fail(Lz4Err.InternalUnhandledState))
+  }
+  Ok(true)
+}
+
+/// Reads up to `max` uncompressed bytes from `r`, returning `None` at EOF.
+///
+/// Calling `read(0)` initializes and validates the frame header without consuming blocks.
+pub fn (var r: Reader) read(max: Int) -> Bytes? ! Lz4Err {
+  if !r.ensure_initialized()? {
+    return Ok(None)
+  }
+  if max <= 0 {
+    return Ok(Some(b""))
+  }
+
+  var out = BytesBuilder.with_capacity(if max < 65536 { max } else { 65536 })
+  while out.len() < max {
+    if r.cur_pos >= r.cur_block.len() {
+      match r.next_block() {
+        Err(e) => return Err(r.fail(e))
+        Ok(false) => {
+          r.state = StreamState.ClosedState
+          break
+        }
+        Ok(true) => {}
+      }
+    }
+    let avail = r.cur_block.len() - r.cur_pos
+    let need = max - out.len()
+    let take = if need < avail { need } else { avail }
+    out.write(r.cur_block[r.cur_pos..r.cur_pos + take])
+    r.cur_pos += take
+    if r.cur_pos >= r.cur_block.len() {
+      r.cur_block = b""
+      r.cur_pos = 0
+    }
+    if let Some(cb) = r.handler {
+      cb(take)
+    }
+  }
+  if out.len() == 0 {
+    return Ok(None)
+  }
+  Ok(Some(out.freeze()))
+}
+
+/// Reads and returns all remaining uncompressed bytes from `r`.
+pub fn (var r: Reader) read_all() -> Bytes ! Lz4Err {
+  var w = new_bytes_writer()
+  let _ = r.write_to(w)?
+  Ok(w.bytes())
+}
+
+/// Streams all remaining uncompressed data from `r` directly into `dst`, returning total bytes written.
+pub fn (var r: Reader) write_to[W: ByteWriter](var dst: W) -> Int ! Lz4Err {
+  if !r.ensure_initialized()? {
+    return Ok(0)
+  }
+  var total = 0
+  if r.cur_pos < r.cur_block.len() {
+    let rem = r.cur_block[r.cur_pos..]
+    let nw = dst.write(rem)
+    match nw {
+      Err(e) => return Err(r.fail(e))
+      Ok(n) => {
+        total += n
+        if n < rem.len() {
+          r.cur_pos += n
+          return Err(r.fail(Lz4Err.Io("lz4: short write")))
+        }
+        r.cur_block = b""
+        r.cur_pos = 0
+        if let Some(cb) = r.handler {
+          cb(n)
+        }
+      }
+    }
+  }
+
+  while true {
+    match r.next_block() {
+      Err(e) => return Err(r.fail(e))
+      Ok(false) => {
+        r.state = StreamState.ClosedState
+        return Ok(total)
+      }
+      Ok(true) => {
+        let blk = r.cur_block
+        r.cur_block = b""
+        r.cur_pos = 0
+        if let Some(cb) = r.handler {
+          cb(blk.len())
+        }
+        var off = 0
+        while off < blk.len() {
+          match dst.write(blk[off..]) {
+            Err(e) => return Err(r.fail(e))
+            Ok(n) => {
+              total += n
+              if n <= 0 {
+                return Err(r.fail(Lz4Err.Io("lz4: short write")))
+              }
+              off += n
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(total)
+}
+
+/// Resets `r` to decode a new stream from `src`, preserving `apply` options and `preset_dict`.
+pub fn (var r: Reader) reset(src: Bytes) {
+  r.reset_from(new_bytes_reader(src))
+}
+
+/// Resets `r` to decode a new stream from `src`, preserving `apply` options and `preset_dict`.
+pub fn (var r: Reader) reset_from(src: ByteReader) {
+  r.state = StreamState.NewState
+  r.last_err = None
+  r.src.reset(src)
+  r.cur_block = b""
+  r.cur_pos = 0
+  r.content_checksum.reset()
+  r.content_read = 0
+  r.cum = 0
+  r.window = r.preset_dict
+}
+
+// ---------------------------------------------------------------------------
+// CompressingReader
+
+enum CrState {
+  CrInitial
+  CrReading
+  CrFlushing
+  CrDone
+} derive Debug, Eq
+
+/// Pull-style streaming LZ4 frame encoder reading raw data from a `ByteReader`
+/// and yielding compressed LZ4 frame bytes via `read`.
+pub struct CompressingReader {
+  state: CrState
+  last_err: Lz4Err?
+  src: ByteReader
+  descriptor: FrameDescriptor
+  level: CompressionLevel
+  dict: Bytes
+  handler: (fn(Int) uses sync)?
+  out_buf: Bytes
+  out_pos: Int
+  content_checksum: XXHZero
+  content_written: Int
+  fast_comp: Compressor
+  hc_comp: CompressorHC
+  cc_comp: CompressorCCompat
+  chc_comp: CompressorCCompatHC
+  dict_comp: DictCompressor
+}
+
+/// Creates a new `CompressingReader` compressing `src`.
+pub fn new_compressing_reader(src: Bytes) -> CompressingReader {
+  new_compressing_reader_from(new_bytes_reader(src))
+}
+
+/// Creates a new `CompressingReader` reading raw data from `src`.
+pub fn new_compressing_reader_from(src: ByteReader) -> CompressingReader {
+  CompressingReader{
+    state: CrState.CrInitial,
+    last_err: None,
+    src: src,
+    descriptor: new_frame_descriptor(),
+    level: CompressionLevel.Fast,
+    dict: b"",
+    handler: None,
+    out_buf: b"",
+    out_pos: 0,
+    content_checksum: new_xxh_zero(),
+    content_written: 0,
+    fast_comp: new_compressor(),
+    hc_comp: new_compressor_hc(CompressionLevel.Level9),
+    cc_comp: new_compressor_ccompat(1),
+    chc_comp: new_compressor_ccompat_hc(CompressionLevel.CCompatLevel9),
+    dict_comp: new_dict_compressor(),
+  }
+}
+
+/// Applies configuration `options` before the first `read` (only valid in initial state).
+pub fn (var cr: CompressingReader) apply(options: List[Lz4Option]) -> () ! Lz4Err {
+  if cr.state != CrState.CrInitial {
+    return Err(Lz4Err.OptionClosedOrError)
+  }
+  cr.reset_from(cr.src)
+  for opt in options {
+    cr.apply_one(opt)?
+  }
+  Ok(())
+}
+
+fn (var cr: CompressingReader) apply_one(opt: Lz4Option) -> () ! Lz4Err {
+  match opt {
+    BlockSize(size) => {
+      if !size.index().is_valid() {
+        return Err(Lz4Err.OptionInvalidBlockSize)
+      }
+      cr.descriptor.flags.set_block_size_index(size.index())
+      Ok(())
+    }
+    BlockChecksum(enabled) => {
+      cr.descriptor.flags.set_block_checksum(enabled)
+      Ok(())
+    }
+    Checksum(enabled) => {
+      cr.descriptor.flags.set_content_checksum(enabled)
+      Ok(())
+    }
+    Size(content_size) => {
+      cr.descriptor.flags.set_size(content_size != 0)
+      cr.descriptor.content_size = content_size
+      Ok(())
+    }
+    CompressionLevel(level) => {
+      if !level.is_valid_stream_level() {
+        return Err(Lz4Err.OptionInvalidCompressionLevel)
+      }
+      if !cr.dict.is_empty() && !level.dict_ok() {
+        return Err(Lz4Err.OptionNotApplicable)
+      }
+      cr.level = level
+      Ok(())
+    }
+    OnBlockDone(handler) => {
+      cr.handler = Some(handler)
+      Ok(())
+    }
+    DictionaryID(id) => {
+      let masked = id & MASK32
+      cr.descriptor.flags.set_dict_id(masked != 0)
+      cr.descriptor.dict_id = masked
+      Ok(())
+    }
+    Dictionary(dict) => {
+      if !dict.is_empty() && !cr.level.dict_ok() {
+        return Err(Lz4Err.OptionNotApplicable)
+      }
+      cr.dict = dict
+      Ok(())
+    }
+    Concurrency(_) | Legacy(_) => Err(Lz4Err.OptionNotApplicable)
+  }
+}
+
+fn (var cr: CompressingReader) read_block_from_src(block_max: Int) -> (Bytes, Bool) ! Lz4Err {
+  var acc = BytesBuilder.with_capacity(if block_max < 65536 { block_max } else { 65536 })
+  var stalls = 0
+  while acc.len() < block_max {
+    let rem = block_max - acc.len()
+    match cr.src.read(rem)? {
+      None => return Ok((acc.freeze(), true))
+      Some(chunk) => {
+        if chunk.is_empty() {
+          stalls += 1
+          if stalls > 1024 {
+            return Err(Lz4Err.Io("lz4: reader made no progress"))
+          }
+          continue
+        }
+        stalls = 0
+        acc.write(chunk)
+      }
+    }
+  }
+  Ok((acc.freeze(), false))
+}
+
+fn (var cr: CompressingReader) append_output(bytes: Bytes) {
+  let prev = if cr.out_pos < cr.out_buf.len() { cr.out_buf[cr.out_pos..] } else { b"" }
+  cr.out_buf = prev + bytes
+  cr.out_pos = 0
+}
+
+/// Reads up to `max` bytes of the compressed LZ4 frame, returning `None` at EOF.
+pub fn (var cr: CompressingReader) read(max: Int) -> Bytes? ! Lz4Err {
+  if let Some(e) = cr.last_err {
+    return Err(e)
+  }
+  if max <= 0 {
+    return Ok(Some(b""))
+  }
+
+  let block_max = cr.descriptor.flags.block_size_index().bytes()
+  if cr.state == CrState.CrInitial {
+    if cr.descriptor.flags.dict_id() && cr.dict.is_empty() {
+      let e = Lz4Err.OptionNotApplicable
+      cr.last_err = Some(e)
+      cr.state = CrState.CrDone
+      return Err(e)
+    }
+    cr.content_checksum.reset()
+    cr.content_written = 0
+    cr.append_output(cr.descriptor.encode(FRAME_MAGIC))
+    cr.state = CrState.CrReading
+  }
+
+  while cr.out_buf.len() - cr.out_pos < max && cr.state == CrState.CrReading {
+    let (blk_src, hit_eof) = match cr.read_block_from_src(block_max) {
+      Ok(res) => res
+      Err(e) => {
+        cr.last_err = Some(e)
+        cr.state = CrState.CrDone
+        return Err(e)
+      }
+    }
+    if !blk_src.is_empty() {
+      if cr.descriptor.flags.content_checksum() {
+        let _ = cr.content_checksum.write(blk_src)
+      }
+      cr.content_written = cr.content_written.wrapping_add(blk_src.len())
+      let (size_word, payload, blk_sum) = compress_frame_block(
+        blk_src,
+        false,
+        cr.descriptor.flags.block_checksum(),
+        cr.level,
+        cr.dict,
+        cr.fast_comp,
+        cr.hc_comp,
+        cr.cc_comp,
+        cr.chc_comp,
+        cr.dict_comp,
+      )
+      var blk_out = BytesBuilder.with_capacity(payload.len() + 8)
+      blk_out.write_le(size_word, 4)
+      blk_out.write(payload)
+      if let Some(csum) = blk_sum {
+        blk_out.write_le(csum, 4)
+      }
+      cr.append_output(blk_out.freeze())
+      if let Some(cb) = cr.handler {
+        cb(payload.len())
+      }
+    }
+    if hit_eof {
+      if cr.descriptor.flags.size() && cr.content_written != cr.descriptor.content_size {
+        let e = Lz4Err.InvalidContentSize
+        cr.last_err = Some(e)
+        cr.state = CrState.CrDone
+        return Err(e)
+      }
+      var trailer = BytesBuilder.with_capacity(8)
+      trailer.write_le(0, 4)
+      if cr.descriptor.flags.content_checksum() {
+        trailer.write_le(cr.content_checksum.sum32(), 4)
+      }
+      cr.append_output(trailer.freeze())
+      cr.state = CrState.CrFlushing
+    }
+  }
+
+  let avail = cr.out_buf.len() - cr.out_pos
+  if avail > 0 {
+    let take = if max < avail { max } else { avail }
+    let chunk = cr.out_buf[cr.out_pos..cr.out_pos + take]
+    cr.out_pos += take
+    if cr.out_pos >= cr.out_buf.len() {
+      cr.out_buf = b""
+      cr.out_pos = 0
+    }
+    return Ok(Some(chunk))
+  }
+  cr.state = CrState.CrDone
+  Ok(None)
+}
+
+/// Reads the entire compressed LZ4 frame produced by `cr`.
+pub fn (var cr: CompressingReader) read_all() -> Bytes ! Lz4Err {
+  var out = BytesBuilder.new()
+  while let Some(chunk) = cr.read(65536)? {
+    out.write(chunk)
+  }
+  Ok(out.freeze())
+}
+
+/// Resets `cr` to compress `src`, preserving `apply` options.
+pub fn (var cr: CompressingReader) reset(src: Bytes) {
+  cr.reset_from(new_bytes_reader(src))
+}
+
+/// Resets `cr` to compress from `src`, preserving `apply` options.
+pub fn (var cr: CompressingReader) reset_from(src: ByteReader) {
+  cr.state = CrState.CrInitial
+  cr.last_err = None
+  cr.src = src
+  cr.out_buf = b""
+  cr.out_pos = 0
+  cr.content_checksum.reset()
+  cr.content_written = 0
+}
+
+// ---------------------------------------------------------------------------
+// One-shot convenience helpers
+
+/// Compresses `src` into an LZ4 frame using default options (`Fast`, `Block4Mb`, content checksum on).
+pub fn compress(src: Bytes) -> Bytes {
+  var w = new_writer()
+  match w.write(src) {
+    Err(_) => return b""
+    Ok(_) => {}
+  }
+  match w.close() {
+    Err(_) => return b""
+    Ok(_) => w.bytes()
+  }
+}
+
+/// Compresses `src` into an LZ4 frame configured by `options`.
+pub fn compress_with(src: Bytes, options: List[Lz4Option]) -> Bytes ! Lz4Err {
+  var w = new_writer()
+  w.apply(options)?
+  let _ = w.write(src)?
+  w.close()?
+  Ok(w.bytes())
+}
+
+/// Decompresses an LZ4 frame (or concatenated frames) `src`, optionally using `dict`.
+pub fn decompress(src: Bytes, dict: Bytes = b"") -> Bytes ! Lz4Err {
+  var r = new_reader(src)
+  if !dict.is_empty() {
+    r.apply([Lz4Option.Dictionary(dict)])?
+  }
+  r.read_all()
+}
+
+/// Decompresses an LZ4 frame (or concatenated frames) `src` configured by `options`.
+pub fn decompress_with(src: Bytes, options: List[Lz4Option]) -> Bytes ! Lz4Err {
+  var r = new_reader(src)
+  r.apply(options)?
+  r.read_all()
+}

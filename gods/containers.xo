@@ -1,0 +1,226 @@
+// Shared container, iterator, enumerable, comparator, and error abstractions
+// modeled after github.com/emirpasic/gods/v2.
+
+/// Errors produced by `gods` containers when invalid arguments or JSON inputs are given.
+pub enum GodsErr {
+  InvalidOrder(order: Int)
+  InvalidMaxSize(size: Int)
+  InvalidJson(msg: Str)
+  EmptyContainer
+}
+
+/// Returns a human-readable error message.
+pub fn (e: GodsErr) display() -> Str {
+  match e {
+    InvalidOrder(order: m) => "gods: invalid BTree order ${m}, should be at least 3"
+    InvalidMaxSize(size: s) => "gods: invalid CircularBuffer max_size ${s}, should be at least 1"
+    InvalidJson(msg: m) => "gods: invalid json: " + m
+    EmptyContainer => "gods: empty container"
+  }
+}
+
+/// Core container abstraction implemented by all data structures in `gods`.
+pub interface Container[T] {
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[T]
+  fn display(self) -> Str
+}
+
+/// Stateful forward iterator for indexable/ordered sequences.
+pub interface IteratorWithIndex[T] {
+  fn next(var self) -> Bool
+  fn value(self) -> T
+  fn index(self) -> Int
+  fn begin(var self)
+  fn first(var self) -> Bool
+  fn next_to(var self, f: fn(Int, T) -> Bool) -> Bool
+}
+
+/// Bidirectional stateful iterator for indexable/ordered sequences.
+pub interface ReverseIteratorWithIndex[T] {
+  fn next(var self) -> Bool
+  fn prev(var self) -> Bool
+  fn value(self) -> T
+  fn index(self) -> Int
+  fn begin(var self)
+  fn end(var self)
+  fn first(var self) -> Bool
+  fn last(var self) -> Bool
+  fn next_to(var self, f: fn(Int, T) -> Bool) -> Bool
+  fn prev_to(var self, f: fn(Int, T) -> Bool) -> Bool
+}
+
+/// Stateful forward iterator for key/value containers (maps and search trees).
+pub interface IteratorWithKey[K, V] {
+  fn next(var self) -> Bool
+  fn value(self) -> V
+  fn key(self) -> K
+  fn begin(var self)
+  fn first(var self) -> Bool
+  fn next_to(var self, f: fn(K, V) -> Bool) -> Bool
+}
+
+/// Bidirectional stateful iterator for ordered key/value containers.
+pub interface ReverseIteratorWithKey[K, V] {
+  fn next(var self) -> Bool
+  fn prev(var self) -> Bool
+  fn value(self) -> V
+  fn key(self) -> K
+  fn begin(var self)
+  fn end(var self)
+  fn first(var self) -> Bool
+  fn last(var self) -> Bool
+  fn next_to(var self, f: fn(K, V) -> Bool) -> Bool
+  fn prev_to(var self, f: fn(K, V) -> Bool) -> Bool
+}
+
+/// Functional operations over index-addressed containers.
+pub interface EnumerableWithIndex[T] {
+  fn each(self, f: fn(Int, T))
+  fn any(self, f: fn(Int, T) -> Bool) -> Bool
+  fn all(self, f: fn(Int, T) -> Bool) -> Bool
+  fn find(self, f: fn(Int, T) -> Bool) -> (Int, T)?
+}
+
+/// Functional operations over key/value containers.
+pub interface EnumerableWithKey[K, V] {
+  fn each(self, f: fn(K, V))
+  fn any(self, f: fn(K, V) -> Bool) -> Bool
+  fn all(self, f: fn(K, V) -> Bool) -> Bool
+  fn find(self, f: fn(K, V) -> Bool) -> (K, V)?
+}
+
+/// Abstract ordered list interface.
+pub interface ListContainer[T: Eq] {
+  fn get(self, index: Int) -> T?
+  fn remove(var self, index: Int)
+  fn add(var self, values: List[T])
+  fn contains(self, values: List[T]) -> Bool
+  fn sort(var self, cmp: fn(T, T) -> Ordering)
+  fn swap(var self, i: Int, j: Int)
+  fn insert(var self, index: Int, values: List[T])
+  fn set(var self, index: Int, value: T)
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[T]
+  fn display(self) -> Str
+}
+
+/// Abstract LIFO stack interface.
+pub interface Stack[T] {
+  fn push(var self, value: T)
+  fn pop(var self) -> T?
+  fn peek(self) -> T?
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[T]
+  fn display(self) -> Str
+}
+
+/// Abstract FIFO or priority queue interface.
+pub interface Queue[T] {
+  fn enqueue(var self, value: T)
+  fn dequeue(var self) -> T?
+  fn peek(self) -> T?
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[T]
+  fn display(self) -> Str
+}
+
+/// Abstract unique-element set interface.
+pub interface SetContainer[T] {
+  fn add(var self, elements: List[T])
+  fn remove(var self, elements: List[T])
+  fn contains(self, elements: List[T]) -> Bool
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[T]
+  fn display(self) -> Str
+}
+
+/// Abstract associative map interface.
+pub interface MapContainer[K, V] {
+  fn put(var self, key: K, value: V)
+  fn get(self, key: K) -> V?
+  fn remove(var self, key: K)
+  fn keys(self) -> List[K]
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[V]
+  fn display(self) -> Str
+}
+
+/// Abstract bidirectional one-to-one map interface.
+pub interface BidiMap[K, V] {
+  fn get_key(self, value: V) -> K?
+  fn put(var self, key: K, value: V)
+  fn get(self, key: K) -> V?
+  fn remove(var self, key: K)
+  fn keys(self) -> List[K]
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[V]
+  fn display(self) -> Str
+}
+
+/// Abstract tree container interface.
+pub interface TreeContainer[V] {
+  fn empty(self) -> Bool
+  fn size(self) -> Int
+  fn clear(var self)
+  fn values(self) -> List[V]
+  fn display(self) -> Str
+}
+
+/// Standard comparator for any `Ord` type.
+pub fn ord_cmp[T: Ord](a: T, b: T) -> Ordering { a.cmp(b) }
+
+/// Standard comparator for `Int`.
+pub fn int_cmp(a: Int, b: Int) -> Ordering { a.cmp(b) }
+
+/// Standard comparator for `Str`.
+pub fn str_cmp(a: Str, b: Str) -> Ordering { a.cmp(b) }
+
+/// Standard comparator for `Float`.
+pub fn float_cmp(a: Float, b: Float) -> Ordering { a.cmp(b) }
+
+/// Standard comparator for `Time`.
+pub fn time_cmp(a: Time, b: Time) -> Ordering { a.cmp(b) }
+
+/// Reverses any comparator (`Ordering.Less` <-> `Ordering.Greater`).
+pub fn reverse_cmp[T](cmp: fn(T, T) -> Ordering) -> fn(T, T) -> Ordering {
+  fn(a: T, b: T) -> Ordering { cmp(b, a) }
+}
+
+/// Returns sorted values from a container whose elements implement `Ord`.
+pub fn get_sorted_values[T: Ord](c: Container[T]) -> List[T] {
+  c.values().sort()
+}
+
+/// Returns sorted values from a container using a custom comparator.
+pub fn get_sorted_values_with[T](c: Container[T], cmp: fn(T, T) -> Ordering) -> List[T] {
+  c.values().sort_with(cmp)
+}
+
+/// Joins element debug strings with `", "` for container `display()`.
+fn join_display_values[T](xs: List[T]) -> Str {
+  var sb = StrBuilder.new()
+  var i = 0
+  while i < xs.len() {
+    if i > 0 {
+      sb.write(", ")
+    }
+    sb.write(xs[i].debug())
+    i += 1
+  }
+  sb.freeze()
+}

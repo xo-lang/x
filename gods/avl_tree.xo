@@ -1,0 +1,685 @@
+// Arena-indexed AVL self-balancing binary search tree (`AVLTree[K, V]`) with
+// zero RC cycles, bidirectional iterator, enumerable helpers, and JSON codecs.
+
+use std/json
+
+struct AvlSlot[K, V] {
+  entry: (K, V)?
+  left: Int
+  right: Int
+  parent: Int
+  balance: Int
+}
+
+/// Self-balancing AVL binary search tree (`-1 <= balance <= 1`) ordered by key comparator.
+/// Uses an integer-indexed flat arena so parent links never create RC cycles.
+pub struct AVLTree[K, V] {
+  nodes: List[AvlSlot[K, V]]
+  free: List[Int]
+  root: Int
+  len: Int
+  cmp: fn(K, K) -> Ordering
+}
+
+enum AvlIterPos {
+  Begin
+  Between
+  End
+}
+
+/// Stateful bidirectional in-order iterator over `AVLTree[K, V]`.
+pub struct AvlIterator[K, V] {
+  tree: AVLTree[K, V]
+  node_idx: Int
+  pos: AvlIterPos
+}
+
+/// Creates an empty `AVLTree[K, V]` using the natural `Ord` comparator on `K`.
+pub fn avl_tree[K: Ord, V]() -> AVLTree[K, V] {
+  AVLTree[K, V]{nodes: [], free: [], root: -1, len: 0, cmp: fn(a: K, b: K) -> Ordering { a.cmp(b) }}
+}
+
+/// Creates an empty `AVLTree[K, V]` using custom comparator `cmp`.
+pub fn avl_tree_with[K, V](cmp: fn(K, K) -> Ordering) -> AVLTree[K, V] {
+  AVLTree[K, V]{nodes: [], free: [], root: -1, len: 0, cmp: cmp}
+}
+
+fn (var self: AVLTree[K, V]) alloc_node(key: K, value: V, parent: Int) -> Int {
+  let slot = AvlSlot[K, V]{
+    entry: Some((key, value)),
+    left: -1,
+    right: -1,
+    parent: parent,
+    balance: 0,
+  }
+  if !self.free.is_empty() {
+    let idx = self.free.pop().or_fault("empty free list")
+    self.nodes[idx] = slot
+    return idx
+  }
+  let idx = self.nodes.len()
+  self.nodes.push(slot)
+  idx
+}
+
+fn (var self: AVLTree[K, V]) free_node(idx: Int) {
+  self.nodes[idx] = AvlSlot[K, V]{
+    entry: None,
+    left: -1,
+    right: -1,
+    parent: -1,
+    balance: 0,
+  }
+  self.free.push(idx)
+}
+
+fn (self: AVLTree[K, V]) node_entry(idx: Int) -> (K, V) {
+  self.nodes[idx].entry.or_fault("dangling AVLTree arena node")
+}
+
+fn (self: AVLTree[K, V]) node_key(idx: Int) -> K {
+  let (k, _) = self.node_entry(idx)
+  k
+}
+
+fn (self: AVLTree[K, V]) child(idx: Int, side: Int) -> Int {
+  if side == 0 { self.nodes[idx].left } else { self.nodes[idx].right }
+}
+
+fn (var self: AVLTree[K, V]) set_child(idx: Int, side: Int, ch: Int) {
+  if side == 0 {
+    self.nodes[idx].left = ch
+  } else {
+    self.nodes[idx].right = ch
+  }
+}
+
+fn (var self: AVLTree[K, V]) rotate(c: Int, s: Int) -> Int {
+  let a = (c + 1) / 2
+  let opp = 1 - a
+  let r = self.child(s, a)
+  let r_opp = self.child(r, opp)
+  self.set_child(s, a, r_opp)
+  if r_opp >= 0 {
+    self.nodes[r_opp].parent = s
+  }
+  self.set_child(r, opp, s)
+  self.nodes[r].parent = self.nodes[s].parent
+  self.nodes[s].parent = r
+  r
+}
+
+fn (var self: AVLTree[K, V]) single_rot(c: Int, s: Int) -> Int {
+  self.nodes[s].balance = 0
+  let r = self.rotate(c, s)
+  self.nodes[r].balance = 0
+  r
+}
+
+fn (var self: AVLTree[K, V]) double_rot(c: Int, s: Int) -> Int {
+  let a = (c + 1) / 2
+  let r = self.child(s, a)
+  let new_r = self.rotate(0 - c, r)
+  self.set_child(s, a, new_r)
+  let p = self.rotate(c, s)
+  let pb = self.nodes[p].balance
+  if pb == c {
+    self.nodes[s].balance = 0 - c
+    self.nodes[r].balance = 0
+  } else if pb == 0 - c {
+    self.nodes[s].balance = 0
+    self.nodes[r].balance = c
+  } else {
+    self.nodes[s].balance = 0
+    self.nodes[r].balance = 0
+  }
+  self.nodes[p].balance = 0
+  p
+}
+
+fn (var self: AVLTree[K, V]) put_fix(c: Int, s: Int) -> (Int, Bool) {
+  if self.nodes[s].balance == 0 {
+    self.nodes[s].balance = c
+    return (s, true)
+  }
+  if self.nodes[s].balance == 0 - c {
+    self.nodes[s].balance = 0
+    return (s, false)
+  }
+  let a = (c + 1) / 2
+  let ch = self.child(s, a)
+  let rotated = if self.nodes[ch].balance == c {
+    self.single_rot(c, s)
+  } else {
+    self.double_rot(c, s)
+  }
+  (rotated, false)
+}
+
+fn (var self: AVLTree[K, V]) remove_fix(c: Int, s: Int) -> (Int, Bool) {
+  if self.nodes[s].balance == 0 {
+    self.nodes[s].balance = c
+    return (s, false)
+  }
+  if self.nodes[s].balance == 0 - c {
+    self.nodes[s].balance = 0
+    return (s, true)
+  }
+  let a = (c + 1) / 2
+  let ch = self.child(s, a)
+  if self.nodes[ch].balance == 0 {
+    let rotated = self.rotate(c, s)
+    self.nodes[rotated].balance = 0 - c
+    return (rotated, false)
+  }
+  let rotated = if self.nodes[ch].balance == c {
+    self.single_rot(c, s)
+  } else {
+    self.double_rot(c, s)
+  }
+  (rotated, true)
+}
+
+fn (var self: AVLTree[K, V]) put_at(q: Int, parent: Int, key: K, value: V) -> (Int, Bool) {
+  if q < 0 {
+    self.len += 1
+    let idx = self.alloc_node(key, value, parent)
+    return (idx, true)
+  }
+  let k = self.node_key(q)
+  let dir = match self.cmp(key, k) {
+    Equal => {
+      self.nodes[q].entry = Some((key, value))
+      return (q, false)
+    }
+    Less => -1
+    Greater => 1
+  }
+  let side = (dir + 1) / 2
+  let (new_child, fix) = self.put_at(self.child(q, side), q, key, value)
+  self.set_child(q, side, new_child)
+  if new_child >= 0 {
+    self.nodes[new_child].parent = q
+  }
+  if fix {
+    return self.put_fix(dir, q)
+  }
+  (q, false)
+}
+
+fn (var self: AVLTree[K, V]) remove_min(q: Int) -> ((K, V), Int, Bool) {
+  let l = self.nodes[q].left
+  if l < 0 {
+    let entry = self.node_entry(q)
+    let r = self.nodes[q].right
+    if r >= 0 {
+      self.nodes[r].parent = self.nodes[q].parent
+    }
+    self.free_node(q)
+    return (entry, r, true)
+  }
+  let (min_entry, new_left, fix) = self.remove_min(l)
+  self.nodes[q].left = new_left
+  if new_left >= 0 {
+    self.nodes[new_left].parent = q
+  }
+  if fix {
+    let (rotated, next_fix) = self.remove_fix(1, q)
+    return (min_entry, rotated, next_fix)
+  }
+  (min_entry, q, false)
+}
+
+fn (var self: AVLTree[K, V]) remove_at(q: Int, key: K) -> (Int, Bool) {
+  if q < 0 {
+    return (-1, false)
+  }
+  let k = self.node_key(q)
+  match self.cmp(key, k) {
+    Equal => {
+      self.len -= 1
+      let r = self.nodes[q].right
+      if r < 0 {
+        let l = self.nodes[q].left
+        if l >= 0 {
+          self.nodes[l].parent = self.nodes[q].parent
+        }
+        self.free_node(q)
+        return (l, true)
+      }
+      let (min_entry, new_right, fix) = self.remove_min(r)
+      self.nodes[q].entry = Some(min_entry)
+      self.nodes[q].right = new_right
+      if new_right >= 0 {
+        self.nodes[new_right].parent = q
+      }
+      if fix {
+        return self.remove_fix(-1, q)
+      }
+      return (q, false)
+    }
+    Less => {
+      let (new_left, fix) = self.remove_at(self.nodes[q].left, key)
+      self.nodes[q].left = new_left
+      if new_left >= 0 {
+        self.nodes[new_left].parent = q
+      }
+      if fix {
+        return self.remove_fix(1, q)
+      }
+      return (q, false)
+    }
+    Greater => {
+      let (new_right, fix) = self.remove_at(self.nodes[q].right, key)
+      self.nodes[q].right = new_right
+      if new_right >= 0 {
+        self.nodes[new_right].parent = q
+      }
+      if fix {
+        return self.remove_fix(-1, q)
+      }
+      return (q, false)
+    }
+  }
+}
+
+/// Inserts or updates `key` -> `value` in the tree.
+pub fn (var self: AVLTree[K, V]) put(key: K, value: V) {
+  let (new_root, _) = self.put_at(self.root, -1, key, value)
+  self.root = new_root
+  if self.root >= 0 {
+    self.nodes[self.root].parent = -1
+  }
+}
+
+fn (self: AVLTree[K, V]) lookup_idx(key: K) -> Int {
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return cur
+      Less => cur = self.nodes[cur].left
+      Greater => cur = self.nodes[cur].right
+    }
+  }
+  -1
+}
+
+/// Returns the value associated with `key`, or `None` if absent.
+pub fn (self: AVLTree[K, V]) get(key: K) -> V? {
+  let idx = self.lookup_idx(key)
+  if idx < 0 {
+    return None
+  }
+  let (_, v) = self.node_entry(idx)
+  Some(v)
+}
+
+/// Removes `key` from the tree if present.
+pub fn (var self: AVLTree[K, V]) remove(key: K) {
+  let (new_root, _) = self.remove_at(self.root, key)
+  self.root = new_root
+  if self.root >= 0 {
+    self.nodes[self.root].parent = -1
+  }
+}
+
+/// Returns `true` if empty.
+pub fn (self: AVLTree[K, V]) empty() -> Bool { self.len == 0 }
+
+/// Returns the number of entries in the tree.
+pub fn (self: AVLTree[K, V]) size() -> Int { self.len }
+
+/// Removes all entries from the tree.
+pub fn (var self: AVLTree[K, V]) clear() {
+  self.nodes = []
+  self.free = []
+  self.root = -1
+  self.len = 0
+}
+
+fn (self: AVLTree[K, V]) bottom_idx(side: Int) -> Int {
+  var cur = self.root
+  var prev = -1
+  while cur >= 0 {
+    prev = cur
+    cur = self.child(cur, side)
+  }
+  prev
+}
+
+/// Returns the minimum `(key, value)` entry, or `None` if empty.
+pub fn (self: AVLTree[K, V]) left() -> (K, V)? {
+  let idx = self.bottom_idx(0)
+  if idx < 0 { None } else { self.nodes[idx].entry }
+}
+
+/// Returns the maximum `(key, value)` entry, or `None` if empty.
+pub fn (self: AVLTree[K, V]) right() -> (K, V)? {
+  let idx = self.bottom_idx(1)
+  if idx < 0 { None } else { self.nodes[idx].entry }
+}
+
+/// Returns the greatest entry with `entry.key <= key`, or `None`.
+pub fn (self: AVLTree[K, V]) floor(key: K) -> (K, V)? {
+  var best = -1
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return self.nodes[cur].entry
+      Less => cur = self.nodes[cur].left
+      Greater => {
+        best = cur
+        cur = self.nodes[cur].right
+      }
+    }
+  }
+  if best < 0 { None } else { self.nodes[best].entry }
+}
+
+/// Returns the smallest entry with `entry.key >= key`, or `None`.
+pub fn (self: AVLTree[K, V]) ceiling(key: K) -> (K, V)? {
+  var best = -1
+  var cur = self.root
+  while cur >= 0 {
+    let k = self.node_key(cur)
+    match self.cmp(key, k) {
+      Equal => return self.nodes[cur].entry
+      Less => {
+        best = cur
+        cur = self.nodes[cur].left
+      }
+      Greater => cur = self.nodes[cur].right
+    }
+  }
+  if best < 0 { None } else { self.nodes[best].entry }
+}
+
+/// Returns all keys in ascending order.
+pub fn (self: AVLTree[K, V]) keys() -> List[K] {
+  var out = List[K].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.key())
+  }
+  out
+}
+
+/// Returns all values in ascending key order.
+pub fn (self: AVLTree[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.len)
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.value())
+  }
+  out
+}
+
+fn (self: AVLTree[K, V]) render_node(idx: Int, prefix: Str, is_tail: Bool, var sb: StrBuilder) {
+  let r = self.nodes[idx].right
+  if r >= 0 {
+    let next_prefix = prefix + (if is_tail { "│   " } else { "    " })
+    self.render_node(r, next_prefix, false, sb)
+  }
+  sb.write(prefix)
+  sb.write(if is_tail { "└── " } else { "┌── " })
+  sb.write(self.node_key(idx).debug())
+  sb.write("\n")
+  let l = self.nodes[idx].left
+  if l >= 0 {
+    let next_prefix = prefix + (if is_tail { "    " } else { "│   " })
+    self.render_node(l, next_prefix, true, sb)
+  }
+}
+
+/// Returns a tree-formatted string representation matching `gods`.
+pub fn (self: AVLTree[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("AVLTree\n")
+  if self.root >= 0 {
+    self.render_node(self.root, "", true, sb)
+  }
+  sb.freeze()
+}
+
+/// Verifies AVL balance invariants, BST ordering, parent links, and size.
+pub fn (self: AVLTree[K, V]) verify_invariants() -> Bool {
+  if self.root < 0 {
+    return self.len == 0
+  }
+  if self.nodes[self.root].parent != -1 {
+    return false
+  }
+  let ks = self.keys()
+  if ks.len() != self.len {
+    return false
+  }
+  var i = 1
+  while i < ks.len() {
+    if self.cmp(ks[i - 1], ks[i]) != Ordering.Less {
+      return false
+    }
+    i += 1
+  }
+  let (ok, _h) = self.check_subtree(self.root, -1)
+  ok
+}
+
+fn (self: AVLTree[K, V]) check_subtree(idx: Int, expected_parent: Int) -> (Bool, Int) {
+  if idx < 0 {
+    return (true, 0)
+  }
+  let n = self.nodes[idx]
+  if n.parent != expected_parent || n.entry.is_none() {
+    return (false, 0)
+  }
+  let (ok_l, hl) = self.check_subtree(n.left, idx)
+  let (ok_r, hr) = self.check_subtree(n.right, idx)
+  if !ok_l || !ok_r {
+    return (false, 0)
+  }
+  let diff = hr - hl
+  if diff < -1 || diff > 1 || diff != n.balance {
+    return (false, 0)
+  }
+  let h = (if hl > hr { hl } else { hr }) + 1
+  (true, h)
+}
+
+/// Encodes `AVLTree[Str, V]` as a JSON object sorted by keys.
+pub fn avl_tree_to_json[V: Json](tree: AVLTree[Str, V]) -> Bytes {
+  var bb = BytesBuilder.new()
+  bb.write_byte(UInt8('{'))
+  var it = tree.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      bb.write_byte(UInt8(','))
+    }
+    first = false
+    bb.write(json.encode(it.key()))
+    bb.write_byte(UInt8(':'))
+    bb.write(json.encode(it.value()))
+  }
+  bb.write_byte(UInt8('}'))
+  bb.freeze()
+}
+
+/// Decodes a JSON object into an `AVLTree[Str, V]`.
+pub fn avl_tree_from_json[V: Json](data: Bytes) -> AVLTree[Str, V] ! GodsErr {
+  let items = json.decode[Map[Str, V]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var tree = avl_tree[Str, V]()
+  for (k, v) in items.entries() {
+    tree.put(k, v)
+  }
+  tree
+}
+
+// --- EnumerableWithKey ---
+
+/// Calls `f(key, value)` in ascending key order.
+pub fn (self: AVLTree[K, V]) each[fx: Effects](f: fn(K, V) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.key(), it.value())
+  }
+}
+
+/// Returns `true` if `f(key, value)` is `true` for at least one entry.
+pub fn (self: AVLTree[K, V]) any[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(key, value)` is `true` for all entries.
+pub fn (self: AVLTree[K, V]) all[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.key(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns the first `(key, value)` entry matching `f`, or `None`.
+pub fn (self: AVLTree[K, V]) find[fx: Effects](f: fn(K, V) -> Bool uses fx) -> (K, V)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let k = it.key()
+    let v = it.value()
+    if f(k, v) {
+      return Some((k, v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional in-order iterator starting before the smallest key.
+pub fn (self: AVLTree[K, V]) iterator() -> AvlIterator[K, V] {
+  AvlIterator[K, V]{tree: self, node_idx: -1, pos: AvlIterPos.Begin}
+}
+
+fn (self: AVLTree[K, V]) walk1(start_idx: Int, dir: Int) -> Int {
+  if start_idx < 0 {
+    return -1
+  }
+  let ch = self.child(start_idx, dir)
+  if ch >= 0 {
+    var cur = ch
+    let opp = 1 - dir
+    while self.child(cur, opp) >= 0 {
+      cur = self.child(cur, opp)
+    }
+    return cur
+  }
+  var cur = start_idx
+  var p = self.nodes[cur].parent
+  while p >= 0 && self.child(p, dir) == cur {
+    cur = p
+    p = self.nodes[p].parent
+  }
+  p
+}
+
+/// Advances to the next element in ascending order.
+pub fn (var it: AvlIterator[K, V]) next() -> Bool {
+  match it.pos {
+    Begin => {
+      it.pos = AvlIterPos.Between
+      it.node_idx = it.tree.bottom_idx(0)
+    }
+    Between => {
+      it.node_idx = it.tree.walk1(it.node_idx, 1)
+    }
+    End => return false
+  }
+  if it.node_idx < 0 {
+    it.pos = AvlIterPos.End
+    return false
+  }
+  true
+}
+
+/// Moves backward to the previous element in descending order.
+pub fn (var it: AvlIterator[K, V]) prev() -> Bool {
+  match it.pos {
+    End => {
+      it.pos = AvlIterPos.Between
+      it.node_idx = it.tree.bottom_idx(1)
+    }
+    Between => {
+      it.node_idx = it.tree.walk1(it.node_idx, 0)
+    }
+    Begin => return false
+  }
+  if it.node_idx < 0 {
+    it.pos = AvlIterPos.Begin
+    return false
+  }
+  true
+}
+
+/// Returns current key.
+pub fn (it: AvlIterator[K, V]) key() -> K {
+  let (k, _) = it.tree.node_entry(it.node_idx)
+  k
+}
+
+/// Returns current value.
+pub fn (it: AvlIterator[K, V]) value() -> V {
+  let (_, v) = it.tree.node_entry(it.node_idx)
+  v
+}
+
+/// Resets iterator to one-before-first.
+pub fn (var it: AvlIterator[K, V]) begin() {
+  it.node_idx = -1
+  it.pos = AvlIterPos.Begin
+}
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: AvlIterator[K, V]) end() {
+  it.node_idx = -1
+  it.pos = AvlIterPos.End
+}
+
+/// Moves to first element.
+pub fn (var it: AvlIterator[K, V]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element.
+pub fn (var it: AvlIterator[K, V]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(key, value)` returns `true`.
+pub fn (var it: AvlIterator[K, V]) next_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(key, value)` returns `true`.
+pub fn (var it: AvlIterator[K, V]) prev_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}

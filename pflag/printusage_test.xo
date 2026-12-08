@@ -1,0 +1,225 @@
+struct CustomIntValue {
+  val: Var[Int]
+}
+
+fn (c: CustomIntValue) string() -> Str { "${c.val.get()}" }
+
+fn (var c: CustomIntValue) set(s: Str) -> () ! Str {
+  let v = Int.parse_base(s, 0).or_err("must be integer")?
+  c.val.set(v)
+  Ok(())
+}
+
+fn (c: CustomIntValue) kind() -> Str { "custom" }
+
+struct CustomBoolFlagValue {
+  val: Var[Bool]
+}
+
+fn (c: CustomBoolFlagValue) string() -> Str { "${c.val.get()}" }
+
+fn (var c: CustomBoolFlagValue) set(s: Str) -> () ! Str {
+  let v = Bool.parse(s).or_err("must be true or false")?
+  c.val.set(v)
+  Ok(())
+}
+
+fn (c: CustomBoolFlagValue) kind() -> Str { "custom-bool" }
+
+fn (c: CustomBoolFlagValue) is_bool_flag() -> Bool { true }
+
+struct EmptyDefBoolFlagValue {
+  val: Str = ""
+}
+
+fn (e: EmptyDefBoolFlagValue) string() -> Str { e.val }
+fn (var e: EmptyDefBoolFlagValue) set(s: Str) -> () ! Str {
+  e.val = s
+  Ok(())
+}
+fn (e: EmptyDefBoolFlagValue) kind() -> Str { "custom-bool" }
+fn (e: EmptyDefBoolFlagValue) is_bool_flag() -> Bool { true }
+
+fn setup_usage_set1() -> FlagSet {
+  var f = new_flag_set("test", ErrorHandling.ExitOnError)
+  let _ = f.bool("long-form", false, "Some description")
+  let _ = f.bool("long-form2", false, "Some description\n  with multiline")
+  let _ = f.bool_p("long-name", "s", false, "Some description")
+  let _ = f.bool_p("long-name2", "t", false, "Some description with\n  multiline")
+  f
+}
+
+test "PrintDefaults alignment and multiline indentation" {
+  let f = setup_usage_set1()
+  f.print_defaults()
+  let expected = [
+    "      --long-form[=true|false]    Some description",
+    "      --long-form2[=true|false]   Some description",
+    "                                    with multiline",
+    "  -s, --long-name[=true|false]    Some description",
+    "  -t, --long-name2[=true|false]   Some description with",
+    "                                    multiline",
+    "",
+  ].join("\n")
+  expect(f.output_text()) == expected
+}
+
+test "FlagUsagesWrapped at 80 columns" {
+  var f = setup_usage_set1()
+  let _ = f.string_p("some-very-long-arg", "l", "test", "Some very long description having break the limit")
+  let _ = f.string_p("other-very-long-arg", "o", "long-default-value", "Some very long description having break the limit")
+  let _ = f.string("some-very-long-arg2", "very long default value", "Some very long description\nwith line break\nmultiple")
+
+  let expected = [
+    "      --long-form[=true|false]       Some description",
+    "      --long-form2[=true|false]      Some description",
+    "                                       with multiline",
+    "  -s, --long-name[=true|false]       Some description",
+    "  -t, --long-name2[=true|false]      Some description with",
+    "                                       multiline",
+    "  -o, --other-very-long-arg string   Some very long description having",
+    "                                     break the limit (default",
+    "                                     \"long-default-value\")",
+    "  -l, --some-very-long-arg string    Some very long description having",
+    "                                     break the limit (default \"test\")",
+    "      --some-very-long-arg2 string   Some very long description",
+    "                                     with line break",
+    "                                     multiple (default \"very long default",
+    "                                     value\")",
+    "",
+  ].join("\n")
+  expect(f.flag_usages_wrapped(80)) == expected
+}
+
+test "FlagUsagesWrapped continues after over-wide unbreakable word" {
+  var f = new_flag_set("example")
+  let _ = f.string("mount", "", "a mount specification e.g. 'type=bind,source=/opt,destination=/hostopt'. The rest of this description is never wrapped.")
+  let want = [
+    "      --mount string   a mount specification e.g.",
+    "                       'type=bind,source=/opt,destination=/hostopt'.",
+    "                       The rest of this description is",
+    "                       never wrapped.",
+    "",
+  ].join("\n")
+  expect(f.flag_usages_wrapped(60)) == want
+}
+
+test "FlagUsagesWrapped too narrow keeps multiline indent" {
+  var f = new_flag_set("example")
+  let _ = f.string("name", "", "first line\nsecond line")
+  let want = f.flag_usages_wrapped(0)
+  expect(f.flag_usages_wrapped(20)) == want
+}
+
+test "PrintDefaults full reference output across all types" {
+  var fs = new_flag_set("print defaults test")
+  let _ = fs.bool("A", false, "for bootstrapping, allow 'any' type")
+  let _ = fs.bool("Alongflagname", false, "disable bounds checking")
+  let _ = fs.bool_p("CCC", "C", true, "a boolean defaulting to true")
+  let _ = fs.string("D", "", "set relative `path` for local imports")
+  let _ = fs.float64("F", 2.7, "a non-zero `number`")
+  let _ = fs.float64("G", 0.0, "a float that defaults to zero")
+  let _ = fs.int("N", 27, "a non-zero int")
+  let _ = fs.int_slice("Ints", [], "int slice with zero default")
+  let _ = fs.ip("IP", None, "IP address with no default")
+  let _ = fs.ip_mask("IPMask", None, "Netmask address with no default")
+  let _ = fs.ip_net("IPNet", None, "IP network with no default")
+  let _ = fs.int("Z", 0, "an int that defaults to zero")
+  let _ = fs.duration("maxT", 0s, "set `timeout` for dial")
+  let _ = fs.string("ND1", "foo", "a string with NoOptDefVal")
+  fs.set_no_opt_def_val("ND1", "bar")?
+  let _ = fs.int("ND2", 1234, "a `num` with NoOptDefVal")
+  fs.set_no_opt_def_val("ND2", "4321")?
+  let _ = fs.int_p("EEE", "E", 4321, "a `num` with NoOptDefVal")
+  fs.set_no_opt_def_val("EEE", "1234")?
+  let _ = fs.string_slice("StringSlice", [], "string slice with zero default")
+  let _ = fs.string_array("StringArray", [], "string array with zero default")
+  let _ = fs.count_p("verbose", "v", "verbosity")
+
+  fs.var_flag(CustomIntValue{val: new_var(0)}, "custom", "custom Value implementation")
+  fs.var_p(CustomIntValue{val: new_var(10)}, "customP", "", "a VarP with default")
+  fs.var_flag(CustomIntValue{val: new_var(0)}, "custom-with-val", "custom value which has been set from command line while help is shown")
+  fs.parse(["--custom-with-val", "3"])?
+
+  let expected = [
+    "      --A[=true|false]               for bootstrapping, allow 'any' type",
+    "      --Alongflagname[=true|false]   disable bounds checking",
+    "  -C, --CCC[=true|false]             a boolean defaulting to true (default true)",
+    "      --D path                       set relative path for local imports",
+    "  -E, --EEE num[=1234]               a num with NoOptDefVal (default 4321)",
+    "      --F number                     a non-zero number (default 2.7)",
+    "      --G float                      a float that defaults to zero",
+    "      --IP ip                        IP address with no default",
+    "      --IPMask ipMask                Netmask address with no default",
+    "      --IPNet ipNet                  IP network with no default",
+    "      --Ints ints                    int slice with zero default",
+    "      --N int                        a non-zero int (default 27)",
+    "      --ND1 string[=\"bar\"]           a string with NoOptDefVal (default \"foo\")",
+    "      --ND2 num[=4321]               a num with NoOptDefVal (default 1234)",
+    "      --StringArray stringArray      string array with zero default",
+    "      --StringSlice strings          string slice with zero default",
+    "      --Z int                        an int that defaults to zero",
+    "      --custom custom                custom Value implementation",
+    "      --custom-with-val custom       custom value which has been set from command line while help is shown",
+    "      --customP custom               a VarP with default (default 10)",
+    "      --maxT timeout                 set timeout for dial",
+    "  -v, --verbose count                verbosity",
+    "",
+  ].join("\n")
+  fs.print_defaults()
+  expect(fs.output_text()) == expected
+}
+
+test "Custom IsBoolFlag treats empty default as zero value and omits default" {
+  let flag = Flag{
+    name: "custom-bool",
+    usage: "custom bool",
+    value: EmptyDefBoolFlagValue{},
+    def_value: "",
+    is_bool_flag: true,
+  }
+  expect(flag.default_is_zero_value()) == true
+
+  var fs = new_flag_set("print defaults custom bool")
+  let _ = fs.bool_var_pf(CustomBoolFlagValue{val: new_var(false)}, "custom-bool", "", "custom bool value implementation")
+  fs.print_defaults()
+  expect(fs.output_text()) == "      --custom-bool[=true]   custom bool value implementation\n"
+}
+
+test "Deprecated, hidden, and shorthand-deprecated flags in usage" {
+  var f = new_flag_set("bob")
+  let _ = f.bool("badflag", true, "always true")
+  f.mark_deprecated("badflag", "use --good-flag instead")?
+  expect(f.flag_usages().contains("badflag")) == false
+
+  f.set_hidden("badflag", false)?
+  let usages = f.flag_usages()
+  expect(usages.contains("badflag")) == true
+  expect(usages.contains("use --good-flag instead")) == true
+
+  var f2 = new_flag_set("bob")
+  let _ = f2.bool_p("noshorthandflag", "n", true, "always true")
+  f2.mark_shorthand_deprecated("noshorthandflag", "use --noshorthandflag instead")?
+  expect(f2.flag_usages().contains("-n,")) == false
+  expect(f2.flag_usages().contains("--noshorthandflag")) == true
+
+  var f3 = new_flag_set("bob")
+  let _ = f3.bool("shhh", true, "hidden")
+  f3.mark_hidden("shhh")?
+  expect(f3.has_available_flags()) == false
+  expect(f3.flag_usages().contains("shhh")) == false
+}
+
+test "Deprecated flag emits deprecation message when invoked" {
+  var f = new_flag_set("bob")
+  let _ = f.bool("badflag", true, "always true")
+  f.mark_deprecated("badflag", "use --good-flag instead")?
+  f.parse(["--badflag"])?
+  expect(f.output_text()) == "Flag --badflag has been deprecated, use --good-flag instead\n"
+
+  var f2 = new_flag_set("bob")
+  let _ = f2.bool_p("noshorthand", "n", true, "always true")
+  f2.mark_shorthand_deprecated("noshorthand", "use --noshorthand instead")?
+  f2.parse(["-n"])?
+  expect(f2.output_text()) == "Flag shorthand -n has been deprecated, use --noshorthand instead\n"
+}

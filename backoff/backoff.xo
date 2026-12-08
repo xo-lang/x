@@ -1,0 +1,104 @@
+// Backoff policies and core BackOff interface, ported from cenkalti/backoff.
+
+/// Indicates that no more retries should be made for use in
+/// `BackOff.next_back_off`.
+pub const STOP: Duration = Duration.from_nanos(-1)
+
+/// A backoff policy for retrying an operation.
+///
+/// Implementations that maintain mutable state across calls (such as
+/// `ExponentialBackOff` or `BackOffMaxRetries`) take `var self`. Stateless
+/// policies such as `ZeroBackOff`, `StopBackOff`, and `ConstantBackOff`
+/// take `self` and satisfy this interface as well.
+pub interface BackOff[fx: Effects] {
+  /// Returns the duration to wait before retrying the operation, or `STOP`
+  /// to indicate that no more retries should be made.
+  fn next_back_off(var self) -> Duration uses fx
+  /// Resets the policy back to its initial state.
+  fn reset(var self) uses fx
+}
+
+/// A fixed backoff policy whose backoff time is always zero, meaning that
+/// the operation is retried immediately without waiting, indefinitely.
+pub struct ZeroBackOff {} derive Eq, Hash
+
+/// Creates a new `ZeroBackOff`.
+pub fn new_zero_back_off() -> ZeroBackOff {
+  ZeroBackOff{}
+}
+
+/// Returns `0s`.
+pub fn (b: ZeroBackOff) next_back_off() -> Duration {
+  0s
+}
+
+/// Does nothing; `ZeroBackOff` has no mutable state.
+pub fn (b: ZeroBackOff) reset() {}
+
+/// A fixed backoff policy that always returns `STOP` for `next_back_off`,
+/// meaning that the operation should never be retried.
+pub struct StopBackOff {} derive Eq, Hash
+
+/// Creates a new `StopBackOff`.
+pub fn new_stop_back_off() -> StopBackOff {
+  StopBackOff{}
+}
+
+/// Always returns `STOP`.
+pub fn (b: StopBackOff) next_back_off() -> Duration {
+  STOP
+}
+
+/// Does nothing; `StopBackOff` has no mutable state.
+pub fn (b: StopBackOff) reset() {}
+
+/// A backoff policy that always returns the same backoff delay.
+pub struct ConstantBackOff {
+  pub interval: Duration
+} derive Eq, Hash
+
+/// Creates a `ConstantBackOff` with the given fixed interval.
+pub fn new_constant_back_off(d: Duration) -> ConstantBackOff {
+  ConstantBackOff{interval: d}
+}
+
+/// Always returns `b.interval`.
+pub fn (b: ConstantBackOff) next_back_off() -> Duration {
+  b.interval
+}
+
+/// Does nothing; `ConstantBackOff` has no mutable state.
+pub fn (b: ConstantBackOff) reset() {}
+
+/// A `BackOff` wrapper that limits the number of retries delegated to an
+/// underlying policy before returning `STOP`.
+pub struct BackOffMaxRetries[fx: Effects] {
+  pub delegate: BackOff[fx]
+  pub max_retries: Int
+  pub num_tries: Int = 0
+}
+
+/// Wraps `b` so that after `max` retries it returns `STOP`.
+/// Passing `0` stops on the first `next_back_off` call (zero retries).
+pub fn with_max_retries[fx: Effects](b: BackOff[fx], max: Int) -> BackOffMaxRetries[fx] {
+  if max < 0 {
+    fault("backoff.with_max_retries: negative max_retries ${max}")
+  }
+  BackOffMaxRetries{delegate: b, max_retries: max, num_tries: 0}
+}
+
+/// Returns the next backoff duration from the delegate, or `STOP` once
+/// `max_retries` retries have already been issued.
+pub fn (var b: BackOffMaxRetries[fx]) next_back_off() -> Duration uses fx {
+  if b.num_tries >= b.max_retries {
+    return STOP
+  }
+  b.num_tries += 1
+  b.delegate.next_back_off()
+}
+
+/// Resets the retry counter to zero and resets the delegate policy.
+pub fn (var b: BackOffMaxRetries[fx]) reset() uses fx {
+  b.num_tries = 0
+  b.delegate.reset()
+}

@@ -1,0 +1,112 @@
+// Error types for retry control and reporting, ported from cenkalti/backoff.
+
+/// Reason why `retry` stopped attempting an operation.
+pub enum RetryCause {
+  /// The operation returned a `PermanentError`.
+  Permanent
+  /// `max_tries` was reached or `BackOff.next_back_off` returned `STOP`.
+  Exhausted
+  /// `max_elapsed_time` was exceeded.
+  MaxElapsedTime
+  /// The current task was canceled before or during backoff.
+  Canceled
+} derive Eq, Hash
+
+/// Human-readable description of the retry termination cause.
+pub fn (c: RetryCause) display() -> Str {
+  match c {
+    Permanent => "backoff: permanent error"
+    Exhausted => "backoff: retries exhausted"
+    MaxElapsedTime => "backoff: maximum elapsed time exceeded"
+    Canceled => "backoff: canceled"
+  }
+}
+
+/// Returned by `retry` when an operation fails permanently, exhausts limits,
+/// or is canceled. Preserves both the termination `cause` and the final
+/// operation error `last_err`.
+pub struct RetryError[E: Display] {
+  pub last_err: E
+  pub cause: RetryCause
+}
+
+/// Formats `RetryError` as `"<cause> (last error: <last_err>)"`.
+pub fn (e: RetryError[E]) display() -> Str {
+  "${e.cause} (last error: ${e.last_err})"
+}
+
+/// Marks an error as non-retriable so `retry` stops immediately without further
+/// attempts and reports `RetryCause.Permanent`.
+pub struct PermanentError[E: Display] {
+  pub err: E
+} derive Eq, Hash
+
+/// Creates a `PermanentError` wrapping `err`.
+pub fn permanent_error[E: Display](err: E) -> PermanentError[E] {
+  PermanentError{err: err}
+}
+
+/// Returns the wrapped error's display text.
+pub fn (e: PermanentError[E]) display() -> Str {
+  e.err.display()
+}
+
+/// Signals that the operation should be retried after `duration`, overriding
+/// the backoff policy for that wait and resetting the backoff policy.
+pub struct RetryAfterError[E: Display] {
+  pub duration: Duration
+  pub err: E?
+} derive Eq, Hash
+
+/// Creates a `RetryAfterError` with the requested delay and optional underlying cause.
+pub fn retry_after_error[E: Display](duration: Duration, err: E? = None) -> RetryAfterError[E] {
+  RetryAfterError{duration: duration, err: err}
+}
+
+/// Formats `RetryAfterError` with its underlying cause if present.
+pub fn (e: RetryAfterError[E]) display() -> Str {
+  match e.err {
+    Some(inner) => "${inner} (retry after ${e.duration})"
+    None => "retry after ${e.duration}"
+  }
+}
+
+/// Operation error wrapper enabling idiomatic `?` propagation of transient errors,
+/// permanent errors, and retry-after errors in `retry` operations.
+pub enum OpErr[E: Display] {
+  /// A regular transient error eligible for retrying.
+  Transient(from E)
+  /// A permanent error that aborts retrying immediately.
+  Permanent(from PermanentError[E])
+  /// A rate-limit / retry-after hint overriding the next wait duration.
+  RetryAfter(from RetryAfterError[E])
+} derive Eq, Hash
+
+/// Formats the inner error.
+pub fn (e: OpErr[E]) display() -> Str {
+  match e {
+    Transient(inner) => inner.display()
+    Permanent(inner) => inner.display()
+    RetryAfter(inner) => inner.display()
+  }
+}
+
+/// Extracts the underlying `E` if present (always `Some` for `Transient` and
+/// `Permanent`, and `e.err` for `RetryAfter`).
+pub fn (e: OpErr[E]) inner() -> E? {
+  match e {
+    Transient(inner) => Some(inner)
+    Permanent(inner) => Some(inner.err)
+    RetryAfter(inner) => inner.err
+  }
+}
+
+/// Wraps `err` into `OpErr.Permanent` for immediate return in a retryable operation.
+pub fn permanent[E: Display](err: E) -> OpErr[E] {
+  OpErr.Permanent(PermanentError{err: err})
+}
+
+/// Wraps a delay and optional `err` into `OpErr.RetryAfter` for return in a retryable operation.
+pub fn retry_after[E: Display](duration: Duration, err: E? = None) -> OpErr[E] {
+  OpErr.RetryAfter(RetryAfterError{duration: duration, err: err})
+}

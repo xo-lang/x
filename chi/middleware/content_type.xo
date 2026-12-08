@@ -1,0 +1,129 @@
+// Content negotiation and header middlewares matching content_type.go,
+// content_charset.go, and content_encoding.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Sets header `key` to `value` on every response produced by `next`.
+pub fn set_header(key: Str, value: Str) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      next(req).with_header(key, value)
+    }
+  }
+}
+
+/// Enforces an allowlist of request `Content-Type` media types, returning 415 otherwise.
+///
+/// Requests with an empty body are skipped.
+pub fn allow_content_type(content_types: List[Str]) -> routectx.Middleware {
+  var allowed: Map[Str, Bool] = {}
+  for ctype in content_types {
+    allowed[ctype.to_lower().trim()] = true
+  }
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if is_empty_body(req) {
+        return next(req)
+      }
+      let ct = req.header("Content-Type") ?? ""
+      let media = cut_before(ct, ";").to_lower().trim()
+      if allowed.contains(media) {
+        return next(req)
+      }
+      http.empty(415)
+    }
+  }
+}
+
+/// Enforces an allowlist of request `Content-Type` charsets, returning 415 otherwise.
+///
+/// An empty string `""` permits requests with no `Content-Type` header or no charset.
+pub fn content_charset(charsets: List[Str]) -> routectx.Middleware {
+  var lowered: List[Str] = []
+  for c in charsets {
+    lowered.push(c.to_lower())
+  }
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if is_empty_body(req) {
+        return next(req)
+      }
+      let ct = req.header("Content-Type") ?? ""
+      if !matches_charset(ct, lowered) {
+        return http.empty(415)
+      }
+      next(req)
+    }
+  }
+}
+
+/// Enforces an allowlist of request `Content-Encoding` headers, returning 415 otherwise.
+pub fn allow_content_encoding(encodings: List[Str]) -> routectx.Middleware {
+  var allowed: Map[Str, Bool] = {}
+  for enc in encodings {
+    allowed[enc.to_lower().trim()] = true
+  }
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if is_empty_body(req) {
+        return next(req)
+      }
+      let req_encodings = req.header_values("Content-Encoding")
+      for enc in req_encodings {
+        if !allowed.contains(enc.to_lower().trim()) {
+          return http.empty(415)
+        }
+      }
+      next(req)
+    }
+  }
+}
+
+fn is_empty_body(req: http.Request) -> Bool {
+  if !req.body.is_empty() {
+    return false
+  }
+  match req.header("Content-Length") {
+    Some(cl) => {
+      let t = cl.trim()
+      t.is_empty() || t == "0"
+    }
+    None => true
+  }
+}
+
+fn cut_before(s: Str, sep: Str) -> Str {
+  match s.find(sep) {
+    Some(idx) => s[0..idx]
+    None => s
+  }
+}
+
+fn matches_charset(header_val: Str, allowed: List[Str]) -> Bool {
+  let cs = extract_charset(header_val)
+  allowed.contains(cs)
+}
+
+fn extract_charset(header_val: Str) -> Str {
+  let parts = header_val.split(";")
+  var i = 1
+  while i < parts.len() {
+    let param = parts[i].trim()
+    if let Some(eq_idx) = param.find("=") {
+      let key = param[0..eq_idx].trim().to_lower()
+      if key == "charset" {
+        var val = param[eq_idx + 1..].trim()
+        if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+          val = val[1..val.len() - 1]
+        }
+        return val.to_lower()
+      }
+    }
+    i += 1
+  }
+  ""
+}

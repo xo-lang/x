@@ -1,0 +1,93 @@
+// URL path cleaning ported from Julien Schmidt's httprouter (path.go).
+
+/// Returns the canonical URL path for `p`, eliminating `.` and `..` elements,
+/// collapsing multiple slashes, and ensuring a leading `/`.
+///
+/// The following rules are applied iteratively:
+/// 1. Replace multiple slashes with a single slash.
+/// 2. Eliminate each `.` path name element.
+/// 3. Eliminate each inner `..` path name element along with the non-`..`
+///    element that precedes it.
+/// 4. Eliminate `..` elements that begin a rooted path (replace `/..` by `/`).
+/// 5. Preserve a trailing `/` (unless the result is `/`).
+/// 6. If the result would be empty, return `"/"`.
+pub fn clean_path(p: Str) -> Str {
+  if p.is_empty() {
+    return "/"
+  }
+
+  let b = p.bytes()
+  let n = b.len()
+
+  var r = 1
+  var w = 1
+  var buf: List[UInt8] = []
+
+  if b[0] != '/' {
+    r = 0
+    buf = List[UInt8].filled(n + 1, UInt8(0))
+    buf.set(0, '/')
+  }
+
+  var trailing = n > 1 && b[n - 1] == '/'
+
+  while r < n {
+    if b[r] == '/' {
+      r += 1
+    } else if b[r] == '.' && r + 1 == n {
+      trailing = true
+      r += 1
+    } else if b[r] == '.' && b[r + 1] == '/' {
+      r += 2
+    } else if b[r] == '.' && b[r + 1] == '.' && (r + 2 == n || b[r + 2] == '/') {
+      r += 3
+      if w > 1 {
+        w -= 1
+        if buf.is_empty() {
+          while w > 1 && b[w] != '/' {
+            w -= 1
+          }
+        } else {
+          while w > 1 && buf[w] != '/' {
+            w -= 1
+          }
+        }
+      }
+    } else {
+      if w > 1 {
+        buf = buf_app(buf, b, w, '/')
+        w += 1
+      }
+      while r < n && b[r] != '/' {
+        buf = buf_app(buf, b, w, b[r])
+        w += 1
+        r += 1
+      }
+    }
+  }
+
+  if trailing && w > 1 {
+    buf = buf_app(buf, b, w, '/')
+    w += 1
+  }
+
+  if buf.is_empty() {
+    return p[0..w]
+  }
+  Bytes.from_list(buf[0..w]).to_str_lossy()
+}
+
+fn buf_app(buf0: List[UInt8], s: Bytes, w: Int, c: UInt8) -> List[UInt8] {
+  var buf = buf0
+  if buf.is_empty() {
+    if s[w] == c {
+      return buf
+    }
+    buf = List[UInt8].filled(s.len(), UInt8(0))
+    for i in 0..w {
+      buf.set(i, s[i])
+    }
+  }
+  buf.set(w, c)
+  buf
+}

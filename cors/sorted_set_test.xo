@@ -1,0 +1,206 @@
+// Tests for SortedSet, ported from github.com/rs/cors/internal/sortedset_test.go.
+
+fn empty_strings(n: Int) -> List[Str] {
+  List[Str].filled(n, "")
+}
+
+struct SortedSetCase {
+  desc: Str
+  elems: List[Str]
+  size: Int
+  combined: Str
+  slice: List[Str]
+  accepted: List[List[Str]]
+  rejected: List[List[Str]]
+}
+
+test "SortedSet specification cases" {
+  let cases = [
+    SortedSetCase{
+      desc: "empty set",
+      elems: [],
+      size: 0,
+      combined: "",
+      slice: [],
+      accepted: [
+        [""],
+        [","],
+        ["\t, , "],
+        empty_strings(MAX_EMPTY_ELEMENTS),
+      ],
+      rejected: [
+        ["x-bar"],
+        ["x-bar,x-foo"],
+        [",".repeat(MAX_EMPTY_ELEMENTS + 1)],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1),
+      ],
+    },
+    SortedSetCase{
+      desc: "singleton set",
+      elems: ["x-foo"],
+      size: 1,
+      combined: "x-foo",
+      slice: ["x-foo"],
+      accepted: [
+        ["x-foo"],
+        [""],
+        [","],
+        ["\t, , "],
+        ["\tx-foo ,"],
+        [" x-foo\t,"],
+        [",".repeat(MAX_EMPTY_ELEMENTS) + "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS) + ["x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS),
+      ],
+      rejected: [
+        ["x-bar"],
+        ["x-bar,x-foo"],
+        ["x-foo  "],
+        [" x-foo  "],
+        ["  x-foo  "],
+        ["x-foo\t\t"],
+        ["\tx-foo\t\t"],
+        ["\t\tx-foo\t\t"],
+        [",".repeat(MAX_EMPTY_ELEMENTS + 1) + "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1) + ["x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1),
+      ],
+    },
+    SortedSetCase{
+      desc: "no dupes",
+      elems: ["x-foo", "x-bar", "x-baz"],
+      size: 3,
+      combined: "x-bar,x-baz,x-foo",
+      slice: ["x-bar", "x-baz", "x-foo"],
+      accepted: [
+        ["x-bar"],
+        ["x-baz"],
+        ["x-foo"],
+        ["x-bar,x-baz"],
+        ["x-bar,x-foo"],
+        ["x-baz,x-foo"],
+        ["x-bar,x-baz,x-foo"],
+        [""],
+        [","],
+        ["\t, , "],
+        ["\tx-bar ,"],
+        [" x-baz\t,"],
+        ["x-foo,"],
+        ["\tx-bar ,\tx-baz ,"],
+        [" x-bar\t, x-foo\t,"],
+        ["x-baz,x-foo,"],
+        [" x-bar , x-baz , x-foo ,"],
+        ["x-bar" + ",".repeat(MAX_EMPTY_ELEMENTS + 1) + "x-foo"],
+        ["x-bar", "x-foo"],
+        ["x-bar", "x-baz,x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS) + ["x-bar", "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS),
+      ],
+      rejected: [
+        ["x-qux"],
+        ["x-bar,x-baz,x-baz"],
+        ["x-qux,x-baz"],
+        ["x-qux,x-foo"],
+        ["x-quxbaz,x-foo"],
+        ["x-bar  "],
+        [" x-baz  "],
+        ["  x-foo  "],
+        ["x-bar\t\t,x-baz"],
+        ["x-bar,\tx-foo\t\t"],
+        ["\t\tx-baz,x-foo\t\t"],
+        [" x-bar\t,\tx-baz\t ,x-foo"],
+        ["x-bar" + ",".repeat(MAX_EMPTY_ELEMENTS + 2) + "x-foo"],
+        ["x-foo", "x-bar"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1) + ["x-bar", "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1),
+      ],
+    },
+    SortedSetCase{
+      desc: "some dupes",
+      elems: ["x-foo", "x-bar", "x-foo"],
+      size: 2,
+      combined: "x-bar,x-foo",
+      slice: ["x-bar", "x-foo"],
+      accepted: [
+        ["x-bar"],
+        ["x-foo"],
+        ["x-bar,x-foo"],
+        [""],
+        [","],
+        ["\t, , "],
+        ["\tx-bar ,"],
+        [" x-foo\t,"],
+        ["x-foo,"],
+        ["\tx-bar ,\tx-foo ,"],
+        [" x-bar\t, x-foo\t,"],
+        ["x-bar,x-foo,"],
+        [" x-bar , x-foo ,"],
+        ["x-bar" + ",".repeat(MAX_EMPTY_ELEMENTS + 1) + "x-foo"],
+        ["x-bar", "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS) + ["x-bar", "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS),
+      ],
+      rejected: [
+        ["x-qux"],
+        ["x-qux,x-bar"],
+        ["x-qux,x-foo"],
+        ["x-qux,x-baz,x-foo"],
+        ["x-qux  "],
+        ["x-qux,\t\tx-bar"],
+        ["x-qux,x-foo\t\t"],
+        ["\tx-qux , x-baz\t\t,x-foo"],
+        ["x-bar" + ",".repeat(MAX_EMPTY_ELEMENTS + 2) + "x-foo"],
+        ["x-foo", "x-bar"],
+        ["x-qux", "\t\tx-bar"],
+        ["x-qux", "x-foo\t\t"],
+        ["\tx-qux ", " x-baz\t\t,x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1) + ["x-bar", "x-foo"],
+        empty_strings(MAX_EMPTY_ELEMENTS + 1),
+      ],
+    },
+  ]
+
+  for tc in cases {
+    let set = new_sorted_set(tc.elems)
+    if set.size() != tc.size {
+      fault("${tc.desc}: size got ${set.size()}, want ${tc.size}")
+    }
+    if set.display() != tc.combined {
+      fault("${tc.desc}: display got ${set.display().quote()}, want ${tc.combined.quote()}")
+    }
+    if set.to_list() != tc.slice {
+      fault("${tc.desc}: to_list got ${set.to_list():?}, want ${tc.slice:?}")
+    }
+    for a in tc.accepted {
+      if !set.accepts(a) {
+        fault("${tc.desc}: ${set.display().quote()} rejects ${a:?}, want accept")
+      }
+    }
+    for r in tc.rejected {
+      if set.accepts(r) {
+        fault("${tc.desc}: ${set.display().quote()} accepts ${r:?}, want reject")
+      }
+    }
+  }
+}
+
+test "SortedSet helpers and edge cases" {
+  let empty = empty_sorted_set()
+  expect(empty.is_empty()) == true
+  expect(empty.size()) == 0
+  expect(empty.contains("accept")) == false
+  expect(empty.sub_slice(0, 5)) == []
+
+  let s = new_sorted_set(["x-zeta", "accept", "content-type"])
+  expect(s.is_empty()) == false
+  expect(s.contains("accept")) == true
+  expect(s.contains("missing")) == false
+  expect(s.sub_slice(1, 3)) == ["content-type", "x-zeta"]
+  expect(s.sub_slice(-5, 100)) == ["accept", "content-type", "x-zeta"]
+  expect(s.sub_slice(2, 1)) == []
+
+  // Multi-byte UTF-8 boundary near max_len must not fault during bounded comma scan.
+  let u = new_sorted_set(["x-a"])
+  expect(u.accepts(["x-üüüü,x-a"])) == false
+  expect(u.accepts(["x-a,x-ü"])) == false
+}

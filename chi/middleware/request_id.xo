@@ -1,0 +1,97 @@
+// Request ID injection middleware matching go-chi/chi/v5/middleware/request_id.go.
+
+use std/crypto
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Default HTTP header carrying an incoming or generated request ID.
+pub const REQUEST_ID_HEADER: Str = "X-Request-Id"
+
+/// Returns the `http.Key[Str]` under which `request_id` stores the request identifier.
+pub fn request_id_key() -> http.Key[Str] {
+  http.key("chi/middleware.RequestID")
+}
+
+/// Thread-safe sequential request ID generator with an instance-unique prefix.
+pub struct RequestIdGen {
+  pub prefix: Str
+  pub header_name: Str
+  counter: Atomic[Int]
+}
+
+/// Creates a deterministic `RequestIdGen` starting from `start`.
+pub fn new_request_id_gen(
+  prefix: Str = "localhost/xorepro000",
+  start: Int = 0,
+  header_name: Str = REQUEST_ID_HEADER,
+) -> RequestIdGen {
+  RequestIdGen{
+    prefix: prefix,
+    header_name: header_name,
+    counter: Atomic[Int].new(start),
+  }
+}
+
+/// Creates a `RequestIdGen` with a base62-filtered random process suffix from `r`.
+pub fn new_request_id_gen_rand(
+  r: Rand,
+  hostname: Str = "localhost",
+  header_name: Str = REQUEST_ID_HEADER,
+) -> RequestIdGen uses rand {
+  let host = if hostname.is_empty() { "localhost" } else { hostname }
+  var suffix = ""
+  while suffix.len() < 10 {
+    let raw = crypto.random_bytes(r, 12).to_base64()
+    let clean = raw.replace("+", "").replace("/", "").replace("=", "")
+    suffix = suffix + clean
+  }
+  RequestIdGen{
+    prefix: "${host}/${suffix[0..10]}",
+    header_name: header_name,
+    counter: Atomic[Int].new(0),
+  }
+}
+
+/// Atomically generates and returns the next numeric sequence ID.
+pub fn (g: RequestIdGen) next_id() -> Int {
+  g.counter.add(1)
+}
+
+/// Formats a request ID string from `g`'s prefix and sequence number.
+pub fn (g: RequestIdGen) next_req_id() -> Str {
+  let myid = g.next_id()
+  format_req_id(g.prefix, myid)
+}
+
+/// Returns middleware using `g` to populate `request_id_key()` when the header is missing.
+pub fn (g: RequestIdGen) middleware() -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let existing = req.header(g.header_name) ?? ""
+      let rid = if existing.is_empty() { g.next_req_id() } else { existing }
+      let req2 = req.with_value(request_id_key(), rid)
+      next(req2)
+    }
+  }
+}
+
+/// Creates a `request_id` middleware instance with an isolated atomic sequence counter.
+pub fn request_id(
+  header_name: Str = REQUEST_ID_HEADER,
+  prefix: Str = "localhost/xorepro000",
+) -> routectx.Middleware {
+  new_request_id_gen(prefix, 0, header_name).middleware()
+}
+
+/// Retrieves the request ID stored on `req`, or `""` if none was set.
+pub fn get_req_id(req: http.Request) -> Str {
+  req.value(request_id_key()) ?? ""
+}
+
+fn format_req_id(prefix: Str, id: Int) -> Str {
+  var num = id.display()
+  while num.len() < 6 {
+    num = "0" + num
+  }
+  "${prefix}-${num}"
+}

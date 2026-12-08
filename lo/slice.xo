@@ -1,0 +1,1057 @@
+// Slice transformation, grouping, chunking, slicing, and filtering helpers.
+
+fn fail_with[T](msg: Str) -> T {
+  let empty_opt: T? = None
+  empty_opt.or_fault(msg)
+}
+
+/// Returns a new list containing elements for which `predicate(item, index)` returns true.
+pub fn filter[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool uses fx,
+) -> List[T] uses fx {
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if predicate(item, i) {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `filter`. Stops at the first error.
+pub fn filter_err[T, E, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool ! E uses fx,
+) -> List[T] ! E uses fx {
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if predicate(item, i)? {
+      out.push(item)
+    }
+  }
+  Ok(out)
+}
+
+/// Transforms each element of `collection` using `transform(item, index)`.
+pub fn map[T, R, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> R uses fx,
+) -> List[R] uses fx {
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    out.push(transform(item, i))
+  }
+  out
+}
+
+/// Fallible counterpart to `map`. Stops at the first error.
+pub fn map_err[T, R, E, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> R ! E uses fx,
+) -> List[R] ! E uses fx {
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    out.push(transform(item, i)?)
+  }
+  Ok(out)
+}
+
+/// Maps `collection` via `transform` and returns unique results in first-seen order.
+pub fn uniq_map[T, R: Hash, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> R uses fx,
+) -> List[R] uses fx {
+  var seen: Set[R] = #{}
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    let r = transform(item, i)
+    if !seen.contains(r) {
+      seen.add(r)
+      out.push(r)
+    }
+  }
+  out
+}
+
+/// Filters and transforms `collection` in a single pass (`None` omits the item).
+pub fn filter_map[T, R, fx: Effects](
+  collection: List[T],
+  callback: fn(T, Int) -> R? uses fx,
+) -> List[R] uses fx {
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    if let Some(r) = callback(item, i) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+/// Maps each element to a list and flattens the results by one level.
+pub fn flat_map[T, R, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> List[R] uses fx,
+) -> List[R] uses fx {
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    for r in transform(item, i) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `flat_map`.
+pub fn flat_map_err[T, R, E, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> List[R] ! E uses fx,
+) -> List[R] ! E uses fx {
+  var out: List[R] = []
+  for (i, item) in collection.indexed() {
+    for r in transform(item, i)? {
+      out.push(r)
+    }
+  }
+  Ok(out)
+}
+
+/// Reduces `collection` from left to right starting with `initial`.
+pub fn reduce[T, R, fx: Effects](
+  collection: List[T],
+  accumulator: fn(R, T, Int) -> R uses fx,
+  initial: R,
+) -> R uses fx {
+  var agg = initial
+  for (i, item) in collection.indexed() {
+    agg = accumulator(agg, item, i)
+  }
+  agg
+}
+
+/// Fallible left-to-right fold.
+pub fn reduce_err[T, R, E, fx: Effects](
+  collection: List[T],
+  accumulator: fn(R, T, Int) -> R ! E uses fx,
+  initial: R,
+) -> R ! E uses fx {
+  var agg = initial
+  for (i, item) in collection.indexed() {
+    agg = accumulator(agg, item, i)?
+  }
+  Ok(agg)
+}
+
+/// Reduces `collection` from right to left starting with `initial`.
+pub fn reduce_right[T, R, fx: Effects](
+  collection: List[T],
+  accumulator: fn(R, T, Int) -> R uses fx,
+  initial: R,
+) -> R uses fx {
+  var agg = initial
+  var i = collection.len() - 1
+  while i >= 0 {
+    agg = accumulator(agg, collection[i], i)
+    i -= 1
+  }
+  agg
+}
+
+/// Fallible right-to-left fold.
+pub fn reduce_right_err[T, R, E, fx: Effects](
+  collection: List[T],
+  accumulator: fn(R, T, Int) -> R ! E uses fx,
+  initial: R,
+) -> R ! E uses fx {
+  var agg = initial
+  var i = collection.len() - 1
+  while i >= 0 {
+    agg = accumulator(agg, collection[i], i)?
+    i -= 1
+  }
+  Ok(agg)
+}
+
+/// Iterates over `collection` calling `callback(item, index)`.
+pub fn for_each[T, fx: Effects](collection: List[T], callback: fn(T, Int) uses fx) uses fx {
+  for (i, item) in collection.indexed() {
+    callback(item, i)
+  }
+}
+
+/// Fallible `for_each`. Stops and returns the first error encountered.
+pub fn for_each_err[T, E, fx: Effects](
+  collection: List[T],
+  callback: fn(T, Int) -> () ! E uses fx,
+) -> () ! E uses fx {
+  for (i, item) in collection.indexed() {
+    callback(item, i)?
+  }
+  Ok(())
+}
+
+/// Iterates over `collection` while `predicate(item, index)` returns true.
+pub fn for_each_while[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool uses fx,
+) uses fx {
+  for (i, item) in collection.indexed() {
+    if !predicate(item, i) {
+      break
+    }
+  }
+}
+
+/// Invokes `iteratee(i)` `count` times (`0..count`) and collects the results.
+pub fn times[T, fx: Effects](count: Int, iteratee: fn(Int) -> T uses fx) -> List[T] uses fx {
+  if count <= 0 {
+    return []
+  }
+  var out: List[T] = []
+  for i in 0..count {
+    out.push(iteratee(i))
+  }
+  out
+}
+
+/// Returns duplicate-free list preserving first-occurrence order.
+pub fn uniq[T: Hash](collection: List[T]) -> List[T] {
+  var seen: Set[T] = #{}
+  var out: List[T] = []
+  for item in collection {
+    if !seen.contains(item) {
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Returns duplicate-free list keyed by `iteratee`, preserving first-occurrence order.
+pub fn uniq_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U uses fx,
+) -> List[T] uses fx {
+  var seen: Set[U] = #{}
+  var out: List[T] = []
+  for item in collection {
+    let key = iteratee(item)
+    if !seen.contains(key) {
+      seen.add(key)
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `uniq_by`.
+pub fn uniq_by_err[T, U: Hash, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U ! E uses fx,
+) -> List[T] ! E uses fx {
+  var seen: Set[U] = #{}
+  var out: List[T] = []
+  for item in collection {
+    let key = iteratee(item)?
+    if !seen.contains(key) {
+      seen.add(key)
+      out.push(item)
+    }
+  }
+  Ok(out)
+}
+
+/// Reports whether all elements of `collection` are unique.
+pub fn is_uniq[T: Hash](collection: List[T]) -> Bool {
+  var seen: Set[T] = #{}
+  for item in collection {
+    if seen.contains(item) {
+      return false
+    }
+    seen.add(item)
+  }
+  true
+}
+
+/// Reports whether all elements produce unique keys under `iteratee`.
+pub fn is_uniq_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U uses fx,
+) -> Bool uses fx {
+  var seen: Set[U] = #{}
+  for item in collection {
+    let key = iteratee(item)
+    if seen.contains(key) {
+      return false
+    }
+    seen.add(key)
+  }
+  true
+}
+
+/// Groups elements by key computed with `iteratee`.
+pub fn group_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U uses fx,
+) -> Map[U, List[T]] uses fx {
+  var out: Map[U, List[T]] = {}
+  for item in collection {
+    let key = iteratee(item)
+    out.update(key, [], fn(var bucket) { bucket.push(item) })
+  }
+  out
+}
+
+/// Fallible counterpart to `group_by`.
+pub fn group_by_err[T, U: Hash, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U ! E uses fx,
+) -> Map[U, List[T]] ! E uses fx {
+  var out: Map[U, List[T]] = {}
+  for item in collection {
+    let key = iteratee(item)?
+    out.update(key, [], fn(var bucket) { bucket.push(item) })
+  }
+  Ok(out)
+}
+
+/// Groups transformed values by key using `transform(item) -> (key, val)`.
+pub fn group_by_map[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> (K, V) uses fx,
+) -> Map[K, List[V]] uses fx {
+  var out: Map[K, List[V]] = {}
+  for item in collection {
+    let (k, v) = transform(item)
+    out.update(k, [], fn(var bucket) { bucket.push(v) })
+  }
+  out
+}
+
+/// Fallible counterpart to `group_by_map`.
+pub fn group_by_map_err[T, K: Hash, V, E, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> (K, V) ! E uses fx,
+) -> Map[K, List[V]] ! E uses fx {
+  var out: Map[K, List[V]] = {}
+  for item in collection {
+    let (k, v) = transform(item)?
+    out.update(k, [], fn(var bucket) { bucket.push(v) })
+  }
+  Ok(out)
+}
+
+/// Splits `collection` into chunks of length `size` (last chunk may be shorter).
+/// Faults when `size <= 0`.
+pub fn chunk[T](collection: List[T], size: Int) -> List[List[T]] {
+  if size <= 0 {
+    return fail_with("lo.chunk: second parameter must be greater than 0")
+  }
+  let n = collection.len()
+  var out: List[List[T]] = []
+  var i = 0
+  while i < n {
+    let end = if i + size > n { n } else { i + size }
+    out.push(collection[i..end].clone())
+    i += size
+  }
+  out
+}
+
+/// Partitions `collection` into groups grouped by `iteratee`, keeping first-seen
+/// group order.
+pub fn partition_by[T, K: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> K uses fx,
+) -> List[List[T]] uses fx {
+  var out: List[List[T]] = []
+  var seen: Map[K, Int] = {}
+  for item in collection {
+    let key = iteratee(item)
+    if let Some(idx) = seen.get(key) {
+      out[idx].push(item)
+    } else {
+      seen[key] = out.len()
+      out.push([item])
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `partition_by`.
+pub fn partition_by_err[T, K: Hash, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> K ! E uses fx,
+) -> List[List[T]] ! E uses fx {
+  var out: List[List[T]] = []
+  var seen: Map[K, Int] = {}
+  for item in collection {
+    let key = iteratee(item)?
+    if let Some(idx) = seen.get(key) {
+      out[idx].push(item)
+    } else {
+      seen[key] = out.len()
+      out.push([item])
+    }
+  }
+  Ok(out)
+}
+
+/// Flattens one level of nested lists into a single list.
+pub fn flatten[T](collection: List[List[T]]) -> List[T] {
+  var out: List[T] = []
+  for sub in collection {
+    for item in sub {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Alias for `flatten`, matching `lo.Concat` semantics over `List[List[T]]`.
+pub fn concat[T](collections: List[List[T]]) -> List[T] {
+  flatten(collections)
+}
+
+/// Creates overlapping sliding windows of `size` (`step = 1`).
+pub fn window[T](collection: List[T], size: Int) -> List[List[T]] {
+  if size <= 0 {
+    return fail_with("lo.window: size must be greater than 0")
+  }
+  sliding(collection, size, 1)
+}
+
+/// Creates sliding windows of `size` advancing by `step`.
+pub fn sliding[T](collection: List[T], size: Int, step: Int) -> List[List[T]] {
+  if size <= 0 {
+    return fail_with("lo.sliding: size must be greater than 0")
+  }
+  if step <= 0 {
+    return fail_with("lo.sliding: step must be greater than 0")
+  }
+  let n = collection.len() - size
+  if n < 0 {
+    return []
+  }
+  var out: List[List[T]] = []
+  var i = 0
+  while i <= n {
+    out.push(collection[i..(i + size)].clone())
+    i += step
+  }
+  out
+}
+
+/// Round-robin interleaves elements from `collections`.
+pub fn interleave[T](collections: List[List[T]]) -> List[T] {
+  if collections.is_empty() {
+    return []
+  }
+  var max_size = 0
+  for c in collections {
+    if c.len() > max_size {
+      max_size = c.len()
+    }
+  }
+  if max_size == 0 {
+    return []
+  }
+  var out: List[T] = []
+  for i in 0..max_size {
+    for c in collections {
+      if i < c.len() {
+        out.push(c[i])
+      }
+    }
+  }
+  out
+}
+
+/// Returns a shuffled copy of `collection` using PRNG `r`.
+pub fn shuffle[T, fx: Effects](collection: List[T], r: Rand[fx]) -> List[T] uses fx {
+  r.shuffle(collection)
+}
+
+/// Returns a new list with elements in reverse order.
+pub fn reverse[T](collection: List[T]) -> List[T] {
+  collection.reverse()
+}
+
+/// Returns a list of the same length as `collection` filled with `initial`.
+pub fn fill[T](collection: List[T], initial: T) -> List[T] {
+  var out: List[T] = []
+  for _ in 0..collection.len() {
+    out.push(initial)
+  }
+  out
+}
+
+/// Returns a list containing `count` copies of `initial`.
+pub fn repeat[T](count: Int, initial: T) -> List[T] {
+  if count < 0 {
+    return fail_with("lo.repeat: count must be non-negative")
+  }
+  var out: List[T] = []
+  for _ in 0..count {
+    out.push(initial)
+  }
+  out
+}
+
+/// Builds a list by invoking `callback(index)` `count` times.
+pub fn repeat_by[T, fx: Effects](
+  count: Int,
+  callback: fn(Int) -> T uses fx,
+) -> List[T] uses fx {
+  times(count, callback)
+}
+
+/// Fallible counterpart to `repeat_by`.
+pub fn repeat_by_err[T, E, fx: Effects](
+  count: Int,
+  callback: fn(Int) -> T ! E uses fx,
+) -> List[T] ! E uses fx {
+  if count <= 0 {
+    return Ok([])
+  }
+  var out: List[T] = []
+  for i in 0..count {
+    out.push(callback(i)?)
+  }
+  Ok(out)
+}
+
+/// Indexes `collection` by keys computed via `iteratee`.
+pub fn key_by[K: Hash, V, fx: Effects](
+  collection: List[V],
+  iteratee: fn(V) -> K uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for item in collection {
+    out[iteratee(item)] = item
+  }
+  out
+}
+
+/// Fallible counterpart to `key_by`.
+pub fn key_by_err[K: Hash, V, E, fx: Effects](
+  collection: List[V],
+  iteratee: fn(V) -> K ! E uses fx,
+) -> Map[K, V] ! E uses fx {
+  var out: Map[K, V] = {}
+  for item in collection {
+    out[iteratee(item)?] = item
+  }
+  Ok(out)
+}
+
+/// Filters and keys elements by `iteratee(item) -> K?` (`None` skips item).
+pub fn key_by_and_filter[K: Hash, V, fx: Effects](
+  collection: List[V],
+  iteratee: fn(V) -> K? uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for item in collection {
+    if let Some(k) = iteratee(item) {
+      out[k] = item
+    }
+  }
+  out
+}
+
+/// Transforms `collection` into a map via `transform(item) -> (key, val)`.
+pub fn associate[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> (K, V) uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for item in collection {
+    let (k, v) = transform(item)
+    out[k] = v
+  }
+  out
+}
+
+/// Indexed variant of `associate`.
+pub fn associate_i[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> (K, V) uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for (i, item) in collection.indexed() {
+    let (k, v) = transform(item, i)
+    out[k] = v
+  }
+  out
+}
+
+/// Alias for `associate`.
+pub fn slice_to_map[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> (K, V) uses fx,
+) -> Map[K, V] uses fx {
+  associate(collection, transform)
+}
+
+/// Alias for `associate_i`.
+pub fn slice_to_map_i[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> (K, V) uses fx,
+) -> Map[K, V] uses fx {
+  associate_i(collection, transform)
+}
+
+/// Converts matching elements into a map (`None` omits the entry).
+pub fn filter_slice_to_map[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T) -> (K, V)? uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for item in collection {
+    if let Some((k, v)) = transform(item) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Indexed variant of `filter_slice_to_map`.
+pub fn filter_slice_to_map_i[T, K: Hash, V, fx: Effects](
+  collection: List[T],
+  transform: fn(T, Int) -> (K, V)? uses fx,
+) -> Map[K, V] uses fx {
+  var out: Map[K, V] = {}
+  for (i, item) in collection.indexed() {
+    if let Some((k, v)) = transform(item, i) {
+      out[k] = v
+    }
+  }
+  out
+}
+
+/// Converts `collection` into a set containing all unique elements.
+pub fn keyify[T: Hash](collection: List[T]) -> Set[T] {
+  collection.to_set()
+}
+
+/// Drops the first `n` elements from `collection`.
+pub fn drop[T](collection: List[T], n: Int) -> List[T] {
+  if n < 0 {
+    return fail_with("lo.drop: n must not be negative")
+  }
+  if collection.len() <= n {
+    return []
+  }
+  collection[n..].clone()
+}
+
+/// Drops the last `n` elements from `collection`.
+pub fn drop_right[T](collection: List[T], n: Int) -> List[T] {
+  if n < 0 {
+    return fail_with("lo.drop_right: n must not be negative")
+  }
+  let size = collection.len()
+  if size <= n {
+    return []
+  }
+  collection[..(size - n)].clone()
+}
+
+/// Drops leading elements while `predicate` holds.
+pub fn drop_while[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> List[T] uses fx {
+  var i = 0
+  let n = collection.len()
+  while i < n {
+    if !predicate(collection[i]) {
+      break
+    }
+    i += 1
+  }
+  collection[i..].clone()
+}
+
+/// Drops trailing elements while `predicate` holds.
+pub fn drop_right_while[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> List[T] uses fx {
+  var i = collection.len() - 1
+  while i >= 0 {
+    if !predicate(collection[i]) {
+      break
+    }
+    i -= 1
+  }
+  collection[..(i + 1)].clone()
+}
+
+/// Alias for `drop_right_while`.
+pub fn drop_while_right[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> List[T] uses fx {
+  drop_right_while(collection, predicate)
+}
+
+/// Drops elements at the given indices (negative indices count from the end).
+pub fn drop_by_index[T](collection: List[T], indexes: List[Int]) -> List[T] {
+  let size = collection.len()
+  var skip: Set[Int] = #{}
+  for idx in indexes {
+    let real_idx = if idx < 0 { size + idx } else { idx }
+    if real_idx >= 0 && real_idx < size {
+      skip.add(real_idx)
+    }
+  }
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if !skip.contains(i) {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Takes the first `n` elements from `collection`.
+pub fn take[T](collection: List[T], n: Int) -> List[T] {
+  if n < 0 {
+    return fail_with("lo.take: n must not be negative")
+  }
+  if n == 0 || collection.is_empty() {
+    return []
+  }
+  let end = if n >= collection.len() { collection.len() } else { n }
+  collection[..end].clone()
+}
+
+/// Takes leading elements while `predicate` holds.
+pub fn take_while[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> List[T] uses fx {
+  var i = 0
+  let n = collection.len()
+  while i < n {
+    if !predicate(collection[i]) {
+      break
+    }
+    i += 1
+  }
+  collection[..i].clone()
+}
+
+/// Takes up to `n` elements matching `predicate(item, index)`.
+pub fn take_filter[T, fx: Effects](
+  collection: List[T],
+  n: Int,
+  predicate: fn(T, Int) -> Bool uses fx,
+) -> List[T] uses fx {
+  if n < 0 {
+    return fail_with("lo.take_filter: n must not be negative")
+  }
+  if n == 0 || collection.is_empty() {
+    return []
+  }
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if predicate(item, i) {
+      out.push(item)
+      if out.len() >= n {
+        break
+      }
+    }
+  }
+  out
+}
+
+/// Inverse of `filter`: omits elements where `predicate` returns true.
+pub fn reject[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool uses fx,
+) -> List[T] uses fx {
+  filter(collection, fn(item, idx) -> Bool uses fx { !predicate(item, idx) })
+}
+
+/// Fallible counterpart to `reject`.
+pub fn reject_err[T, E, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool ! E uses fx,
+) -> List[T] ! E uses fx {
+  filter_err(collection, fn(item, idx) -> Bool ! E uses fx { Ok(!predicate(item, idx)?) })
+}
+
+/// Splits `collection` into `(kept, rejected)` based on `predicate`.
+pub fn filter_reject[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T, Int) -> Bool uses fx,
+) -> (List[T], List[T]) uses fx {
+  var kept: List[T] = []
+  var rejected: List[T] = []
+  for (i, item) in collection.indexed() {
+    if predicate(item, i) {
+      kept.push(item)
+    } else {
+      rejected.push(item)
+    }
+  }
+  (kept, rejected)
+}
+
+/// Returns up to `length` elements starting at `offset` (negative offset counts
+/// from the end), safely clamped without panicking.
+pub fn subset[T](collection: List[T], offset_in: Int, length: Int) -> List[T] {
+  if length <= 0 {
+    return []
+  }
+  let size = collection.len()
+  var offset = offset_in
+  if offset < 0 {
+    offset = size + offset
+    if offset < 0 {
+      offset = 0
+    }
+  }
+  if offset > size {
+    return []
+  }
+  let avail = size - offset
+  let take_len = if length > avail { avail } else { length }
+  collection[offset..(offset + take_len)].clone()
+}
+
+/// Safe slice returning `collection[start..end]`, clamped to bounds (`[]` if `start >= end`).
+pub fn slice[T](collection: List[T], start_in: Int, end_in: Int) -> List[T] {
+  if start_in >= end_in {
+    return []
+  }
+  let size = collection.len()
+  var start = start_in
+  if start < 0 {
+    start = 0
+  } else if start > size {
+    start = size
+  }
+  var end = end_in
+  if end < 0 {
+    end = 0
+  } else if end > size {
+    end = size
+  }
+  if start >= end {
+    return []
+  }
+  collection[start..end].clone()
+}
+
+/// Replaces up to `n` occurrences of `old_val` with `new_val` (`n < 0` replaces all).
+pub fn replace[T: Eq](collection: List[T], old_val: T, new_val: T, n_in: Int) -> List[T] {
+  var result = collection.clone()
+  var n = n_in
+  if n == 0 {
+    return result
+  }
+  for i in 0..result.len() {
+    if result[i] == old_val {
+      result[i] = new_val
+      n -= 1
+      if n == 0 {
+        break
+      }
+    }
+  }
+  result
+}
+
+/// Replaces all occurrences of `old_val` with `new_val`.
+pub fn replace_all[T: Eq](collection: List[T], old_val: T, new_val: T) -> List[T] {
+  replace(collection, old_val, new_val, -1)
+}
+
+/// Returns a shallow copy of `collection`.
+pub fn clone[T](collection: List[T]) -> List[T] {
+  collection.clone()
+}
+
+/// Unwraps `Some` values from a list of `Option`, dropping `None` entries.
+pub fn compact[T](collection: List[T?]) -> List[T] {
+  var out: List[T] = []
+  for item in collection {
+    if let Some(v) = item {
+      out.push(v)
+    }
+  }
+  out
+}
+
+/// Removes elements equal to `zero` (Xo counterpart for Go zero-value `Compact`).
+pub fn compact_by[T: Eq](collection: List[T], zero: T) -> List[T] {
+  var out: List[T] = []
+  for item in collection {
+    if item != zero {
+      out.push(item)
+    }
+  }
+  out
+}
+
+/// Inserts `elements` into `collection` at index `idx` (supports negative indices
+/// and overflows safely).
+pub fn splice[T](collection: List[T], idx_in: Int, elements: List[T]) -> List[T] {
+  let size = collection.len()
+  if elements.is_empty() {
+    return collection.clone()
+  }
+  var out: List[T] = []
+  if idx_in > size {
+    for item in collection {
+      out.push(item)
+    }
+    for el in elements {
+      out.push(el)
+    }
+    return out
+  }
+  if idx_in < -size {
+    for el in elements {
+      out.push(el)
+    }
+    for item in collection {
+      out.push(item)
+    }
+    return out
+  }
+  let idx = if idx_in < 0 { size + idx_in } else { idx_in }
+  for item in collection[..idx] {
+    out.push(item)
+  }
+  for el in elements {
+    out.push(el)
+  }
+  for item in collection[idx..] {
+    out.push(item)
+  }
+  out
+}
+
+/// Reports whether `collection` is sorted in non-decreasing order.
+pub fn is_sorted[T: Ord](collection: List[T]) -> Bool {
+  for i in 1..collection.len() {
+    if collection[i] < collection[i - 1] {
+      return false
+    }
+  }
+  true
+}
+
+/// Reports whether `collection` is sorted according to keys computed by `iteratee`.
+pub fn is_sorted_by[T, K: Ord, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> K uses fx,
+) -> Bool uses fx {
+  if collection.len() <= 1 {
+    return true
+  }
+  var prev = iteratee(collection[0])
+  for i in 1..collection.len() {
+    let cur = iteratee(collection[i])
+    if cur < prev {
+      return false
+    }
+    prev = cur
+  }
+  true
+}
+
+/// Slices `collection` around the first occurrence of `separator`, returning
+/// `(before, after, found)`.
+pub fn cut[T: Eq](collection: List[T], separator: List[T]) -> (List[T], List[T], Bool) {
+  if separator.is_empty() {
+    return ([], collection.clone(), true)
+  }
+  let n = collection.len()
+  let sep_len = separator.len()
+  if sep_len > n {
+    return (collection.clone(), [], false)
+  }
+  for i in 0..=(n - sep_len) {
+    var matched = true
+    for j in 0..sep_len {
+      if collection[i + j] != separator[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      return (collection[..i].clone(), collection[(i + sep_len)..].clone(), true)
+    }
+  }
+  (collection.clone(), [], false)
+}
+
+/// Removes `prefix` if present (`(after, found)`).
+pub fn cut_prefix[T: Eq](collection: List[T], prefix: List[T]) -> (List[T], Bool) {
+  let plen = prefix.len()
+  if collection.len() < plen {
+    return (collection.clone(), false)
+  }
+  for i in 0..plen {
+    if collection[i] != prefix[i] {
+      return (collection.clone(), false)
+    }
+  }
+  (collection[plen..].clone(), true)
+}
+
+/// Removes `suffix` if present (`(before, found)`).
+pub fn cut_suffix[T: Eq](collection: List[T], suffix: List[T]) -> (List[T], Bool) {
+  let clen = collection.len()
+  let slen = suffix.len()
+  if clen < slen {
+    return (collection.clone(), false)
+  }
+  let start = clen - slen
+  for i in 0..slen {
+    if collection[start + i] != suffix[i] {
+      return (collection.clone(), false)
+    }
+  }
+  (collection[..start].clone(), true)
+}
+
+/// Trims leading and trailing elements belonging to `cutset`.
+pub fn trim[T: Hash](collection: List[T], cutset: List[T]) -> List[T] {
+  let set = cutset.to_set()
+  var first = 0
+  var last = collection.len()
+  while first < last && set.contains(collection[first]) {
+    first += 1
+  }
+  while last > first && set.contains(collection[last - 1]) {
+    last -= 1
+  }
+  collection[first..last].clone()
+}
+
+/// Trims leading elements belonging to `cutset`.
+pub fn trim_left[T: Hash](collection: List[T], cutset: List[T]) -> List[T] {
+  let set = cutset.to_set()
+  var first = 0
+  let n = collection.len()
+  while first < n && set.contains(collection[first]) {
+    first += 1
+  }
+  collection[first..].clone()
+}
+
+/// Trims trailing elements belonging to `cutset`.
+pub fn trim_right[T: Hash](collection: List[T], cutset: List[T]) -> List[T] {
+  let set = cutset.to_set()
+  var last = collection.len()
+  while last > 0 && set.contains(collection[last - 1]) {
+    last -= 1
+  }
+  collection[..last].clone()
+}

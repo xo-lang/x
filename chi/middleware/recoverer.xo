@@ -1,0 +1,36 @@
+// Fault-recovery middleware matching go-chi/chi/v5/middleware/recoverer.go using std/task.isolate.
+
+use std/http
+use std/task
+use github.com/xo-lang/x/chi/routectx
+
+/// Recovers from downstream Xo faults via `task.isolate`, notifying any `LogEntry` in context
+/// and returning `500 Internal Server Error` unless `Connection: Upgrade` is set.
+pub fn recoverer(next: routectx.Handler) -> routectx.Handler {
+  recoverer_with(None)(next)
+}
+
+/// Like `recoverer`, optionally invoking `on_fault(task.Fault)` when a fault occurs without a `LogEntry`.
+pub fn recoverer_with(on_fault: (fn(task.Fault) uses sync)? = None) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      match task.isolate(fn() -> http.Response uses sync { next(req) }) {
+        Ok(resp) => resp
+        Err(iso) => match iso {
+          task.Isolated.Faulted(info) => {
+            if let Some(entry) = get_log_entry(req) {
+              entry.panic(info.msg, info.location, info.frames)
+            } else if let Some(cb) = on_fault {
+              cb(info)
+            }
+            if req.header("Connection") != Some("Upgrade") {
+              return http.empty(500)
+            }
+            http.empty(500)
+          }
+          task.Isolated.Failed(_) => http.empty(500)
+        }
+      }
+    }
+  }
+}

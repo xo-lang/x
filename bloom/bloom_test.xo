@@ -1,0 +1,446 @@
+// Comprehensive tests for bloom.xo, faithfully ported from bloom_test.go.
+
+use std/binary
+use std/json
+
+test "bloom TestBasic" {
+  var f = new(1000, 4)
+  let n1 = b"Bess"
+  let n2 = b"Jane"
+  let n3 = b"Emma"
+  f.add(n1)
+  let n3a = f.test_and_add(n3)
+  let n1b = f.test_bytes(n1)
+  let n2b = f.test_bytes(n2)
+  let n3b = f.test_bytes(n3)
+  expect(n1b) == true
+  expect(n2b) == false
+  expect(n3a) == false
+  expect(n3b) == true
+}
+
+test "bloom TestBasicUint32" {
+  var f = new(1000, 4)
+  let n1 = binary.u32_be(100)
+  let n2 = binary.u32_be(101)
+  let n3 = binary.u32_be(102)
+  let n4 = binary.u32_be(103)
+  let n5 = binary.u32_be(104)
+  f.add(n1)
+  let n3a = f.test_and_add(n3)
+  let n1b = f.test_bytes(n1)
+  let n2b = f.test_bytes(n2)
+  let n3b = f.test_bytes(n3)
+  let n5a = f.test_or_add(n5)
+  let n5b = f.test_bytes(n5)
+  let _ = f.contains(n4)
+  expect(n1b) == true
+  expect(n2b) == false
+  expect(n3a) == false
+  expect(n3b) == true
+  expect(n5a) == false
+  expect(n5b) == true
+}
+
+test "bloom TestNewWithLowNumbers" {
+  let f = new(0, 0)
+  expect(f.k()) == 1
+  expect(f.cap()) == 1
+}
+
+test "bloom TestString" {
+  var f = new_with_estimates(1000, 0.001)
+  let n1 = "Love"
+  let n2 = "is"
+  let n3 = "in"
+  let n4 = "bloom"
+  let n5 = "blooms"
+  f.add_string(n1)
+  let n3a = f.test_and_add_string(n3)
+  let n1b = f.test_string(n1)
+  let n2b = f.test_string(n2)
+  let n3b = f.test_string(n3)
+  let n5a = f.test_or_add_string(n5)
+  let n5b = f.test_string(n5)
+  let _ = f.test_string(n4)
+  expect(n1b) == true
+  expect(n2b) == false
+  expect(n3a) == false
+  expect(n3b) == true
+  expect(n5a) == false
+  expect(n5b) == true
+}
+
+fn check_estimated(n: Int, max_fp: Float) {
+  let (m, k) = estimate_parameters(n, max_fp)
+  let fp_rate = estimate_false_positive_rate(m, k, n)
+  expect(fp_rate) <= 1.5 * max_fp
+}
+
+test "bloom TestEstimated1000_0001" { check_estimated(1000, 0.000100) }
+test "bloom TestEstimated10000_0001" { check_estimated(10000, 0.000100) }
+test "bloom TestEstimated100000_0001" { check_estimated(100000, 0.000100) }
+
+test "bloom TestEstimated1000_001" { check_estimated(1000, 0.001000) }
+test "bloom TestEstimated10000_001" { check_estimated(10000, 0.001000) }
+test "bloom TestEstimated100000_001" { check_estimated(100000, 0.001000) }
+
+test "bloom TestEstimated1000_01" { check_estimated(1000, 0.010000) }
+test "bloom TestEstimated10000_01" { check_estimated(10000, 0.010000) }
+test "bloom TestEstimated100000_01" { check_estimated(100000, 0.010000) }
+
+fn chi_test_bloom(m: Int, k: Int, rounds: Int, elements: List[Bytes]) -> Bool {
+  let f = new(m, k)
+  var results = List[Int].filled(m, 0)
+
+  for data in elements {
+    let h = base_hashes(data)
+    for i in 0..f.k() {
+      let loc = f.location(h, i)
+      results.set(loc, results[loc] + 1)
+    }
+  }
+
+  var chi_statistic = 0.0
+  let e = Float(k * rounds) / Float(m)
+  for i in 0..m {
+    let diff = Float(results[i]) - e
+    chi_statistic += diff.pow(2.0) / e
+  }
+
+  let table = [
+    7.879,
+    10.597,
+    12.838,
+    14.86,
+    16.75,
+    18.548,
+    20.278,
+    21.955,
+    23.589,
+    25.188,
+    26.757,
+    28.3,
+    29.819,
+    31.319,
+    32.801,
+    34.267,
+    35.718,
+    37.156,
+    38.582,
+    39.997,
+  ]
+  let df = (m - 1).min(20)
+  table[df - 1] > chi_statistic
+}
+
+test "bloom TestLocation" {
+  let m = 8
+  let k = 3
+  let rounds = 100000
+
+  var elements = List[Bytes].with_capacity(rounds)
+  for x in 0..rounds {
+    elements.push(binary.u32_le(x))
+  }
+
+  expect(chi_test_bloom(m, k, rounds, elements)) == true
+}
+
+test "bloom TestCap" {
+  let f = new(1000, 4)
+  expect(f.cap()) == f.m
+}
+
+test "bloom TestK" {
+  let f = new(1000, 4)
+  expect(f.k()) == f.hashes
+}
+
+test "bloom TestMarshalUnmarshalJSON" {
+  var f = new(1000, 4)
+  f.add_string("hello")
+  let data = json.encode(f)
+  expect(f.marshal_json()) == data
+  let text = f.to_json()
+  expect(text.bytes()) == data
+  expect(text.starts_with("{\"m\":1000,\"k\":4,\"b\":\"")) == true
+
+  let g = json.decode[BloomFilter](data)?
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+  expect(g.test_string("hello")) == true
+
+  let g2 = from_json(text)?
+  expect(g2.equal(f)) == true
+}
+
+test "bloom TestMarshalUnmarshalJSONValue" {
+  let f = BloomFilter{m: 1000, hashes: 4, b: bitset_new(1000)}
+  let data = json.encode(f)
+
+  let g = json.decode[BloomFilter](data)?
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+}
+
+test "bloom TestUnmarshalInvalidJSON" {
+  let data = b"{invalid}"
+  var g = BloomFilter{}
+  let r1 = g.unmarshal_json(data)
+  expect(r1.is_err()) == true
+  expect(from_json("{invalid}").is_err()) == true
+  expect(from_json("{\"m\":-1,\"k\":4,\"b\":\"AAAAAAAAAAA=\"}").is_err()) == true
+  expect(from_json("{\"m\":1000,\"k\":-1,\"b\":\"AAAAAAAAAAA=\"}").is_err()) == true
+}
+
+test "bloom TestWriteToReadFrom" {
+  var buf = BytesBuilder.new()
+  let f = new(1000, 4)
+  let written = f.write_to(buf)?
+  let raw = buf.freeze()
+  expect(written) == raw.len()
+
+  var g = new(1000, 1)
+  let read_n = g.read_into(raw)?
+  expect(read_n) == written
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+  expect(g.contains(b"")) == false
+}
+
+test "bloom TestReadWriteBinary" {
+  let f = new(1000, 4)
+  var buf = BytesBuilder.new()
+  let bytes_written = f.write_to(buf)?
+  let raw = buf.freeze()
+  expect(bytes_written) == raw.len()
+
+  var g = BloomFilter{}
+  let bytes_read = g.read_into(raw)?
+  expect(bytes_read) == bytes_written
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+
+  let (n2, g2) = read_from(b"pad" + raw, at: 3)?
+  expect(n2) == bytes_written
+  expect(g2.equal(f)) == true
+}
+
+test "bloom TestEncodeDecodeGob equivalent binary stream" {
+  var f = new(1000, 4)
+  f.add(b"one")
+  f.add(b"two")
+  f.add(b"three")
+  var buf = BytesBuilder.new()
+  let n = f.write_to(buf)?
+  let encoded = buf.freeze()
+  expect(n) == encoded.len()
+
+  let g = from_binary(encoded)?
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+  expect(g.contains(b"three")) == true
+  expect(g.contains(b"two")) == true
+  expect(g.contains(b"one")) == true
+}
+
+test "bloom TestEqual" {
+  let f = new(1000, 4)
+  var f1 = new(1000, 4)
+  let g = new(1000, 20)
+  let h = new(10, 20)
+  let n1 = b"Bess"
+  f1.add(n1)
+  expect(f.equal(f)) == true
+  expect(f.equal(f1)) == false
+  expect(f.equal(g)) == false
+  expect(f.equal(h)) == false
+}
+
+test "bloom TestMerge" {
+  var f = new(1000, 4)
+  let n1 = b"f"
+  f.add(n1)
+
+  var g = new(1000, 4)
+  let n2 = b"g"
+  g.add(n2)
+
+  var h = new(999, 4)
+  let n3 = b"h"
+  h.add(n3)
+
+  var j = new(1000, 5)
+  let n4 = b"j"
+  j.add(n4)
+
+  expect(f.merge(g).is_ok()) == true
+
+  let err_m = f.merge(h)
+  expect(err_m) == Err(BloomErr.MismatchM(left: 1000, right: 999))
+  expect(err_m.err()?.display()) == "m's don't match: 1000 != 999"
+
+  let err_k = f.merge(j)
+  expect(err_k) == Err(BloomErr.MismatchK(left: 4, right: 5))
+  expect(err_k.err()?.display()) == "k's don't match: 4 != 5"
+
+  expect(f.contains(n2)) == true
+  expect(f.contains(n3)) == false
+  expect(f.contains(n4)) == false
+}
+
+test "bloom TestCopy and clone" {
+  var f = new(1000, 4)
+  let n1 = b"f"
+  f.add(n1)
+
+  var g = f.copy()
+  let n2 = b"g"
+  g.add(n2)
+
+  expect(f.contains(n1)) == true
+  expect(g.contains(n1)) == true
+  expect(f.contains(n2)) == false
+  expect(g.contains(n2)) == true
+
+  var c = f.clone()
+  c.add(b"c")
+  expect(f.contains(b"c")) == false
+  expect(c.contains(b"c")) == true
+}
+
+test "bloom TestFrom" {
+  let k = 5
+  let data = List[UInt64].filled(10, UInt64(0))
+  let test_key = b"test"
+
+  var bf = from(data, k)
+  expect(bf.k()) == k
+  expect(bf.cap()) == data.len() * 64
+  expect(bf.contains(test_key)) == false
+
+  bf.add(test_key)
+  expect(bf.contains(test_key)) == true
+
+  // Create a new Bloom filter from the populated word list.
+  let populated = bf.bit_set().words()
+  let bf2 = from(populated, k)
+  expect(bf2.contains(test_key)) == true
+}
+
+test "bloom TestTestLocations" {
+  var f = new_with_estimates(1000, 0.001)
+  let n1 = b"Love"
+  let n2 = b"is"
+  let n3 = b"in"
+  let n4 = b"bloom"
+  f.add(n1)
+  let n3a = f.test_locations(locations(n3, f.k()))
+  f.add(n3)
+  let n1b = f.test_locations(locations(n1, f.k()))
+  let n2b = f.test_locations(locations(n2, f.k()))
+  let n3b = f.test_locations(locations(n3, f.k()))
+  let n4b = f.test_locations(locations(n4, f.k()))
+  expect(n1b) == true
+  expect(n2b) == false
+  expect(n3a) == false
+  expect(n3b) == true
+  expect(n4b) == false
+}
+
+test "bloom TestApproximatedSize" {
+  var f = new_with_estimates(1000, 0.001)
+  f.add(b"Love")
+  f.add(b"is")
+  f.add(b"in")
+  f.add(b"bloom")
+  expect(f.approximated_size()) == 4
+}
+
+test "bloom TestApproximatedSizeSaturated" {
+  let m = 10000
+  let f = from_with_m(bitset_new(m).complement().bytes(), m, 4)
+  expect(f.approximated_size()) == UInt32.max
+
+  var bs = bitset_new(m).complement()
+  bs.clear(5)
+  let g = from_with_m(bs.bytes(), m, 4)
+  expect(g.approximated_size()) == 23026
+}
+
+test "bloom TestApproximatedSizeEmptyZeroCapacity" {
+  let empty: List[UInt64] = []
+  let one_zero: List[UInt64] = [UInt64(0)]
+  for f in [from_with_m(empty, 0, 4), from_with_m(empty, 0, 0), from_with_m(one_zero, 64, 0)] {
+    expect(f.approximated_size()) == 0
+  }
+}
+
+test "bloom TestApproximatedSizeOverflow" {
+  let m = 1 << 28
+  var bs = bitset_new(m).complement()
+  bs.clear(0)
+  let f = from_with_m(bs.bytes(), m, 1)
+  expect(f.approximated_size()) == UInt32.max
+}
+
+test "bloom TestFPP" {
+  var f = new_with_estimates(1000, 0.001)
+  for i in 0..1000 {
+    f.add(binary.u32_be(i))
+  }
+  var count = 0
+  for i in 0..1000 {
+    if f.contains(binary.u32_be(i + 1000)) {
+      count += 1
+    }
+  }
+  expect(Float(count) / 1000.0) <= 0.001
+}
+
+test "bloom TestEncodeDecodeBinary" {
+  var f = new(1000, 4)
+  f.add(b"one")
+  f.add(b"two")
+  f.add(b"three")
+  let data = f.marshal_binary()
+
+  var g = BloomFilter{}
+  g.unmarshal_binary(data)?
+  expect(g.m) == f.m
+  expect(g.hashes) == f.hashes
+  expect(g.b.equal(f.b)) == true
+  expect(g.contains(b"three")) == true
+  expect(g.contains(b"two")) == true
+  expect(g.contains(b"one")) == true
+}
+
+test "bloom clear_all, golden wire format, and error cases" {
+  var fg = new(16, 2)
+  fg.add_string("a")
+  expect(fg.to_json()) == "{\"m\":16,\"k\":2,\"b\":\"AAAAAAAAABAAAAAAAAAGAA==\"}"
+  let want_bin = binary.u64_be(16) + binary.u64_be(2) + binary.u64_be(16) + binary.u64_be(0x0600)
+  expect(fg.marshal_binary()) == want_bin
+  expect(from_json("{\"m\":16,\"k\":2,\"b\":\"AAAAAAAAABAAAAAAAAAGAA==\"}")?) == fg
+  expect(from_binary(want_bin)?) == fg
+
+  var f = new(256, 4)
+  f.add_string("alpha")
+  f.add_string("beta")
+  expect(f.test_string("alpha")) == true
+  f.clear_all()
+  expect(f.test_string("alpha")) == false
+  expect(f.approximated_size()) == 0
+
+  expect(from_json("{\"m\":1000,\"k\":4,\"b\":\"AAAA\"}").is_err()) == true
+  expect(from_binary(b"short")) == Err(BloomErr.UnexpectedEof)
+  expect(from_binary(binary.u64_be(10) + binary.u64_be(2) + binary.u64_be(100))) == Err(BloomErr.UnexpectedEof)
+  expect(from_binary(binary.u64_be(-1) + binary.u64_be(2)) is Err(InvalidBinary(_))) == true
+  expect(BloomErr.UnexpectedEof.display()) == "unexpected EOF"
+}

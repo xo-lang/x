@@ -1,0 +1,1065 @@
+// Arbitrary-precision fixed-point Decimal modeled after github.com/shopspring/decimal.
+// Built on pure-Xo `BigInt` + 32-bit-bounded integer exponent `exp`.
+
+use std/json
+
+/// Default precision used by `div` when no explicit precision is provided.
+pub const DEFAULT_DIVISION_PRECISION: Int = 16
+
+/// Default precision used for negative/fractional exponents in `pow`.
+pub const DEFAULT_POW_PRECISION: Int = 16
+
+/// Default exponent safety bound for `unmarshal_binary_with_max_exp`.
+pub const DEFAULT_MAX_DECODE_EXPONENT: Int = 10000
+
+/// Minimum exponent representable (matching Go `math.MinInt32`).
+pub const EXP_MIN: Int = -2147483648
+
+/// Maximum exponent representable (matching Go `math.MaxInt32`).
+pub const EXP_MAX: Int = 2147483647
+
+/// Arbitrary-precision fixed-point decimal representing `value * 10^exp`.
+pub struct Decimal {
+  value: BigInt
+  exp: Int
+} derive Json(via: json.Value, to: decimal_to_json_value, from: decimal_from_json_value)
+
+/// Wrapper struct that serializes and deserializes as an unquoted JSON number token
+/// preserving arbitrary precision beyond 64-bit `Float`.
+pub struct UnquotedDecimal {
+  pub value: Decimal
+} derive Json(via: json.Number, to: unquoted_to_number, from: unquoted_from_number)
+
+fn unquoted_to_number(d: UnquotedDecimal) -> json.Number {
+  json.Number{text: d.value.to_str()}
+}
+
+fn unquoted_from_number(n: json.Number) -> UnquotedDecimal ! DecimalErr {
+  let d = parse(n.text)?
+  UnquotedDecimal{value: d}
+}
+
+fn decimal_to_json_value(d: Decimal) -> json.Value {
+  json.Value.Str(s: d.to_str())
+}
+
+fn decimal_from_json_value(v: json.Value) -> Decimal ! DecimalErr {
+  match v {
+    Str(s: txt) => parse(txt)
+    Int(n: n) => Ok(from_int(n))
+    Num(n: f) => from_float(f)
+    Null => Err(DecimalErr.InvalidSyntax(msg: "null decimal"))
+    _ => Err(DecimalErr.InvalidSyntax(msg: "expected JSON string or number for Decimal"))
+  }
+}
+
+/// Validates that `exp` fits within signed 32-bit exponent bounds `[EXP_MIN, EXP_MAX]`.
+fn check_exp(exp: Int) -> Int ! DecimalErr {
+  if exp < EXP_MIN || exp > EXP_MAX {
+    return Err(DecimalErr.ExponentOutOfRange(exp: exp))
+  }
+  exp
+}
+
+/// Returns `Decimal` zero (`0 * 10^0`).
+pub fn zero() -> Decimal { Decimal{value: big_zero(), exp: 0} }
+
+/// Returns `Decimal` one (`1 * 10^0`).
+pub fn one() -> Decimal { Decimal{value: big_one(), exp: 0} }
+
+/// Constructs a `Decimal` equal to `value * 10^exp`.
+pub fn new(value: Int, exp: Int) -> Decimal ! DecimalErr {
+  let e = check_exp(exp)?
+  Decimal{value: big_from_int(value), exp: e}
+}
+
+/// Constructs a `Decimal` from a `BigInt` coefficient and exponent `value * 10^exp`.
+pub fn from_bigint(value: BigInt, exp: Int) -> Decimal ! DecimalErr {
+  let e = check_exp(exp)?
+  Decimal{value: value, exp: e}
+}
+
+/// Constructs a `Decimal` from a signed 64-bit integer with exponent `0`.
+pub fn from_int(value: Int) -> Decimal {
+  Decimal{value: big_from_int(value), exp: 0}
+}
+
+/// Constructs a `Decimal` from a signed 32-bit integer with exponent `0`.
+pub fn from_int32(value: Int32) -> Decimal {
+  Decimal{value: big_from_int(Int(value)), exp: 0}
+}
+
+/// Constructs a `Decimal` treating `bits` as an unsigned 64-bit integer (`exp = 0`).
+pub fn from_uint64_bits(bits: Int) -> Decimal {
+  Decimal{value: big_from_uint64_bits(bits), exp: 0}
+}
+
+/// Parses a decimal string with optional sign (`+`, `-`, or Unicode `−`), decimal point `.`,
+/// optional scientific notation (`e`/`E` with optional `+`/`-`), and digit-group underscores `_`.
+pub fn from_str(s: Str) -> Decimal ! DecimalErr {
+  parse(s)
+}
+
+/// Alias for `from_str`. Parses a decimal string supporting scientific notation and underscores.
+pub fn parse(s: Str) -> Decimal ! DecimalErr {
+  // Handle optional leading Unicode minus '−' (U+2212, bytes E2 88 92).
+  let mut_s = if s.starts_with("\u{2212}") {
+    "-" + s[3..s.len()]
+  } else {
+    s
+  }
+  let b = mut_s.bytes()
+  let n = b.len()
+  if n == 0 {
+    return Err(DecimalErr.InvalidSyntax(msg: "can't convert empty string to decimal"))
+  }
+
+  // Split optional exponent at 'e' or 'E'.
+  var exp_idx = -1
+  var k = 0
+  while k < n {
+    if b[k] == UInt8('e') || b[k] == UInt8('E') {
+      if exp_idx >= 0 {
+        return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal: multiple exponents"))
+      }
+      exp_idx = k
+    }
+    k += 1
+  }
+
+  let base_bytes = if exp_idx >= 0 { b[0..exp_idx] } else { b }
+  if base_bytes.is_empty() {
+    return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal: missing mantissa"))
+  }
+
+  // Parse optional sign of mantissa.
+  var idx = 0
+  var sign_prefix = ""
+  if base_bytes[0] == UInt8('-') {
+    sign_prefix = "-"
+    idx = 1
+  } else if base_bytes[0] == UInt8('+') {
+    idx = 1
+  }
+  if idx >= base_bytes.len() {
+    return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+  }
+
+  // Scan integer and fractional parts, stripping valid underscores.
+  var dot_idx = -1
+  var j = idx
+  while j < base_bytes.len() {
+    if base_bytes[j] == UInt8('.') {
+      if dot_idx >= 0 {
+        return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal: too many ."))
+      }
+      dot_idx = j
+    }
+    j += 1
+  }
+
+  var int_digits = BytesBuilder.new()
+  var frac_digits = BytesBuilder.new()
+  var frac_len = 0
+
+  if dot_idx < 0 {
+    if !validate_and_collect_digits(base_bytes[idx..base_bytes.len()], int_digits) {
+      return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+    }
+  } else {
+    let int_part = base_bytes[idx..dot_idx]
+    let frac_part = base_bytes[(dot_idx + 1)..base_bytes.len()]
+    if int_part.is_empty() && frac_part.is_empty() {
+      return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+    }
+    if !int_part.is_empty() {
+      if !validate_and_collect_digits(int_part, int_digits) {
+        return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+      }
+    }
+    if !frac_part.is_empty() {
+      let before = frac_digits.len()
+      if !validate_and_collect_digits(frac_part, frac_digits) {
+        return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+      }
+      frac_len = frac_digits.len() - before
+    }
+    if int_digits.len() == 0 && frac_digits.len() == 0 {
+      return Err(DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal"))
+    }
+  }
+
+  // Parse optional exponent integer (base 10, underscores allowed).
+  var sci_exp = 0
+  if exp_idx >= 0 {
+    let exp_slice = b[(exp_idx + 1)..n]
+    let exp_str = exp_slice.to_str() ?? ""
+    let exp_big = big_from_str_with_underscores(exp_str, true).map_err(fn(_e) {
+      DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal: invalid exponent")
+    })?
+    sci_exp = exp_big.to_int().map_err(fn(_e) {
+      DecimalErr.InvalidSyntax(msg: "can't convert ${s} to decimal: exponent out of range")
+    })?
+  }
+
+  let total_exp = sci_exp - frac_len
+  let valid_exp = check_exp(total_exp)?
+
+  var digits_bb = BytesBuilder.new()
+  if !sign_prefix.is_empty() {
+    digits_bb.write(sign_prefix.bytes())
+  }
+  digits_bb.write(int_digits.freeze())
+  digits_bb.write(frac_digits.freeze())
+  let combined = digits_bb.freeze().to_str() ?? "0"
+  let val = big_from_str(combined)?
+  Decimal{value: val, exp: valid_exp}
+}
+
+/// Validates a non-empty ASCII digit slice with optional interior `_` separators
+/// and appends the pure digits into `out`.
+fn validate_and_collect_digits(slice: Bytes, var out: BytesBuilder) -> Bool {
+  if slice.is_empty() {
+    return false
+  }
+  var prev_under = false
+  var saw_digit = false
+  var i = 0
+  while i < slice.len() {
+    let ch = slice[i]
+    if ch == UInt8('_') {
+      if !saw_digit || prev_under || i + 1 == slice.len() {
+        return false
+      }
+      prev_under = true
+    } else if ch >= UInt8('0') && ch <= UInt8('9') {
+      prev_under = false
+      saw_digit = true
+      out.write_byte(ch)
+    } else {
+      return false
+    }
+    i += 1
+  }
+  saw_digit
+}
+
+/// Parses a formatted string after stripping every character present in `remove_chars`
+/// (for example `", $"`), then parses as a `Decimal`.
+pub fn from_formatted_str(s: Str, remove_chars: Str = ",$ ") -> Decimal ! DecimalErr {
+  var bb = BytesBuilder.new()
+  let rem = remove_chars.bytes()
+  for b in s.bytes() {
+    var skip = false
+    for r in rem {
+      if b == r {
+        skip = true
+        break
+      }
+    }
+    if !skip {
+      bb.write_byte(b)
+    }
+  }
+  let cleaned = bb.freeze().to_str() ?? ""
+  parse(cleaned)
+}
+
+/// Converts a 64-bit `Float` to `Decimal` using exact shortest decimal representation.
+/// Fails with `DecimalErr.DomainError` for `NaN` or `±Inf`.
+pub fn from_float(value: Float) -> Decimal ! DecimalErr {
+  if value.is_nan() || value.is_inf() {
+    return Err(DecimalErr.DomainError(msg: "cannot convert NaN or Inf Float to Decimal"))
+  }
+  if value == 0.0 {
+    return zero()
+  }
+  parse(value.to_exp(-1))
+}
+
+/// Converts a 64-bit `Float` to `Decimal` rounded to `exp` decimal scale
+/// (`round(-exp)` if `exp <= 0`, etc.), matching `NewFromFloatWithExponent`.
+pub fn from_float_with_exp(value: Float, exp: Int) -> Decimal ! DecimalErr {
+  let _ = check_exp(exp)?
+  let d = from_float(value)?
+  let places = 0 - exp
+  d.round(places)
+}
+
+/// Converts an IEEE 754 binary32 `Float32` to `Decimal` using exact shortest
+/// decimal representation via Dragon4 in pure-Xo `BigInt`.
+pub fn from_float32(value: Float32) -> Decimal ! DecimalErr {
+  let bits = Int(value.to_bits())
+  let sign_neg = ((bits >> 31) & 1) != 0
+  let exp_bits = (bits >> 23) & 0xFF
+  let frac_bits = bits & 0x7FFFFF
+
+  if exp_bits == 255 {
+    return Err(DecimalErr.DomainError(msg: "cannot convert NaN or Inf Float32 to Decimal"))
+  }
+  if exp_bits == 0 && frac_bits == 0 {
+    return zero()
+  }
+
+  let mant = if exp_bits == 0 { frac_bits } else { (1 << 23) | frac_bits }
+  let e2 = if exp_bits == 0 { -149 } else { exp_bits - 150 }
+  let inclusive = (mant & 1) == 0
+
+  var lo_num = big_from_int(if exp_bits > 1 && frac_bits == 0 { 4 * mant - 1 } else { 4 * mant - 2 })
+  var mid_num = big_from_int(4 * mant)
+  var hi_num = big_from_int(4 * mant + 2)
+  var den = big_one()
+
+  let b_shift = e2 - 2
+  if b_shift >= 0 {
+    lo_num = lo_num.lsh(b_shift)
+    mid_num = mid_num.lsh(b_shift)
+    hi_num = hi_num.lsh(b_shift)
+  } else {
+    den = den.lsh(-b_shift)
+  }
+
+  // Scale decimal exponent k so 1 <= hi_num / den < 10.
+  var k = 0
+  while hi_num.ge(den.mul(big_ten())) {
+    den = den.mul(big_ten())
+    k += 1
+  }
+  while hi_num.lt(den) {
+    lo_num = lo_num.mul(big_ten())
+    mid_num = mid_num.mul(big_ten())
+    hi_num = hi_num.mul(big_ten())
+    k -= 1
+  }
+
+  var digits = BytesBuilder.new()
+  var final_exp = k
+  while true {
+    let (q_lo_big, r_lo) = lo_num.quo_rem(den)?
+    let (q_hi_big, r_hi) = hi_num.quo_rem(den)?
+    let q_lo = q_lo_big.to_int()?
+    let q_hi = q_hi_big.to_int()?
+
+    let min_u = if inclusive && r_lo.is_zero() { q_lo } else { q_lo + 1 }
+    let max_u = if !inclusive && r_hi.is_zero() { q_hi - 1 } else { q_hi }
+
+    if min_u <= max_u {
+      var best_u = min_u
+      if min_u < max_u {
+        // Choose u in [min_u..max_u] closest to mid_num / den (ties to even).
+        let (q_mid_big, r_mid) = mid_num.quo_rem(den)?
+        let q_mid = q_mid_big.to_int()?
+        let two_r = r_mid.mul(big_two()).cmp(den)
+        var cand = q_mid
+        if two_r == Ordering.Greater || (two_r == Ordering.Equal && (q_mid & 1) == 1) {
+          cand = q_mid + 1
+        }
+        if cand < min_u {
+          cand = min_u
+        } else if cand > max_u {
+          cand = max_u
+        }
+        best_u = cand
+      }
+      digits.write_byte(UInt8(Int(UInt8('0')) + best_u))
+      break
+    }
+
+    let d = q_lo
+    digits.write_byte(UInt8(Int(UInt8('0')) + d))
+    let sub_val = den.mul(big_from_int(d))
+    lo_num = lo_num.sub(sub_val).mul(big_ten())
+    mid_num = mid_num.sub(sub_val).mul(big_ten())
+    hi_num = hi_num.sub(sub_val).mul(big_ten())
+    final_exp -= 1
+  }
+
+  let mag_str = digits.freeze().to_str() ?? "0"
+  var coeff = big_from_str(mag_str)?
+  if sign_neg {
+    coeff = coeff.neg()
+  }
+  Decimal{value: coeff, exp: final_exp}
+}
+
+/// Rescales `d1` and `d2` to share the smaller (finer) exponent.
+pub fn rescale_pair(d1: Decimal, d2: Decimal) -> (Decimal, Decimal) ! DecimalErr {
+  if d1.exp == d2.exp {
+    return (d1, d2)
+  }
+  if d1.exp > d2.exp {
+    let r1 = d1.rescale(d2.exp)?
+    return (r1, d2)
+  }
+  let r2 = d2.rescale(d1.exp)?
+  (d1, r2)
+}
+
+/// Parses raw JSON bytes into a `Decimal`, supporting quoted decimal strings,
+/// unquoted arbitrary-precision JSON numbers, and `"null"` (returns `zero()`).
+pub fn unmarshal_json(b: Bytes) -> Decimal ! DecimalErr {
+  let s = (b.to_str() ?? return Err(DecimalErr.InvalidSyntax(msg: "invalid UTF-8 JSON"))).trim()
+  if s == "null" {
+    return zero()
+  }
+  if s.starts_with("\"") && s.ends_with("\"") && s.len() >= 2 {
+    let unq = s.unquote() ?? return Err(DecimalErr.InvalidSyntax(msg: "invalid JSON string"))
+    return parse(unq)
+  }
+  // Unquoted JSON number: ensure no underscores if strict JSON or reuse parse after validation.
+  if s.contains("_") {
+    return Err(DecimalErr.InvalidSyntax(msg: "unexpected underscore in JSON number"))
+  }
+  parse(s)
+}
+
+/// Decodes `Decimal` from binary representation (`4-byte BE int32 exp` + `1-byte sign` + magnitude BE).
+pub fn unmarshal_binary(b: Bytes, max_exp: Int = DEFAULT_MAX_DECODE_EXPONENT) -> Decimal ! DecimalErr {
+  if b.len() < 5 {
+    return Err(DecimalErr.InvalidBinary(msg: "expected at least 5 bytes, got ${b.len()}"))
+  }
+  let raw_exp = (Int(b[0]) << 24) | (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
+  let exp = if raw_exp >= 0x80000000 { raw_exp - 0x100000000 } else { raw_exp }
+  if exp > max_exp || exp < 0 - max_exp {
+    return Err(DecimalErr.ExponentOutOfRange(exp: exp))
+  }
+  let sign_b = Int(b[4])
+  var is_neg = false
+  if sign_b == 0 || sign_b == 2 {
+    is_neg = false
+  } else if sign_b == 1 || sign_b == 3 {
+    is_neg = true
+  } else {
+    return Err(DecimalErr.InvalidBinary(msg: "invalid sign byte: ${sign_b}"))
+  }
+  let mag = big_from_bytes_be(b[5..b.len()])
+  let val = if mag.is_zero() {
+    big_zero()
+  } else if is_neg {
+    mag.neg()
+  } else {
+    mag
+  }
+  Decimal{value: val, exp: exp}
+}
+
+/// Returns the sum of a list of decimals (`zero()` if empty).
+pub fn sum(xs: List[Decimal]) -> Decimal ! DecimalErr {
+  if xs.is_empty() {
+    return zero()
+  }
+  var acc = xs[0]
+  var i = 1
+  while i < xs.len() {
+    acc = acc.add(xs[i])?
+    i += 1
+  }
+  acc
+}
+
+/// Returns the arithmetic mean of a non-empty list of decimals.
+pub fn avg(xs: List[Decimal]) -> Decimal ! DecimalErr {
+  if xs.is_empty() {
+    return Err(DecimalErr.DomainError(msg: "cannot compute avg of empty list"))
+  }
+  let total = sum(xs)?
+  total.div(from_int(xs.len()))
+}
+
+/// Returns the minimum decimal in a non-empty list.
+pub fn min_decimal(xs: List[Decimal]) -> Decimal ! DecimalErr {
+  if xs.is_empty() {
+    return Err(DecimalErr.DomainError(msg: "cannot compute min of empty list"))
+  }
+  var best = xs[0]
+  var i = 1
+  while i < xs.len() {
+    if xs[i].lt(best) {
+      best = xs[i]
+    }
+    i += 1
+  }
+  best
+}
+
+/// Returns the maximum decimal in a non-empty list.
+pub fn max_decimal(xs: List[Decimal]) -> Decimal ! DecimalErr {
+  if xs.is_empty() {
+    return Err(DecimalErr.DomainError(msg: "cannot compute max of empty list"))
+  }
+  var best = xs[0]
+  var i = 1
+  while i < xs.len() {
+    if xs[i].gt(best) {
+      best = xs[i]
+    }
+    i += 1
+  }
+  best
+}
+
+/// Returns the smaller of two decimals.
+pub fn min_of(a: Decimal, b: Decimal) -> Decimal {
+  if a.le(b) { a } else { b }
+}
+
+/// Returns the larger of two decimals.
+pub fn max_of(a: Decimal, b: Decimal) -> Decimal {
+  if a.ge(b) { a } else { b }
+}
+
+/// Internal scaling helper.
+pub fn (self: Decimal) rescale(target_exp: Int) -> Decimal ! DecimalErr {
+  let e = check_exp(target_exp)?
+  if self.exp == e {
+    return self
+  }
+  if self.value.is_zero() {
+    return Decimal{value: big_zero(), exp: e}
+  }
+  let diff = e - self.exp
+  if diff < 0 {
+    let p = big_pow10(-diff)?
+    return Decimal{value: self.value.mul(p), exp: e}
+  }
+  let p = big_pow10(diff)?
+  let q = self.value.quo(p)?
+  Decimal{value: q, exp: e}
+}
+
+/// Returns the unscaled integer coefficient of `self`.
+pub fn (self: Decimal) coefficient() -> BigInt { self.value }
+
+/// Returns the base-10 exponent of `self`.
+pub fn (self: Decimal) exponent() -> Int { self.exp }
+
+/// Returns `-1` if negative, `0` if zero, `+1` if positive.
+pub fn (self: Decimal) sign() -> Int { self.value.sign() }
+
+/// Returns `true` if `self > 0`.
+pub fn (self: Decimal) is_positive() -> Bool { self.value.sign() > 0 }
+
+/// Returns `true` if `self < 0`.
+pub fn (self: Decimal) is_negative() -> Bool { self.value.sign() < 0 }
+
+/// Returns `true` if `self == 0`.
+pub fn (self: Decimal) is_zero() -> Bool { self.value.is_zero() }
+
+/// Returns `true` if `self` represents an exact integer value (`frac == 0`).
+pub fn (self: Decimal) is_integer() -> Bool {
+  if self.exp >= 0 || self.value.is_zero() {
+    return true
+  }
+  let s = self.value.abs().to_str()
+  let need = -self.exp
+  if s.len() <= need {
+    return false
+  }
+  let b = s.bytes()
+  var i = b.len() - need
+  while i < b.len() {
+    if b[i] != UInt8('0') {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+/// Returns the number of decimal digits in `|self.coefficient()|` (`1` for zero).
+pub fn (self: Decimal) num_digits() -> Int {
+  if self.value.is_zero() {
+    return 1
+  }
+  self.value.abs().to_str().len()
+}
+
+/// Returns `|self|`.
+pub fn (self: Decimal) abs() -> Decimal {
+  Decimal{value: self.value.abs(), exp: self.exp}
+}
+
+/// Returns `-self`.
+pub fn (self: Decimal) neg() -> Decimal {
+  Decimal{value: self.value.neg(), exp: self.exp}
+}
+
+/// Compares numeric values of `self` and `other` (`equal` handles differing scales like `1.0 == 1`).
+pub fn (self: Decimal) cmp(other: Decimal) -> Ordering {
+  let s1 = self.sign()
+  let s2 = other.sign()
+  if s1 != s2 {
+    if s1 < s2 {
+      return Ordering.Less
+    }
+    return Ordering.Greater
+  }
+  if s1 == 0 {
+    return Ordering.Equal
+  }
+  if self.exp == other.exp {
+    return self.value.cmp(other.value)
+  }
+  // Compare using magnitude + digit lengths before materializing huge powers of 10.
+  let d1 = self.num_digits() + self.exp
+  let d2 = other.num_digits() + other.exp
+  if d1 != d2 {
+    let mag_less = d1 < d2
+    if s1 > 0 {
+      return if mag_less { Ordering.Less } else { Ordering.Greater }
+    }
+    return if mag_less { Ordering.Greater } else { Ordering.Less }
+  }
+  let diff = self.exp - other.exp
+  if diff > 0 {
+    let p = big_pow10(diff) ?? _ => return Ordering.Equal
+    return self.value.mul(p).cmp(other.value)
+  }
+  let p = big_pow10(-diff) ?? _ => return Ordering.Equal
+  self.value.cmp(other.value.mul(p))
+}
+
+/// Numeric equality (`1.0.equal(1) == true`).
+pub fn (self: Decimal) equal(other: Decimal) -> Bool {
+  self.cmp(other) == Ordering.Equal
+}
+
+/// Returns `true` if `self < other`.
+pub fn (self: Decimal) lt(other: Decimal) -> Bool {
+  self.cmp(other) == Ordering.Less
+}
+
+/// Returns `true` if `self <= other`.
+pub fn (self: Decimal) le(other: Decimal) -> Bool {
+  self.cmp(other) != Ordering.Greater
+}
+
+/// Returns `true` if `self > other`.
+pub fn (self: Decimal) gt(other: Decimal) -> Bool {
+  self.cmp(other) == Ordering.Greater
+}
+
+/// Returns `true` if `self >= other`.
+pub fn (self: Decimal) ge(other: Decimal) -> Bool {
+  self.cmp(other) != Ordering.Less
+}
+
+/// Returns `self + other`.
+pub fn (self: Decimal) add(other: Decimal) -> Decimal ! DecimalErr {
+  if self.value.is_zero() {
+    return Decimal{value: other.value, exp: if other.exp < self.exp { other.exp } else { self.exp }}
+  }
+  if other.value.is_zero() {
+    return Decimal{value: self.value, exp: if self.exp < other.exp { self.exp } else { other.exp }}
+  }
+  let (a, b) = rescale_pair(self, other)?
+  Decimal{value: a.value.add(b.value), exp: a.exp}
+}
+
+/// Returns `self - other`.
+pub fn (self: Decimal) sub(other: Decimal) -> Decimal ! DecimalErr {
+  self.add(other.neg())
+}
+
+/// Returns `self * other`.
+pub fn (self: Decimal) mul(other: Decimal) -> Decimal ! DecimalErr {
+  let e = check_exp(self.exp + other.exp)?
+  Decimal{value: self.value.mul(other.value), exp: e}
+}
+
+/// Truncated division returning `(quotient, remainder)` where `quotient` has exponent `-precision`
+/// and `quotient.mul(other)?.add(remainder)?` equals `self`.
+pub fn (self: Decimal) quo_rem(other: Decimal, precision: Int) -> (Decimal, Decimal) ! DecimalErr {
+  if other.value.is_zero() {
+    return Err(DecimalErr.DivisionByZero)
+  }
+  let q_exp = check_exp(0 - precision)?
+  let e = self.exp - other.exp + precision
+  if e < 0 {
+    let scale = big_pow10(-e)?
+    let denom = other.value.mul(scale)
+    let (q, r) = self.value.quo_rem(denom)?
+    return (Decimal{value: q, exp: q_exp}, Decimal{value: r, exp: self.exp})
+  }
+  let r_exp = check_exp(other.exp - precision)?
+  let scale = big_pow10(e)?
+  let num = self.value.mul(scale)
+  let (q, r) = num.quo_rem(other.value)?
+  (Decimal{value: q, exp: q_exp}, Decimal{value: r, exp: r_exp})
+}
+
+/// Divides `self / other` and rounds half-away-from-zero to `precision` decimal places.
+pub fn (self: Decimal) div_round(other: Decimal, precision: Int) -> Decimal ! DecimalErr {
+  if other.value.is_zero() {
+    return Err(DecimalErr.DivisionByZero)
+  }
+  let q_exp = check_exp(0 - precision)?
+  let e = self.exp - other.exp + precision
+  var num = self.value
+  var denom = other.value
+  if e < 0 {
+    denom = denom.mul(big_pow10(-e)?)
+  } else if e > 0 {
+    num = num.mul(big_pow10(e)?)
+  }
+  let (q, r) = num.quo_rem(denom)?
+  if r.is_zero() {
+    return Decimal{value: q, exp: q_exp}
+  }
+  let cmp_half = r.abs().mul(big_two()).cmp(denom.abs())
+  var rounded_q = q
+  if cmp_half != Ordering.Less {
+    let step = if num.sign() == denom.sign() { big_one() } else { big_one().neg() }
+    rounded_q = rounded_q.add(step)
+  }
+  Decimal{value: rounded_q, exp: q_exp}
+}
+
+/// Divides `self / other` using `precision` decimal digits (defaults to `DEFAULT_DIVISION_PRECISION = 16`).
+pub fn (self: Decimal) div(other: Decimal, precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  self.div_round(other, precision)
+}
+
+/// Returns the truncated decimal remainder `self % other`.
+pub fn (self: Decimal) mod(other: Decimal) -> Decimal ! DecimalErr {
+  let (_, r) = self.quo_rem(other, 0)?
+  r
+}
+
+/// Shifts the decimal point by `shift` places (`self * 10^shift`).
+pub fn (self: Decimal) shift(shift: Int) -> Decimal ! DecimalErr {
+  let e = check_exp(self.exp + shift)?
+  Decimal{value: self.value, exp: e}
+}
+
+/// Strips trailing decimal zeros from `self.value` while adjusting `self.exp`.
+/// Zero always normalizes to `zero()` (`exp = 0`).
+pub fn (self: Decimal) normalize() -> Decimal {
+  if self.value.is_zero() {
+    return zero()
+  }
+  var val = self.value
+  var exp = self.exp
+  let pow9 = big_from_int(1000000000)
+  while exp + 9 <= EXP_MAX {
+    let (q, r) = val.quo_rem(pow9) ?? _ => break
+    if !r.is_zero() {
+      break
+    }
+    val = q
+    exp += 9
+  }
+  while exp < EXP_MAX {
+    let (q, r) = val.quo_rem(big_ten()) ?? _ => break
+    if !r.is_zero() {
+      break
+    }
+    val = q
+    exp += 1
+  }
+  Decimal{value: val, exp: exp}
+}
+
+/// Rounding mode helper sharing remainder computation across all rounding modes.
+fn round_with_mode(d: Decimal, places: Int, mode: Int) -> Decimal ! DecimalErr {
+  // mode: 0 = half away from zero, 1 = half even (bank), 2 = up (away from zero),
+  //       3 = down (toward zero), 4 = ceil (+inf), 5 = floor (-inf)
+  let target_exp = check_exp(0 - places)?
+  if d.exp >= target_exp {
+    return d
+  }
+  if d.value.is_zero() {
+    return Decimal{value: big_zero(), exp: target_exp}
+  }
+  let diff = target_exp - d.exp
+  let divisor = big_pow10(diff)?
+  let (q, r) = d.value.quo_rem(divisor)?
+  if r.is_zero() {
+    return Decimal{value: q, exp: target_exp}
+  }
+  let is_pos = d.value.sign() > 0
+  let step = if is_pos { big_one() } else { big_one().neg() }
+  var bump = false
+  if mode == 0 {
+    bump = r.abs().mul(big_two()).cmp(divisor) != Ordering.Less
+  } else if mode == 1 {
+    let c = r.abs().mul(big_two()).cmp(divisor)
+    bump = c == Ordering.Greater || (c == Ordering.Equal && !q.is_even())
+  } else if mode == 2 {
+    bump = true
+  } else if mode == 3 {
+    bump = false
+  } else if mode == 4 {
+    bump = is_pos
+  } else if mode == 5 {
+    bump = !is_pos
+  }
+  let res_q = if bump { q.add(step) } else { q }
+  Decimal{value: res_q, exp: target_exp}
+}
+
+/// Rounds half away from zero to `places` decimal places (`exp = -places`).
+pub fn (self: Decimal) round(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 0)
+}
+
+/// Rounds half to even (banker's rounding) to `places` decimal places.
+pub fn (self: Decimal) round_bank(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 1)
+}
+
+/// Rounds away from zero to `places` decimal places.
+pub fn (self: Decimal) round_up(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 2)
+}
+
+/// Truncates toward zero to `places` decimal places (alias for `truncate`).
+pub fn (self: Decimal) round_down(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 3)
+}
+
+/// Truncates toward zero to `places` decimal places.
+pub fn (self: Decimal) truncate(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 3)
+}
+
+/// Rounds toward `+infinity` to `places` decimal places.
+pub fn (self: Decimal) round_ceil(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 4)
+}
+
+/// Rounds toward `-infinity` to `places` decimal places.
+pub fn (self: Decimal) round_floor(places: Int) -> Decimal ! DecimalErr {
+  round_with_mode(self, places, 5)
+}
+
+/// Returns the smallest integer `>= self` as a `Decimal`.
+pub fn (self: Decimal) ceil() -> Decimal ! DecimalErr {
+  self.round_ceil(0)
+}
+
+/// Returns the largest integer `<= self` as a `Decimal`.
+pub fn (self: Decimal) floor() -> Decimal ! DecimalErr {
+  self.round_floor(0)
+}
+
+/// Cash rounding to nearest multiple of `interval` cents (`5`, `10`, `25`, `50`, or `100`).
+pub fn (self: Decimal) round_cash(interval: Int) -> Decimal ! DecimalErr {
+  match interval {
+    5 | 10 | 25 | 50 | 100 => ()
+    _ => return Err(DecimalErr.DomainError(msg: "round_cash interval must be 5, 10, 25, 50, or 100"))
+  }
+  let cash = Decimal{value: big_from_int(interval), exp: -2}
+  let q = self.div_round(cash, 0)?
+  q.mul(cash)
+}
+
+/// Returns the integer part of `self` truncated toward zero as a `BigInt`.
+pub fn (self: Decimal) bigint_part() -> BigInt ! DecimalErr {
+  let d = self.truncate(0)?
+  if d.exp > 0 {
+    let p = big_pow10(d.exp)?
+    return d.value.mul(p)
+  }
+  d.value
+}
+
+/// Returns the integer part of `self` truncated toward zero as `Int`.
+pub fn (self: Decimal) int_part() -> Int ! DecimalErr {
+  let b = self.bigint_part()?
+  b.to_int()
+}
+
+/// Converts `self` to `(Float, exact)` where `exact` is `true` iff `Float`
+/// represents `self` with no loss of precision.
+pub fn (self: Decimal) to_float64() -> (Float, Bool) {
+  let s = self.to_str()
+  let parsed = Float.parse(s)
+  match parsed {
+    Some(f) => {
+      if f.is_nan() || f.is_inf() {
+        return (f, false)
+      }
+      let rt = from_float(f)
+      match rt {
+        Ok(d) => (f, d.equal(self))
+        Err(_) => (f, false)
+      }
+    }
+    None => {
+      if self.sign() < 0 {
+        return (-1.0 / 0.0, false)
+      }
+      (1.0 / 0.0, false)
+    }
+  }
+}
+
+/// Converts `self` to the nearest `Float` (may lose precision or return `±Inf`).
+pub fn (self: Decimal) inexact_float64() -> Float {
+  let (f, _) = self.to_float64()
+  f
+}
+
+/// Formats `self` with optional trailing-zero trimming in the fractional part.
+pub fn (self: Decimal) to_str_with(trim_zeros: Bool) -> Str {
+  if self.value.is_zero() {
+    if !trim_zeros && self.exp < 0 {
+      var bb = BytesBuilder.new()
+      bb.write(b"0.")
+      var i = 0
+      let zeros = -self.exp
+      while i < zeros {
+        bb.write_byte(UInt8('0'))
+        i += 1
+      }
+      return bb.freeze().to_str() ?? "0"
+    }
+    return "0"
+  }
+
+  let digits = self.value.abs().to_str()
+  var bb = BytesBuilder.new()
+  if self.value.sign() < 0 {
+    bb.write_byte(UInt8('-'))
+  }
+
+  if self.exp >= 0 {
+    bb.write(digits.bytes())
+    var z = 0
+    while z < self.exp {
+      bb.write_byte(UInt8('0'))
+      z += 1
+    }
+    return bb.freeze().to_str() ?? "0"
+  }
+
+  let dec_places = -self.exp
+  let dig_bytes = digits.bytes()
+  var frac_bb = BytesBuilder.new()
+
+  if dig_bytes.len() <= dec_places {
+    bb.write(b"0.")
+    var pad = dec_places - dig_bytes.len()
+    while pad > 0 {
+      frac_bb.write_byte(UInt8('0'))
+      pad -= 1
+    }
+    frac_bb.write(dig_bytes)
+  } else {
+    let split = dig_bytes.len() - dec_places
+    bb.write(dig_bytes[0..split])
+    bb.write_byte(UInt8('.'))
+    frac_bb.write(dig_bytes[split..dig_bytes.len()])
+  }
+
+  var frac_bytes = frac_bb.freeze()
+  if trim_zeros {
+    var end = frac_bytes.len()
+    while end > 0 && frac_bytes[end - 1] == UInt8('0') {
+      end -= 1
+    }
+    if end == 0 {
+      // Remove the trailing '.'.
+      let prefix = bb.freeze()
+      return prefix[0..(prefix.len() - 1)].to_str() ?? "0"
+    }
+    frac_bytes = frac_bytes[0..end]
+  }
+  bb.write(frac_bytes)
+  bb.freeze().to_str() ?? "0"
+}
+
+/// Formats `self` to a decimal string trimming trailing fractional zeros.
+pub fn (self: Decimal) to_str() -> Str {
+  self.to_str_with(true)
+}
+
+/// Formats `self` preserving all trailing zeros implied by `self.exp`.
+pub fn (self: Decimal) to_str_exact() -> Str {
+  self.to_str_with(false)
+}
+
+/// Formats `self` rounded half-away-from-zero to exactly `places` decimal places.
+pub fn (self: Decimal) to_str_fixed(places: Int) -> Str ! DecimalErr {
+  let rounded = self.round(places)?
+  format_fixed_places(rounded, places)
+}
+
+/// Formats `self` rounded with banker's rounding (`round_bank`) to `places` decimal places.
+pub fn (self: Decimal) to_str_fixed_bank(places: Int) -> Str ! DecimalErr {
+  let rounded = self.round_bank(places)?
+  format_fixed_places(rounded, places)
+}
+
+/// Formats `self` cash-rounded (`round_cash(interval)`) with 2 decimal places.
+pub fn (self: Decimal) to_str_fixed_cash(interval: Int) -> Str ! DecimalErr {
+  let rounded = self.round_cash(interval)?
+  format_fixed_places(rounded, 2)
+}
+
+/// Pads or trims an already-rounded decimal to `places` fixed fractional digits.
+fn format_fixed_places(rounded: Decimal, places: Int) -> Str {
+  if places <= 0 {
+    return rounded.to_str()
+  }
+  let rescaled = rounded.rescale(0 - places) ?? _ => rounded
+  rescaled.to_str_exact()
+}
+
+/// Formats `self` in scientific notation (e.g. `"1.234e+5"` or `"5e-3"`).
+pub fn (self: Decimal) to_str_scientific() -> Str {
+  let norm = self.normalize()
+  if norm.value.is_zero() {
+    return "0"
+  }
+  let digits = norm.value.abs().to_str()
+  let sci_exp = norm.exp + digits.len() - 1
+  var bb = BytesBuilder.new()
+  if norm.value.sign() < 0 {
+    bb.write_byte(UInt8('-'))
+  }
+  let db = digits.bytes()
+  bb.write_byte(db[0])
+  if db.len() > 1 {
+    bb.write_byte(UInt8('.'))
+    bb.write(db[1..db.len()])
+  }
+  bb.write_byte(UInt8('e'))
+  if sci_exp >= 0 {
+    bb.write_byte(UInt8('+'))
+  }
+  bb.write("${sci_exp}".bytes())
+  bb.freeze().to_str() ?? "0"
+}
+
+/// Encodes `self` into binary form (`4-byte BE int32 exp` + `1-byte sign` + magnitude BE).
+pub fn (self: Decimal) marshal_binary() -> Bytes {
+  let exp = self.exp
+  var bb = BytesBuilder.new()
+  bb.write_byte(UInt8((exp >> 24) & 0xFF))
+  bb.write_byte(UInt8((exp >> 16) & 0xFF))
+  bb.write_byte(UInt8((exp >> 8) & 0xFF))
+  bb.write_byte(UInt8(exp & 0xFF))
+  bb.write_byte(if self.value.sign() < 0 { UInt8(1) } else { UInt8(0) })
+  bb.write(self.value.abs_bytes_be())
+  bb.freeze()
+}
+
+/// Encodes `self` as an unquoted JSON number byte slice.
+pub fn (self: Decimal) marshal_json_without_quotes() -> Bytes {
+  self.to_str().bytes()
+}
+
+/// Encodes `self` as a quoted JSON string byte slice.
+pub fn (self: Decimal) marshal_json() -> Bytes {
+  json.encode(self)
+}
+
+/// Encodes `self` as UTF-8 decimal text bytes.
+pub fn (self: Decimal) marshal_text() -> Bytes {
+  self.to_str().bytes()
+}
+
+/// Returns the decimal string representation (`Display`).
+pub fn (self: Decimal) display() -> Str { self.to_str() }

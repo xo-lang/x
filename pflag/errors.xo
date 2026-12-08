@@ -1,0 +1,439 @@
+/// Policy for how `FlagSet.parse` and `FlagSet.parse_all` handle errors.
+pub enum ErrorHandling {
+  /// Return the descriptive error to the caller.
+  ContinueOnError
+  /// Print usage/error and terminate execution with exit code 2 (or 0 for help).
+  ExitOnError
+  /// Print usage and fault with the error description.
+  FaultOnError
+} derive Ord
+
+/// Policy for how `FlagSet.parse` handles unknown flags encountered in arguments.
+pub enum UnknownFlagsHandling {
+  /// Fail parsing with `FlagErr.NotExist`.
+  ErrorOnUnknownFlag
+  /// Silently ignore unknown flags and their argument values.
+  IgnoreUnknownFlag
+  /// Keep unknown flags in positional `args()` instead of failing.
+  PassUnknownFlagToArgs
+} derive Ord
+
+/// Configures which parse error conditions are allowed when parsing flags.
+pub struct ParseErrorsAllowlist {
+  /// Backward-compatible shorthand for ignoring unknown flags.
+  pub unknown_flags: Bool = false
+  /// Explicit policy for handling unknown flags.
+  pub unknown_flags_handling: UnknownFlagsHandling = UnknownFlagsHandling.ErrorOnUnknownFlag
+} derive Ord
+
+/// Effective unknown-flag policy from `allowlist`, matching Go's precedence.
+pub fn (a: ParseErrorsAllowlist) effective_handling() -> UnknownFlagsHandling {
+  match a.unknown_flags_handling {
+    UnknownFlagsHandling.ErrorOnUnknownFlag => {
+      if a.unknown_flags {
+        return UnknownFlagsHandling.IgnoreUnknownFlag
+      }
+      UnknownFlagsHandling.ErrorOnUnknownFlag
+    }
+    UnknownFlagsHandling.IgnoreUnknownFlag | UnknownFlagsHandling.PassUnknownFlagToArgs => a.unknown_flags_handling
+  }
+}
+
+/// Discriminates the specific missing-flag diagnostic format.
+pub enum NotExistKind {
+  /// `"flag \"<name>\" does not exist"`
+  NotExist
+  /// `"no such flag -<name>"`
+  NoSuchFlag
+  /// `"unknown flag: --<name>"`
+  UnknownFlag
+  /// `"unknown shorthand flag: '<ch>' in -<shorthands>"`
+  UnknownShorthand
+} derive Ord
+
+/// Errors returned by `FlagSet` flag lookup, mutation, and parsing.
+pub enum FlagErr {
+  /// `-h` or `--help` was invoked without a user-defined help flag.
+  HelpErr
+  /// A requested or referenced flag does not exist in the `FlagSet`.
+  NotExist(kind: NotExistKind, name: Str, shorthands: Str)
+  /// A flag requiring an argument was supplied without one.
+  ValueRequired(flag_name: Str, shorthand: Str, specified_name: Str, shorthands: Str)
+  /// A flag value failed parsing or validation.
+  InvalidValue(flag_name: Str, shorthand: Str, shorthand_deprecated: Str, value: Str, cause: Str)
+  /// A command-line flag token has invalid syntax (such as `"---x"` or `"--="` ).
+  InvalidSyntax(specified_flag: Str)
+  /// General flag validation or getter type-mismatch error.
+  ValidationErr(msg: Str)
+}
+
+/// Constructs a `NotExist` error with default empty `shorthands`.
+pub fn err_not_exist(kind: NotExistKind, name: Str, shorthands: Str = "") -> FlagErr {
+  FlagErr.NotExist(kind: kind, name: name, shorthands: shorthands)
+}
+
+/// Formats a single-character rune literal prefix matching Go `%q` on `rune`.
+pub fn quote_first_rune(s: Str) -> Str {
+  if s.is_empty() {
+    return "'\\x00'"
+  }
+  let (r, _) = s.bytes().decode_rune(0)
+  match r {
+    '\'' => "'\\''"
+    '\\' => "'\\\\'"
+    '\n' => "'\\n'"
+    '\t' => "'\\t'"
+    '\r' => "'\\r'"
+    _ => "'${r}'"
+  }
+}
+
+/// Human-readable diagnostic matching Go `spf13/pflag` error strings.
+pub fn (e: FlagErr) display() -> Str {
+  match e {
+    FlagErr.HelpErr => "pflag: help requested"
+    FlagErr.NotExist(kind: kind, name: name, shorthands: sh) => match kind {
+      NotExistKind.NotExist => "flag ${name.quote()} does not exist"
+      NotExistKind.NoSuchFlag => "no such flag -${name}"
+      NotExistKind.UnknownFlag => "unknown flag: --${name}"
+      NotExistKind.UnknownShorthand => "unknown shorthand flag: ${quote_first_rune(name)} in -${sh}"
+    }
+    FlagErr.ValueRequired(flag_name: _, shorthand: _, specified_name: spec, shorthands: sh) => {
+      if !sh.is_empty() {
+        "flag needs an argument: ${quote_first_rune(spec)} in -${sh}"
+      } else {
+        "flag needs an argument: --${spec}"
+      }
+    }
+    FlagErr.InvalidValue(flag_name: name, shorthand: sh, shorthand_deprecated: sh_dep, value: val, cause: cause) => {
+      let label = if !sh.is_empty() && sh_dep.is_empty() { "-${sh}, --${name}" } else { "--${name}" }
+      "invalid argument ${val.quote()} for ${label.quote()} flag: ${cause}"
+    }
+    FlagErr.InvalidSyntax(specified_flag: spec) => "bad flag syntax: ${spec}"
+    FlagErr.ValidationErr(msg: msg) => msg
+  }
+}
+
+/// Returns the specified flag name from `NotExist` or `ValueRequired`, else `""`.
+pub fn (e: FlagErr) specified_name() -> Str {
+  match e {
+    FlagErr.NotExist(kind: _, name: name, shorthands: _) => name
+    FlagErr.ValueRequired(flag_name: _, shorthand: _, specified_name: spec, shorthands: _) => spec
+    FlagErr.HelpErr | FlagErr.InvalidValue(_, _, _, _, _) | FlagErr.InvalidSyntax(_) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Returns the shorthand cluster string from `NotExist` or `ValueRequired`, else `""`.
+pub fn (e: FlagErr) specified_shortnames() -> Str {
+  match e {
+    FlagErr.NotExist(kind: _, name: _, shorthands: sh) => sh
+    FlagErr.ValueRequired(flag_name: _, shorthand: _, specified_name: _, shorthands: sh) => sh
+    FlagErr.HelpErr | FlagErr.InvalidValue(_, _, _, _, _) | FlagErr.InvalidSyntax(_) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Returns the canonical flag name for `ValueRequired` or `InvalidValue`, else `""`.
+pub fn (e: FlagErr) flag_name() -> Str {
+  match e {
+    FlagErr.ValueRequired(flag_name: name, shorthand: _, specified_name: _, shorthands: _) => name
+    FlagErr.InvalidValue(flag_name: name, shorthand: _, shorthand_deprecated: _, value: _, cause: _) => name
+    FlagErr.HelpErr | FlagErr.NotExist(_, _, _) | FlagErr.InvalidSyntax(_) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Returns the invalid argument value from `InvalidValue`, else `""`.
+pub fn (e: FlagErr) invalid_value() -> Str {
+  match e {
+    FlagErr.InvalidValue(flag_name: _, shorthand: _, shorthand_deprecated: _, value: val, cause: _) => val
+    FlagErr.HelpErr | FlagErr.NotExist(_, _, _) | FlagErr.ValueRequired(_, _, _, _) | FlagErr.InvalidSyntax(_) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Returns the underlying cause string from `InvalidValue`, else `""`.
+pub fn (e: FlagErr) cause() -> Str {
+  match e {
+    FlagErr.InvalidValue(flag_name: _, shorthand: _, shorthand_deprecated: _, value: _, cause: c) => c
+    FlagErr.HelpErr | FlagErr.NotExist(_, _, _) | FlagErr.ValueRequired(_, _, _, _) | FlagErr.InvalidSyntax(_) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Returns the bad flag token from `InvalidSyntax`, else `""`.
+pub fn (e: FlagErr) specified_flag() -> Str {
+  match e {
+    FlagErr.InvalidSyntax(specified_flag: spec) => spec
+    FlagErr.HelpErr | FlagErr.NotExist(_, _, _) | FlagErr.ValueRequired(_, _, _, _) | FlagErr.InvalidValue(_, _, _, _, _) | FlagErr.ValidationErr(_) => ""
+  }
+}
+
+/// Thread-safe in-memory sink capturing usage, deprecation, and error output.
+pub struct OutputSink {
+  buf: Mutex[StrBuilder]
+}
+
+/// Creates an empty `OutputSink`.
+pub fn new_output_sink() -> OutputSink {
+  OutputSink{buf: Mutex.new(StrBuilder.new())}
+}
+
+/// Appends raw text `s` to the sink.
+pub fn (o: OutputSink) write(s: Str) {
+  o.buf.with(fn(var b) { b.write(s) })
+}
+
+/// Appends `s` followed by a newline to the sink.
+pub fn (o: OutputSink) write_line(s: Str) {
+  o.buf.with(fn(var b) {
+    b.write(s)
+    b.write("\n")
+  })
+}
+
+/// Returns all text accumulated in the sink.
+pub fn (o: OutputSink) text() -> Str {
+  o.buf.with_read(fn(b) { b.freeze() })
+}
+
+/// Clears the sink and returns nothing.
+pub fn (o: OutputSink) clear() {
+  o.buf.with(fn(var b) { b = StrBuilder.new() })
+}
+
+/// Checks whether a digit byte is valid in the given base (`2`, `8`, `10`, `16`).
+fn digit_val(c: UInt8, base: Int) -> Int? {
+  let d = if c >= '0' && c <= '9' {
+    Int(c - '0')
+  } else if c >= 'a' && c <= 'f' {
+    Int(c - 'a') + 10
+  } else if c >= 'A' && c <= 'F' {
+    Int(c - 'A') + 10
+  } else {
+    return None
+  }
+  if d < base {
+    Some(d)
+  } else {
+    None
+  }
+}
+
+/// Checks whether `s` is syntactically valid Go base-0 integer text.
+fn is_valid_base0_int_syntax(s: Str, allow_sign: Bool) -> Bool {
+  let b = s.bytes()
+  if b.is_empty() {
+    return false
+  }
+  var i = 0
+  if allow_sign && (b[0] == '+' || b[0] == '-') {
+    i = 1
+    if i >= b.len() {
+      return false
+    }
+  }
+  var base = 10
+  var saw_prefix = false
+  if b[i] == '0' {
+    if i + 1 == b.len() {
+      return true
+    }
+    let next = b[i + 1]
+    if next == 'x' || next == 'X' {
+      base = 16
+      i += 2
+      saw_prefix = true
+    } else if next == 'b' || next == 'B' {
+      base = 2
+      i += 2
+      saw_prefix = true
+    } else if next == 'o' || next == 'O' {
+      base = 8
+      i += 2
+      saw_prefix = true
+    } else {
+      base = 8
+      i += 1
+      saw_prefix = true
+    }
+  }
+  if i >= b.len() {
+    return false
+  }
+  var saw_digit = false
+  var prev_us = false
+  if saw_prefix && b[i] == '_' {
+    prev_us = true
+    i += 1
+  }
+  while i < b.len() {
+    let c = b[i]
+    if c == '_' {
+      if prev_us || i == 0 || i + 1 == b.len() {
+        return false
+      }
+      prev_us = true
+    } else {
+      let _ = digit_val(c, base) ?? return false
+      saw_digit = true
+      prev_us = false
+    }
+    i += 1
+  }
+  saw_digit && !prev_us
+}
+
+/// Parses a signed base-0 integer and enforces `min_val..=max_val`, returning Go numeric error hints.
+pub fn parse_signed_checked(s: Str, min_val: Int, max_val: Int, syntax_hint: Str) -> Int ! Str {
+  if let Some(v) = Int.parse_base(s, 0) {
+    if v < min_val || v > max_val {
+      return Err("value out of range")
+    }
+    return Ok(v)
+  }
+  if is_valid_base0_int_syntax(s, true) {
+    return Err("value out of range")
+  }
+  Err(syntax_hint)
+}
+
+/// Parses a 64-bit unsigned base-0 integer without overflow and enforces `max_val`.
+pub fn parse_uint64_checked(s: Str, max_val: UInt64, syntax_hint: Str) -> UInt64 ! Str {
+  let b = s.bytes()
+  if b.is_empty() {
+    return Err(syntax_hint)
+  }
+  if b[0] == '+' || b[0] == '-' {
+    return Err(syntax_hint)
+  }
+  var i = 0
+  var base = 10
+  var saw_prefix = false
+  if b[0] == '0' {
+    if b.len() == 1 {
+      return Ok(0)
+    }
+    let next = b[1]
+    if next == 'x' || next == 'X' {
+      base = 16
+      i = 2
+      saw_prefix = true
+    } else if next == 'b' || next == 'B' {
+      base = 2
+      i = 2
+      saw_prefix = true
+    } else if next == 'o' || next == 'O' {
+      base = 8
+      i = 2
+      saw_prefix = true
+    } else {
+      base = 8
+      i = 1
+      saw_prefix = true
+    }
+  }
+  if i >= b.len() {
+    return Err(syntax_hint)
+  }
+  var acc: UInt64 = 0
+  let base_u: UInt64 = UInt64(base)
+  let max_u64: UInt64 = UInt64.max
+  var overflowed = false
+  var saw_digit = false
+  var prev_us = false
+  if saw_prefix && b[i] == '_' {
+    prev_us = true
+    i += 1
+  }
+  while i < b.len() {
+    let c = b[i]
+    if c == '_' {
+      if prev_us || i == 0 || i + 1 == b.len() {
+        return Err(syntax_hint)
+      }
+      prev_us = true
+    } else {
+      let d = digit_val(c, base) ?? return Err(syntax_hint)
+      saw_digit = true
+      prev_us = false
+      if !overflowed {
+        let du = UInt64(d)
+        if acc > (max_u64 - du) / base_u {
+          overflowed = true
+        } else {
+          acc = acc * base_u + du
+        }
+      }
+    }
+    i += 1
+  }
+  if !saw_digit || prev_us {
+    return Err(syntax_hint)
+  }
+  if overflowed || acc > max_val {
+    return Err("value out of range")
+  }
+  Ok(acc)
+}
+
+/// Parses a 64-bit float returning Go's numeric hints.
+pub fn parse_float64_checked(s: Str) -> Float ! Str {
+  if let Some(v) = Float.parse(s) {
+    return Ok(v)
+  }
+  if looks_like_float_syntax(s) {
+    return Err("value out of range")
+  }
+  Err("must be a number")
+}
+
+/// Parses a 32-bit float checking range against IEEE 754 `Float32.max`.
+pub fn parse_float32_checked(s: Str) -> Float32 ! Str {
+  let v = parse_float64_checked(s)?
+  if !v.is_inf() && !v.is_nan() && v.abs() > Float(Float32.max) {
+    return Err("value out of range")
+  }
+  Ok(Float32(v))
+}
+
+/// Checks whether a float string is syntactically valid decimal/hex float text that overflowed.
+fn looks_like_float_syntax(s: Str) -> Bool {
+  let b = s.bytes()
+  if b.is_empty() {
+    return false
+  }
+  var i = 0
+  if b[0] == '+' || b[0] == '-' {
+    i = 1
+    if i >= b.len() {
+      return false
+    }
+  }
+  var saw_digits = false
+  while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+    saw_digits = true
+    i += 1
+  }
+  if i < b.len() && b[i] == '.' {
+    i += 1
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+      saw_digits = true
+      i += 1
+    }
+  }
+  if !saw_digits {
+    return false
+  }
+  if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+    i += 1
+    if i < b.len() && (b[i] == '+' || b[i] == '-') {
+      i += 1
+    }
+    var exp_digits = false
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+      exp_digits = true
+      i += 1
+    }
+    if !exp_digits {
+      return false
+    }
+  }
+  i == b.len()
+}

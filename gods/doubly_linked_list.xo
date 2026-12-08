@@ -1,0 +1,767 @@
+// Arena-indexed `DoublyLinkedList[T]` and `SinglyLinkedList[T]` with zero RC cycles,
+// stateful iterators, functional enumerables, and JSON codecs.
+
+use std/json
+
+/// Internal slot in the `DoublyLinkedList` arena (`value == None` when freed).
+struct DllSlot[T: Eq] {
+  value: T?
+  prev: Int
+  next: Int
+}
+
+/// Doubly-linked list backed by a flat integer-indexed arena so there are zero
+/// reference-counting cycles (`prev`/`next` are `Int` indices with `-1` for null).
+pub struct DoublyLinkedList[T: Eq] {
+  nodes: List[DllSlot[T]]
+  free: List[Int]
+  first: Int
+  last: Int
+  len: Int
+}
+
+/// Stateful bidirectional iterator over a `DoublyLinkedList[T]`.
+pub struct DoublyLinkedListIterator[T: Eq] {
+  list: DoublyLinkedList[T]
+  idx: Int
+  node_idx: Int
+}
+
+/// Creates a new empty `DoublyLinkedList[T]`.
+pub fn doubly_linked_list[T: Eq]() -> DoublyLinkedList[T] {
+  DoublyLinkedList[T]{nodes: [], free: [], first: -1, last: -1, len: 0}
+}
+
+/// Creates a new `DoublyLinkedList[T]` initialized with `values`.
+pub fn doubly_linked_list_from[T: Eq](values: List[T]) -> DoublyLinkedList[T] {
+  var list = doubly_linked_list[T]()
+  if !values.is_empty() {
+    list.add(values)
+  }
+  list
+}
+
+/// Allocates a slot from the free-list or grows the arena.
+fn (var self: DoublyLinkedList[T]) alloc_slot(v: T, prev: Int, next: Int) -> Int {
+  let slot = DllSlot[T]{value: Some(v), prev: prev, next: next}
+  if !self.free.is_empty() {
+    let idx = self.free.pop().or_fault("empty free list")
+    self.nodes[idx] = slot
+    return idx
+  }
+  let idx = self.nodes.len()
+  self.nodes.push(slot)
+  idx
+}
+
+/// Frees an arena slot, dropping `value` immediately and pushing its index onto `free`.
+fn (var self: DoublyLinkedList[T]) free_slot(idx: Int) {
+  self.nodes[idx] = DllSlot[T]{value: None, prev: -1, next: -1}
+  self.free.push(idx)
+}
+
+/// Returns the arena index for logical position `index` (traversing from nearer end).
+fn (self: DoublyLinkedList[T]) node_at(index: Int) -> Int {
+  if self.len - index < index {
+    var cur = self.last
+    var e = self.len - 1
+    while e != index {
+      cur = self.nodes[cur].prev
+      e -= 1
+    }
+    return cur
+  }
+  var cur = self.first
+  var e = 0
+  while e != index {
+    cur = self.nodes[cur].next
+    e += 1
+  }
+  cur
+}
+
+/// Appends one or more values at the end of `self`.
+pub fn (var self: DoublyLinkedList[T]) add(values: List[T]) {
+  for value in values {
+    let idx = self.alloc_slot(value, self.last, -1)
+    if self.len == 0 {
+      self.first = idx
+      self.last = idx
+    } else {
+      self.nodes[self.last].next = idx
+      self.last = idx
+    }
+    self.len += 1
+  }
+}
+
+/// Appends one or more values at the end of `self` (alias for `add`).
+pub fn (var self: DoublyLinkedList[T]) append(values: List[T]) {
+  self.add(values)
+}
+
+/// Prepends values at the front of `self`, preserving slice order (`["a", "b"]`).
+pub fn (var self: DoublyLinkedList[T]) prepend(values: List[T]) {
+  var v = values.len()
+  while v > 0 {
+    v -= 1
+    let idx = self.alloc_slot(values[v], -1, self.first)
+    if self.len == 0 {
+      self.first = idx
+      self.last = idx
+    } else {
+      self.nodes[self.first].prev = idx
+      self.first = idx
+    }
+    self.len += 1
+  }
+}
+
+/// Returns the element at `index`, or `None` if out of bounds.
+pub fn (self: DoublyLinkedList[T]) get(index: Int) -> T? {
+  if index < 0 || index >= self.len {
+    return None
+  }
+  self.nodes[self.node_at(index)].value
+}
+
+/// Removes the element at `index` (no-op if out of bounds).
+pub fn (var self: DoublyLinkedList[T]) remove(index: Int) {
+  if index < 0 || index >= self.len {
+    return ()
+  }
+  if self.len == 1 {
+    self.clear()
+    return ()
+  }
+  let target = self.node_at(index)
+  let p = self.nodes[target].prev
+  let n = self.nodes[target].next
+  if target == self.first {
+    self.first = n
+  }
+  if target == self.last {
+    self.last = p
+  }
+  if p >= 0 {
+    self.nodes[p].next = n
+  }
+  if n >= 0 {
+    self.nodes[n].prev = p
+  }
+  self.free_slot(target)
+  self.len -= 1
+}
+
+/// Appends `value` and returns its internal arena node handle (used by `LinkedHashMap` for O(1) removal).
+fn (var self: DoublyLinkedList[T]) push_back_node(value: T) -> Int {
+  let idx = self.alloc_slot(value, self.last, -1)
+  if self.len == 0 {
+    self.first = idx
+    self.last = idx
+  } else {
+    self.nodes[self.last].next = idx
+    self.last = idx
+  }
+  self.len += 1
+  idx
+}
+
+/// Unlinks an internal arena node handle in O(1) time.
+fn (var self: DoublyLinkedList[T]) unlink_node(target: Int) {
+  if target < 0 || target >= self.nodes.len() {
+    return ()
+  }
+  if self.nodes[target].value.is_none() {
+    return ()
+  }
+  if self.len == 1 {
+    self.clear()
+    return ()
+  }
+  let p = self.nodes[target].prev
+  let n = self.nodes[target].next
+  if target == self.first {
+    self.first = n
+  }
+  if target == self.last {
+    self.last = p
+  }
+  if p >= 0 {
+    self.nodes[p].next = n
+  }
+  if n >= 0 {
+    self.nodes[n].prev = p
+  }
+  self.free_slot(target)
+  self.len -= 1
+}
+
+/// Returns `true` if every value in `values` is present in `self`.
+pub fn (self: DoublyLinkedList[T]) contains(values: List[T]) -> Bool {
+  if values.is_empty() {
+    return true
+  }
+  if self.len == 0 {
+    return false
+  }
+  for target in values {
+    var found = false
+    var cur = self.first
+    while cur >= 0 {
+      match self.nodes[cur].value {
+        Some(v) => if v == target {
+          found = true
+          break
+        }
+        None => ()
+      }
+      cur = self.nodes[cur].next
+    }
+    if !found {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns all elements from first to last.
+pub fn (self: DoublyLinkedList[T]) values() -> List[T] {
+  var out = List[T].with_capacity(self.len)
+  var cur = self.first
+  while cur >= 0 {
+    match self.nodes[cur].value {
+      Some(v) => out.push(v)
+      None => ()
+    }
+    cur = self.nodes[cur].next
+  }
+  out
+}
+
+/// Returns the first index of `value`, or `-1` if not found.
+pub fn (self: DoublyLinkedList[T]) index_of(value: T) -> Int {
+  var i = 0
+  var cur = self.first
+  while cur >= 0 {
+    match self.nodes[cur].value {
+      Some(v) => if v == value {
+        return i
+      }
+      None => ()
+    }
+    cur = self.nodes[cur].next
+    i += 1
+  }
+  -1
+}
+
+/// Returns `true` if empty.
+pub fn (self: DoublyLinkedList[T]) empty() -> Bool { self.len == 0 }
+
+/// Returns the number of elements.
+pub fn (self: DoublyLinkedList[T]) size() -> Int { self.len }
+
+/// Removes all elements from `self`.
+pub fn (var self: DoublyLinkedList[T]) clear() {
+  self.nodes = []
+  self.free = []
+  self.first = -1
+  self.last = -1
+  self.len = 0
+}
+
+/// Sorts elements in-place using `cmp`.
+pub fn (var self: DoublyLinkedList[T]) sort(cmp: fn(T, T) -> Ordering) {
+  if self.len < 2 {
+    return ()
+  }
+  let sorted = self.values().sort_with(cmp)
+  self.clear()
+  self.add(sorted)
+}
+
+/// Swaps the values at indices `i` and `j` if both are within bounds.
+pub fn (var self: DoublyLinkedList[T]) swap(i: Int, j: Int) {
+  if i >= 0 && i < self.len && j >= 0 && j < self.len && i != j {
+    let n1 = self.node_at(i)
+    let n2 = self.node_at(j)
+    let tmp = self.nodes[n1].value
+    self.nodes[n1].value = self.nodes[n2].value
+    self.nodes[n2].value = tmp
+  }
+}
+
+/// Inserts `values` at `index` (or appends when `index == size()`; no-op if out of bounds).
+pub fn (var self: DoublyLinkedList[T]) insert(index: Int, values: List[T]) {
+  if index < 0 || index > self.len {
+    return ()
+  }
+  if index == self.len {
+    self.add(values)
+    return ()
+  }
+  if values.is_empty() {
+    return ()
+  }
+  if index == 0 {
+    self.prepend(values)
+    return ()
+  }
+  let after = self.node_at(index)
+  var before = self.nodes[after].prev
+  for v in values {
+    let idx = self.alloc_slot(v, before, after)
+    self.nodes[before].next = idx
+    self.nodes[after].prev = idx
+    before = idx
+    self.len += 1
+  }
+}
+
+/// Overwrites the element at `index`, or appends when `index == size()`.
+pub fn (var self: DoublyLinkedList[T]) set(index: Int, value: T) {
+  if index < 0 || index > self.len {
+    return ()
+  }
+  if index == self.len {
+    self.add([value])
+    return ()
+  }
+  let idx = self.node_at(index)
+  self.nodes[idx].value = Some(value)
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: DoublyLinkedList[T]) display() -> Str {
+  "DoublyLinkedList\n" + join_display_values(self.values())
+}
+
+/// Encodes `DoublyLinkedList[T]` as a JSON array.
+pub fn doubly_linked_list_to_json[T: Json](list: DoublyLinkedList[T]) -> Bytes {
+  json.encode(list.values())
+}
+
+/// Decodes a JSON array into a `DoublyLinkedList[T]`.
+pub fn doubly_linked_list_from_json[T: Json](data: Bytes) -> DoublyLinkedList[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  doubly_linked_list_from(items)
+}
+
+// --- EnumerableWithIndex ---
+
+/// Calls `f(index, value)` once per element.
+pub fn (self: DoublyLinkedList[T]) each[fx: Effects](f: fn(Int, T) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.index(), it.value())
+  }
+}
+
+/// Returns a new `DoublyLinkedList[U]` mapped by `f(index, value)`.
+pub fn (self: DoublyLinkedList[T]) map[U: Eq, fx: Effects](f: fn(Int, T) -> U uses fx) -> DoublyLinkedList[U] uses fx {
+  var out = doubly_linked_list[U]()
+  var it = self.iterator()
+  while it.next() {
+    out.add([f(it.index(), it.value())])
+  }
+  out
+}
+
+/// Returns a new `DoublyLinkedList[T]` containing elements where `f(index, value)` is `true`.
+pub fn (self: DoublyLinkedList[T]) filter[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> DoublyLinkedList[T] uses fx {
+  var out = doubly_linked_list[T]()
+  var it = self.iterator()
+  while it.next() {
+    let v = it.value()
+    if f(it.index(), v) {
+      out.add([v])
+    }
+  }
+  out
+}
+
+/// Returns `true` if `f(index, value)` is `true` for at least one element.
+pub fn (self: DoublyLinkedList[T]) any[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(index, value)` is `true` for all elements.
+pub fn (self: DoublyLinkedList[T]) all[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.index(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `Some((index, value))` for the first matching element, or `None`.
+pub fn (self: DoublyLinkedList[T]) find[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> (Int, T)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let v = it.value()
+    if f(it.index(), v) {
+      return Some((it.index(), v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional iterator positioned before the first element.
+pub fn (self: DoublyLinkedList[T]) iterator() -> DoublyLinkedListIterator[T] {
+  DoublyLinkedListIterator[T]{list: self, idx: -1, node_idx: -1}
+}
+
+/// Advances to the next element and returns `true` if valid.
+pub fn (var it: DoublyLinkedListIterator[T]) next() -> Bool {
+  if it.idx < it.list.len {
+    it.idx += 1
+  }
+  if it.idx < 0 || it.idx >= it.list.len {
+    it.node_idx = -1
+    return false
+  }
+  if it.idx == 0 {
+    it.node_idx = it.list.first
+  } else {
+    it.node_idx = it.list.nodes[it.node_idx].next
+  }
+  it.node_idx >= 0
+}
+
+/// Moves backward to the previous element and returns `true` if valid.
+pub fn (var it: DoublyLinkedListIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  if it.idx < 0 || it.idx >= it.list.len {
+    it.node_idx = -1
+    return false
+  }
+  if it.idx == it.list.len - 1 {
+    it.node_idx = it.list.last
+  } else {
+    it.node_idx = it.list.nodes[it.node_idx].prev
+  }
+  it.node_idx >= 0
+}
+
+/// Returns the current element (faults if iterator is out of bounds).
+pub fn (it: DoublyLinkedListIterator[T]) value() -> T {
+  it.list.nodes[it.node_idx].value.or_fault("DoublyLinkedListIterator out of bounds")
+}
+
+/// Returns the current zero-based index.
+pub fn (it: DoublyLinkedListIterator[T]) index() -> Int {
+  it.idx
+}
+
+/// Resets iterator to one-before-first.
+pub fn (var it: DoublyLinkedListIterator[T]) begin() {
+  it.idx = -1
+  it.node_idx = -1
+}
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: DoublyLinkedListIterator[T]) end() {
+  it.idx = it.list.len
+  it.node_idx = -1
+}
+
+/// Moves to first element and returns `true` if non-empty.
+pub fn (var it: DoublyLinkedListIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element and returns `true` if non-empty.
+pub fn (var it: DoublyLinkedListIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: DoublyLinkedListIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: DoublyLinkedListIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+// ============================================================================
+// SinglyLinkedList[T] (arena-indexed so zero cycles, backing LinkedStack/LinkedQueue)
+// ============================================================================
+
+struct SllSlot[T: Eq] {
+  value: T?
+  next: Int
+}
+
+/// Singly-linked list using flat arena indices (`next == -1` for tail).
+pub struct SinglyLinkedList[T: Eq] {
+  nodes: List[SllSlot[T]]
+  free: List[Int]
+  first: Int
+  last: Int
+  len: Int
+}
+
+/// Creates a new empty `SinglyLinkedList[T]`.
+pub fn singly_linked_list[T: Eq]() -> SinglyLinkedList[T] {
+  SinglyLinkedList[T]{nodes: [], free: [], first: -1, last: -1, len: 0}
+}
+
+/// Creates a new `SinglyLinkedList[T]` initialized with `values`.
+pub fn singly_linked_list_from[T: Eq](values: List[T]) -> SinglyLinkedList[T] {
+  var list = singly_linked_list[T]()
+  if !values.is_empty() {
+    list.add(values)
+  }
+  list
+}
+
+fn (var self: SinglyLinkedList[T]) alloc_slot(v: T, next: Int) -> Int {
+  let slot = SllSlot[T]{value: Some(v), next: next}
+  if !self.free.is_empty() {
+    let idx = self.free.pop().or_fault("empty free list")
+    self.nodes[idx] = slot
+    return idx
+  }
+  let idx = self.nodes.len()
+  self.nodes.push(slot)
+  idx
+}
+
+/// Appends values at the tail in O(len(values)).
+pub fn (var self: SinglyLinkedList[T]) add(values: List[T]) {
+  for value in values {
+    let idx = self.alloc_slot(value, -1)
+    if self.len == 0 {
+      self.first = idx
+      self.last = idx
+    } else {
+      self.nodes[self.last].next = idx
+      self.last = idx
+    }
+    self.len += 1
+  }
+}
+
+/// Prepends values at the head in O(len(values)), preserving slice order.
+pub fn (var self: SinglyLinkedList[T]) prepend(values: List[T]) {
+  var v = values.len()
+  while v > 0 {
+    v -= 1
+    let idx = self.alloc_slot(values[v], self.first)
+    if self.len == 0 {
+      self.first = idx
+      self.last = idx
+    } else {
+      self.first = idx
+    }
+    self.len += 1
+  }
+}
+
+/// Returns the element at `index`, or `None` if out of bounds.
+pub fn (self: SinglyLinkedList[T]) get(index: Int) -> T? {
+  if index < 0 || index >= self.len {
+    return None
+  }
+  var cur = self.first
+  var e = 0
+  while e < index {
+    cur = self.nodes[cur].next
+    e += 1
+  }
+  self.nodes[cur].value
+}
+
+/// Removes the element at `index` (O(1) for `index == 0`).
+pub fn (var self: SinglyLinkedList[T]) remove(index: Int) {
+  if index < 0 || index >= self.len {
+    return ()
+  }
+  if self.len == 1 {
+    self.clear()
+    return ()
+  }
+  var prev = -1
+  var cur = self.first
+  var e = 0
+  while e < index {
+    prev = cur
+    cur = self.nodes[cur].next
+    e += 1
+  }
+  let nxt = self.nodes[cur].next
+  if cur == self.first {
+    self.first = nxt
+  }
+  if cur == self.last {
+    self.last = prev
+  }
+  if prev >= 0 {
+    self.nodes[prev].next = nxt
+  }
+  self.nodes[cur] = SllSlot[T]{value: None, next: -1}
+  self.free.push(cur)
+  self.len -= 1
+}
+
+/// Returns all elements in order.
+pub fn (self: SinglyLinkedList[T]) values() -> List[T] {
+  var out = List[T].with_capacity(self.len)
+  var cur = self.first
+  while cur >= 0 {
+    match self.nodes[cur].value {
+      Some(v) => out.push(v)
+      None => ()
+    }
+    cur = self.nodes[cur].next
+  }
+  out
+}
+
+/// Returns `true` if every value in `values` is present.
+pub fn (self: SinglyLinkedList[T]) contains(values: List[T]) -> Bool {
+  for needle in values {
+    var found = false
+    var cur = self.first
+    while cur >= 0 {
+      match self.nodes[cur].value {
+        Some(v) => if v == needle {
+          found = true
+          break
+        }
+        None => ()
+      }
+      cur = self.nodes[cur].next
+    }
+    if !found {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `true` if empty.
+pub fn (self: SinglyLinkedList[T]) empty() -> Bool { self.len == 0 }
+
+/// Returns the number of elements.
+pub fn (self: SinglyLinkedList[T]) size() -> Int { self.len }
+
+/// Removes all elements.
+pub fn (var self: SinglyLinkedList[T]) clear() {
+  self.nodes = []
+  self.free = []
+  self.first = -1
+  self.last = -1
+  self.len = 0
+}
+
+/// Sorts elements in-place using `cmp`.
+pub fn (var self: SinglyLinkedList[T]) sort(cmp: fn(T, T) -> Ordering) {
+  if self.len < 2 {
+    return ()
+  }
+  let sorted = self.values().sort_with(cmp)
+  self.clear()
+  self.add(sorted)
+}
+
+/// Swaps values at `i` and `j`.
+pub fn (var self: SinglyLinkedList[T]) swap(i: Int, j: Int) {
+  if i >= 0 && i < self.len && j >= 0 && j < self.len && i != j {
+    var n1 = -1
+    var n2 = -1
+    var cur = self.first
+    var e = 0
+    while n1 < 0 || n2 < 0 {
+      if e == i {
+        n1 = cur
+      }
+      if e == j {
+        n2 = cur
+      }
+      cur = self.nodes[cur].next
+      e += 1
+    }
+    let tmp = self.nodes[n1].value
+    self.nodes[n1].value = self.nodes[n2].value
+    self.nodes[n2].value = tmp
+  }
+}
+
+/// Inserts `values` at `index`.
+pub fn (var self: SinglyLinkedList[T]) insert(index: Int, values: List[T]) {
+  if index < 0 || index > self.len {
+    return ()
+  }
+  if index == self.len {
+    self.add(values)
+    return ()
+  }
+  if index == 0 {
+    self.prepend(values)
+    return ()
+  }
+  var before = self.first
+  var e = 0
+  while e < index - 1 {
+    before = self.nodes[before].next
+    e += 1
+  }
+  let after = self.nodes[before].next
+  for v in values {
+    let idx = self.alloc_slot(v, after)
+    self.nodes[before].next = idx
+    before = idx
+    self.len += 1
+  }
+}
+
+/// Overwrites element at `index`, or appends when `index == size()`.
+pub fn (var self: SinglyLinkedList[T]) set(index: Int, value: T) {
+  if index < 0 || index > self.len {
+    return ()
+  }
+  if index == self.len {
+    self.add([value])
+    return ()
+  }
+  var cur = self.first
+  var e = 0
+  while e < index {
+    cur = self.nodes[cur].next
+    e += 1
+  }
+  self.nodes[cur].value = Some(value)
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: SinglyLinkedList[T]) display() -> Str {
+  "SinglyLinkedList\n" + join_display_values(self.values())
+}

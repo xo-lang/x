@@ -1,0 +1,125 @@
+// Ported from BurntSushi/toml lex_test.go plus thorough TOML 1.0 lexer checks.
+
+test "ItemType.display covers every variant" {
+  let all: List[ItemType] = [
+    ItemType.Error,
+    ItemType.Eof,
+    ItemType.Text,
+    ItemType.String,
+    ItemType.StringEsc,
+    ItemType.RawString,
+    ItemType.MultilineString,
+    ItemType.RawMultilineString,
+    ItemType.Bool,
+    ItemType.Integer,
+    ItemType.Float,
+    ItemType.Datetime,
+    ItemType.Array,
+    ItemType.ArrayEnd,
+    ItemType.TableStart,
+    ItemType.TableEnd,
+    ItemType.ArrayTableStart,
+    ItemType.ArrayTableEnd,
+    ItemType.KeyStart,
+    ItemType.KeyEnd,
+    ItemType.CommentStart,
+    ItemType.InlineTableStart,
+    ItemType.InlineTableEnd,
+  ]
+  for it in all {
+    expect(it.display() != "") == true
+  }
+}
+
+test "Item.display and LexState.display" {
+  let it = Item{typ: ItemType.String, val: "xxx", pos: Position{line: 42, col: 3}}
+  expect(it.display()) == "(String, xxx)"
+  expect(LexState.String.display()) == "lexString()"
+  expect(LexState.Done.display()) == "<nil>"
+}
+
+test "lex_toml tokenizes keys, tables, arrays, inline tables, and literals" {
+  let doc = "# header\ntitle = \"TOML\"\nnums = [1, 0xff, 0o75, 0b1010, +3.14, inf, -nan]\nflag = true\ndt = 1979-05-27T07:32:00Z\n[owner.bio]\n'raw' = '''line'''\n[[items]]\ninline = { a = 1, b = \"x\" }\n"
+  let items = lex_toml(doc) ?? e => fault("lex failed: ${e}")
+  expect(items.len() > 20) == true
+  expect(items[0].typ) == ItemType.CommentStart
+  expect(items[1].typ) == ItemType.Text
+  expect(items[1].val) == " header"
+  let last = items[items.len() - 1]
+  expect(last.typ) == ItemType.Eof
+}
+
+test "lex_toml allows valid UTF-8 U+FFFD and rejects invalid UTF-8 bytes" {
+  let valid = "s = \"\u{FFFD}\" # \u{FFFD}\n"
+  let items = lex_toml(valid) ?? e => fault("expected valid U+FFFD to succeed: ${e}")
+  var found = false
+  for it in items {
+    if it.typ == ItemType.String && it.val == "\u{FFFD}" {
+      found = true
+    }
+  }
+  expect(found) == true
+
+  let bad_bytes = b"s = \"\x80\"\n"
+  match lex_bytes(bad_bytes) {
+    Ok(_) => fault("expected invalid UTF-8 byte error")
+    Err(pe) => expect(pe.message) == "invalid UTF-8 byte: 0x80"
+  }
+}
+
+test "lex_toml rejects control characters and bare CR" {
+  let ctrl_cases: List[Bytes] = [
+    b"a = \"\x00\"\n",
+    b"a = \"\x07\"\n",
+    b"a = \"\x7f\"\n",
+    b"a = \"hello\r\"\n",
+    b"a = \"\"\"hello\r\"\"\"\n",
+    b"# comment\r",
+  ]
+  for raw in ctrl_cases {
+    match lex_bytes(raw) {
+      Ok(_) => fault("expected control char error for ${raw.to_hex()}")
+      Err(pe) => expect(pe.message.contains("control characters")) == true
+    }
+  }
+}
+
+test "lex_toml enforces TOML 1.0 escape and inline-table rules" {
+  let bad_cases: List[(Str, Str)] = [
+    ("a = \"\\a\"", "invalid escape"),
+    ("a = \"\\ \"", "invalid escape"),
+    ("a = \"\\x33\"", "invalid escape"),
+    ("a = \"\\e\"", "invalid escape"),
+    ("a = \"\\u12\"", "four hexadecimal"),
+    ("a = \"\\U1234\"", "eight hexadecimal"),
+    ("a = \"unclosed", "unexpected EOF"),
+    ("a = \"line1\nline2\"", "strings cannot contain newlines"),
+    ("a = 'line1\nline2'", "strings cannot contain newlines"),
+    ("a = \"\"\"six\"\"\"\"\"\"", "unexpected '\"\"\"\"\"\"'"),
+    ("a = '''six''''''", "unexpected \"''''''\""),
+    ("t = { a = 1, }", "trailing comma"),
+    ("t = { a = 1\n}", "newlines not allowed within inline tables"),
+    ("t = {\na = 1}", "newlines not allowed within inline tables"),
+    ("t = {,}", "unexpected comma"),
+    ("[[a] ]", "expected end of table array"),
+    ("[a..b]", "table names cannot be empty"),
+    ("[a.]", "table names cannot be empty"),
+    ("[]", "table names cannot be empty"),
+    (".a = 1", "keys cannot start with a '.'"),
+    ("= 1", "key name appears blank"),
+    ("a = +0x1", "cannot use sign with non-decimal"),
+    ("a = 0b_1", "not a binary number"),
+    ("a = 0o_1", "not an octal number"),
+    ("a = 0x_1", "not a hexadecimal number"),
+  ]
+  for (input, substr) in bad_cases {
+    match lex_toml(input) {
+      Ok(_) => fault("expected error for ${input.quote()}")
+      Err(pe) => {
+        if !pe.message.contains(substr) {
+          fault("for ${input.quote()}: got ${pe.message.quote()}, want substring ${substr.quote()}")
+        }
+      }
+    }
+  }
+}

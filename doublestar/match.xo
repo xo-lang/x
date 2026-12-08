@@ -1,0 +1,415 @@
+// Pattern matching engine supporting `*`, `?`, `**`, `[...]` classes,
+// `{a,b}` nested brace alternatives, and backslash escaping.
+
+const MT_STAR: UInt8 = 42
+const MT_QMARK: UInt8 = 63
+const MT_LBRACK: UInt8 = 91
+const MT_BACKSLASH: UInt8 = 92
+const MT_RBRACK: UInt8 = 93
+const MT_CARET: UInt8 = 94
+const MT_BANG: UInt8 = 33
+const MT_LBRACE: UInt8 = 123
+const MT_SLASH: UInt8 = 47
+
+/// Reports whether `name` matches the doublestar `pattern` using `'/'` as the
+/// path separator. Named `is_match` because `match` is a keyword in Xo.
+pub fn is_match(pattern: Str, name: Str) -> Bool ! GlobErr {
+  match_with_separator(pattern, name, '/', true, false)
+}
+
+/// Like `is_match`, skipping fallback pattern validation when `name` is exhausted
+/// early (faster when `pattern` was already validated).
+pub fn match_unvalidated(pattern: Str, name: Str) -> Bool {
+  match match_with_separator(pattern, name, '/', false, false) {
+    Ok(m) => m
+    Err(_) => false
+  }
+}
+
+/// Reports whether `name` matches `pattern` using the OS native path separator
+/// (`'\\'` on Windows, `'/'` elsewhere). Escaping is disabled when `'\\'` is
+/// the path separator.
+pub fn path_match(pattern: Str, name: Str) -> Bool ! GlobErr {
+  match_with_separator(pattern, name, os_path_separator(), true, false)
+}
+
+/// Like `path_match`, skipping fallback validation for pre-validated patterns.
+pub fn path_match_unvalidated(pattern: Str, name: Str) -> Bool {
+  match match_with_separator(pattern, name, os_path_separator(), false, false) {
+    Ok(m) => m
+    Err(_) => false
+  }
+}
+
+/// Matches `name` against `pattern` with an explicit separator rune, optional
+/// validation, and optional case-insensitive Unicode comparison.
+pub fn match_with_separator(
+  pattern: Str,
+  name: Str,
+  separator: Rune,
+  validate: Bool,
+  case_insensitive: Bool,
+) -> Bool ! GlobErr {
+  do_match_with_separator(
+    pattern,
+    name,
+    separator,
+    validate,
+    case_insensitive,
+    -1,
+    -1,
+    -1,
+    -1,
+    0,
+    0,
+  )
+}
+
+fn rune_to_str(r: Rune) -> Str {
+  if r == '/' {
+    return "/"
+  }
+  if r == '\\' {
+    return "\\"
+  }
+  var bb = BytesBuilder.new()
+  bb.write_rune(r)
+  bb.freeze().to_str_lossy()
+}
+
+fn is_sep_before(pattern: Str, pat_bytes: Bytes, pat_idx: Int, separator: Rune, sep_str: Str) -> Bool {
+  if pat_idx == 0 {
+    return true
+  }
+  if separator == '/' {
+    return pat_bytes[pat_idx - 1] == MT_SLASH
+  }
+  if separator == '\\' {
+    return pat_bytes[pat_idx - 1] == MT_BACKSLASH
+  }
+  let sep_len = sep_str.len()
+  pat_idx >= sep_len && pattern[(pat_idx - sep_len)..pat_idx] == sep_str
+}
+
+fn do_match_with_separator(
+  pattern: Str,
+  name: Str,
+  separator: Rune,
+  validate: Bool,
+  case_insensitive: Bool,
+  ds_pat_bt_init: Int,
+  ds_name_bt_init: Int,
+  star_pat_bt_init: Int,
+  star_name_bt_init: Int,
+  pat_idx_init: Int,
+  name_idx_init: Int,
+) -> Bool ! GlobErr {
+  let pat_bytes = pattern.bytes()
+  let name_bytes = name.bytes()
+  let pat_len = pat_bytes.len()
+  let name_len = name_bytes.len()
+  let allow_esc = separator != '\\'
+  let sep_str = rune_to_str(separator)
+
+  var ds_pat_bt = ds_pat_bt_init
+  var ds_name_bt = ds_name_bt_init
+  var star_pat_bt = star_pat_bt_init
+  var star_name_bt = star_name_bt_init
+  var pat_idx = pat_idx_init
+  var name_idx = name_idx_init
+  var start_of_segment = is_sep_before(pattern, pat_bytes, pat_idx, separator, sep_str)
+
+  while name_idx < name_len {
+    var try_backtrack = false
+
+    if pat_idx < pat_len {
+      let b = pat_bytes[pat_idx]
+      if b == MT_STAR {
+        pat_idx += 1
+        var is_doublestar = false
+        if pat_idx < pat_len && pat_bytes[pat_idx] == MT_STAR {
+          pat_idx += 1
+          if start_of_segment {
+            if pat_idx >= pat_len {
+              return Ok(true)
+            }
+            let (pat_rune, pat_rune_len) = pat_bytes.decode_rune(pat_idx)
+            if pat_rune == separator {
+              pat_idx += pat_rune_len
+              ds_pat_bt = pat_idx
+              ds_name_bt = name_idx
+              star_pat_bt = -1
+              star_name_bt = -1
+              is_doublestar = true
+            }
+          }
+        }
+        if is_doublestar {
+          continue
+        }
+        start_of_segment = false
+        star_pat_bt = pat_idx
+        star_name_bt = name_idx
+        continue
+      } else if b == MT_QMARK {
+        start_of_segment = false
+        let (name_rune, name_rune_len) = name_bytes.decode_rune(name_idx)
+        if name_rune == separator {
+          try_backtrack = true
+        } else {
+          pat_idx += 1
+          name_idx += name_rune_len
+          continue
+        }
+      } else if b == MT_LBRACK {
+        start_of_segment = false
+        pat_idx += 1
+        if pat_idx >= pat_len {
+          return Err(GlobErr.BadPattern)
+        }
+        let (name_rune, name_rune_len) = name_bytes.decode_rune(name_idx)
+        var matched = false
+        let negate = pat_bytes[pat_idx] == MT_BANG || pat_bytes[pat_idx] == MT_CARET
+        if negate {
+          pat_idx += 1
+        }
+        if pat_idx < pat_len && pat_bytes[pat_idx] == MT_RBRACK {
+          matched = match_rune(']', name_rune, case_insensitive)
+          pat_idx += 1
+        }
+        if pat_idx >= pat_len {
+          return Err(GlobErr.BadPattern)
+        }
+
+        if !matched {
+          var last_rune: Rune? = None
+          while pat_idx < pat_len && pat_bytes[pat_idx] != MT_RBRACK {
+            let (raw_rune, raw_len) = pat_bytes.decode_rune(pat_idx)
+            pat_idx += raw_len
+            var pat_rune = raw_rune
+
+            if let Some(lo) = last_rune {
+              if pat_rune == '-' && pat_idx < pat_len && pat_bytes[pat_idx] != MT_RBRACK {
+                if allow_esc && pat_bytes[pat_idx] == MT_BACKSLASH {
+                  pat_idx += 1
+                  if pat_idx >= pat_len {
+                    return Err(GlobErr.BadPattern)
+                  }
+                }
+                let (hi, hi_len) = pat_bytes.decode_rune(pat_idx)
+                pat_idx += hi_len
+                if match_rune_range(lo, hi, name_rune, case_insensitive) {
+                  matched = true
+                  break
+                }
+                last_rune = None
+                continue
+              }
+            }
+
+            if allow_esc && pat_rune == '\\' {
+              if pat_idx >= pat_len {
+                return Err(GlobErr.BadPattern)
+              }
+              let (esc_rune, esc_len) = pat_bytes.decode_rune(pat_idx)
+              pat_idx += esc_len
+              pat_rune = esc_rune
+            }
+
+            if match_rune(pat_rune, name_rune, case_insensitive) {
+              matched = true
+              break
+            }
+            last_rune = Some(pat_rune)
+          }
+        }
+
+        if matched == negate {
+          if pat_idx >= pat_len {
+            return Err(GlobErr.BadPattern)
+          }
+          try_backtrack = true
+        } else {
+          let closing_idx = index_unescaped_byte(pattern[pat_idx..], MT_RBRACK, allow_esc)
+          if closing_idx == -1 {
+            return Err(GlobErr.BadPattern)
+          }
+          pat_idx += closing_idx + 1
+          name_idx += name_rune_len
+          continue
+        }
+      } else if b == MT_LBRACE {
+        let before_idx = pat_idx
+        var cur_idx = pat_idx + 1
+        let rel_closing = index_matched_closing_alt(pattern[cur_idx..], allow_esc)
+        if rel_closing == -1 {
+          return Err(GlobErr.BadPattern)
+        }
+        let closing_idx = cur_idx + rel_closing
+
+        while true {
+          let rel_comma = index_next_alt(pattern[cur_idx..closing_idx], allow_esc)
+          if rel_comma == -1 {
+            break
+          }
+          let comma_idx = cur_idx + rel_comma
+          let candidate = pattern[..before_idx] + pattern[cur_idx..comma_idx] +
+            pattern[(closing_idx + 1)..]
+          let res = do_match_with_separator(
+            candidate,
+            name,
+            separator,
+            validate,
+            case_insensitive,
+            ds_pat_bt,
+            ds_name_bt,
+            star_pat_bt,
+            star_name_bt,
+            before_idx,
+            name_idx,
+          )?
+          if res {
+            return Ok(true)
+          }
+          cur_idx = comma_idx + 1
+        }
+        let last_candidate = pattern[..before_idx] + pattern[cur_idx..closing_idx] +
+          pattern[(closing_idx + 1)..]
+        return do_match_with_separator(
+          last_candidate,
+          name,
+          separator,
+          validate,
+          case_insensitive,
+          ds_pat_bt,
+          ds_name_bt,
+          star_pat_bt,
+          star_name_bt,
+          before_idx,
+          name_idx,
+        )
+      } else {
+        var was_escaped = false
+        if b == MT_BACKSLASH && allow_esc {
+          pat_idx += 1
+          if pat_idx >= pat_len {
+            return Err(GlobErr.BadPattern)
+          }
+          was_escaped = true
+        }
+        let (pat_rune, pat_rune_len) = pat_bytes.decode_rune(pat_idx)
+        let (name_rune, name_rune_len) = name_bytes.decode_rune(name_idx)
+        if !match_rune(pat_rune, name_rune, case_insensitive) {
+          if was_escaped {
+            pat_idx -= 1
+          }
+          try_backtrack = true
+        } else {
+          pat_idx += pat_rune_len
+          name_idx += name_rune_len
+          start_of_segment = pat_rune == separator
+          continue
+        }
+      }
+    } else {
+      try_backtrack = true
+    }
+
+    if try_backtrack {
+      if star_pat_bt >= 0 && star_name_bt < name_len {
+        let (name_rune, name_rune_len) = name_bytes.decode_rune(star_name_bt)
+        if name_rune != separator {
+          star_name_bt += name_rune_len
+          pat_idx = star_pat_bt
+          name_idx = star_name_bt
+          start_of_segment = false
+          continue
+        }
+      }
+
+      if ds_pat_bt >= 0 {
+        var scan_idx = ds_name_bt
+        var found_sep = false
+        while scan_idx < name_len {
+          let (name_rune, name_rune_len) = name_bytes.decode_rune(scan_idx)
+          scan_idx += name_rune_len
+          if name_rune == separator {
+            ds_name_bt = scan_idx
+            name_idx = scan_idx
+            pat_idx = ds_pat_bt
+            start_of_segment = true
+            found_sep = true
+            break
+          }
+        }
+        if found_sep {
+          continue
+        }
+      }
+    }
+
+    if validate && pat_idx < pat_len && !do_validate_pattern(pattern[pat_idx..], separator) {
+      return Err(GlobErr.BadPattern)
+    }
+    return Ok(false)
+  }
+
+  is_zero_length_pattern(pattern[pat_idx..], separator, validate)
+}
+
+fn match_rune_range(lo: Rune, hi: Rune, r: Rune, case_insensitive: Bool) -> Bool {
+  if case_insensitive {
+    let rl = r.to_lower()
+    return lo.to_lower() <= rl && rl <= hi.to_lower()
+  }
+  lo <= r && r <= hi
+}
+
+fn match_rune(a: Rune, b: Rune, case_insensitive: Bool) -> Bool {
+  if case_insensitive {
+    return a.to_lower() == b.to_lower()
+  }
+  a == b
+}
+
+fn is_zero_length_pattern(pattern: Str, separator: Rune, validate: Bool) -> Bool ! GlobErr {
+  let plen = pattern.len()
+  if plen == 0 || pattern == "*" || pattern == "**" {
+    return Ok(true)
+  }
+  let sep_str = rune_to_str(separator)
+  if pattern == sep_str + "**" ||
+    pattern == "**" + sep_str ||
+    pattern == sep_str + "**" + sep_str {
+    return Ok(true)
+  }
+
+  let allow_esc = separator != '\\'
+  if pattern.bytes()[0] == MT_LBRACE {
+    let rel_closing = index_matched_closing_alt(pattern[1..], allow_esc)
+    if rel_closing == -1 {
+      return Err(GlobErr.BadPattern)
+    }
+    let closing_idx = 1 + rel_closing
+    var pat_idx = 1
+    while true {
+      let rel_comma = index_next_alt(pattern[pat_idx..closing_idx], allow_esc)
+      if rel_comma == -1 {
+        break
+      }
+      let comma_idx = pat_idx + rel_comma
+      let candidate = pattern[pat_idx..comma_idx] + pattern[(closing_idx + 1)..]
+      if is_zero_length_pattern(candidate, separator, validate)? {
+        return Ok(true)
+      }
+      pat_idx = comma_idx + 1
+    }
+    let last_candidate = pattern[pat_idx..closing_idx] + pattern[(closing_idx + 1)..]
+    return is_zero_length_pattern(last_candidate, separator, validate)
+  }
+
+  if validate && !do_validate_pattern(pattern, separator) {
+    return Err(GlobErr.BadPattern)
+  }
+  Ok(false)
+}

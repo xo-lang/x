@@ -1,0 +1,251 @@
+use std/random
+
+test "CircularBuffer capacity, wrap-around overwrite, dequeue, iterator, json" {
+  expect(circular_buffer[Int](0).is_err()) == true
+  expect(circular_buffer[Int](-3).is_err()) == true
+
+  var cb = circular_buffer[Int](3)?
+  expect(cb.empty()) == true
+  expect(cb.full()) == false
+  expect(cb.capacity()) == 3
+  expect(cb.peek()) == None
+  expect(cb.dequeue()) == None
+
+  cb.enqueue(1)
+  cb.enqueue(2)
+  cb.enqueue(3)
+  expect(cb.full()) == true
+  expect(cb.size()) == 3
+  expect(cb.values()) == [1, 2, 3]
+  expect(cb.peek()) == Some(1)
+
+  // Overwrite oldest when full
+  cb.enqueue(4)
+  cb.enqueue(5)
+  expect(cb.full()) == true
+  expect(cb.size()) == 3
+  expect(cb.values()) == [3, 4, 5]
+
+  expect(cb.dequeue()) == Some(3)
+  expect(cb.full()) == false
+  expect(cb.size()) == 2
+  cb.enqueue(6)
+  expect(cb.values()) == [4, 5, 6]
+
+  var it = cb.iterator()
+  var items: List[(Int, Int)] = []
+  while it.next() {
+    items.push((it.index(), it.value()))
+  }
+  expect(items) == [(0, 4), (1, 5), (2, 6)]
+  var rev: List[Int] = []
+  while it.prev() {
+    rev.push(it.value())
+  }
+  expect(rev) == [6, 5, 4]
+  expect(it.next_to(fn(_i, v) { v == 5 })) == true
+  expect(it.index()) == 1
+
+  let cb_json = circular_buffer_to_json(cb)
+  expect(cb_json.to_str() ?? "") == "[4,5,6]"
+  let cb_rt = circular_buffer_from_json[Int](cb_json, 3)?
+  expect(cb_rt.values()) == [4, 5, 6]
+
+  cb.clear()
+  expect(cb.empty()) == true
+}
+
+test "BinaryHeap & PriorityQueue push, bulk heapify, pop, custom comparator, iterator, json" {
+  var heap = binary_heap[Int]()
+  expect(heap.empty()) == true
+  expect(heap.pop()) == None
+  heap.push_all([15, 20, 3, 1, 2])
+  expect(heap.size()) == 5
+  expect(heap.peek()) == Some(1)
+  expect(heap.values()) == [1, 2, 3, 15, 20]
+
+  var h_it = heap.iterator()
+  expect(h_it.last()) == true
+  expect(h_it.value()) == 20
+  expect(h_it.prev_to(fn(_i, v) { v == 2 })) == true
+  expect(h_it.index()) == 1
+  expect(h_it.next_to(fn(_i, v) { v == 15 })) == true
+  expect(h_it.index()) == 3
+
+  var popped: List[Int] = []
+  while !heap.empty() {
+    popped.push(heap.pop().or_fault("nonempty"))
+  }
+  expect(popped) == [1, 2, 3, 15, 20]
+
+  // Max-heap via reverse comparator + random fuzz property
+  var max_h = binary_heap_with[Int](reverse_cmp(int_cmp))
+  let rng = random.seeded(b"gods-heap-seed-00000000000000001")
+  var i = 0
+  while i < 200 {
+    max_h.push(rng.int(0, 1000))
+    i += 1
+  }
+  var prev = max_h.pop().or_fault("nonempty")
+  while !max_h.empty() {
+    let cur = max_h.pop().or_fault("nonempty")
+    expect(prev >= cur) == true
+    prev = cur
+  }
+
+  // PriorityQueue
+  var pq = priority_queue[Str]()
+  pq.enqueue("charlie")
+  pq.enqueue("alpha")
+  pq.enqueue("bravo")
+  expect(pq.peek()) == Some("alpha")
+  expect(pq.size()) == 3
+  let pq_json = priority_queue_to_json(pq)
+  let pq_rt = priority_queue_from_json[Str](pq_json, str_cmp)?
+  expect(pq_rt.peek()) == Some("alpha")
+  expect(pq.dequeue()) == Some("alpha")
+  expect(pq.dequeue()) == Some("bravo")
+  expect(pq.dequeue()) == Some("charlie")
+  expect(pq.dequeue()) == None
+
+  // ArrayQueue & LinkedQueue
+  var aq = array_queue[Int]()
+  var lq = linked_queue[Int]()
+  aq.enqueue(10)
+  aq.enqueue(20)
+  lq.enqueue(10)
+  lq.enqueue(20)
+  expect(aq.dequeue()) == Some(10)
+  expect(lq.dequeue()) == Some(10)
+  expect(aq.peek()) == Some(20)
+  expect(lq.peek()) == Some(20)
+}
+
+test "HashSet, TreeSet, LinkedHashSet: set ops, sorting, iterators, enumerables, json" {
+  var hs1 = hash_set_from([1, 2, 3, 2])
+  var hs2 = hash_set_from([2, 3, 4])
+  expect(hs1.size()) == 3
+  expect(hs1.contains([1, 3])) == true
+  expect(hs1.contains([4])) == false
+  expect(hs1.intersection(hs2).size()) == 2
+  expect(hs1.union(hs2).size()) == 4
+  expect(hs1.difference(hs2).values()) == [1]
+  hs1.remove([2, 99])
+  expect(hs1.size()) == 2
+
+  let hs_json = hash_set_to_json(hs2)
+  let hs_rt = hash_set_from_json[Int](hs_json)?
+  expect(hs_rt.contains([2, 3, 4])) == true
+
+  var ts1 = tree_set_from([5, 1, 3, 3, 2, 4])
+  var ts2 = tree_set_from([3, 4, 6])
+  expect(ts1.values()) == [1, 2, 3, 4, 5]
+  expect(ts1.intersection(ts2).values()) == [3, 4]
+  expect(ts1.union(ts2).values()) == [1, 2, 3, 4, 5, 6]
+  expect(ts1.difference(ts2).values()) == [1, 2, 5]
+
+  expect(ts1.filter(fn(_i, v) { v > 2 }).values()) == [3, 4, 5]
+  expect(ts1.map(fn(_i, v) { v * 10 }).values()) == [10, 20, 30, 40, 50]
+  expect(ts1.find(fn(_i, v) { v == 4 })) == Some((3, 4))
+
+  var it = ts1.iterator()
+  var rev: List[Int] = []
+  while it.last() && false {
+    rev.push(it.value())
+  }
+  it.end()
+  while it.prev() {
+    rev.push(it.value())
+  }
+  expect(rev) == [5, 4, 3, 2, 1]
+
+  let ts_json = tree_set_to_json(ts1)
+  expect(ts_json.to_str() ?? "") == "[1,2,3,4,5]"
+  let ts_rt = tree_set_from_json[Int](ts_json, int_cmp)?
+  expect(ts_rt.values()) == [1, 2, 3, 4, 5]
+
+  // LinkedHashSet preserves first insertion order
+  var lhs = linked_hash_set_from(["c", "a", "b"])
+  lhs.add(["a", "d"]) // "a" keeps original index 1
+  expect(lhs.values()) == ["c", "a", "b", "d"]
+  lhs.remove(["a"])
+  expect(lhs.values()) == ["c", "b", "d"]
+}
+
+test "HashBidiMap, LinkedHashMap, HashMap, TreeMap, TreeBidiMap" {
+  // HashBidiMap bijection invariants
+  var bidi = hash_bidi_map[Str, Int]()
+  bidi.put("a", 1)
+  bidi.put("b", 2)
+  expect(bidi.get("a")) == Some(1)
+  expect(bidi.get_key(2)) == Some("b")
+  // Rebinding value 2 to key "c" must unbind "b"; rebinding key "a" to 9 must unbind old value 1
+  bidi.put("c", 2)
+  expect(bidi.get("b")) == None
+  expect(bidi.get_key(2)) == Some("c")
+  bidi.put("a", 9)
+  expect(bidi.get_key(1)) == None
+  expect(bidi.get_key(9)) == Some("a")
+  expect(bidi.size()) == 2
+  bidi.remove("a")
+  expect(bidi.size()) == 1
+
+  let bidi_json = hash_bidi_map_to_json(bidi)
+  let bidi_rt = hash_bidi_map_from_json[Int](bidi_json)?
+  expect(bidi_rt.get("c")) == Some(2)
+  expect(bidi_rt.get_key(2)) == Some("c")
+
+  // LinkedHashMap order preservation, O(1) remove, iterators, JSON order preservation
+  var lhm = linked_hash_map[Str, Int]()
+  lhm.put("z", 1)
+  lhm.put("a", 2)
+  lhm.put("m", 3)
+  lhm.put("a", 20) // update keeps "a" at index 1
+  expect(lhm.keys()) == ["z", "a", "m"]
+  expect(lhm.values()) == [1, 20, 3]
+  lhm.remove("a")
+  expect(lhm.keys()) == ["z", "m"]
+  expect(lhm.values()) == [1, 3]
+  lhm.put("b", 4)
+  expect(lhm.keys()) == ["z", "m", "b"]
+
+  var lhm_it = lhm.iterator()
+  var rev_keys: List[Str] = []
+  lhm_it.end()
+  while lhm_it.prev() {
+    rev_keys.push(lhm_it.key())
+  }
+  expect(rev_keys) == ["b", "m", "z"]
+  expect(lhm.any(fn(k, _v) { k == "m" })) == true
+  expect(lhm.find(fn(_k, v) { v == 3 })) == Some(("m", 3))
+  expect(lhm.filter(fn(_k, v) { v >= 3 }).keys()) == ["m", "b"]
+
+  let lhm_json = linked_hash_map_to_json(lhm)
+  expect(lhm_json.to_str() ?? "") == "{\"z\":1,\"m\":3,\"b\":4}"
+  let lhm_rt = linked_hash_map_from_json[Int](lhm_json)?
+  expect(lhm_rt.keys()) == ["z", "m", "b"]
+  expect(lhm_rt.values()) == [1, 3, 4]
+
+  // HashMap, TreeMap, TreeBidiMap
+  var hm = hash_map[Int, Str]()
+  hm.put(1, "one")
+  expect(hm.get(1)) == Some("one")
+
+  var tm = tree_map[Int, Str]()
+  tm.put(5, "e")
+  tm.put(1, "a")
+  tm.put(3, "c")
+  expect(tm.keys()) == [1, 3, 5]
+  expect(tm.min_entry()) == Some((1, "a"))
+  expect(tm.max_entry()) == Some((5, "e"))
+  expect(tm.floor(4)) == Some((3, "c"))
+  expect(tm.ceiling(4)) == Some((5, "e"))
+
+  var tbm = tree_bidi_map[Int, Str]()
+  tbm.put(2, "b")
+  tbm.put(1, "a")
+  tbm.put(3, "b") // steals "b" from 2
+  expect(tbm.get(2)) == None
+  expect(tbm.get_key("b")) == Some(3)
+  expect(tbm.keys()) == [1, 3]
+}

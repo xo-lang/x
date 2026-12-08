@@ -1,0 +1,628 @@
+// Element search, unique/duplicate extraction, extrema, earliest/latest, and
+// sampling helpers.
+
+/// Returns the first index of `element` in `collection`, or -1 if absent.
+pub fn index_of[T: Eq](collection: List[T], element: T) -> Int {
+  for (i, item) in collection.indexed() {
+    if item == element {
+      return i
+    }
+  }
+  -1
+}
+
+/// Returns the last index of `element` in `collection`, or -1 if absent.
+pub fn last_index_of[T: Eq](collection: List[T], element: T) -> Int {
+  var i = collection.len() - 1
+  while i >= 0 {
+    if collection[i] == element {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+/// Reports whether `collection` begins with `prefix`.
+pub fn has_prefix[T: Eq](collection: List[T], prefix: List[T]) -> Bool {
+  if collection.len() < prefix.len() {
+    return false
+  }
+  for i in 0..prefix.len() {
+    if collection[i] != prefix[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Reports whether `collection` ends with `suffix`.
+pub fn has_suffix[T: Eq](collection: List[T], suffix: List[T]) -> Bool {
+  let clen = collection.len()
+  let slen = suffix.len()
+  if clen < slen {
+    return false
+  }
+  let start = clen - slen
+  for i in 0..slen {
+    if collection[start + i] != suffix[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Searches `collection` and returns the first element matching `predicate`.
+pub fn find[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> T? uses fx {
+  for item in collection {
+    if predicate(item) {
+      return Some(item)
+    }
+  }
+  None
+}
+
+/// Fallible search returning `Ok(Some(item))` on first match or `Ok(None)`.
+pub fn find_err[T, E, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool ! E uses fx,
+) -> T? ! E uses fx {
+  for item in collection {
+    if predicate(item)? {
+      return Ok(Some(item))
+    }
+  }
+  Ok(None)
+}
+
+/// Returns `Some((element, index))` for the first match of `predicate`.
+pub fn find_index_of[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> (T, Int)? uses fx {
+  for (i, item) in collection.indexed() {
+    if predicate(item) {
+      return Some((item, i))
+    }
+  }
+  None
+}
+
+/// Returns `Some((element, index))` for the last match of `predicate`.
+pub fn find_last_index_of[T, fx: Effects](
+  collection: List[T],
+  predicate: fn(T) -> Bool uses fx,
+) -> (T, Int)? uses fx {
+  var i = collection.len() - 1
+  while i >= 0 {
+    let item = collection[i]
+    if predicate(item) {
+      return Some((item, i))
+    }
+    i -= 1
+  }
+  None
+}
+
+/// Returns the first element matching `predicate`, or `fallback`.
+pub fn find_or_else[T, fx: Effects](
+  collection: List[T],
+  fallback: T,
+  predicate: fn(T) -> Bool uses fx,
+) -> T uses fx {
+  find(collection, predicate) ?? fallback
+}
+
+/// Searches `m` for a key mapped to `value`.
+pub fn find_key[K: Hash, V: Eq](m: Map[K, V], value: V) -> K? {
+  for (k, v) in m {
+    if v == value {
+      return Some(k)
+    }
+  }
+  None
+}
+
+/// Searches `m` for the first key matching `predicate(key, value)`.
+pub fn find_key_by[K: Hash, V, fx: Effects](
+  m: Map[K, V],
+  predicate: fn(K, V) -> Bool uses fx,
+) -> K? uses fx {
+  for (k, v) in m {
+    if predicate(k, v) {
+      return Some(k)
+    }
+  }
+  None
+}
+
+/// Returns elements appearing exactly once in `collection`, preserving order.
+pub fn find_uniques[T: Hash](collection: List[T]) -> List[T] {
+  var seen: Map[T, Bool] = {}
+  for item in collection {
+    let dup = seen.contains(item)
+    seen[item] = dup
+  }
+  var out: List[T] = []
+  for item in collection {
+    if let Some(dup) = seen.get(item) {
+      if !dup {
+        out.push(item)
+      }
+    }
+  }
+  out
+}
+
+/// Returns elements whose `iteratee` keys appear exactly once, preserving order.
+pub fn find_uniques_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U uses fx,
+) -> List[T] uses fx {
+  var seen: Map[U, Bool] = {}
+  var key_list: List[U] = []
+  for item in collection {
+    let k = iteratee(item)
+    key_list.push(k)
+    seen[k] = seen.contains(k)
+  }
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    if let Some(dup) = seen.get(key_list[i]) {
+      if !dup {
+        out.push(item)
+      }
+    }
+  }
+  out
+}
+
+/// Returns elements appearing more than once in `collection` (each listed once in
+/// order of first appearance).
+pub fn find_duplicates[T: Hash](collection: List[T]) -> List[T] {
+  var seen: Map[T, Bool] = {}
+  for item in collection {
+    seen[item] = seen.contains(item)
+  }
+  var emitted: Set[T] = #{}
+  var out: List[T] = []
+  for item in collection {
+    if let Some(dup) = seen.get(item) {
+      if dup && !emitted.contains(item) {
+        emitted.add(item)
+        out.push(item)
+      }
+    }
+  }
+  out
+}
+
+/// Returns representative elements whose `iteratee` keys appear more than once.
+pub fn find_duplicates_by[T, U: Hash, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U uses fx,
+) -> List[T] uses fx {
+  var seen: Map[U, Bool] = {}
+  var key_list: List[U] = []
+  for item in collection {
+    let k = iteratee(item)
+    key_list.push(k)
+    seen[k] = seen.contains(k)
+  }
+  var emitted: Set[U] = #{}
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    let k = key_list[i]
+    if let Some(dup) = seen.get(k) {
+      if dup && !emitted.contains(k) {
+        emitted.add(k)
+        out.push(item)
+      }
+    }
+  }
+  out
+}
+
+/// Fallible counterpart to `find_duplicates_by`.
+pub fn find_duplicates_by_err[T, U: Hash, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> U ! E uses fx,
+) -> List[T] ! E uses fx {
+  var seen: Map[U, Bool] = {}
+  var key_list: List[U] = []
+  for item in collection {
+    let k = iteratee(item)?
+    key_list.push(k)
+    seen[k] = seen.contains(k)
+  }
+  var emitted: Set[U] = #{}
+  var out: List[T] = []
+  for (i, item) in collection.indexed() {
+    let k = key_list[i]
+    if let Some(dup) = seen.get(k) {
+      if dup && !emitted.contains(k) {
+        emitted.add(k)
+        out.push(item)
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Returns the minimum element in `collection`, or `None` if empty.
+pub fn min[T: Ord](collection: List[T]) -> T? {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if collection[i] < best {
+      best = collection[i]
+    }
+  }
+  Some(best)
+}
+
+/// Returns the minimum element in `collection`, or `fallback` if empty.
+pub fn min_or[T: Ord](collection: List[T], fallback: T) -> T {
+  min(collection) ?? fallback
+}
+
+/// Returns `Some((min_value, index))`, or `None` if empty.
+pub fn min_index[T: Ord](collection: List[T]) -> (T, Int)? {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_idx = 0
+  for i in 1..collection.len() {
+    if collection[i] < best {
+      best = collection[i]
+      best_idx = i
+    }
+  }
+  Some((best, best_idx))
+}
+
+/// Returns the minimum element using comparator `less(a, b)`.
+pub fn min_by[T, fx: Effects](
+  collection: List[T],
+  less: fn(T, T) -> Bool uses fx,
+) -> T? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if less(collection[i], best) {
+      best = collection[i]
+    }
+  }
+  Some(best)
+}
+
+/// Fallible counterpart to `min_by`.
+pub fn min_by_err[T, E, fx: Effects](
+  collection: List[T],
+  less: fn(T, T) -> Bool ! E uses fx,
+) -> T? ! E uses fx {
+  if collection.is_empty() {
+    return Ok(None)
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if less(collection[i], best)? {
+      best = collection[i]
+    }
+  }
+  Ok(Some(best))
+}
+
+/// Returns `Some((min_value, index))` using comparator `less(a, b)`.
+pub fn min_index_by[T, fx: Effects](
+  collection: List[T],
+  less: fn(T, T) -> Bool uses fx,
+) -> (T, Int)? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_idx = 0
+  for i in 1..collection.len() {
+    if less(collection[i], best) {
+      best = collection[i]
+      best_idx = i
+    }
+  }
+  Some((best, best_idx))
+}
+
+/// Returns the maximum element in `collection`, or `None` if empty.
+pub fn max[T: Ord](collection: List[T]) -> T? {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if collection[i] > best {
+      best = collection[i]
+    }
+  }
+  Some(best)
+}
+
+/// Returns the maximum element in `collection`, or `fallback` if empty.
+pub fn max_or[T: Ord](collection: List[T], fallback: T) -> T {
+  max(collection) ?? fallback
+}
+
+/// Returns `Some((max_value, index))`, or `None` if empty.
+pub fn max_index[T: Ord](collection: List[T]) -> (T, Int)? {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_idx = 0
+  for i in 1..collection.len() {
+    if collection[i] > best {
+      best = collection[i]
+      best_idx = i
+    }
+  }
+  Some((best, best_idx))
+}
+
+/// Returns the maximum element using comparator `greater(a, b)`.
+pub fn max_by[T, fx: Effects](
+  collection: List[T],
+  greater: fn(T, T) -> Bool uses fx,
+) -> T? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if greater(collection[i], best) {
+      best = collection[i]
+    }
+  }
+  Some(best)
+}
+
+/// Fallible counterpart to `max_by`.
+pub fn max_by_err[T, E, fx: Effects](
+  collection: List[T],
+  greater: fn(T, T) -> Bool ! E uses fx,
+) -> T? ! E uses fx {
+  if collection.is_empty() {
+    return Ok(None)
+  }
+  var best = collection[0]
+  for i in 1..collection.len() {
+    if greater(collection[i], best)? {
+      best = collection[i]
+    }
+  }
+  Ok(Some(best))
+}
+
+/// Returns `Some((max_value, index))` using comparator `greater(a, b)`.
+pub fn max_index_by[T, fx: Effects](
+  collection: List[T],
+  greater: fn(T, T) -> Bool uses fx,
+) -> (T, Int)? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_idx = 0
+  for i in 1..collection.len() {
+    if greater(collection[i], best) {
+      best = collection[i]
+      best_idx = i
+    }
+  }
+  Some((best, best_idx))
+}
+
+/// Returns the earliest `Time` in `times`, or `None` if empty.
+pub fn earliest(times: List[Time]) -> Time? {
+  min(times)
+}
+
+/// Returns the item whose mapped `Time` is earliest.
+pub fn earliest_by[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Time uses fx,
+) -> T? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_t = iteratee(best)
+  for i in 1..collection.len() {
+    let t = iteratee(collection[i])
+    if t < best_t {
+      best = collection[i]
+      best_t = t
+    }
+  }
+  Some(best)
+}
+
+/// Fallible counterpart to `earliest_by`.
+pub fn earliest_by_err[T, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Time ! E uses fx,
+) -> T? ! E uses fx {
+  if collection.is_empty() {
+    return Ok(None)
+  }
+  var best = collection[0]
+  var best_t = iteratee(best)?
+  for i in 1..collection.len() {
+    let t = iteratee(collection[i])?
+    if t < best_t {
+      best = collection[i]
+      best_t = t
+    }
+  }
+  Ok(Some(best))
+}
+
+/// Returns the latest `Time` in `times`, or `None` if empty.
+pub fn latest(times: List[Time]) -> Time? {
+  max(times)
+}
+
+/// Returns the item whose mapped `Time` is latest.
+pub fn latest_by[T, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Time uses fx,
+) -> T? uses fx {
+  if collection.is_empty() {
+    return None
+  }
+  var best = collection[0]
+  var best_t = iteratee(best)
+  for i in 1..collection.len() {
+    let t = iteratee(collection[i])
+    if t > best_t {
+      best = collection[i]
+      best_t = t
+    }
+  }
+  Some(best)
+}
+
+/// Fallible counterpart to `latest_by`.
+pub fn latest_by_err[T, E, fx: Effects](
+  collection: List[T],
+  iteratee: fn(T) -> Time ! E uses fx,
+) -> T? ! E uses fx {
+  if collection.is_empty() {
+    return Ok(None)
+  }
+  var best = collection[0]
+  var best_t = iteratee(best)?
+  for i in 1..collection.len() {
+    let t = iteratee(collection[i])?
+    if t > best_t {
+      best = collection[i]
+      best_t = t
+    }
+  }
+  Ok(Some(best))
+}
+
+/// Returns the first element of `collection`, or `None`.
+pub fn first[T](collection: List[T]) -> T? {
+  if collection.is_empty() { None } else { Some(collection[0]) }
+}
+
+/// Returns the first element of `collection`, or `fallback`.
+pub fn first_or[T](collection: List[T], fallback: T) -> T {
+  first(collection) ?? fallback
+}
+
+/// Returns the last element of `collection`, or `None`.
+pub fn last[T](collection: List[T]) -> T? {
+  let n = collection.len()
+  if n == 0 { None } else { Some(collection[n - 1]) }
+}
+
+/// Returns the last element of `collection`, or `fallback`.
+pub fn last_or[T](collection: List[T], fallback: T) -> T {
+  last(collection) ?? fallback
+}
+
+/// Returns the element at `idx` (supports negative indices counting from the end),
+/// or `Err(LoErr.OutOfBounds)` if out of bounds.
+pub fn nth[T](collection: List[T], idx_in: Int) -> T ! LoErr {
+  let n = collection.len()
+  let idx = if idx_in < 0 { n + idx_in } else { idx_in }
+  if idx < 0 || idx >= n {
+    return Err(LoErr.OutOfBounds(index: idx_in, length: n))
+  }
+  Ok(collection[idx])
+}
+
+/// Option-returning variant of `nth`.
+pub fn nth_opt[T](collection: List[T], idx_in: Int) -> T? {
+  nth(collection, idx_in).ok()
+}
+
+/// Returns the element at `idx` (negative allowed), or `fallback` if out of bounds.
+pub fn nth_or[T](collection: List[T], idx_in: Int, fallback: T) -> T {
+  nth(collection, idx_in) ?? _ => fallback
+}
+
+/// Returns a random element from `collection` using `r`, or `None` if empty.
+pub fn sample[T, fx: Effects](collection: List[T], r: Rand[fx]) -> T? uses fx {
+  sample_by(collection, fn(n) -> Int uses fx { r.int(0, n) })
+}
+
+/// Returns a random element from `collection` using `rng_int(n)` returning `[0, n)`.
+pub fn sample_by[T, fx: Effects](
+  collection: List[T],
+  rng_int: fn(Int) -> Int uses fx,
+) -> T? uses fx {
+  let n = collection.len()
+  if n == 0 {
+    return None
+  }
+  Some(collection[rng_int(n)])
+}
+
+/// Returns up to `count` unique random elements from `collection` using `r`.
+pub fn samples[T, fx: Effects](
+  collection: List[T],
+  count: Int,
+  r: Rand[fx],
+) -> List[T] uses fx {
+  samples_by(collection, count, fn(n) -> Int uses fx { r.int(0, n) })
+}
+
+/// Returns up to `count` unique random elements from `collection` using `rng_int`.
+pub fn samples_by[T, fx: Effects](
+  collection: List[T],
+  count_in: Int,
+  rng_int: fn(Int) -> Int uses fx,
+) -> List[T] uses fx {
+  if count_in <= 0 {
+    return []
+  }
+  let size = collection.len()
+  let count = if count_in > size { size } else { count_in }
+  if count == 0 {
+    return []
+  }
+
+  var results: List[T] = []
+  if count <= size / 16 {
+    var displaced: Map[Int, Int] = {}
+    var n = size
+    for _ in 0..count {
+      let index = rng_int(n)
+      let j = displaced.get(index) ?? index
+      results.push(collection[j])
+      let last_idx = displaced.get(n - 1) ?? (n - 1)
+      displaced[index] = last_idx
+      n -= 1
+    }
+    return results
+  }
+
+  var indexes = range(size)
+  for _ in 0..count {
+    let n = indexes.len()
+    let index = rng_int(n)
+    results.push(collection[indexes[index]])
+    indexes[index] = indexes[n - 1]
+    indexes = indexes[..(n - 1)]
+  }
+  results
+}

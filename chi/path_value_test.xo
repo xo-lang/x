@@ -1,0 +1,27 @@
+// PathValue and Pattern tests ported from go_refs/chi/path_value_test.go.
+
+use std/http
+
+test "request path_value and pattern" {
+  let r = new_router()
+  r.get("/articles/{category}/{id:[0-9]+}", fn(req: http.Request) -> http.Response uses sync {
+    let cat = path_value(req, "category")
+    let id = path_value(req, "id")
+    let pat = request_pattern(req)
+    http.text(200, "${cat}:${id}:${pat}")
+  })
+
+  r.route("/v1", fn(sr: Mux) uses sync {
+    sr.get("/items/{slug}", fn(req: http.Request) -> http.Response uses sync {
+      http.text(200, "${path_value(req, "slug")}:${request_pattern(req)}")
+    })
+  })
+
+  let resp1 = r.serve_http(http.new_request("GET", "/articles/tech/42"))
+  expect(resp1.status) == 200
+  expect(resp1.text()) == Some("tech:42:/articles/{category}/{id:[0-9]+}")
+
+  let resp2 = r.serve_http(http.new_request("GET", "/v1/items/hello-world"))
+  expect(resp2.status) == 200
+  expect(resp2.text()) == Some("hello-world:/v1/items/{slug}")
+}

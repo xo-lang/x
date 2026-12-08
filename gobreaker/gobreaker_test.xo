@@ -1,0 +1,606 @@
+// Tests for CircuitBreaker ported from sony/gobreaker and sony/gobreaker/v2.
+
+use std/task
+use std/time
+
+enum TestErr {
+  Failed
+  Excluded
+}
+
+fn (e: TestErr) display() -> Str {
+  match e {
+    TestErr.Failed => "failed"
+    TestErr.Excluded => "excluded"
+  }
+}
+
+struct StateChange {
+  name: Str
+  from: State
+  to: State
+}
+
+fn succeed(cb: CircuitBreaker[Bool]) -> () ! BreakerErr[TestErr] {
+  let _v = cb.execute(fn() -> Bool ! TestErr { Ok(true) })?
+}
+
+fn fail_req(cb: CircuitBreaker[Bool]) -> () ! BreakerErr[TestErr] {
+  match cb.execute(fn() -> Bool ! TestErr { Err(TestErr.Failed) }) {
+    Ok(_) => Ok(())
+    Err(BreakerErr.Inner(TestErr.Failed)) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+fn exclude_req(cb: CircuitBreaker[Bool]) -> () ! BreakerErr[TestErr] {
+  match cb.execute(fn() -> Bool ! TestErr { Err(TestErr.Excluded) }) {
+    Ok(_) => Ok(())
+    Err(BreakerErr.Inner(TestErr.Excluded)) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+fn new_custom(sc: Mutex[StateChange]?, clock: Clock[clock]) -> CircuitBreaker[Bool] uses clock {
+  let on_change: (fn(Str, State, State) -> () uses sync)? = match sc {
+    Some(box) => Some(fn(name: Str, from: State, to: State) uses sync {
+      box.with(fn(var s) { s = StateChange{name: name, from: from, to: to} })
+    })
+    None => None
+  }
+  new_circuit_breaker[Bool](Settings{
+    name: "cb",
+    max_requests: 3,
+    interval: 30s,
+    timeout: 90s,
+    ready_to_trip: Some(fn(counts: Counts) -> Bool {
+      let num_reqs = counts.valid_requests()
+      if num_reqs == 0 {
+        return false
+      }
+      let failure_ratio = Float(counts.total_failures) / Float(num_reqs)
+      num_reqs >= 3 && failure_ratio >= 0.6
+    }),
+    is_excluded: Some(fn(err: Error?) -> Bool {
+      match err {
+        Some(e) => e.display() == "excluded"
+        None => false
+      }
+    }),
+    on_state_change: on_change,
+  }, clock)
+}
+
+fn new_rolling_window(sc: Mutex[StateChange]?, clock: Clock[clock]) -> CircuitBreaker[Bool] uses clock {
+  let on_change: (fn(Str, State, State) -> () uses sync)? = match sc {
+    Some(box) => Some(fn(name: Str, from: State, to: State) uses sync {
+      box.with(fn(var s) { s = StateChange{name: name, from: from, to: to} })
+    })
+    None => None
+  }
+  new_circuit_breaker[Bool](Settings{
+    name: "rw",
+    max_requests: 3,
+    interval: 30s,
+    bucket_period: 3s,
+    timeout: 90s,
+    ready_to_trip: Some(fn(counts: Counts) -> Bool {
+      let num_reqs = counts.valid_requests()
+      if num_reqs == 0 {
+        return false
+      }
+      let failure_ratio = Float(counts.total_failures) / Float(num_reqs)
+      num_reqs >= 3 && failure_ratio >= 0.6
+    }),
+    is_excluded: Some(fn(err: Error?) -> Bool {
+      match err {
+        Some(e) => e.display() == "excluded"
+        None => false
+      }
+    }),
+    on_state_change: on_change,
+  }, clock)
+}
+
+test "State display and BreakerErr messages" {
+  expect(State.Closed.display()) == "closed"
+  expect(State.HalfOpen.display()) == "half-open"
+  expect(State.Open.display()) == "open"
+
+  let e1: BreakerErr[TestErr] = BreakerErr.OpenStateErr
+  let e2: BreakerErr[TestErr] = BreakerErr.TooManyRequestsErr
+  let e3: BreakerErr[TestErr] = BreakerErr.Inner(TestErr.Failed)
+  expect(e1.display()) == "circuit breaker is open"
+  expect(e2.display()) == "too many requests"
+  expect(e3.display()) == "failed"
+  expect(e1.inner()) == None
+  expect(e2.inner()) == None
+  expect(e3.inner()) == Some(TestErr.Failed)
+}
+
+test "new_circuit_breaker applies defaults, custom settings, rolling buckets, and negative durations" {
+  let default_cb = new_circuit_breaker[Bool](Settings{}, os.clock)
+  expect(default_cb.name()) == ""
+  expect(default_cb.cfg.max_requests) == 1
+  expect(default_cb.cfg.interval) == 0s
+  expect(default_cb.cfg.timeout) == 60s
+  expect(default_cb.state()) == State.Closed
+  expect(default_cb.counts()) == Counts{}
+  expect(default_cb.mu.with_read(fn(s) { s.expiry })) == None
+
+  let sc = Mutex[StateChange].new(StateChange{name: "", from: State.Closed, to: State.Closed})
+  let custom_cb = new_custom(Some(sc), os.clock)
+  expect(custom_cb.name()) == "cb"
+  expect(custom_cb.cfg.max_requests) == 3
+  expect(custom_cb.cfg.interval) == 30s
+  expect(custom_cb.cfg.timeout) == 90s
+  expect(custom_cb.state()) == State.Closed
+  expect(custom_cb.counts()) == Counts{}
+  expect(custom_cb.mu.with_read(fn(s) { s.expiry is Some(_) })) == true
+
+  let rw_cb = new_rolling_window(None, os.clock)
+  expect(rw_cb.name()) == "rw"
+  expect(rw_cb.mu.with_read(fn(s) { s.counts.buckets.len() })) == 10
+  expect(rw_cb.mu.with_read(fn(s) { s.expiry })) == None
+
+  let neg_cb = new_circuit_breaker[Bool](Settings{name: "ncb", interval: -30s, timeout: -90s}, os.clock)
+  expect(neg_cb.name()) == "ncb"
+  expect(neg_cb.cfg.max_requests) == 1
+  expect(neg_cb.cfg.interval) == 0s
+  expect(neg_cb.cfg.timeout) == 60s
+  expect(neg_cb.mu.with_read(fn(s) { s.expiry })) == None
+}
+
+test "Default CircuitBreaker state transitions Closed -> Open -> HalfOpen -> Closed" {
+  let cb = new_circuit_breaker[Bool](Settings{}, os.clock)
+  expect(cb.name()) == ""
+
+  for _ in 0..5 {
+    fail_req(cb)?
+  }
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{requests: 5, total_failures: 5, consecutive_failures: 5}
+
+  succeed(cb)?
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{
+    requests: 6,
+    total_successes: 1,
+    total_failures: 5,
+    consecutive_successes: 1,
+  }
+
+  fail_req(cb)?
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{
+    requests: 7,
+    total_successes: 1,
+    total_failures: 6,
+    consecutive_failures: 1,
+  }
+
+  // 6 consecutive failures trip Closed -> Open
+  for _ in 0..5 {
+    fail_req(cb)?
+  }
+  expect(cb.state()) == State.Open
+  expect(cb.counts()) == Counts{}
+  expect(cb.mu.with_read(fn(s) { s.expiry is Some(_) })) == true
+
+  expect(succeed(cb)) == Err(BreakerErr.OpenStateErr)
+  expect(fail_req(cb)) == Err(BreakerErr.OpenStateErr)
+  expect(cb.counts()) == Counts{}
+
+  os.clock.advance(cb.cfg.timeout - 1ms)
+  expect(cb.state()) == State.Open
+
+  // Past Timeout: Open -> HalfOpen
+  os.clock.advance(1s)
+  expect(cb.state()) == State.HalfOpen
+  expect(cb.mu.with_read(fn(s) { s.expiry })) == None
+
+  // Failure in HalfOpen -> Open
+  fail_req(cb)?
+  expect(cb.state()) == State.Open
+  expect(cb.counts()) == Counts{}
+  expect(cb.mu.with_read(fn(s) { s.expiry is Some(_) })) == true
+
+  // Past Timeout again: Open -> HalfOpen
+  os.clock.advance(cb.cfg.timeout + 1ns)
+  expect(cb.state()) == State.HalfOpen
+  expect(cb.mu.with_read(fn(s) { s.expiry })) == None
+
+  // Success in HalfOpen -> Closed
+  succeed(cb)?
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{}
+  expect(cb.mu.with_read(fn(s) { s.expiry })) == None
+}
+
+test "Custom CircuitBreaker handles interval, exclusions, failure ratio, and concurrent HalfOpen limit" {
+  let sc = Mutex[StateChange].new(StateChange{name: "", from: State.Closed, to: State.Closed})
+  let cb = new_custom(Some(sc), os.clock)
+  expect(cb.name()) == "cb"
+
+  for _ in 0..5 {
+    succeed(cb)?
+    fail_req(cb)?
+    exclude_req(cb)?
+  }
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{
+    requests: 15,
+    total_successes: 5,
+    total_failures: 5,
+    total_exclusions: 5,
+    consecutive_failures: 1,
+  }
+
+  os.clock.advance(cb.cfg.interval - 1ms)
+  succeed(cb)?
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{
+    requests: 16,
+    total_successes: 6,
+    total_failures: 5,
+    total_exclusions: 5,
+    consecutive_successes: 1,
+  }
+
+  // Over Interval -> new generation clears counts
+  os.clock.advance(1s)
+  fail_req(cb)?
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{requests: 1, total_failures: 1, consecutive_failures: 1}
+
+  // failure ratio: 2/3 >= 0.6 -> Closed -> Open
+  succeed(cb)?
+  fail_req(cb)?
+  expect(cb.state()) == State.Open
+  expect(cb.counts()) == Counts{}
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "cb", from: State.Closed, to: State.Open}
+
+  // Open -> HalfOpen
+  os.clock.advance(cb.cfg.timeout + 1ns)
+  expect(cb.state()) == State.HalfOpen
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "cb", from: State.Open, to: State.HalfOpen}
+
+  // Excluded requests are neutral in HalfOpen
+  exclude_req(cb)?
+  exclude_req(cb)?
+  exclude_req(cb)?
+  exclude_req(cb)?
+  expect(cb.state()) == State.HalfOpen
+
+  // First real failure in HalfOpen re-opens
+  fail_req(cb)?
+  expect(cb.state()) == State.Open
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "cb", from: State.HalfOpen, to: State.Open}
+
+  // Open -> HalfOpen
+  os.clock.advance(cb.cfg.timeout + 1ns)
+  expect(cb.state()) == State.HalfOpen
+
+  succeed(cb)?
+  succeed(cb)?
+  expect(cb.state()) == State.HalfOpen
+  expect(cb.counts()) == Counts{requests: 2, total_successes: 2, consecutive_successes: 2}
+
+  // 3rd request in flight while 4th is rejected with TooManyRequestsErr
+  scope s {
+    let t = s.spawn(fn() -> () ! BreakerErr[TestErr] {
+      let _v = cb.execute(fn() -> Bool ! TestErr uses clock {
+        os.clock.sleep(100ms)
+        Ok(true)
+      })?
+    })
+    os.clock.sleep(50ms)
+    expect(cb.counts()) == Counts{requests: 3, total_successes: 2, consecutive_successes: 2}
+    expect(succeed(cb)) == Err(BreakerErr.TooManyRequestsErr)
+    t.await?
+  }
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{}
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "cb", from: State.HalfOpen, to: State.Closed}
+}
+
+test "RollingWindow CircuitBreaker slides buckets and trips on ratio" {
+  let sc = Mutex[StateChange].new(StateChange{name: "", from: State.Closed, to: State.Closed})
+  let rw = new_rolling_window(Some(sc), os.clock)
+  expect(rw.name()) == "rw"
+
+  for _ in 0..5 {
+    succeed(rw)?
+    fail_req(rw)?
+    exclude_req(rw)?
+  }
+  expect(rw.state()) == State.Closed
+  expect(rw.counts()) == Counts{
+    requests: 15,
+    total_successes: 5,
+    total_failures: 5,
+    total_exclusions: 5,
+    consecutive_failures: 1,
+  }
+
+  os.clock.advance(3s)
+  succeed(rw)?
+  expect(rw.counts()) == Counts{
+    requests: 16,
+    total_successes: 6,
+    total_failures: 5,
+    total_exclusions: 5,
+    consecutive_successes: 1,
+  }
+  expect(rw.mu.with_read(fn(s) { s.counts.bucket_at(-1) })) == Counts{
+    requests: 15,
+    total_successes: 5,
+    total_failures: 5,
+    total_exclusions: 5,
+    consecutive_failures: 1,
+  }
+  expect(rw.mu.with_read(fn(s) { s.counts.bucket_at(0) })) == Counts{
+    requests: 1,
+    total_successes: 1,
+    consecutive_successes: 1,
+  }
+
+  os.clock.advance(2s)
+  succeed(rw)?
+  exclude_req(rw)?
+  expect(rw.counts()) == Counts{
+    requests: 18,
+    total_successes: 7,
+    total_failures: 5,
+    total_exclusions: 6,
+    consecutive_successes: 2,
+  }
+
+  os.clock.advance(2s)
+  let before_age = rw.mu.with_read(fn(s) { s.counts.age })
+  exclude_req(rw)?
+  expect(rw.mu.with_read(fn(s) { s.counts.age }) > before_age) == true
+  succeed(rw)?
+  expect(rw.counts()) == Counts{
+    requests: 20,
+    total_successes: 8,
+    total_failures: 5,
+    total_exclusions: 7,
+    consecutive_successes: 3,
+  }
+
+  os.clock.advance(2s)
+  fail_req(rw)?
+  expect(rw.counts()) == Counts{
+    requests: 21,
+    total_successes: 8,
+    total_failures: 6,
+    total_exclusions: 7,
+    consecutive_failures: 1,
+  }
+
+  for i in 0..6 {
+    os.clock.advance(3s)
+    succeed(rw)?
+    fail_req(rw)?
+    expect(rw.counts()) == Counts{
+      requests: 23 + 2 * i,
+      total_successes: 9 + i,
+      total_failures: 7 + i,
+      total_exclusions: 7,
+      consecutive_failures: 1,
+    }
+  }
+
+  // Oldest bucket (first 15 requests) is discarded
+  os.clock.advance(3s)
+  fail_req(rw)?
+  expect(rw.counts()) == Counts{
+    requests: 19,
+    total_successes: 9,
+    total_failures: 8,
+    total_exclusions: 2,
+    consecutive_failures: 2,
+  }
+
+  for i in 0..5 {
+    fail_req(rw)?
+    expect(rw.counts()) == Counts{
+      requests: 20 + i,
+      total_successes: 9,
+      total_failures: 9 + i,
+      total_exclusions: 2,
+      consecutive_failures: 3 + i,
+    }
+  }
+  expect(rw.state()) == State.Closed
+
+  // failureRate = 14/23 > 0.6 -> Open
+  fail_req(rw)?
+  expect(rw.state()) == State.Open
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "rw", from: State.Closed, to: State.Open}
+
+  os.clock.advance(rw.cfg.timeout + 1ns)
+  expect(rw.state()) == State.HalfOpen
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "rw", from: State.Open, to: State.HalfOpen}
+
+  succeed(rw)?
+  succeed(rw)?
+  expect(rw.counts()) == Counts{requests: 2, total_successes: 2, consecutive_successes: 2}
+
+  scope s {
+    let t = s.spawn(fn() -> () ! BreakerErr[TestErr] {
+      let _v = rw.execute(fn() -> Bool ! TestErr uses clock {
+        os.clock.sleep(100ms)
+        Ok(true)
+      })?
+    })
+    os.clock.sleep(50ms)
+    expect(succeed(rw)) == Err(BreakerErr.TooManyRequestsErr)
+    t.await?
+  }
+  expect(rw.state()) == State.Closed
+  expect(rw.counts()) == Counts{}
+  expect(sc.with_read(fn(s) { s })) == StateChange{name: "rw", from: State.HalfOpen, to: State.Closed}
+}
+
+test "Fault in executed request counts as failure and re-raises fault" {
+  let cb = new_circuit_breaker[Bool](Settings{}, os.clock)
+  let do_fault: fn() -> Bool ! TestErr = fn() -> Bool ! TestErr { fault("oops") }
+  let r = task.isolate(fn() -> Bool ! BreakerErr[TestErr] {
+    cb.execute(do_fault)
+  })
+  match r {
+    Err(task.Isolated.Faulted(info)) => expect(info.msg) == "oops"
+    _ => expect("did not fault") == "faulted"
+  }
+  expect(cb.counts()) == Counts{requests: 1, total_failures: 1, consecutive_failures: 1}
+}
+
+test "Generation changes ignore stale in-flight completions" {
+  let cb = new_custom(None, os.clock)
+  os.clock.advance(29s)
+  succeed(cb)?
+  scope s {
+    let t = s.spawn(fn() -> () ! BreakerErr[TestErr] {
+      let _v = cb.execute(fn() -> Bool ! TestErr uses clock {
+        os.clock.sleep(1500ms)
+        Ok(true)
+      })?
+    })
+    os.clock.sleep(500ms)
+    expect(cb.counts()) == Counts{requests: 2, total_successes: 1, consecutive_successes: 1}
+
+    // Over 30s interval (29s + 500ms + 501ms > 30s)
+    os.clock.sleep(501ms)
+    expect(cb.state()) == State.Closed
+    expect(cb.counts()) == Counts{}
+
+    // Completing task from previous generation does not touch new generation counts
+    t.await?
+  }
+  expect(cb.counts()) == Counts{}
+}
+
+test "Custom is_successful treats errors as success" {
+  let cb = new_circuit_breaker[Bool](Settings{
+    is_successful: Some(fn(_err: Error?) -> Bool { true }),
+  }, os.clock)
+  for _ in 0..5 {
+    fail_req(cb)?
+  }
+  expect(cb.state()) == State.Closed
+  expect(cb.counts()) == Counts{requests: 5, total_successes: 5, consecutive_successes: 5}
+}
+
+test "is_excluded and is_successful combination" {
+  let cb = new_circuit_breaker[Bool](Settings{
+    is_excluded: Some(fn(err: Error?) -> Bool {
+      match err {
+        Some(e) => e.display() == "excluded"
+        None => false
+      }
+    }),
+    is_successful: Some(fn(err: Error?) -> Bool { err is None }),
+  }, os.clock)
+
+  for _ in 0..3 {
+    exclude_req(cb)?
+  }
+  expect(cb.counts()) == Counts{requests: 3, total_exclusions: 3}
+
+  for _ in 0..3 {
+    succeed(cb)?
+  }
+  expect(cb.counts()) == Counts{
+    requests: 6,
+    total_successes: 3,
+    consecutive_successes: 3,
+    total_exclusions: 3,
+  }
+
+  for _ in 0..2 {
+    fail_req(cb)?
+  }
+  expect(cb.counts()) == Counts{
+    requests: 8,
+    total_successes: 3,
+    total_failures: 2,
+    total_exclusions: 3,
+    consecutive_failures: 2,
+  }
+}
+
+test "CircuitBreaker is safe under parallel tasks" {
+  let cb = new_custom(None, os.clock)
+  let success_count = Atomic[Int].new(0)
+  let exclude_count = Atomic[Int].new(0)
+  let num_tasks = 10
+  let num_reqs = 200
+
+  scope s {
+    for _ in 0..num_tasks {
+      s.spawn(fn() -> () ! BreakerErr[TestErr] {
+        for i in 0..num_reqs {
+          if i % 2 == 0 {
+            succeed(cb)?
+            let _ = success_count.add(1)
+          } else {
+            exclude_req(cb)?
+            let _ = exclude_count.add(1)
+          }
+        }
+      })
+    }
+  }
+
+  let total = num_tasks * num_reqs
+  let sc = success_count.get()
+  let ec = exclude_count.get()
+  expect(cb.counts()) == Counts{
+    requests: total,
+    total_successes: sc,
+    total_exclusions: ec,
+    consecutive_successes: sc,
+  }
+}
+
+test "RollingWindow CircuitBreaker is safe under parallel tasks" {
+  let rw = new_rolling_window(None, os.clock)
+  let num_tasks = 12
+  let num_reqs = 60
+
+  scope s {
+    for _ in 0..num_tasks {
+      s.spawn(fn() -> () ! BreakerErr[TestErr] {
+        for j in 0..num_reqs {
+          match j % 3 {
+            0 => succeed(rw)?
+            1 => fail_req(rw)?
+            _ => exclude_req(rw)?
+          }
+        }
+      })
+    }
+  }
+  expect(rw.counts().requests) == num_tasks * num_reqs
+}
+
+test "Pure virtual clock works with CircuitBreaker without clock effect" {
+  let vclock = time.virtual(Time.from_unix(1700000000))
+  let cb = new_circuit_breaker[Int](Settings{
+    max_requests: 1,
+    timeout: 10s,
+    ready_to_trip: Some(fn(c: Counts) -> Bool { c.consecutive_failures >= 2 }),
+  }, vclock)
+  let ok_res = cb.execute(fn() -> Int ! Never { 42 })
+  expect(ok_res) == Ok(42)
+  let err_res = cb.execute(fn() -> Int ! Str { Err("boom") })
+  expect(err_res) == Err(BreakerErr.Inner("boom"))
+  let _ = cb.execute(fn() -> Int ! Str { Err("boom") }).ignore_err("expected failure to trip breaker")
+  expect(cb.state()) == State.Open
+  vclock.advance(10s + 1ns)
+  expect(cb.state()) == State.HalfOpen
+  expect(cb.execute(fn() -> Int ! Never { 7 })) == Ok(7)
+  expect(cb.state()) == State.Closed
+}

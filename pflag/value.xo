@@ -1,0 +1,108 @@
+use std/csv
+
+/// Interface to the dynamic value stored in a flag.
+///
+/// Method `kind` corresponds to Go `pflag.Value.Type()` (`type` is a reserved keyword in Xo).
+pub interface Value {
+  /// Returns the formatted string representation of the flag's value.
+  fn string(self) -> Str
+  /// Parses `s` and updates the stored value, returning a failure message on error.
+  fn set(var self, s: Str) -> () ! Str
+  /// Returns a short type name used in help output and `FlagSet.get_*` validation.
+  fn kind(self) -> Str
+}
+
+/// Optional extension of `Value` for boolean-style flags accepted without an explicit `=value`.
+pub interface BoolFlag {
+  fn string(self) -> Str
+  fn set(var self, s: Str) -> () ! Str
+  fn kind(self) -> Str
+  /// Returns `true` when the flag can appear standalone without an explicit value.
+  fn is_bool_flag(self) -> Bool
+}
+
+/// Interface for slice-valued flags supporting append, replace, and string-slice inspection.
+pub interface SliceValue {
+  fn string(self) -> Str
+  fn set(var self, s: Str) -> () ! Str
+  fn kind(self) -> Str
+  /// Appends a single parsed element to the slice.
+  fn append_val(var self, val: Str) -> () ! Str
+  /// Replaces the entire slice from string representations.
+  fn replace(var self, vals: List[Str]) -> () ! Str
+  /// Returns all current elements as strings.
+  fn get_slice(self) -> List[Str]
+}
+
+/// Thread-safe shared cell holding a flag's value, analogous to a bound Go variable pointer.
+pub struct Var[T] {
+  state: Mutex[T]
+}
+
+/// Creates a shared `Var[T]` initialized to `initial`.
+pub fn new_var[T](initial: T) -> Var[T] {
+  Var{state: Mutex.new(initial)}
+}
+
+/// Returns the current value stored in `v`.
+pub fn (v: Var[T]) get() -> T {
+  v.state.with_read(fn(cur) { cur })
+}
+
+/// Sets the value stored in `v` to `val`.
+pub fn (v: Var[T]) set(val: T) {
+  v.state.with(fn(var cur) { cur = val })
+}
+
+/// Updates the value stored in `v` using `f`.
+pub fn (v: Var[T]) update[R, fx: Effects](f: fn(var T) -> R uses fx) -> R uses fx {
+  v.state.with(fn(var cur) { f(cur) })
+}
+
+/// Parses a single CSV record, returning `[]` for the empty string.
+pub fn read_as_csv(val: Str) -> List[Str] ! Str {
+  if val == "" {
+    return Ok([])
+  }
+  let rows = csv.parse(val) ?? e => return Err(e.display())
+  if rows.is_empty() {
+    return Ok([])
+  }
+  Ok(rows[0])
+}
+
+/// Formats `vals` as a single CSV record without a trailing newline.
+pub fn write_as_csv(vals: List[Str]) -> Str {
+  if vals.is_empty() {
+    return ""
+  }
+  let out = csv.format([vals])
+  out.trim_suffix("\r\n").trim_suffix("\n")
+}
+
+/// Removes `"`, `'`, and `` ` `` characters from CSV-like list inputs (`boolSlice`, `ipSlice`, `ipNetSlice`).
+pub fn strip_slice_quotes(val: Str) -> Str {
+  val.replace("\"", "").replace("'", "").replace("`", "")
+}
+
+/// Strips `[` and `]` characters around serialized slice/map flag strings.
+pub fn strip_brackets(val: Str) -> Str {
+  val.trim_chars("[]")
+}
+
+/// Strips one leading `[` and one trailing `]` when present, preserving inner brackets.
+pub fn unwrap_brackets(val: Str) -> Str {
+  if val.len() >= 2 && val.starts_with("[") && val.ends_with("]") {
+    return val[1..val.len() - 1]
+  }
+  val
+}
+
+/// Parses `[k=v,...]` or `k=v,...` bracketed CSV key/value output used by `stringToString`.
+pub fn parse_bracketed_string_list(sval: Str) -> List[Str] ! Str {
+  let inner = unwrap_brackets(sval)
+  if inner.is_empty() {
+    return Ok([])
+  }
+  read_as_csv(inner)
+}

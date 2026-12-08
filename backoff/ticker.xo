@@ -1,0 +1,166 @@
+// Ticker implementation ported from cenkalti/backoff.
+use std/task
+
+/// Holds a channel `c` that delivers ticks at intervals determined by a `BackOff`.
+/// Guaranteed to deliver at least one tick immediately unless stopped first.
+/// The channel `c` is closed when `stop()` is called or `BackOff.next_back_off`
+/// returns `STOP`.
+pub struct Ticker {
+  pub c: Chan[Time]
+  stop_ch: Chan[()]
+  done_ch: Chan[()]
+  stopped: Atomic[Bool]
+}
+
+/// Starts a background `Ticker` in `tasks` delivering clock timestamps on `t.c`
+/// according to `b`. Call `t.stop()` to shut down the ticker and close `t.c`.
+pub fn new_ticker[fx: Effects, cfx: Effects](
+  b: BackOff[fx],
+  clock: Clock[cfx],
+  tasks: task.Group,
+) -> Ticker uses (fx, cfx) {
+  let c = Chan[Time].new()
+  let stop_ch = Chan[()].new()
+  let done_ch = Chan[()].new()
+  let stopped = Atomic[Bool].new(false)
+  var bo_init = b
+  bo_init.reset()
+  tasks.spawn_background(fn() {
+    defer {
+      c.close()
+      done_ch.close()
+    }
+    var bo = bo_init
+    var tick = clock.now()
+    while true {
+      if stopped.get() {
+        return ()
+      }
+      select {
+        c.send(tick) => ()
+        _ = stop_ch.recv() => return ()
+      }
+      let next = bo.next_back_off()
+      if next == STOP {
+        return ()
+      }
+      let wait_dur = if next < 0s { 0s } else { next }
+      let next_tick = scope ls {
+        let tick_ch = Chan[Time].new(cap: 1)
+        ls.spawn_background(fn() {
+          match clock.sleep_or_cancel(wait_dur) {
+            Ok(_) => {
+              let _ = tick_ch.try_send(clock.now())
+            }
+            Err(Canceled) => ()
+          }
+        })
+        select {
+          t = tick_ch.recv() => t
+          _ = stop_ch.recv() => None
+        }
+      }
+      match next_tick {
+        Some(t) => tick = t
+        None => return ()
+      }
+    }
+  })
+  Ticker{c: c, stop_ch: stop_ch, done_ch: done_ch, stopped: stopped}
+}
+
+/// Stops the ticker and waits for its background task to exit and close `c`.
+/// Safe to call multiple times.
+pub fn (t: Ticker) stop() {
+  if t.stopped.compare_and_swap(false, true) {
+    t.stop_ch.close()
+  }
+  let _ = t.done_ch.recv()
+}
+
+/// Pull-based ticker state (for callers without a `task.Group`).
+struct PullTickerState[fx: Effects] {
+  bo: BackOff[fx]
+  stopped: Bool
+  first: Bool
+  last_tick: Time
+  next_wait: Duration
+}
+
+/// A synchronous, pull-based ticker that computes ticks on demand without
+/// spawning a background task. Call `next()` to sleep until and obtain the
+/// next tick, or `stop()` to end it.
+pub struct PullTicker[fx: Effects, cfx: Effects] {
+  clock: Clock[cfx]
+  st: Mutex[PullTickerState[fx]]
+}
+
+/// Creates a `PullTicker` using `b` and `clock`. The first `next()` call
+/// returns immediately without sleeping.
+pub fn new_pull_ticker[fx: Effects, cfx: Effects](
+  b: BackOff[fx],
+  clock: Clock[cfx],
+) -> PullTicker[fx, cfx] uses fx {
+  var bo = b
+  bo.reset()
+  PullTicker{
+    clock: clock,
+    st: Mutex[PullTickerState[fx]].new(PullTickerState{
+      bo: bo,
+      stopped: false,
+      first: true,
+      last_tick: Time.UNIX_EPOCH,
+      next_wait: 0s,
+    }),
+  }
+}
+
+/// Sleeps until the next tick is due and returns its timestamp, or `None`
+/// once the backoff policy returns `STOP` or `stop()` has been called.
+pub fn (t: PullTicker[fx, cfx]) next() -> Time? uses (fx, cfx) {
+  let info = t.st.with(fn(var s: PullTickerState[fx]) -> (Bool, Bool, Duration) {
+    if s.stopped {
+      return (true, false, 0s)
+    }
+    if s.first {
+      s.first = false
+      return (false, true, 0s)
+    }
+    (false, false, s.next_wait)
+  })
+  let (is_stopped, is_first, wait_dur) = info
+  if is_stopped {
+    return None
+  }
+  if !is_first {
+    if wait_dur == STOP {
+      t.stop()
+      return None
+    }
+    let d = if wait_dur < 0s { 0s } else { wait_dur }
+    match t.clock.sleep_or_cancel(d) {
+      Ok(_) => ()
+      Err(Canceled) => {
+        t.stop()
+        return None
+      }
+    }
+  }
+  let now = t.clock.now()
+  let emit = t.st.with(fn(var s: PullTickerState[fx]) -> Bool uses fx, sync {
+    if s.stopped {
+      return false
+    }
+    s.last_tick = now
+    s.next_wait = s.bo.next_back_off()
+    true
+  })
+  if emit { Some(now) } else { None }
+}
+
+/// Ends the pull ticker so subsequent `next()` calls return `None`.
+pub fn (t: PullTicker[fx, cfx]) stop() {
+  t.st.with(fn(var s: PullTickerState[fx]) {
+    s.stopped = true
+  })
+}

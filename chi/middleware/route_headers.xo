@@ -1,0 +1,161 @@
+// Header-based middleware routing matching go-chi/chi/v5/middleware/route_headers.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Wildcard header matcher (`prefix*suffix`) for `HeaderRouter`.
+pub struct HeaderPattern {
+  pub prefix: Str
+  pub suffix: Str
+  pub wildcard: Bool
+} derive Debug, Eq
+
+/// Compiles a header match expression (`*` splits optional wildcard).
+pub fn new_header_pattern(value: Str) -> HeaderPattern {
+  match value.find("*") {
+    Some(idx) => HeaderPattern{
+      prefix: value[0..idx],
+      suffix: value[idx + 1..],
+      wildcard: true,
+    }
+    None => HeaderPattern{
+      prefix: value,
+      suffix: "",
+      wildcard: false,
+    }
+  }
+}
+
+/// Reports whether `v` matches this pattern.
+pub fn (p: HeaderPattern) matches(v: Str) -> Bool {
+  if !p.wildcard {
+    return p.prefix == v
+  }
+  v.len() >= p.prefix.len() + p.suffix.len() &&
+    v.starts_with(p.prefix) &&
+    v.ends_with(p.suffix)
+}
+
+/// Single rule mapping one or more header value patterns to a middleware.
+pub struct HeaderRoute {
+  pub mw: routectx.Middleware
+  pub match_one: HeaderPattern
+  pub match_any: List[HeaderPattern]
+}
+
+/// Reports whether `value` matches `self`'s pattern rule(s).
+pub fn (r: HeaderRoute) is_match(value: Str) -> Bool {
+  if !r.match_any.is_empty() {
+    for m in r.match_any {
+      if m.matches(value) {
+        return true
+      }
+    }
+    return false
+  }
+  r.match_one.matches(value)
+}
+
+/// Header-based router dispatching requests to branch middlewares by header values.
+///
+/// When multiple header keys match, the lexicographically smallest stored key wins;
+/// within a key, rules are evaluated in insertion order.
+pub struct HeaderRouter {
+  pub rules: Map[Str, List[HeaderRoute]]
+}
+
+/// Creates a new empty `HeaderRouter`.
+pub fn route_headers() -> HeaderRouter {
+  HeaderRouter{rules: {}}
+}
+
+/// Registers a middleware rule matching `header` against wildcard pattern `pattern`.
+pub fn (hr: HeaderRouter) route(header: Str, pattern: Str, mw: routectx.Middleware) -> HeaderRouter {
+  let key = header.to_lower()
+  var next_rules = hr.rules.clone()
+  next_rules.update(key, [], fn(var list: List[HeaderRoute]) {
+    list.push(HeaderRoute{
+      mw: mw,
+      match_one: new_header_pattern(pattern),
+      match_any: [],
+    })
+  })
+  HeaderRouter{rules: next_rules}
+}
+
+/// Registers a middleware rule matching `header` against any pattern in `patterns`.
+pub fn (hr: HeaderRouter) route_any(header: Str, patterns: List[Str], mw: routectx.Middleware) -> HeaderRouter {
+  let key = header.to_lower()
+  var pats: List[HeaderPattern] = []
+  for p in patterns {
+    pats.push(new_header_pattern(p))
+  }
+  var next_rules = hr.rules.clone()
+  next_rules.update(key, [], fn(var list: List[HeaderRoute]) {
+    list.push(HeaderRoute{
+      mw: mw,
+      match_one: HeaderPattern{prefix: "", suffix: "", wildcard: false},
+      match_any: pats,
+    })
+  })
+  HeaderRouter{rules: next_rules}
+}
+
+/// Registers a fallback middleware under key `"*"` used when no header rule matches.
+pub fn (hr: HeaderRouter) route_default(mw: routectx.Middleware) -> HeaderRouter {
+  var next_rules = hr.rules.clone()
+  next_rules["*"] = [HeaderRoute{
+    mw: mw,
+    match_one: HeaderPattern{prefix: "", suffix: "", wildcard: false},
+    match_any: [],
+  }]
+  HeaderRouter{rules: next_rules}
+}
+
+/// Builds a chi `Middleware` executing the winning matched branch middleware.
+pub fn (hr: HeaderRouter) handler() -> routectx.Middleware {
+  let rules_map = hr.rules.clone()
+  var keys = rules_map.keys()
+  keys.sort_in_place()
+
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if rules_map.is_empty() {
+        return next(req)
+      }
+
+      for header in keys {
+        if header == "*" {
+          continue
+        }
+        let header_val = if header.to_lower() == "host" {
+          let h = req.host()
+          if !h.is_empty() { h } else { req.header("Host") ?? "" }
+        } else {
+          req.header(header) ?? ""
+        }
+        if header_val.is_empty() {
+          continue
+        }
+        let lower_val = header_val.to_lower()
+        let matchers = rules_map.get_or_fault(header, "header key present in sorted keys")
+        for matcher in matchers {
+          if matcher.is_match(lower_val) {
+            let branch = matcher.mw
+            let wrapped = branch(next)
+            return wrapped(req)
+          }
+        }
+      }
+
+      if let Some(def_list) = rules_map.get("*") {
+        if !def_list.is_empty() {
+          let branch = def_list[0].mw
+          let wrapped = branch(next)
+          return wrapped(req)
+        }
+      }
+      next(req)
+    }
+  }
+}

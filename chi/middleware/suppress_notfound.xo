@@ -1,0 +1,39 @@
+// Early 404 short-circuit middleware matching supress_notfound.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Short-circuits requests that match no route in `rctx.routes()` using `not_found_handler`,
+/// skipping subsequent middlewares in the stack.
+pub fn suppress_not_found(not_found_handler: routectx.Handler) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if let Some(rctx) = routectx.route_context(req) {
+        if let Some(routes) = rctx.routes() {
+          var p = rctx.route_path()
+          if p.is_empty() {
+            p = req.value(routectx.raw_path_key()) ?? ""
+          }
+          if p.is_empty() {
+            let ep = req.escaped_path()
+            p = if !ep.is_empty() { ep } else { req.url.path }
+          }
+          let m = if !rctx.route_method().is_empty() {
+            rctx.route_method()
+          } else {
+            req.method
+          }
+          if !routes.matches(routectx.new_route_context(), m, p) {
+            return not_found_handler(req)
+          }
+        }
+      }
+      next(req)
+    }
+  }
+}
+
+/// Alias matching chi's historical spelling `SupressNotFound`.
+pub fn supress_not_found(not_found_handler: routectx.Handler) -> routectx.Middleware {
+  suppress_not_found(not_found_handler)
+}

@@ -1,0 +1,101 @@
+// Unit tests for condition, partial, and coalesce helpers.
+
+test "ternary and ternary_f" {
+  expect(ternary(true, "a", "b")) == "a"
+  expect(ternary(false, "a", "b")) == "b"
+
+  let called = Atomic.new(0)
+  let r = ternary_f(
+    true,
+    fn() {
+      let _ = called.add(1)
+      42
+    },
+    fn() {
+      let _ = called.add(100)
+      0
+    },
+  )
+  expect(r) == 42
+  expect(called.get()) == 1
+}
+
+test "if_else builder chain" {
+  expect(if_else(true, 1).else_if(false, 2).or_else(3)) == 1
+  expect(if_else(false, 1).else_if(true, 2).or_else(3)) == 2
+  expect(if_else(false, 1).else_if(false, 2).or_else(3)) == 3
+
+  let counter = Atomic.new(0)
+  let out = if_else_f(false, fn() {
+    let _ = counter.add(1)
+    "a"
+  })
+    .else_if_f(true, fn() {
+      let _ = counter.add(10)
+      "b"
+    })
+    .or_else_f(fn() {
+      let _ = counter.add(100)
+      "c"
+    })
+  expect(out) == "b"
+  expect(counter.get()) == 10
+}
+
+test "switch builder chain" {
+  expect(switch(1).case(1, "one").case(2, "two").default("other")) == "one"
+  expect(switch(2).case(1, "one").case(2, "two").default("other")) == "two"
+  expect(switch(99).case(1, "one").case(2, "two").default("other")) == "other"
+
+  let out = switch("b")
+    .case_f("a", fn() { 1 })
+    .case_f("b", fn() { 2 })
+    .default_f(fn() { 3 })
+  expect(out) == 2
+}
+
+test "partial application helpers" {
+  let add2 = partial(fn(a: Int, b: Int) { a + b }, 10)
+  expect(add2(5)) == 15
+
+  let add1_p = partial1(fn(a: Int, b: Int) { a * b }, 3)
+  expect(add1_p(7)) == 21
+
+  let p2 = partial2(fn(a: Int, b: Int, c: Int) { a + b + c }, 1)
+  expect(p2(2, 3)) == 6
+
+  let p3 = partial3(fn(a: Int, b: Int, c: Int, d: Int) { a + b + c + d }, 1)
+  expect(p3(2, 3, 4)) == 10
+
+  let p4 = partial4(fn(a: Int, b: Int, c: Int, d: Int, e: Int) { a + b + c + d + e }, 1)
+  expect(p4(2, 3, 4, 5)) == 15
+
+  let p5 = partial5(fn(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) {
+    a + b + c + d + e + f
+  }, 1)
+  expect(p5(2, 3, 4, 5, 6)) == 21
+}
+
+test "coalesce and empty helpers" {
+  expect(coalesce([None, Some("ok"), Some("later")])) == Some("ok")
+  let none_strs: List[Str?] = [None, None]
+  expect(coalesce(none_strs)) == None
+
+  expect(coalesce_value([0, 0, 42, 99], 0)) == Some(42)
+  expect(coalesce_or_empty(["", "", "hello"], "")) == "hello"
+  expect(coalesce_or_empty(["", ""], "")) == ""
+
+  let empty_ints: List[Int] = []
+  expect(coalesce_slice([empty_ints, [1, 2], [3]])) == Some([1, 2])
+  expect(coalesce_slice_or_empty([empty_ints])) == []
+
+  let empty_map: Map[Str, Int] = {}
+  expect(coalesce_map([empty_map, {"a": 1}])) == Some({"a": 1})
+  expect(coalesce_map_or_empty([empty_map])) == {}
+
+  expect(is_empty(0, 0)) == true
+  expect(is_not_empty(1, 0)) == true
+  expect(from_opt_or(None, 7)) == 7
+  expect(to_opt(true, "x")) == Some("x")
+  expect(to_opt(false, "x")) == None
+}

@@ -1,0 +1,38 @@
+// Error types for dotenv parsing, loading, writing, and execution.
+
+/// Error returned when parsing, reading, writing, or executing with `.env` files.
+pub open enum DotenvErr {
+  /// Input ended or contained an empty statement where a key was expected.
+  ZeroLengthString(line: Int)
+  /// A disallowed character appeared in a variable name.
+  UnexpectedChar(line: Int, char: Str, near: Str)
+  /// A quoted value reached end-of-input without a closing quote.
+  UnterminatedQuote(line: Int, near: Str)
+  /// A filesystem capability call failed.
+  Fs(from FsErr)
+  /// A child process execution call failed.
+  Proc(from ProcErr)
+} derive Eq
+
+/// Formats `e` as a human-readable error message.
+pub fn (e: DotenvErr) display() -> Str {
+  match e {
+    ZeroLengthString(line) => {
+      if line > 0 {
+        "line ${line}: zero length string"
+      } else {
+        "zero length string"
+      }
+    }
+    UnexpectedChar(line, ch, near) => {
+      let loc = if line > 0 { "line ${line}: " } else { "" }
+      "${loc}unexpected character ${ch.quote()} in variable name near ${near.quote()}"
+    }
+    UnterminatedQuote(line, near) => {
+      let loc = if line > 0 { "line ${line}: " } else { "" }
+      "${loc}unterminated quoted value ${near}"
+    }
+    Fs(err) => err.display()
+    Proc(err) => err.display()
+  }
+}

@@ -1,0 +1,1409 @@
+// Core diff computation, Myers O(ND) bisection, cleanups, HTML/text formatting, and delta coding.
+
+use std/html
+use std/url
+
+/// Operation defines the kind of a single diff item.
+pub enum Operation {
+  /// Marks text present only in the source text (must be deleted).
+  Delete
+  /// Marks text present only in the target text (must be inserted).
+  Insert
+  /// Marks text shared between both texts.
+  Equal
+} derive Ord
+
+/// Returns the canonical name of the diff operation ("Delete", "Insert", "Equal").
+pub fn (op: Operation) display() -> Str {
+  match op {
+    Operation.Delete => "Delete"
+    Operation.Insert => "Insert"
+    Operation.Equal => "Equal"
+  }
+}
+
+/// Diff represents one diff operation and its text payload.
+pub struct Diff {
+  pub kind: Operation
+  pub text: Str
+} derive Display
+
+/// Error returned when decoding a diff delta or parsing GNU-diff patch text.
+pub open enum DiffErr {
+  InvalidEscape(msg: Str)
+  InvalidUtf8(msg: Str)
+  InvalidOperation(op: Str)
+  InvalidNumber(text: Str)
+  NegativeNumber(text: Str)
+  DeltaLengthMismatch(delta_len: Int, source_len: Int)
+  InvalidPatch(line: Str)
+  InvalidPatchMode(mode: Str, line: Str)
+}
+
+/// Returns a human-readable error message.
+pub fn (e: DiffErr) display() -> Str {
+  match e {
+    DiffErr.InvalidEscape(msg) => msg
+    DiffErr.InvalidUtf8(msg) => "invalid UTF-8 token: ${msg}"
+    DiffErr.InvalidOperation(op) => "Invalid diff operation in diff_from_delta: ${op}"
+    DiffErr.InvalidNumber(text) => "Invalid number in diff_from_delta: ${text}"
+    DiffErr.NegativeNumber(text) => "Negative number in diff_from_delta: ${text}"
+    DiffErr.DeltaLengthMismatch(delta_len, source_len) => "Delta length (${delta_len}) is different from source text length (${source_len})"
+    DiffErr.InvalidPatch(line) => "Invalid patch string: ${line}"
+    DiffErr.InvalidPatchMode(mode, line) => "Invalid patch mode '${mode}' in: ${line}"
+  }
+}
+
+/// DiffMatchPatch holds the configuration for diff, fuzzy match, and patch operations.
+pub struct DiffMatchPatch {
+  /// Number of seconds before diff bisection gives up (`<= 0s` for unlimited time).
+  pub diff_timeout: Duration = 1s
+  /// Cost of an empty edit operation in terms of edit characters.
+  pub diff_edit_cost: Int = 4
+  /// How far to search for a match (`0` = exact location, `1000+` = broad match).
+  pub match_distance: Int = 1000
+  /// When deleting a large block of text, threshold for acceptable content mismatch.
+  pub patch_delete_threshold: Float = 0.5
+  /// Chunk size for context length.
+  pub patch_margin: Int = 4
+  /// Maximum pattern length in bytes for Bitap matching.
+  pub match_max_bits: Int = 32
+  /// Threshold above which no match is declared (`0.0` = exact, `1.0` = very loose).
+  pub match_threshold: Float = 0.5
+} derive Display
+
+/// Creates a new `DiffMatchPatch` with default parameters.
+pub fn new() -> DiffMatchPatch { DiffMatchPatch{} }
+
+fn runes_to_str(rs: List[Rune]) -> Str {
+  if rs.is_empty() {
+    return ""
+  }
+  var b = BytesBuilder.with_capacity(rs.len() * 2)
+  for r in rs {
+    b.write_rune(r)
+  }
+  b.freeze().to_str() ?? ""
+}
+
+fn runes_equal(a: List[Rune], b: List[Rune]) -> Bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn splice_diffs(diffs: List[Diff], index: Int, amount: Int, elems: List[Diff]) -> List[Diff] {
+  diffs.splice(index, index + amount, elems)
+}
+
+/// Finds the differences between two texts without a wall-clock timeout check (pure).
+pub fn (dmp: DiffMatchPatch) diff_main(text1: Str, text2: Str, checklines: Bool) -> List[Diff] {
+  dmp.diff_main_runes(text1.runes(), text2.runes(), checklines)
+}
+
+/// Finds the differences between two texts using `clock` to enforce `diff_timeout`.
+pub fn (dmp: DiffMatchPatch) diff_main_clock(text1: Str, text2: Str, checklines: Bool, clock: Clock) -> List[Diff] uses clock {
+  let deadline: Time? = if dmp.diff_timeout > 0s {
+    Some(clock.now() + dmp.diff_timeout)
+  } else {
+    None
+  }
+  dmp.diff_main_runes_with_clock(text1.runes(), text2.runes(), checklines, deadline, Some(clock))
+}
+
+/// Finds the differences between two rune sequences (pure).
+pub fn (dmp: DiffMatchPatch) diff_main_runes(text1: List[Rune], text2: List[Rune], checklines: Bool) -> List[Diff] {
+  dmp.diff_main_runes_inner(text1, text2, checklines, None)
+}
+
+fn (dmp: DiffMatchPatch) diff_main_runes_with_clock(text1: List[Rune], text2: List[Rune], checklines: Bool, deadline: Time?, clock: Clock?) -> List[Diff] uses clock {
+  match clock {
+    Some(c) => dmp.diff_main_runes_clock_inner(text1, text2, checklines, deadline, c)
+    None => dmp.diff_main_runes_inner(text1, text2, checklines, deadline)
+  }
+}
+
+fn (dmp: DiffMatchPatch) diff_main_runes_inner(t1: List[Rune], t2: List[Rune], checklines: Bool, deadline: Time?) -> List[Diff] {
+  if runes_equal(t1, t2) {
+    if t1.is_empty() {
+      return []
+    }
+    return [Diff{kind: Operation.Equal, text: runes_to_str(t1)}]
+  }
+  var text1 = t1
+  var text2 = t2
+
+  let prefix_len = common_prefix_length(text1, text2)
+  let common_prefix = text1[0..prefix_len]
+  text1 = text1[prefix_len..]
+  text2 = text2[prefix_len..]
+
+  let suffix_len = common_suffix_length(text1, text2)
+  let common_suffix = text1[text1.len() - suffix_len..]
+  text1 = text1[0..text1.len() - suffix_len]
+  text2 = text2[0..text2.len() - suffix_len]
+
+  var diffs = dmp.diff_compute(text1, text2, checklines, deadline)
+  if !common_prefix.is_empty() {
+    diffs.insert(0, Diff{kind: Operation.Equal, text: runes_to_str(common_prefix)})
+  }
+  if !common_suffix.is_empty() {
+    diffs.push(Diff{kind: Operation.Equal, text: runes_to_str(common_suffix)})
+  }
+  dmp.diff_cleanup_merge(diffs)
+}
+
+fn (dmp: DiffMatchPatch) diff_main_runes_clock_inner(t1: List[Rune], t2: List[Rune], checklines: Bool, deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  if runes_equal(t1, t2) {
+    if t1.is_empty() {
+      return []
+    }
+    return [Diff{kind: Operation.Equal, text: runes_to_str(t1)}]
+  }
+  var text1 = t1
+  var text2 = t2
+
+  let prefix_len = common_prefix_length(text1, text2)
+  let common_prefix = text1[0..prefix_len]
+  text1 = text1[prefix_len..]
+  text2 = text2[prefix_len..]
+
+  let suffix_len = common_suffix_length(text1, text2)
+  let common_suffix = text1[text1.len() - suffix_len..]
+  text1 = text1[0..text1.len() - suffix_len]
+  text2 = text2[0..text2.len() - suffix_len]
+
+  var diffs = dmp.diff_compute_clock(text1, text2, checklines, deadline, clock)
+  if !common_prefix.is_empty() {
+    diffs.insert(0, Diff{kind: Operation.Equal, text: runes_to_str(common_prefix)})
+  }
+  if !common_suffix.is_empty() {
+    diffs.push(Diff{kind: Operation.Equal, text: runes_to_str(common_suffix)})
+  }
+  dmp.diff_cleanup_merge(diffs)
+}
+
+fn (dmp: DiffMatchPatch) diff_compute_trivial(text1: List[Rune], text2: List[Rune]) -> List[Diff]? {
+  if text1.is_empty() {
+    return Some([Diff{kind: Operation.Insert, text: runes_to_str(text2)}])
+  }
+  if text2.is_empty() {
+    return Some([Diff{kind: Operation.Delete, text: runes_to_str(text1)}])
+  }
+  let (longtext, shorttext) = if text1.len() > text2.len() { (text1, text2) } else { (text2, text1) }
+  let i = runes_index(longtext, shorttext)
+  if i != -1 {
+    let op = if text1.len() > text2.len() { Operation.Delete } else { Operation.Insert }
+    return Some([
+      Diff{kind: op, text: runes_to_str(longtext[0..i])},
+      Diff{kind: Operation.Equal, text: runes_to_str(shorttext)},
+      Diff{kind: op, text: runes_to_str(longtext[i + shorttext.len()..])},
+    ])
+  }
+  if shorttext.len() == 1 {
+    return Some([
+      Diff{kind: Operation.Delete, text: runes_to_str(text1)},
+      Diff{kind: Operation.Insert, text: runes_to_str(text2)},
+    ])
+  }
+  None
+}
+
+fn (dmp: DiffMatchPatch) diff_compute(text1: List[Rune], text2: List[Rune], checklines: Bool, deadline: Time?) -> List[Diff] {
+  if let Some(trivial) = dmp.diff_compute_trivial(text1, text2) {
+    return trivial
+  }
+  if let Some(hm) = dmp.diff_half_match_runes(text1, text2) {
+    var diffs = dmp.diff_main_runes_inner(hm[0], hm[2], checklines, deadline)
+    diffs.push(Diff{kind: Operation.Equal, text: runes_to_str(hm[4])})
+    let diffs_b = dmp.diff_main_runes_inner(hm[1], hm[3], checklines, deadline)
+    for d in diffs_b {
+      diffs.push(d)
+    }
+    return diffs
+  }
+  if checklines && text1.len() > 100 && text2.len() > 100 {
+    return dmp.diff_line_mode(text1, text2, deadline)
+  }
+  dmp.diff_bisect_runes(text1, text2, deadline)
+}
+
+fn (dmp: DiffMatchPatch) diff_compute_clock(text1: List[Rune], text2: List[Rune], checklines: Bool, deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  if let Some(trivial) = dmp.diff_compute_trivial(text1, text2) {
+    return trivial
+  }
+  if let Some(hm) = dmp.diff_half_match_runes(text1, text2) {
+    var diffs = dmp.diff_main_runes_clock_inner(hm[0], hm[2], checklines, deadline, clock)
+    diffs.push(Diff{kind: Operation.Equal, text: runes_to_str(hm[4])})
+    let diffs_b = dmp.diff_main_runes_clock_inner(hm[1], hm[3], checklines, deadline, clock)
+    for d in diffs_b {
+      diffs.push(d)
+    }
+    return diffs
+  }
+  if checklines && text1.len() > 100 && text2.len() > 100 {
+    return dmp.diff_line_mode_clock(text1, text2, deadline, clock)
+  }
+  dmp.diff_bisect_runes_clock(text1, text2, deadline, clock)
+}
+
+fn (dmp: DiffMatchPatch) diff_line_mode_finish(var diffs: List[Diff], text_delete: Str, text_insert: Str, pointer_in: Int, count_delete: Int, count_insert: Int, rediff: List[Diff]) -> (List[Diff], Int) {
+  diffs = splice_diffs(diffs, pointer_in - count_delete - count_insert, count_delete + count_insert, [])
+  var pointer = pointer_in - count_delete - count_insert
+  var j = rediff.len() - 1
+  while j >= 0 {
+    diffs = splice_diffs(diffs, pointer, 0, [rediff[j]])
+    j -= 1
+  }
+  let _td = text_delete
+  let _ti = text_insert
+  (diffs, pointer + rediff.len())
+}
+
+fn (dmp: DiffMatchPatch) diff_line_mode(text1: List[Rune], text2: List[Rune], deadline: Time?) -> List[Diff] {
+  let (r1, r2, linearray) = dmp.diff_lines_to_runes(runes_to_str(text1), runes_to_str(text2))
+  var diffs = dmp.diff_main_runes_inner(r1, r2, false, deadline)
+  diffs = dmp.diff_chars_to_lines(diffs, linearray)
+  diffs = dmp.diff_cleanup_semantic(diffs)
+  diffs.push(Diff{kind: Operation.Equal, text: ""})
+
+  var pointer = 0
+  var count_delete = 0
+  var count_insert = 0
+  var text_delete = StrBuilder.new()
+  var text_insert = StrBuilder.new()
+
+  while pointer < diffs.len() {
+    match diffs[pointer].kind {
+      Operation.Insert => {
+        count_insert += 1
+        text_insert.write(diffs[pointer].text)
+      }
+      Operation.Delete => {
+        count_delete += 1
+        text_delete.write(diffs[pointer].text)
+      }
+      Operation.Equal => {
+        if count_delete >= 1 && count_insert >= 1 {
+          let td = text_delete.freeze()
+          let ti = text_insert.freeze()
+          let a = dmp.diff_main_runes_inner(td.runes(), ti.runes(), false, deadline)
+          (diffs, pointer) = dmp.diff_line_mode_finish(diffs, td, ti, pointer, count_delete, count_insert, a)
+        } else {
+          let _d = text_delete.freeze()
+          let _i = text_insert.freeze()
+        }
+        count_insert = 0
+        count_delete = 0
+        text_delete = StrBuilder.new()
+        text_insert = StrBuilder.new()
+      }
+    }
+    pointer += 1
+  }
+  let _d = text_delete.freeze()
+  let _i = text_insert.freeze()
+  diffs[0..diffs.len() - 1]
+}
+
+fn (dmp: DiffMatchPatch) diff_line_mode_clock(text1: List[Rune], text2: List[Rune], deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  let (r1, r2, linearray) = dmp.diff_lines_to_runes(runes_to_str(text1), runes_to_str(text2))
+  var diffs = dmp.diff_main_runes_clock_inner(r1, r2, false, deadline, clock)
+  diffs = dmp.diff_chars_to_lines(diffs, linearray)
+  diffs = dmp.diff_cleanup_semantic(diffs)
+  diffs.push(Diff{kind: Operation.Equal, text: ""})
+
+  var pointer = 0
+  var count_delete = 0
+  var count_insert = 0
+  var text_delete = StrBuilder.new()
+  var text_insert = StrBuilder.new()
+
+  while pointer < diffs.len() {
+    match diffs[pointer].kind {
+      Operation.Insert => {
+        count_insert += 1
+        text_insert.write(diffs[pointer].text)
+      }
+      Operation.Delete => {
+        count_delete += 1
+        text_delete.write(diffs[pointer].text)
+      }
+      Operation.Equal => {
+        if count_delete >= 1 && count_insert >= 1 {
+          let td = text_delete.freeze()
+          let ti = text_insert.freeze()
+          let a = dmp.diff_main_runes_clock_inner(td.runes(), ti.runes(), false, deadline, clock)
+          (diffs, pointer) = dmp.diff_line_mode_finish(diffs, td, ti, pointer, count_delete, count_insert, a)
+        } else {
+          let _d = text_delete.freeze()
+          let _i = text_insert.freeze()
+        }
+        count_insert = 0
+        count_delete = 0
+        text_delete = StrBuilder.new()
+        text_insert = StrBuilder.new()
+      }
+    }
+    pointer += 1
+  }
+  let _d = text_delete.freeze()
+  let _i = text_insert.freeze()
+  diffs[0..diffs.len() - 1]
+}
+
+/// Finds the middle snake of a diff using Myers' O(ND) algorithm (pure, no timeout).
+pub fn (dmp: DiffMatchPatch) diff_bisect(text1: Str, text2: Str) -> List[Diff] {
+  dmp.diff_bisect_runes(text1.runes(), text2.runes(), None)
+}
+
+/// Finds the middle snake of a diff using Myers' O(ND) algorithm with `clock` and `deadline`.
+pub fn (dmp: DiffMatchPatch) diff_bisect_clock(text1: Str, text2: Str, deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  dmp.diff_bisect_runes_clock(text1.runes(), text2.runes(), deadline, clock)
+}
+
+fn (dmp: DiffMatchPatch) diff_bisect_runes(runes1: List[Rune], runes2: List[Rune], deadline: Time?) -> List[Diff] {
+  let _dl = deadline
+  let runes1_len = runes1.len()
+  let runes2_len = runes2.len()
+  let max_d = (runes1_len + runes2_len + 1) / 2
+  let v_offset = max_d
+  let v_length = 2 * max_d
+  if v_offset + 1 >= v_length {
+    return [
+      Diff{kind: Operation.Delete, text: runes_to_str(runes1)},
+      Diff{kind: Operation.Insert, text: runes_to_str(runes2)},
+    ]
+  }
+  var v1 = List[Int].filled(v_length, -1)
+  var v2 = List[Int].filled(v_length, -1)
+  v1.set(v_offset + 1, 0)
+  v2.set(v_offset + 1, 0)
+
+  let delta = runes1_len - runes2_len
+  let front = (delta % 2) != 0
+  var k1start = 0
+  var k1end = 0
+  var k2start = 0
+  var k2end = 0
+
+  var d = 0
+  while d < max_d {
+    var k1 = -d + k1start
+    while k1 <= d - k1end {
+      let k1_offset = v_offset + k1
+      var x1 = if k1 == -d || (k1 != d && v1[k1_offset - 1] < v1[k1_offset + 1]) {
+        v1[k1_offset + 1]
+      } else {
+        v1[k1_offset - 1] + 1
+      }
+      var y1 = x1 - k1
+      while x1 < runes1_len && y1 < runes2_len {
+        if runes1[x1] != runes2[y1] {
+          break
+        }
+        x1 += 1
+        y1 += 1
+      }
+      v1.set(k1_offset, x1)
+      if x1 > runes1_len {
+        k1end += 2
+      } else if y1 > runes2_len {
+        k1start += 2
+      } else if front {
+        let k2_offset = v_offset + delta - k1
+        if k2_offset >= 0 && k2_offset < v_length && v2[k2_offset] != -1 {
+          let x2 = runes1_len - v2[k2_offset]
+          if x1 >= x2 {
+            return dmp.diff_bisect_split(runes1, runes2, x1, y1, deadline)
+          }
+        }
+      }
+      k1 += 2
+    }
+
+    var k2 = -d + k2start
+    while k2 <= d - k2end {
+      let k2_offset = v_offset + k2
+      var x2 = if k2 == -d || (k2 != d && v2[k2_offset - 1] < v2[k2_offset + 1]) {
+        v2[k2_offset + 1]
+      } else {
+        v2[k2_offset - 1] + 1
+      }
+      var y2 = x2 - k2
+      while x2 < runes1_len && y2 < runes2_len {
+        if runes1[runes1_len - x2 - 1] != runes2[runes2_len - y2 - 1] {
+          break
+        }
+        x2 += 1
+        y2 += 1
+      }
+      v2.set(k2_offset, x2)
+      if x2 > runes1_len {
+        k2end += 2
+      } else if y2 > runes2_len {
+        k2start += 2
+      } else if !front {
+        let k1_offset = v_offset + delta - k2
+        if k1_offset >= 0 && k1_offset < v_length && v1[k1_offset] != -1 {
+          let x1 = v1[k1_offset]
+          let y1 = v_offset + x1 - k1_offset
+          let mx2 = runes1_len - x2
+          if x1 >= mx2 {
+            return dmp.diff_bisect_split(runes1, runes2, x1, y1, deadline)
+          }
+        }
+      }
+      k2 += 2
+    }
+    d += 1
+  }
+  [
+    Diff{kind: Operation.Delete, text: runes_to_str(runes1)},
+    Diff{kind: Operation.Insert, text: runes_to_str(runes2)},
+  ]
+}
+
+fn (dmp: DiffMatchPatch) diff_bisect_runes_clock(runes1: List[Rune], runes2: List[Rune], deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  let runes1_len = runes1.len()
+  let runes2_len = runes2.len()
+  let max_d = (runes1_len + runes2_len + 1) / 2
+  let v_offset = max_d
+  let v_length = 2 * max_d
+  if v_offset + 1 >= v_length {
+    return [
+      Diff{kind: Operation.Delete, text: runes_to_str(runes1)},
+      Diff{kind: Operation.Insert, text: runes_to_str(runes2)},
+    ]
+  }
+  var v1 = List[Int].filled(v_length, -1)
+  var v2 = List[Int].filled(v_length, -1)
+  v1.set(v_offset + 1, 0)
+  v2.set(v_offset + 1, 0)
+
+  let delta = runes1_len - runes2_len
+  let front = (delta % 2) != 0
+  var k1start = 0
+  var k1end = 0
+  var k2start = 0
+  var k2end = 0
+
+  var d = 0
+  while d < max_d {
+    if let Some(dl) = deadline {
+      if d % 16 == 0 && clock.now() > dl {
+        break
+      }
+    }
+
+    var k1 = -d + k1start
+    while k1 <= d - k1end {
+      let k1_offset = v_offset + k1
+      var x1 = if k1 == -d || (k1 != d && v1[k1_offset - 1] < v1[k1_offset + 1]) {
+        v1[k1_offset + 1]
+      } else {
+        v1[k1_offset - 1] + 1
+      }
+      var y1 = x1 - k1
+      while x1 < runes1_len && y1 < runes2_len {
+        if runes1[x1] != runes2[y1] {
+          break
+        }
+        x1 += 1
+        y1 += 1
+      }
+      v1.set(k1_offset, x1)
+      if x1 > runes1_len {
+        k1end += 2
+      } else if y1 > runes2_len {
+        k1start += 2
+      } else if front {
+        let k2_offset = v_offset + delta - k1
+        if k2_offset >= 0 && k2_offset < v_length && v2[k2_offset] != -1 {
+          let x2 = runes1_len - v2[k2_offset]
+          if x1 >= x2 {
+            return dmp.diff_bisect_split_clock(runes1, runes2, x1, y1, deadline, clock)
+          }
+        }
+      }
+      k1 += 2
+    }
+
+    var k2 = -d + k2start
+    while k2 <= d - k2end {
+      let k2_offset = v_offset + k2
+      var x2 = if k2 == -d || (k2 != d && v2[k2_offset - 1] < v2[k2_offset + 1]) {
+        v2[k2_offset + 1]
+      } else {
+        v2[k2_offset - 1] + 1
+      }
+      var y2 = x2 - k2
+      while x2 < runes1_len && y2 < runes2_len {
+        if runes1[runes1_len - x2 - 1] != runes2[runes2_len - y2 - 1] {
+          break
+        }
+        x2 += 1
+        y2 += 1
+      }
+      v2.set(k2_offset, x2)
+      if x2 > runes1_len {
+        k2end += 2
+      } else if y2 > runes2_len {
+        k2start += 2
+      } else if !front {
+        let k1_offset = v_offset + delta - k2
+        if k1_offset >= 0 && k1_offset < v_length && v1[k1_offset] != -1 {
+          let x1 = v1[k1_offset]
+          let y1 = v_offset + x1 - k1_offset
+          let mx2 = runes1_len - x2
+          if x1 >= mx2 {
+            return dmp.diff_bisect_split_clock(runes1, runes2, x1, y1, deadline, clock)
+          }
+        }
+      }
+      k2 += 2
+    }
+    d += 1
+  }
+  [
+    Diff{kind: Operation.Delete, text: runes_to_str(runes1)},
+    Diff{kind: Operation.Insert, text: runes_to_str(runes2)},
+  ]
+}
+
+fn (dmp: DiffMatchPatch) diff_bisect_split(runes1: List[Rune], runes2: List[Rune], x: Int, y: Int, deadline: Time?) -> List[Diff] {
+  var diffs = dmp.diff_main_runes_inner(runes1[0..x], runes2[0..y], false, deadline)
+  let diffsb = dmp.diff_main_runes_inner(runes1[x..], runes2[y..], false, deadline)
+  for d in diffsb {
+    diffs.push(d)
+  }
+  diffs
+}
+
+fn (dmp: DiffMatchPatch) diff_bisect_split_clock(runes1: List[Rune], runes2: List[Rune], x: Int, y: Int, deadline: Time?, clock: Clock) -> List[Diff] uses clock {
+  var diffs = dmp.diff_main_runes_clock_inner(runes1[0..x], runes2[0..y], false, deadline, clock)
+  let diffsb = dmp.diff_main_runes_clock_inner(runes1[x..], runes2[y..], false, deadline, clock)
+  for d in diffsb {
+    diffs.push(d)
+  }
+  diffs
+}
+
+/// Splits two texts into encoded character strings and the unique line table.
+/// At most 1,112,060 unique lines may be encoded across both texts.
+pub fn (dmp: DiffMatchPatch) diff_lines_to_chars(text1: Str, text2: Str) -> (Str, Str, List[Str]) {
+  dmp.diff_lines_to_strings(text1, text2)
+}
+
+/// Splits two texts into encoded rune lists and the unique line table.
+pub fn (dmp: DiffMatchPatch) diff_lines_to_runes(text1: Str, text2: Str) -> (List[Rune], List[Rune], List[Str]) {
+  let (c1, c2, lines) = dmp.diff_lines_to_strings(text1, text2)
+  (c1.runes(), c2.runes(), lines)
+}
+
+/// Rehydrates diff text encoded with `diff_lines_to_chars` / `diff_lines_to_runes` back into lines.
+pub fn (dmp: DiffMatchPatch) diff_chars_to_lines(diffs: List[Diff], line_array: List[Str]) -> List[Diff] {
+  var hydrated: List[Diff] = List.with_capacity(diffs.len())
+  for a_diff in diffs {
+    var sb = StrBuilder.new()
+    for r in a_diff.text.runes() {
+      sb.write(line_array[rune_to_int(r)])
+    }
+    hydrated.push(Diff{kind: a_diff.kind, text: sb.freeze()})
+  }
+  hydrated
+}
+
+/// Determines the common prefix length (in runes) of two strings.
+pub fn (dmp: DiffMatchPatch) diff_common_prefix(text1: Str, text2: Str) -> Int {
+  common_prefix_length(text1.runes(), text2.runes())
+}
+
+/// Determines the common suffix length (in runes) of two strings.
+pub fn (dmp: DiffMatchPatch) diff_common_suffix(text1: Str, text2: Str) -> Int {
+  common_suffix_length(text1.runes(), text2.runes())
+}
+
+fn common_prefix_length(text1: List[Rune], text2: List[Rune]) -> Int {
+  let limit = text1.len().min(text2.len())
+  var n = 0
+  while n < limit {
+    if text1[n] != text2[n] {
+      return n
+    }
+    n += 1
+  }
+  n
+}
+
+fn common_suffix_length(text1: List[Rune], text2: List[Rune]) -> Int {
+  var i1 = text1.len()
+  var i2 = text2.len()
+  var n = 0
+  while true {
+    i1 -= 1
+    i2 -= 1
+    if i1 < 0 || i2 < 0 || text1[i1] != text2[i2] {
+      return n
+    }
+    n += 1
+  }
+  n
+}
+
+fn common_suffix_bytes(text1: Str, text2: Str) -> Int {
+  let b1 = text1.bytes()
+  let b2 = text2.bytes()
+  var n = 0
+  while n < b1.len() && n < b2.len() {
+    let (_, size) = decode_last_rune(b1, b1.len() - n)
+    if size == 0 || size > b2.len() - n || b1[b1.len() - n - size..b1.len() - n] != b2[b2.len() - n - size..b2.len() - n] {
+      break
+    }
+    n += size
+  }
+  n
+}
+
+/// Determines if the suffix of `text1` overlaps with the prefix of `text2` (byte length).
+pub fn (dmp: DiffMatchPatch) diff_common_overlap(text1: Str, text2: Str) -> Int {
+  var b1 = text1.bytes()
+  var b2 = text2.bytes()
+  let l1 = b1.len()
+  let l2 = b2.len()
+  if l1 == 0 || l2 == 0 {
+    return 0
+  }
+  if l1 > l2 {
+    b1 = b1[l1 - l2..]
+  } else if l1 < l2 {
+    b2 = b2[0..l1]
+  }
+  let text_len = l1.min(l2)
+  if b1 == b2 {
+    return text_len
+  }
+
+  var best = 0
+  var length = 1
+  while true {
+    if length > text_len {
+      break
+    }
+    let pattern = b1[text_len - length..]
+    let found = b2.find(pattern) ?? -1
+    if found == -1 {
+      break
+    }
+    length += found
+    if length > text_len {
+      break
+    }
+    if found == 0 || b1[text_len - length..] == b2[0..length] {
+      best = length
+      length += 1
+    }
+  }
+  best
+}
+
+/// Checks whether the two texts share a substring at least half the length of the longer text.
+pub fn (dmp: DiffMatchPatch) diff_half_match(text1: Str, text2: Str) -> List[Str]? {
+  let hm = dmp.diff_half_match_runes(text1.runes(), text2.runes())?
+  var out: List[Str] = List.with_capacity(hm.len())
+  for part in hm {
+    out.push(runes_to_str(part))
+  }
+  Some(out)
+}
+
+fn (dmp: DiffMatchPatch) diff_half_match_runes(text1: List[Rune], text2: List[Rune]) -> List[List[Rune]]? {
+  if dmp.diff_timeout <= 0s {
+    return None
+  }
+  let (longtext, shorttext) = if text1.len() > text2.len() { (text1, text2) } else { (text2, text1) }
+  if longtext.len() < 4 || shorttext.len() * 2 < longtext.len() {
+    return None
+  }
+  let hm1 = dmp.diff_half_match_i(longtext, shorttext, (longtext.len() + 3) / 4)
+  let hm2 = dmp.diff_half_match_i(longtext, shorttext, (longtext.len() + 1) / 2)
+
+  let hm = match (hm1, hm2) {
+    (None, None) => return None
+    (Some(a), None) => a
+    (None, Some(b)) => b
+    (Some(a), Some(b)) => if a[4].len() > b[4].len() { a } else { b }
+  }
+  if text1.len() > text2.len() {
+    return Some(hm)
+  }
+  Some([hm[2], hm[3], hm[0], hm[1], hm[4]])
+}
+
+fn (dmp: DiffMatchPatch) diff_half_match_i(l: List[Rune], s: List[Rune], i: Int) -> List[List[Rune]]? {
+  var best_common_a: List[Rune] = []
+  var best_common_b: List[Rune] = []
+  var best_common_len = 0
+  var best_long_a: List[Rune] = []
+  var best_long_b: List[Rune] = []
+  var best_short_a: List[Rune] = []
+  var best_short_b: List[Rune] = []
+
+  let seed = l[i..i + l.len() / 4]
+  var j = runes_index_of(s, seed, 0)
+  while j != -1 {
+    let prefix_len = common_prefix_length(l[i..], s[j..])
+    let suffix_len = common_suffix_length(l[0..i], s[0..j])
+    if best_common_len < suffix_len + prefix_len {
+      best_common_a = s[j - suffix_len..j]
+      best_common_b = s[j..j + prefix_len]
+      best_common_len = best_common_a.len() + best_common_b.len()
+      best_long_a = l[0..i - suffix_len]
+      best_long_b = l[i + prefix_len..]
+      best_short_a = s[0..j - suffix_len]
+      best_short_b = s[j + prefix_len..]
+    }
+    j = runes_index_of(s, seed, j + 1)
+  }
+
+  if best_common_len * 2 < l.len() {
+    return None
+  }
+  Some([
+    best_long_a,
+    best_long_b,
+    best_short_a,
+    best_short_b,
+    List.concat([best_common_a, best_common_b]),
+  ])
+}
+
+/// Reduces the number of edits by eliminating semantically trivial equalities.
+pub fn (dmp: DiffMatchPatch) diff_cleanup_semantic(diffs_in: List[Diff]) -> List[Diff] {
+  var diffs = diffs_in
+  var changes = false
+  var equalities: List[Int] = List.with_capacity(diffs.len())
+  var last_equality = ""
+  var pointer = 0
+  var len_ins1 = 0
+  var len_del1 = 0
+  var len_ins2 = 0
+  var len_del2 = 0
+
+  while pointer < diffs.len() {
+    if diffs[pointer].kind == Operation.Equal {
+      equalities.push(pointer)
+      len_ins1 = len_ins2
+      len_del1 = len_del2
+      len_ins2 = 0
+      len_del2 = 0
+      last_equality = diffs[pointer].text
+    } else {
+      if diffs[pointer].kind == Operation.Insert {
+        len_ins2 += diffs[pointer].text.rune_count()
+      } else {
+        len_del2 += diffs[pointer].text.rune_count()
+      }
+      let diff1 = len_ins1.max(len_del1)
+      let diff2 = len_ins2.max(len_del2)
+      let le_runes = last_equality.rune_count()
+      if le_runes > 0 && le_runes <= diff1 && le_runes <= diff2 {
+        let ins_point = equalities.pop() ?? 0
+        diffs = splice_diffs(diffs, ins_point, 0, [Diff{kind: Operation.Delete, text: last_equality}])
+        diffs[ins_point + 1].kind = Operation.Insert
+        if !equalities.is_empty() {
+          let _ = equalities.pop()
+        }
+        pointer = equalities.last() ?? -1
+        len_ins1 = 0
+        len_del1 = 0
+        len_ins2 = 0
+        len_del2 = 0
+        last_equality = ""
+        changes = true
+      }
+    }
+    pointer += 1
+  }
+
+  if changes {
+    diffs = dmp.diff_cleanup_merge(diffs)
+  }
+  diffs = dmp.diff_cleanup_semantic_lossless(diffs)
+
+  pointer = 1
+  while pointer < diffs.len() {
+    if diffs[pointer - 1].kind == Operation.Delete && diffs[pointer].kind == Operation.Insert {
+      let deletion = diffs[pointer - 1].text
+      let insertion = diffs[pointer].text
+      let overlap1 = dmp.diff_common_overlap(deletion, insertion)
+      let overlap2 = dmp.diff_common_overlap(insertion, deletion)
+      if overlap1 >= overlap2 {
+        if Float(overlap1) >= Float(deletion.rune_count()) / 2.0 || Float(overlap1) >= Float(insertion.rune_count()) / 2.0 {
+          let eq_text = insertion.bytes()[0..overlap1].to_str() ?? ""
+          let del_rest = deletion.bytes()[0..deletion.len() - overlap1].to_str() ?? ""
+          let ins_rest = insertion.bytes()[overlap1..].to_str() ?? ""
+          diffs = splice_diffs(diffs, pointer, 0, [Diff{kind: Operation.Equal, text: eq_text}])
+          diffs[pointer - 1].text = del_rest
+          diffs[pointer + 1].text = ins_rest
+          pointer += 1
+        }
+      } else {
+        if Float(overlap2) >= Float(deletion.rune_count()) / 2.0 || Float(overlap2) >= Float(insertion.rune_count()) / 2.0 {
+          let eq_text = deletion.bytes()[0..overlap2].to_str() ?? ""
+          let ins_rest = insertion.bytes()[0..insertion.len() - overlap2].to_str() ?? ""
+          let del_rest = deletion.bytes()[overlap2..].to_str() ?? ""
+          diffs = splice_diffs(diffs, pointer, 0, [Diff{kind: Operation.Equal, text: eq_text}])
+          diffs[pointer - 1].kind = Operation.Insert
+          diffs[pointer - 1].text = ins_rest
+          diffs[pointer + 1].kind = Operation.Delete
+          diffs[pointer + 1].text = del_rest
+          pointer += 1
+        }
+      }
+      pointer += 1
+    }
+    pointer += 1
+  }
+  diffs
+}
+
+fn is_ascii_alnum(r: Rune) -> Bool {
+  let c = Int(r)
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+}
+
+fn is_regex_space(r: Rune) -> Bool {
+  let c = Int(r)
+  c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+fn diff_cleanup_semantic_score(one: Str, two: Str) -> Int {
+  if one.is_empty() || two.is_empty() {
+    return 6
+  }
+  let b1 = one.bytes()
+  let b2 = two.bytes()
+  let (r1, _) = decode_last_rune(b1, b1.len())
+  let (r2, _) = b2.decode_rune(0)
+
+  let non_alnum1 = !is_ascii_alnum(r1)
+  let non_alnum2 = !is_ascii_alnum(r2)
+  let ws1 = non_alnum1 && is_regex_space(r1)
+  let ws2 = non_alnum2 && is_regex_space(r2)
+  let lb1 = ws1 && (r1 == '\r' || r1 == '\n')
+  let lb2 = ws2 && (r2 == '\r' || r2 == '\n')
+  let blank1 = lb1 && (one.ends_with("\n\n") || one.ends_with("\n\r\n"))
+  let blank2 = lb2 && (two.starts_with("\n\n") || two.starts_with("\r\n\n") || two.starts_with("\n\r\n") || two.starts_with("\r\n\r\n"))
+
+  if blank1 || blank2 {
+    return 5
+  }
+  if lb1 || lb2 {
+    return 4
+  }
+  if non_alnum1 && !ws1 && ws2 {
+    return 3
+  }
+  if ws1 || ws2 {
+    return 2
+  }
+  if non_alnum1 || non_alnum2 {
+    return 1
+  }
+  0
+}
+
+/// Shifts single edits surrounded by equalities sideways to align with logical boundaries.
+pub fn (dmp: DiffMatchPatch) diff_cleanup_semantic_lossless(diffs_in: List[Diff]) -> List[Diff] {
+  var diffs = diffs_in
+  var pointer = 1
+  while pointer < diffs.len() - 1 {
+    if diffs[pointer - 1].kind == Operation.Equal && diffs[pointer + 1].kind == Operation.Equal {
+      var eq1 = diffs[pointer - 1].text
+      var edit = diffs[pointer].text
+      var eq2 = diffs[pointer + 1].text
+
+      let common_offset = common_suffix_bytes(eq1, edit)
+      if common_offset > 0 {
+        let common_str = edit[edit.len() - common_offset..]
+        eq1 = eq1[0..eq1.len() - common_offset]
+        edit = "${common_str}${edit[0..edit.len() - common_offset]}"
+        eq2 = "${common_str}${eq2}"
+      }
+
+      var best_eq1 = eq1
+      var best_edit = edit
+      var best_eq2 = eq2
+      var best_score = diff_cleanup_semantic_score(eq1, edit) + diff_cleanup_semantic_score(edit, eq2)
+
+      while !edit.is_empty() && !eq2.is_empty() {
+        let (_, sz) = edit.bytes().decode_rune(0)
+        if eq2.len() < sz || edit[0..sz] != eq2[0..sz] {
+          break
+        }
+        eq1 += edit[0..sz]
+        edit = "${edit[sz..]}${eq2[0..sz]}"
+        eq2 = eq2[sz..]
+        let score = diff_cleanup_semantic_score(eq1, edit) + diff_cleanup_semantic_score(edit, eq2)
+        if score >= best_score {
+          best_score = score
+          best_eq1 = eq1
+          best_edit = edit
+          best_eq2 = eq2
+        }
+      }
+
+      if diffs[pointer - 1].text != best_eq1 {
+        if !best_eq1.is_empty() {
+          diffs[pointer - 1].text = best_eq1
+        } else {
+          diffs = splice_diffs(diffs, pointer - 1, 1, [])
+          pointer -= 1
+        }
+        diffs[pointer].text = best_edit
+        if !best_eq2.is_empty() {
+          diffs[pointer + 1].text = best_eq2
+        } else {
+          diffs = splice_diffs(diffs, pointer + 1, 1, [])
+          pointer -= 1
+        }
+      }
+    }
+    pointer += 1
+  }
+  diffs
+}
+
+/// Reduces the number of edits by eliminating operationally trivial equalities.
+pub fn (dmp: DiffMatchPatch) diff_cleanup_efficiency(diffs_in: List[Diff]) -> List[Diff] {
+  var diffs = diffs_in
+  var changes = false
+  var equalities: List[Int] = []
+  var last_equality = ""
+  var pointer = 0
+  var pre_ins = false
+  var pre_del = false
+  var post_ins = false
+  var post_del = false
+
+  while pointer < diffs.len() {
+    if diffs[pointer].kind == Operation.Equal {
+      if diffs[pointer].text.len() < dmp.diff_edit_cost && (post_ins || post_del) {
+        equalities.push(pointer)
+        pre_ins = post_ins
+        pre_del = post_del
+        last_equality = diffs[pointer].text
+      } else {
+        equalities = []
+        last_equality = ""
+      }
+      post_ins = false
+      post_del = false
+    } else {
+      if diffs[pointer].kind == Operation.Delete {
+        post_del = true
+      } else {
+        post_ins = true
+      }
+      var sum_pres = 0
+      if pre_ins {
+        sum_pres += 1
+      }
+      if pre_del {
+        sum_pres += 1
+      }
+      if post_ins {
+        sum_pres += 1
+      }
+      if post_del {
+        sum_pres += 1
+      }
+      if !last_equality.is_empty() && ((pre_ins && pre_del && post_ins && post_del) || (last_equality.len() < dmp.diff_edit_cost / 2 && sum_pres == 3)) {
+        let ins_point = equalities.pop() ?? 0
+        diffs = splice_diffs(diffs, ins_point, 0, [Diff{kind: Operation.Delete, text: last_equality}])
+        diffs[ins_point + 1].kind = Operation.Insert
+        last_equality = ""
+        if pre_ins && pre_del {
+          post_ins = true
+          post_del = true
+          equalities = []
+        } else {
+          if !equalities.is_empty() {
+            let _ = equalities.pop()
+          }
+          pointer = equalities.last() ?? -1
+          post_ins = false
+          post_del = false
+        }
+        changes = true
+      }
+    }
+    pointer += 1
+  }
+  if changes {
+    diffs = dmp.diff_cleanup_merge(diffs)
+  }
+  diffs
+}
+
+/// Reorders and merges like edit sections and adjacent equalities.
+pub fn (dmp: DiffMatchPatch) diff_cleanup_merge(diffs_in: List[Diff]) -> List[Diff] {
+  var diffs = diffs_in.clone()
+  diffs.push(Diff{kind: Operation.Equal, text: ""})
+  var pointer = 0
+  var count_delete = 0
+  var count_insert = 0
+  var text_delete: List[Rune] = []
+  var text_insert: List[Rune] = []
+
+  while pointer < diffs.len() {
+    match diffs[pointer].kind {
+      Operation.Insert => {
+        count_insert += 1
+        for r in diffs[pointer].text.runes() {
+          text_insert.push(r)
+        }
+        pointer += 1
+      }
+      Operation.Delete => {
+        count_delete += 1
+        for r in diffs[pointer].text.runes() {
+          text_delete.push(r)
+        }
+        pointer += 1
+      }
+      Operation.Equal => {
+        if count_delete + count_insert > 1 {
+          if count_delete != 0 && count_insert != 0 {
+            let cp_len = common_prefix_length(text_insert, text_delete)
+            if cp_len != 0 {
+              let x = pointer - count_delete - count_insert
+              if x > 0 && diffs[x - 1].kind == Operation.Equal {
+                diffs[x - 1].text += runes_to_str(text_insert[0..cp_len])
+              } else {
+                diffs.insert(0, Diff{kind: Operation.Equal, text: runes_to_str(text_insert[0..cp_len])})
+                pointer += 1
+              }
+              text_insert = text_insert[cp_len..]
+              text_delete = text_delete[cp_len..]
+            }
+            let cs_len = common_suffix_length(text_insert, text_delete)
+            if cs_len != 0 {
+              let ins_idx = text_insert.len() - cs_len
+              let del_idx = text_delete.len() - cs_len
+              diffs[pointer].text = "${runes_to_str(text_insert[ins_idx..])}${diffs[pointer].text}"
+              text_insert = text_insert[0..ins_idx]
+              text_delete = text_delete[0..del_idx]
+            }
+          }
+          if count_delete == 0 {
+            diffs = splice_diffs(diffs, pointer - count_insert, count_delete + count_insert, [
+              Diff{kind: Operation.Insert, text: runes_to_str(text_insert)},
+            ])
+          } else if count_insert == 0 {
+            diffs = splice_diffs(diffs, pointer - count_delete, count_delete + count_insert, [
+              Diff{kind: Operation.Delete, text: runes_to_str(text_delete)},
+            ])
+          } else {
+            diffs = splice_diffs(diffs, pointer - count_delete - count_insert, count_delete + count_insert, [
+              Diff{kind: Operation.Delete, text: runes_to_str(text_delete)},
+              Diff{kind: Operation.Insert, text: runes_to_str(text_insert)},
+            ])
+          }
+          pointer = pointer - count_delete - count_insert + 1
+          if count_delete != 0 {
+            pointer += 1
+          }
+          if count_insert != 0 {
+            pointer += 1
+          }
+        } else if pointer != 0 && diffs[pointer - 1].kind == Operation.Equal {
+          diffs[pointer - 1].text += diffs[pointer].text
+          diffs = splice_diffs(diffs, pointer, 1, [])
+        } else {
+          pointer += 1
+        }
+        count_insert = 0
+        count_delete = 0
+        text_delete = []
+        text_insert = []
+      }
+    }
+  }
+
+  if !diffs.is_empty() && diffs[diffs.len() - 1].text.is_empty() {
+    diffs = diffs[0..diffs.len() - 1]
+  }
+
+  var changes = false
+  pointer = 1
+  while pointer < diffs.len() - 1 {
+    if diffs[pointer - 1].kind == Operation.Equal && diffs[pointer + 1].kind == Operation.Equal {
+      if diffs[pointer].text.ends_with(diffs[pointer - 1].text) {
+        let prev_len = diffs[pointer - 1].text.len()
+        let cur_len = diffs[pointer].text.len()
+        diffs[pointer].text = "${diffs[pointer - 1].text}${diffs[pointer].text[0..cur_len - prev_len]}"
+        diffs[pointer + 1].text = "${diffs[pointer - 1].text}${diffs[pointer + 1].text}"
+        diffs = splice_diffs(diffs, pointer - 1, 1, [])
+        changes = true
+      } else if diffs[pointer].text.starts_with(diffs[pointer + 1].text) {
+        let next_len = diffs[pointer + 1].text.len()
+        diffs[pointer - 1].text += diffs[pointer + 1].text
+        diffs[pointer].text = "${diffs[pointer].text[next_len..]}${diffs[pointer + 1].text}"
+        diffs = splice_diffs(diffs, pointer + 1, 1, [])
+        changes = true
+      }
+    }
+    pointer += 1
+  }
+  if changes {
+    diffs = dmp.diff_cleanup_merge(diffs)
+  }
+  diffs
+}
+
+/// Computes the equivalent byte location in `text2` given a byte location `loc` in `text1`.
+pub fn (dmp: DiffMatchPatch) diff_xindex(diffs: List[Diff], loc: Int) -> Int {
+  var chars1 = 0
+  var chars2 = 0
+  var last_chars1 = 0
+  var last_chars2 = 0
+  var last_diff: Diff? = None
+  for a_diff in diffs {
+    if a_diff.kind != Operation.Insert {
+      chars1 += a_diff.text.len()
+    }
+    if a_diff.kind != Operation.Delete {
+      chars2 += a_diff.text.len()
+    }
+    if chars1 > loc {
+      last_diff = Some(a_diff)
+      break
+    }
+    last_chars1 = chars1
+    last_chars2 = chars2
+  }
+  if let Some(d) = last_diff {
+    if d.kind == Operation.Delete {
+      return last_chars2
+    }
+  }
+  last_chars2 + (loc - last_chars1)
+}
+
+/// Converts a list of diffs into a pretty HTML report.
+pub fn (dmp: DiffMatchPatch) diff_pretty_html(diffs: List[Diff]) -> Str {
+  var buff = StrBuilder.new()
+  for d in diffs {
+    let text = html.escape_string(d.text).replace("\n", "&para;<br>")
+    match d.kind {
+      Operation.Insert => {
+        buff.write("<ins style=\"background:#e6ffe6;\">")
+        buff.write(text)
+        buff.write("</ins>")
+      }
+      Operation.Delete => {
+        buff.write("<del style=\"background:#ffe6e6;\">")
+        buff.write(text)
+        buff.write("</del>")
+      }
+      Operation.Equal => {
+        buff.write("<span>")
+        buff.write(text)
+        buff.write("</span>")
+      }
+    }
+  }
+  buff.freeze()
+}
+
+/// Converts a list of diffs into an ANSI-colored text report.
+pub fn (dmp: DiffMatchPatch) diff_pretty_text(diffs: List[Diff]) -> Str {
+  var buff = StrBuilder.new()
+  for d in diffs {
+    match d.kind {
+      Operation.Insert => {
+        let lines = d.text.split("\n")
+        for (i, line) in lines.indexed() {
+          buff.write("\x1b[32m")
+          buff.write(line)
+          if i < lines.len() - 1 {
+            buff.write("\x1b[0m\n")
+          } else {
+            buff.write("\x1b[0m")
+          }
+        }
+      }
+      Operation.Delete => {
+        let lines = d.text.split("\n")
+        for (i, line) in lines.indexed() {
+          buff.write("\x1b[31m")
+          buff.write(line)
+          if i < lines.len() - 1 {
+            buff.write("\x1b[0m\n")
+          } else {
+            buff.write("\x1b[0m")
+          }
+        }
+      }
+      Operation.Equal => buff.write(d.text)
+    }
+  }
+  buff.freeze()
+}
+
+/// Computes and returns the source text (all equalities and deletions).
+pub fn (dmp: DiffMatchPatch) diff_text1(diffs: List[Diff]) -> Str {
+  var sb = StrBuilder.new()
+  for d in diffs {
+    if d.kind != Operation.Insert {
+      sb.write(d.text)
+    }
+  }
+  sb.freeze()
+}
+
+/// Computes and returns the destination text (all equalities and insertions).
+pub fn (dmp: DiffMatchPatch) diff_text2(diffs: List[Diff]) -> Str {
+  var sb = StrBuilder.new()
+  for d in diffs {
+    if d.kind != Operation.Delete {
+      sb.write(d.text)
+    }
+  }
+  sb.freeze()
+}
+
+/// Computes the Levenshtein distance (count of inserted, deleted, or substituted runes).
+pub fn (dmp: DiffMatchPatch) diff_levenshtein(diffs: List[Diff]) -> Int {
+  var levenshtein = 0
+  var insertions = 0
+  var deletions = 0
+  for d in diffs {
+    match d.kind {
+      Operation.Insert => insertions += d.text.rune_count()
+      Operation.Delete => deletions += d.text.rune_count()
+      Operation.Equal => {
+        levenshtein += insertions.max(deletions)
+        insertions = 0
+        deletions = 0
+      }
+    }
+  }
+  levenshtein + insertions.max(deletions)
+}
+
+/// Encodes a diff list into a compact tab-separated delta string (`=N\t-M\t+text`).
+pub fn (dmp: DiffMatchPatch) diff_to_delta(diffs: List[Diff]) -> Str {
+  var sb = StrBuilder.new()
+  for d in diffs {
+    match d.kind {
+      Operation.Insert => {
+        sb.write("+")
+        sb.write(url.query_escape(d.text).replace("+", " "))
+        sb.write("\t")
+      }
+      Operation.Delete => {
+        sb.write("-")
+        sb.write("${d.text.rune_count()}")
+        sb.write("\t")
+      }
+      Operation.Equal => {
+        sb.write("=")
+        sb.write("${d.text.rune_count()}")
+        sb.write("\t")
+      }
+    }
+  }
+  let raw = sb.freeze()
+  if raw.is_empty() {
+    return ""
+  }
+  UNESCAPER.replace(raw[0..raw.len() - 1])
+}
+
+/// Reconstructs a list of diffs given the source text and an encoded delta string.
+pub fn (dmp: DiffMatchPatch) diff_from_delta(text1: Str, delta: Str) -> List[Diff] ! DiffErr {
+  var i = 0
+  let runes = text1.runes()
+  var diffs: List[Diff] = []
+
+  for token in delta.split("\t") {
+    if token.is_empty() {
+      continue
+    }
+    let op = token.bytes()[0]
+    match op {
+      43 => {
+        // '+'
+        let decoded = dmp_unescape(token[1..])?
+        diffs.push(Diff{kind: Operation.Insert, text: decoded})
+      }
+      61 | 45 => {
+        // '=' or '-'
+        let param = token[1..]
+        let n = Int.parse(param) ?? return Err(DiffErr.InvalidNumber(text: param))
+        if n < 0 {
+          return Err(DiffErr.NegativeNumber(text: param))
+        }
+        i += n
+        if i > runes.len() {
+          break
+        }
+        let text = runes_to_str(runes[i - n..i])
+        let kind = if op == 61 { Operation.Equal } else { Operation.Delete }
+        diffs.push(Diff{kind: kind, text: text})
+      }
+      _ => {
+        let first_rune = runes_to_str([token.runes()[0]])
+        return Err(DiffErr.InvalidOperation(op: first_rune))
+      }
+    }
+  }
+  if i != runes.len() {
+    return Err(DiffErr.DeltaLengthMismatch(delta_len: i, source_len: runes.len()))
+  }
+  Ok(diffs)
+}
+
+fn (dmp: DiffMatchPatch) diff_lines_to_strings(text1: Str, text2: Str) -> (Str, Str, List[Str]) {
+  let n1 = text1.count("\n") + 1
+  let n2 = text2.count("\n") + 1
+  var line_array: List[Str] = List.with_capacity(n1 + n2 + 1)
+  line_array.push("")
+  var line_hash: Map[Str, Int] = {}
+  let arr1 = diff_lines_to_strings_munge(text1, line_array, line_hash, n1)
+  let arr2 = diff_lines_to_strings_munge(text2, line_array, line_hash, n2)
+  (int_array_to_string(arr1), int_array_to_string(arr2), line_array)
+}
+
+fn diff_lines_to_strings_munge(text: Str, var line_array: List[Str], var line_hash: Map[Str, Int], line_count: Int) -> List[Int] {
+  var line_start = 0
+  var line_end = -1
+  var out: List[Int] = List.with_capacity(line_count)
+  while line_end < text.len() - 1 {
+    line_end = index_of(text, "\n", line_start)
+    if line_end == -1 {
+      line_end = text.len() - 1
+    }
+    let line = text[line_start..line_end + 1]
+    line_start = line_end + 1
+    match line_hash.get(line) {
+      Some(v) => out.push(v)
+      None => {
+        line_array.push(line)
+        let idx = line_array.len() - 1
+        line_hash.put(line, idx)
+        out.push(idx)
+      }
+    }
+  }
+  out
+}

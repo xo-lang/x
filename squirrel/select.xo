@@ -1,0 +1,359 @@
+// SelectBuilder for fluent SQL SELECT statements.
+
+/// Fluent builder for SQL `SELECT` statements. Immutable value semantics:
+/// each builder method returns a modified copy.
+pub struct SelectBuilder {
+  placeholder_fmt: PlaceholderFormat = QUESTION
+  prefixes: List[Part] = []
+  opts: List[Str] = []
+  cols: List[Part] = []
+  from_part: Part = Part.Empty
+  joins: List[Part] = []
+  where_parts: List[Part] = []
+  group_bys: List[Str] = []
+  having_parts: List[Part] = []
+  order_by_parts: List[Part] = []
+  limit_val: Str = ""
+  offset_val: Str = ""
+  suffixes: List[Part] = []
+}
+
+/// Sets the `PlaceholderFormat` used by `to_sql()`.
+pub fn (b: SelectBuilder) placeholder_format(f: PlaceholderFormat) -> SelectBuilder {
+  b with {placeholder_fmt: f}
+}
+
+/// Adds a prefix SQL expression (e.g. CTE `WITH ...`) to the beginning of the query.
+pub fn (b: SelectBuilder) prefix(sql: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.prefix_expr(expr(sql, args))
+}
+
+/// Adds a `Sqlizer` prefix expression to the beginning of the query.
+pub fn (b: SelectBuilder) prefix_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.prefixes
+  next.push(Part.Sql(e))
+  b with {prefixes: next}
+}
+
+/// Adds a `RawSqlizer` (e.g. a nested builder) prefix expression preserving `?` until outer formatting.
+pub fn (b: SelectBuilder) prefix_raw(e: RawSqlizer) -> SelectBuilder {
+  var next = b.prefixes
+  next.push(Part.RawSql(e))
+  b with {prefixes: next}
+}
+
+/// Adds the `DISTINCT` option to the `SELECT` clause.
+pub fn (b: SelectBuilder) distinct() -> SelectBuilder {
+  b.options(["DISTINCT"])
+}
+
+/// Adds query options (such as `DISTINCT`, `SQL_NO_CACHE`) after `SELECT`.
+pub fn (b: SelectBuilder) options(opts: List[Str]) -> SelectBuilder {
+  var next = b.opts
+  for o in opts {
+    next.push(o)
+  }
+  b with {opts: next}
+}
+
+/// Appends result column names/expressions to the `SELECT` clause.
+pub fn (b: SelectBuilder) columns(columns: List[Str]) -> SelectBuilder {
+  var next = b.cols
+  for c in columns {
+    next.push(raw_part(c))
+  }
+  b with {cols: next}
+}
+
+/// Removes all previously added result columns.
+pub fn (b: SelectBuilder) remove_columns() -> SelectBuilder {
+  b with {cols: []}
+}
+
+/// Appends a single column SQL string with optional bound arguments.
+pub fn (b: SelectBuilder) column(col: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  var next = b.cols
+  next.push(raw_part(col, args))
+  b with {cols: next}
+}
+
+/// Appends a `Sqlizer` column expression (such as `CaseBuilder`, `Expr`, or `AliasExpr`).
+pub fn (b: SelectBuilder) column_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.cols
+  next.push(Part.Sql(e))
+  b with {cols: next}
+}
+
+/// Appends a nested `SelectBuilder` column (keeping `?` for outer placeholder formatting).
+pub fn (b: SelectBuilder) column_raw(e: RawSqlizer) -> SelectBuilder {
+  var next = b.cols
+  next.push(Part.RawSql(e))
+  b with {cols: next}
+}
+
+/// Sets the `FROM` clause table/expression.
+pub fn (b: SelectBuilder) from(table: Str) -> SelectBuilder {
+  b with {from_part: raw_part(table)}
+}
+
+/// Sets a subquery as the `FROM` source with `alias_name`: `FROM (<subquery>) AS <alias_name>`.
+pub fn (b: SelectBuilder) from_select(sub: SelectBuilder, alias_name: Str) -> SelectBuilder {
+  let clean = sub.placeholder_format(QUESTION)
+  b with {from_part: Part.Sql(alias(clean, alias_name))}
+}
+
+/// Appends a custom join clause with optional bound arguments.
+pub fn (b: SelectBuilder) join_clause(pred: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  var next = b.joins
+  next.push(raw_part(pred, args))
+  b with {joins: next}
+}
+
+/// Appends a `Sqlizer` join clause.
+pub fn (b: SelectBuilder) join_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.joins
+  next.push(Part.Sql(e))
+  b with {joins: next}
+}
+
+/// Appends a `RawSqlizer` join clause (preserving nested `?` placeholders).
+pub fn (b: SelectBuilder) join_raw(e: RawSqlizer) -> SelectBuilder {
+  var next = b.joins
+  next.push(Part.RawSql(e))
+  b with {joins: next}
+}
+
+/// Appends a `JOIN <clause>` join.
+pub fn (b: SelectBuilder) join(clause: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.join_clause("JOIN ${clause}", args)
+}
+
+/// Appends a `LEFT JOIN <clause>` join.
+pub fn (b: SelectBuilder) left_join(clause: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.join_clause("LEFT JOIN ${clause}", args)
+}
+
+/// Appends a `RIGHT JOIN <clause>` join.
+pub fn (b: SelectBuilder) right_join(clause: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.join_clause("RIGHT JOIN ${clause}", args)
+}
+
+/// Appends an `INNER JOIN <clause>` join.
+pub fn (b: SelectBuilder) inner_join(clause: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.join_clause("INNER JOIN ${clause}", args)
+}
+
+/// Appends a `CROSS JOIN <clause>` join.
+pub fn (b: SelectBuilder) cross_join(clause: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.join_clause("CROSS JOIN ${clause}", args)
+}
+
+/// Appends a SQL `WHERE` predicate string (empty string is ignored).
+pub fn (b: SelectBuilder) where(pred: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  if pred.is_empty() {
+    return b
+  }
+  var next = b.where_parts
+  next.push(raw_part(pred, args))
+  b with {where_parts: next}
+}
+
+/// Appends a `Sqlizer` predicate to the `WHERE` clause (ANDed with existing predicates).
+pub fn (b: SelectBuilder) where_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.where_parts
+  next.push(Part.Sql(e))
+  b with {where_parts: next}
+}
+
+/// Appends a `RawSqlizer` predicate to the `WHERE` clause (preserving nested `?` placeholders).
+pub fn (b: SelectBuilder) where_raw(e: RawSqlizer) -> SelectBuilder {
+  var next = b.where_parts
+  next.push(Part.RawSql(e))
+  b with {where_parts: next}
+}
+
+/// Shorthand for `.where_expr(eq(m))`.
+pub fn (b: SelectBuilder) where_eq(m: Map[Str, SqlVal]) -> SelectBuilder {
+  b.where_expr(eq(m))
+}
+
+/// Appends `GROUP BY` columns/expressions.
+pub fn (b: SelectBuilder) group_by(group_bys: List[Str]) -> SelectBuilder {
+  var next = b.group_bys
+  for g in group_bys {
+    next.push(g)
+  }
+  b with {group_bys: next}
+}
+
+/// Appends a SQL `HAVING` predicate string.
+pub fn (b: SelectBuilder) having(pred: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  if pred.is_empty() {
+    return b
+  }
+  var next = b.having_parts
+  next.push(raw_part(pred, args))
+  b with {having_parts: next}
+}
+
+/// Appends a `Sqlizer` predicate to the `HAVING` clause.
+pub fn (b: SelectBuilder) having_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.having_parts
+  next.push(Part.Sql(e))
+  b with {having_parts: next}
+}
+
+/// Shorthand for `.having_expr(eq(m))`.
+pub fn (b: SelectBuilder) having_eq(m: Map[Str, SqlVal]) -> SelectBuilder {
+  b.having_expr(eq(m))
+}
+
+/// Appends an `ORDER BY` clause with optional bound arguments.
+pub fn (b: SelectBuilder) order_by_clause(pred: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  var next = b.order_by_parts
+  next.push(raw_part(pred, args))
+  b with {order_by_parts: next}
+}
+
+/// Appends a `Sqlizer` expression to the `ORDER BY` clause.
+pub fn (b: SelectBuilder) order_by_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.order_by_parts
+  next.push(Part.Sql(e))
+  b with {order_by_parts: next}
+}
+
+/// Appends `ORDER BY` expressions.
+pub fn (b: SelectBuilder) order_by(order_bys: List[Str]) -> SelectBuilder {
+  var next = b.order_by_parts
+  for o in order_bys {
+    next.push(raw_part(o))
+  }
+  b with {order_by_parts: next}
+}
+
+/// Sets the `LIMIT` clause (requires `limit >= 0`).
+pub fn (b: SelectBuilder) limit(limit: Int) -> SelectBuilder {
+  if limit < 0 {
+    fault("squirrel.limit: negative limit ${limit}")
+  }
+  b with {limit_val: "${limit}"}
+}
+
+/// Removes the `LIMIT` clause.
+pub fn (b: SelectBuilder) remove_limit() -> SelectBuilder {
+  b with {limit_val: ""}
+}
+
+/// Sets the `OFFSET` clause (requires `offset >= 0`).
+pub fn (b: SelectBuilder) offset(offset: Int) -> SelectBuilder {
+  if offset < 0 {
+    fault("squirrel.offset: negative offset ${offset}")
+  }
+  b with {offset_val: "${offset}"}
+}
+
+/// Removes the `OFFSET` clause.
+pub fn (b: SelectBuilder) remove_offset() -> SelectBuilder {
+  b with {offset_val: ""}
+}
+
+/// Appends a suffix SQL expression (e.g. `FOR UPDATE`, `FETCH FIRST ? ROWS ONLY`).
+pub fn (b: SelectBuilder) suffix(sql: Str, args: List[SqlVal] = []) -> SelectBuilder {
+  b.suffix_expr(expr(sql, args))
+}
+
+/// Appends a `Sqlizer` suffix expression.
+pub fn (b: SelectBuilder) suffix_expr(e: Sqlizer) -> SelectBuilder {
+  var next = b.suffixes
+  next.push(Part.Sql(e))
+  b with {suffixes: next}
+}
+
+/// Appends a `RawSqlizer` suffix expression.
+pub fn (b: SelectBuilder) suffix_raw(e: RawSqlizer) -> SelectBuilder {
+  var next = b.suffixes
+  next.push(Part.RawSql(e))
+  b with {suffixes: next}
+}
+
+/// Builds the raw SQL string (retaining `?` placeholders) and bound arguments.
+pub fn (b: SelectBuilder) to_sql_raw() -> (Str, List[SqlVal]) ! BuilderErr {
+  if b.cols.is_empty() {
+    return Err(BuilderErr.EmptyColumns)
+  }
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+
+  if !b.prefixes.is_empty() {
+    append_parts_to_sql(b.prefixes, buf, " ", args)?
+    buf.write(" ")
+  }
+
+  buf.write("SELECT ")
+
+  if !b.opts.is_empty() {
+    buf.write(b.opts.join(" "))
+    buf.write(" ")
+  }
+
+  append_parts_to_sql(b.cols, buf, ", ", args)?
+
+  match b.from_part {
+    Empty => ()
+    Raw(_, _) | Sql(_) | RawSql(_) => {
+      buf.write(" FROM ")
+      append_parts_to_sql([b.from_part], buf, "", args)?
+    }
+  }
+
+  if !b.joins.is_empty() {
+    buf.write(" ")
+    append_parts_to_sql(b.joins, buf, " ", args)?
+  }
+
+  append_clause_if_nonempty(" WHERE ", b.where_parts, " AND ", buf, args)?
+
+  if !b.group_bys.is_empty() {
+    buf.write(" GROUP BY ")
+    buf.write(b.group_bys.join(", "))
+  }
+
+  append_clause_if_nonempty(" HAVING ", b.having_parts, " AND ", buf, args)?
+
+  if !b.order_by_parts.is_empty() {
+    buf.write(" ORDER BY ")
+    append_parts_to_sql(b.order_by_parts, buf, ", ", args)?
+  }
+
+  if !b.limit_val.is_empty() {
+    buf.write(" LIMIT ")
+    buf.write(b.limit_val)
+  }
+
+  if !b.offset_val.is_empty() {
+    buf.write(" OFFSET ")
+    buf.write(b.offset_val)
+  }
+
+  if !b.suffixes.is_empty() {
+    buf.write(" ")
+    append_parts_to_sql(b.suffixes, buf, " ", args)?
+  }
+
+  Ok((buf.freeze(), args))
+}
+
+/// Builds the `SELECT` SQL statement with placeholders formatted via `placeholder_fmt`.
+pub fn (b: SelectBuilder) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  let (raw_sql, args) = b.to_sql_raw()?
+  let final_sql = b.placeholder_fmt.replace_placeholders(raw_sql)?
+  Ok((final_sql, args))
+}
+
+/// Builds the `SELECT` SQL statement or faults on error.
+pub fn (b: SelectBuilder) must_sql() -> (Str, List[SqlVal]) {
+  match b.to_sql() {
+    Ok(res) => res
+    Err(e) => fault(e.display())
+  }
+}

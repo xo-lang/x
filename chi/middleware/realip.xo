@@ -1,0 +1,231 @@
+// Client IP extraction and RealIP middlewares matching realip.go and client_ip.go.
+
+use std/http
+use std/netip
+use github.com/xo-lang/x/chi/routectx
+
+/// Context key under which `client_ip_from_*` middlewares store the resolved `netip.Addr`.
+pub fn client_ip_key() -> http.Key[netip.Addr] {
+  http.key("chi/middleware.clientIP")
+}
+
+/// Extracts client IP from `True-Client-IP`, `X-Real-IP`, or `X-Forwarded-For` and writes
+/// it onto `req.remote_ip` if valid.
+pub fn real_ip(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    let rip = extract_real_ip(req)
+    let req2 = if rip.is_empty() { req } else { req with {remote_ip: rip} }
+    next(req2)
+  }
+}
+
+fn extract_real_ip(req: http.Request) -> Str {
+  var ip = ""
+  let tcip = req.header("True-Client-IP") ?? ""
+  if !tcip.is_empty() {
+    ip = tcip
+  } else {
+    let xrip = req.header("X-Real-IP") ?? ""
+    if !xrip.is_empty() {
+      ip = xrip
+    } else {
+      let xff = req.header("X-Forwarded-For") ?? ""
+      if !xff.is_empty() {
+        ip = cut_first(xff, ",")
+      }
+    }
+  }
+  if ip.is_empty() {
+    return ""
+  }
+  match netip.parse_addr(ip.trim()) {
+    Ok(_) => ip.trim()
+    Err(_) => ""
+  }
+}
+
+/// Resolves client IP from a single proxy-overwritten header (e.g. `CF-Connecting-IP`, `X-Real-IP`),
+/// optionally validating the peer `remote_ip` against `trusted_ip_prefixes`.
+pub fn client_ip_from_header(trusted_header: Str, trusted_ip_prefixes: List[Str] = []) -> routectx.Middleware {
+  let prefixes = must_parse_prefixes(trusted_ip_prefixes)
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      var found: netip.Addr? = None
+      let (peer, untrusted) = untrusted_peer(req, prefixes)
+      if untrusted {
+        found = peer
+      } else {
+        let values = req.header_values(trusted_header)
+        if !values.is_empty() {
+          found = parse_header_addr(values[values.len() - 1].trim())
+        }
+      }
+      let req2 = match found {
+        Some(addr) => req.with_value(client_ip_key(), addr)
+        None => req
+      }
+      next(req2)
+    }
+  }
+}
+
+/// Resolves client IP by walking `X-Forwarded-For` right-to-left and skipping `trusted_ip_prefixes`.
+///
+/// Faults at setup if `trusted_ip_prefixes` is empty or contains an invalid CIDR.
+pub fn client_ip_from_xff(trusted_ip_prefixes: List[Str]) -> routectx.Middleware {
+  if trusted_ip_prefixes.is_empty() {
+    fault("middleware.client_ip_from_xff: at least one trusted IP prefix is required; use client_ip_from_xff_trusted_proxies(1) to trust any peer")
+  }
+  let prefixes = must_parse_prefixes(trusted_ip_prefixes)
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      var found: netip.Addr? = None
+      let (peer, untrusted) = untrusted_peer(req, prefixes)
+      if untrusted {
+        found = peer
+      } else {
+        let entries = xff_entries_rtl(req.header_values("X-Forwarded-For"))
+        for entry in entries {
+          match parse_header_addr(entry) {
+            None => break
+            Some(ip) => {
+              if !in_any_prefix(ip, prefixes) {
+                found = Some(ip)
+                break
+              }
+            }
+          }
+        }
+      }
+      let req2 = match found {
+        Some(addr) => req.with_value(client_ip_key(), addr)
+        None => req
+      }
+      next(req2)
+    }
+  }
+}
+
+/// Resolves client IP as the N-th rightmost `X-Forwarded-For` entry where `num_trusted_proxies >= 1`.
+pub fn client_ip_from_xff_trusted_proxies(num_trusted_proxies: Int) -> routectx.Middleware {
+  if num_trusted_proxies < 1 {
+    fault("middleware.client_ip_from_xff_trusted_proxies: num_trusted_proxies must be >= 1")
+  }
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let entries = xff_entries_rtl(req.header_values("X-Forwarded-For"))
+      var req2 = req
+      if entries.len() >= num_trusted_proxies {
+        let entry = entries[num_trusted_proxies - 1]
+        if let Some(ip) = parse_header_addr(entry) {
+          req2 = req.with_value(client_ip_key(), ip)
+        }
+      }
+      next(req2)
+    }
+  }
+}
+
+/// Resolves client IP directly from the connection peer `req.remote_ip`.
+pub fn client_ip_from_remote_addr(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    let req2 = match parse_remote_addr(req.remote_ip) {
+      Some(ip) => req.with_value(client_ip_key(), ip)
+      None => req
+    }
+    next(req2)
+  }
+}
+
+/// Returns the client IP set by `client_ip_from_*` middlewares, or `""` if none.
+pub fn get_client_ip(req: http.Request) -> Str {
+  match get_client_ip_addr(req) {
+    Some(addr) => if addr.bits != 0 { addr.display() } else { "" }
+    None => ""
+  }
+}
+
+/// Returns the parsed `netip.Addr` set by `client_ip_from_*` middlewares, if present.
+pub fn get_client_ip_addr(req: http.Request) -> netip.Addr? {
+  req.value(client_ip_key())
+}
+
+fn xff_entries_rtl(headers: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  var hi = headers.len() - 1
+  while hi >= 0 {
+    let parts = headers[hi].split(",")
+    var pi = parts.len() - 1
+    while pi >= 0 {
+      let v = parts[pi].trim()
+      if !v.is_empty() {
+        out.push(v)
+      }
+      pi -= 1
+    }
+    hi -= 1
+  }
+  out
+}
+
+fn must_parse_prefixes(cidrs: List[Str]) -> List[netip.Prefix] {
+  var out: List[netip.Prefix] = []
+  for cidr in cidrs {
+    match netip.parse_prefix(cidr) {
+      Ok(p) => out.push(p)
+      Err(e) => fault("middleware: invalid CIDR prefix '${cidr}': ${e.display()}")
+    }
+  }
+  out
+}
+
+fn untrusted_peer(req: http.Request, prefixes: List[netip.Prefix]) -> (netip.Addr?, Bool) {
+  if prefixes.is_empty() {
+    return (None, false)
+  }
+  match parse_remote_addr(req.remote_ip) {
+    None => (None, true)
+    Some(peer) => {
+      if in_any_prefix(peer.with_zone(""), prefixes) {
+        return (None, false)
+      }
+      (Some(peer), true)
+    }
+  }
+}
+
+fn parse_remote_addr(remote_addr: Str) -> netip.Addr? {
+  if remote_addr.is_empty() {
+    return None
+  }
+  if let Ok(ap) = netip.parse_addr_port(remote_addr) {
+    return Some(ap.addr.unmap())
+  }
+  match netip.parse_addr(remote_addr) {
+    Ok(ip) => Some(ip.unmap())
+    Err(_) => None
+  }
+}
+
+fn in_any_prefix(ip: netip.Addr, prefixes: List[netip.Prefix]) -> Bool {
+  for p in prefixes {
+    if p.contains(ip) {
+      return true
+    }
+  }
+  false
+}
+
+fn parse_header_addr(s: Str) -> netip.Addr? {
+  match netip.parse_addr(s) {
+    Ok(ip) => Some(ip.unmap().with_zone(""))
+    Err(_) => None
+  }
+}
+
+fn cut_first(s: Str, sep: Str) -> Str {
+  match s.find(sep) {
+    Some(idx) => s[0..idx]
+    None => s
+  }
+}

@@ -1,0 +1,440 @@
+// Ordered unique set backed by `BTree[T]` (matching `tidwall/btree.Set`).
+// Note: Named `BTreeSet` because `Set` is a predeclared builtin type in Xo (`XO0603`).
+
+/// An ordered, copy-on-write set of unique keys `T: Ord` backed by `BTree[T]`.
+pub struct BTreeSet[T: Ord] {
+  tree: BTree[T]
+}
+
+/// Creates a `BTreeSet[T]` with minimum `degree >= 2`, returning
+/// `BTreeErr.InvalidOrder` if `degree < 2`.
+pub fn try_new_set[T: Ord](degree: Int = DEFAULT_DEGREE) -> BTreeSet[T] ! BTreeErr {
+  let bt = try_ordered(degree)?
+  BTreeSet[T]{tree: bt}
+}
+
+/// Creates a `BTreeSet[T]` with minimum `degree >= 2`. Faults if `degree < 2`.
+pub fn new_set[T: Ord](degree: Int = DEFAULT_DEGREE) -> BTreeSet[T] {
+  try_new_set(degree).or_fault("btree: invalid degree")
+}
+
+/// Creates a `BTreeSet[T]` configured with `max_items >= 2`, returning
+/// `BTreeErr.InvalidOrder` if `max_items < 2`.
+pub fn try_new_set_with_max_items[T: Ord](max_items: Int) -> BTreeSet[T] ! BTreeErr {
+  let bt = try_with_max_items(max_items, fn(a: T, b: T) -> Bool { a < b })?
+  BTreeSet[T]{tree: bt}
+}
+
+/// Creates a `BTreeSet[T]` configured with `max_items >= 2`. Faults if `max_items < 2`.
+pub fn new_set_with_max_items[T: Ord](max_items: Int) -> BTreeSet[T] {
+  try_new_set_with_max_items(max_items).or_fault("btree: invalid max_items")
+}
+
+fn (s: BTreeSet[T]) new_like() -> BTreeSet[T] {
+  new_set_with_max_items(s.tree.max_items())
+}
+
+/// Inserts `key` if absent. Returns `true` if inserted, `false` if already present.
+pub fn (var s: BTreeSet[T]) insert(key: T) -> Bool {
+  let (_, inserted) = s.tree.insert(key)
+  inserted
+}
+
+/// Inserts `key` or replaces an equal key.
+/// Returns `true` if an existing key was replaced, or `false` if newly inserted.
+pub fn (var s: BTreeSet[T]) set(key: T) -> Bool {
+  s.tree.set(key).is_some()
+}
+
+/// Removes `key` from the set. Returns `true` if it was present.
+pub fn (var s: BTreeSet[T]) delete(key: T) -> Bool {
+  s.tree.delete(key).is_some()
+}
+
+/// Returns `true` if `key` is in the set.
+pub fn (s: BTreeSet[T]) contains(key: T) -> Bool {
+  s.tree.contains(key)
+}
+
+/// Returns the key at 0-based `index`, or `None` if out of bounds.
+pub fn (s: BTreeSet[T]) get_at(index: Int) -> T? {
+  s.tree.get_at(index)
+}
+
+/// Deletes and returns the key at 0-based `index`, or `None` if out of bounds.
+pub fn (var s: BTreeSet[T]) delete_at(index: Int) -> T? {
+  s.tree.delete_at(index)
+}
+
+/// Inserts `key` at `index` if in `[0, len()]` and sorted order is preserved.
+pub fn (var s: BTreeSet[T]) insert_at(index: Int, key: T) -> Bool {
+  s.tree.insert_at(index, key)
+}
+
+/// Replaces the key at `index` if in bounds and sorted order is preserved.
+pub fn (var s: BTreeSet[T]) replace_at(index: Int, key: T) -> T? {
+  s.tree.replace_at(index, key)
+}
+
+/// Returns `(index, true)` if `key` is present, or `(insertion_index, false)` otherwise.
+pub fn (s: BTreeSet[T]) index_of(key: T) -> (Int, Bool) {
+  s.tree.index_of(key)
+}
+
+/// Returns the smallest key, or `None` if empty.
+pub fn (s: BTreeSet[T]) min() -> T? {
+  s.tree.min()
+}
+
+/// Returns the largest key, or `None` if empty.
+pub fn (s: BTreeSet[T]) max() -> T? {
+  s.tree.max()
+}
+
+/// Alias for `min()`.
+pub fn (s: BTreeSet[T]) front() -> T? {
+  s.min()
+}
+
+/// Alias for `max()`.
+pub fn (s: BTreeSet[T]) back() -> T? {
+  s.max()
+}
+
+/// Removes and returns the smallest key, or `None` if empty.
+pub fn (var s: BTreeSet[T]) pop_min() -> T? {
+  s.tree.pop_min()
+}
+
+/// Removes and returns the largest key, or `None` if empty.
+pub fn (var s: BTreeSet[T]) pop_max() -> T? {
+  s.tree.pop_max()
+}
+
+/// Alias for `pop_min()`.
+pub fn (var s: BTreeSet[T]) pop_front() -> T? {
+  s.pop_min()
+}
+
+/// Alias for `pop_max()`.
+pub fn (var s: BTreeSet[T]) pop_back() -> T? {
+  s.pop_max()
+}
+
+/// Pushes `key` to the front in O(log n) if empty or `key < min()`.
+pub fn (var s: BTreeSet[T]) push_front(key: T) -> Bool {
+  s.tree.push_front(key)
+}
+
+/// Pushes `key` to the back in O(log n) if empty or `key > max()`.
+pub fn (var s: BTreeSet[T]) push_back(key: T) -> Bool {
+  s.tree.push_back(key)
+}
+
+/// Returns the first key `>= pivot`, or `None` if all keys are smaller.
+pub fn (s: BTreeSet[T]) seek(pivot: T) -> T? {
+  s.tree.seek(pivot)
+}
+
+/// Returns the first key `> pivot`, or `None` if none exists.
+pub fn (s: BTreeSet[T]) seek_next(pivot: T) -> T? {
+  s.tree.seek_next(pivot)
+}
+
+/// Returns the last key `< pivot`, or `None` if none exists.
+pub fn (s: BTreeSet[T]) seek_prev(pivot: T) -> T? {
+  s.tree.seek_prev(pivot)
+}
+
+/// Visits keys in ascending order starting at `pivot` (or `min()` when `None`).
+pub fn (s: BTreeSet[T]) ascend[fx: Effects](pivot: T?, visit: fn(T) -> Bool uses fx) uses fx {
+  s.tree.ascend(pivot, visit)
+}
+
+/// Visits keys in descending order starting at `pivot` (or `max()` when `None`).
+pub fn (s: BTreeSet[T]) descend[fx: Effects](pivot: T?, visit: fn(T) -> Bool uses fx) uses fx {
+  s.tree.descend(pivot, visit)
+}
+
+/// Visits keys in `[greater_or_equal, less_than)` in ascending order.
+pub fn (s: BTreeSet[T]) ascend_range[fx: Effects](
+  greater_or_equal: T,
+  less_than: T,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  s.tree.ascend_range(greater_or_equal, less_than, visit)
+}
+
+/// Visits keys in `(greater_than, less_or_equal]` in descending order.
+pub fn (s: BTreeSet[T]) descend_range[fx: Effects](
+  less_or_equal: T,
+  greater_than: T,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  s.tree.descend_range(less_or_equal, greater_than, visit)
+}
+
+/// Visits keys in ascending order starting at `index`.
+pub fn (s: BTreeSet[T]) ascend_at[fx: Effects](index: Int, visit: fn(T) -> Bool uses fx) uses fx {
+  s.tree.ascend_at(index, visit)
+}
+
+/// Visits keys in descending order starting at `index`.
+pub fn (s: BTreeSet[T]) descend_at[fx: Effects](index: Int, visit: fn(T) -> Bool uses fx) uses fx {
+  s.tree.descend_at(index, visit)
+}
+
+/// Removes and returns keys in `[min_key, max_key)` (or adjusted by
+/// `min_exclusive` and `max_inclusive`) in ascending order.
+pub fn (var s: BTreeSet[T]) drain(
+  min_key: T,
+  max_key: T,
+  min_exclusive: Bool = false,
+  max_inclusive: Bool = false,
+) -> List[T] {
+  s.tree.drain(min_key, max_key, min_exclusive, max_inclusive)
+}
+
+/// Removes and returns up to `count` keys starting at `index` in ascending order.
+pub fn (var s: BTreeSet[T]) drain_at(index: Int, count: Int) -> List[T] {
+  s.tree.drain_at(index, count)
+}
+
+/// Deletes every key for which `del(key)` returns `true`.
+pub fn (var s: BTreeSet[T]) delete_func[fx: Effects](del: fn(T) -> Bool uses fx) -> Bool uses fx {
+  var any_deleted = false
+  var idx = 0
+  while idx < s.len() {
+    if let Some(k) = s.get_at(idx) {
+      if del(k) {
+        let _ = s.delete_at(idx)
+        any_deleted = true
+        continue
+      }
+    }
+    idx += 1
+  }
+  any_deleted
+}
+
+/// Creates a bidirectional cursor over an O(1) snapshot of the set.
+pub fn (s: BTreeSet[T]) iter() -> Iter[T] {
+  s.tree.iter()
+}
+
+/// Returns an O(1) copy-on-write clone of the set.
+pub fn (s: BTreeSet[T]) clone() -> BTreeSet[T] {
+  s
+}
+
+/// Removes all keys from the set.
+pub fn (var s: BTreeSet[T]) clear() {
+  s.tree.clear()
+}
+
+/// Returns the number of keys in the set.
+pub fn (s: BTreeSet[T]) len() -> Int {
+  s.tree.len()
+}
+
+/// Returns `true` if the set is empty.
+pub fn (s: BTreeSet[T]) is_empty() -> Bool {
+  s.tree.is_empty()
+}
+
+/// Returns the edge height of the underlying B-tree.
+pub fn (s: BTreeSet[T]) height() -> Int {
+  s.tree.height()
+}
+
+/// Returns all keys in ascending order as a `List[T]`.
+pub fn (s: BTreeSet[T]) to_list() -> List[T] {
+  s.tree.items()
+}
+
+/// Verifies all B-tree structural and ordering invariants.
+pub fn (s: BTreeSet[T]) sane() -> Bool {
+  s.tree.sane()
+}
+
+/// Returns `true` if `s` and `other` contain the exact same keys.
+pub fn (s: BTreeSet[T]) equal(other: BTreeSet[T]) -> Bool {
+  if s.len() != other.len() {
+    return false
+  }
+  var a = s.iter()
+  var b = other.iter()
+  var a_ok = a.first()
+  var b_ok = b.first()
+  while a_ok && b_ok {
+    let av = a.item() ?? return false
+    let bv = b.item() ?? return false
+    if av.cmp(bv) != Ordering.Equal {
+      return false
+    }
+    a_ok = a.next()
+    b_ok = b.next()
+  }
+  !a_ok && !b_ok
+}
+
+/// Inserts all keys from `other` into `s`.
+pub fn (var s: BTreeSet[T]) union_with(other: BTreeSet[T]) {
+  var it = other.iter()
+  if !it.first() {
+    return
+  }
+  while true {
+    if let Some(k) = it.item() {
+      let _ = s.insert(k)
+    }
+    if !it.next() {
+      break
+    }
+  }
+}
+
+/// Returns a new set containing all keys present in `s` or `other`.
+pub fn (s: BTreeSet[T]) union(other: BTreeSet[T]) -> BTreeSet[T] {
+  var out = s.clone()
+  out.union_with(other)
+  out
+}
+
+/// Returns a new set containing keys present in both `s` and `other`.
+pub fn (s: BTreeSet[T]) intersection(other: BTreeSet[T]) -> BTreeSet[T] {
+  var out = s.new_like()
+  let (smaller, larger) = if s.len() <= other.len() { (s, other) } else { (other, s) }
+  var it = smaller.iter()
+  if !it.first() {
+    return out
+  }
+  while true {
+    if let Some(k) = it.item() {
+      if larger.contains(k) {
+        let _ = out.insert(k)
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  out
+}
+
+/// Removes from `s` any keys that are not present in `other`.
+pub fn (var s: BTreeSet[T]) intersection_with(other: BTreeSet[T]) {
+  s = s.intersection(other)
+}
+
+/// Returns `true` if `s` and `other` share at least one key.
+pub fn (s: BTreeSet[T]) intersects(other: BTreeSet[T]) -> Bool {
+  let (smaller, larger) = if s.len() <= other.len() { (s, other) } else { (other, s) }
+  var it = smaller.iter()
+  if !it.first() {
+    return false
+  }
+  while true {
+    if let Some(k) = it.item() {
+      if larger.contains(k) {
+        return true
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  false
+}
+
+/// Returns a new set containing keys present in `s` but not in `other`.
+pub fn (s: BTreeSet[T]) difference(other: BTreeSet[T]) -> BTreeSet[T] {
+  var out = s.new_like()
+  var it = s.iter()
+  if !it.first() {
+    return out
+  }
+  while true {
+    if let Some(k) = it.item() {
+      if !other.contains(k) {
+        let _ = out.insert(k)
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+  out
+}
+
+/// Removes from `s` any keys present in `other`.
+pub fn (var s: BTreeSet[T]) difference_with(other: BTreeSet[T]) {
+  if other.len() < s.len() {
+    var it = other.iter()
+    if !it.first() {
+      return
+    }
+    while true {
+      if let Some(k) = it.item() {
+        let _ = s.delete(k)
+      }
+      if !it.next() {
+        break
+      }
+    }
+  } else {
+    s = s.difference(other)
+  }
+}
+
+/// Returns a new set containing keys present in either `s` or `other`, but not both.
+pub fn (s: BTreeSet[T]) symmetric_difference(other: BTreeSet[T]) -> BTreeSet[T] {
+  var out = s.new_like()
+  var it_a = s.iter()
+  if it_a.first() {
+    while true {
+      if let Some(k) = it_a.item() {
+        if !other.contains(k) {
+          let _ = out.insert(k)
+        }
+      }
+      if !it_a.next() {
+        break
+      }
+    }
+  }
+  var it_b = other.iter()
+  if it_b.first() {
+    while true {
+      if let Some(k) = it_b.item() {
+        if !s.contains(k) {
+          let _ = out.insert(k)
+        }
+      }
+      if !it_b.next() {
+        break
+      }
+    }
+  }
+  out
+}
+
+/// Updates `s` in place to hold the symmetric difference of `s` and `other`.
+pub fn (var s: BTreeSet[T]) symmetric_difference_with(other: BTreeSet[T]) {
+  var it = other.iter()
+  if !it.first() {
+    return
+  }
+  while true {
+    if let Some(k) = it.item() {
+      if s.contains(k) {
+        let _ = s.delete(k)
+      } else {
+        let _ = s.insert(k)
+      }
+    }
+    if !it.next() {
+      break
+    }
+  }
+}

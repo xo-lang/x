@@ -1,0 +1,891 @@
+// Pure-Xo arbitrary-precision signed integer (`BigInt`) in base 2^64.
+// Uses unsigned 64-bit word intrinsics (`add_carry`, `sub_borrow`,
+// `mul_hi_unsigned`, `div_wide_unsigned`, `lt_unsigned`, `shr_logical`).
+
+/// Errors produced by arbitrary-precision `BigInt` and `Decimal` operations.
+pub enum DecimalErr {
+  InvalidSyntax(msg: Str)
+  Overflow(msg: Str)
+  DivisionByZero
+  PrecisionNegative(prec: Int)
+  ExponentOutOfRange(exp: Int)
+  InvalidBinary(msg: Str)
+  DomainError(msg: Str)
+}
+
+/// Returns a human-readable error message.
+pub fn (e: DecimalErr) display() -> Str {
+  match e {
+    InvalidSyntax(msg: m) => "invalid decimal syntax: " + m
+    Overflow(msg: m) => "decimal overflow: " + m
+    DivisionByZero => "cannot divide by 0"
+    PrecisionNegative(prec: p) => "negative precision: ${p}"
+    ExponentOutOfRange(exp: ex) => "exponent out of range: ${ex}"
+    InvalidBinary(msg: m) => "invalid binary decimal: " + m
+    DomainError(msg: m) => "decimal math domain error: " + m
+  }
+}
+
+/// Arbitrary-precision signed integer implemented in pure Xo using little-endian
+/// 64-bit unsigned limbs (`Int` storage via unsigned bit/carry intrinsics).
+///
+/// Canonical invariant:
+/// - Zero is always represented as `BigInt{sign_neg: false, limbs: []}`.
+/// - Non-zero values never have trailing `0` limbs.
+pub struct BigInt {
+  sign_neg: Bool
+  limbs: List[Int]
+}
+
+/// Returns `BigInt` zero (`0`).
+pub fn big_zero() -> BigInt { BigInt{sign_neg: false, limbs: []} }
+
+/// Returns `BigInt` one (`1`).
+pub fn big_one() -> BigInt { BigInt{sign_neg: false, limbs: [1]} }
+
+/// Returns `BigInt` two (`2`).
+pub fn big_two() -> BigInt { BigInt{sign_neg: false, limbs: [2]} }
+
+/// Returns `BigInt` ten (`10`).
+pub fn big_ten() -> BigInt { BigInt{sign_neg: false, limbs: [10]} }
+
+/// Canonicalizes sign and strips trailing zero limbs.
+fn big_canon(neg: Bool, limbs: List[Int]) -> BigInt {
+  var i = limbs.len()
+  while i > 0 && limbs[i - 1] == 0 {
+    i -= 1
+  }
+  if i == 0 {
+    return big_zero()
+  }
+  if i == limbs.len() {
+    return BigInt{sign_neg: neg, limbs: limbs}
+  }
+  BigInt{sign_neg: neg, limbs: limbs[0..i]}
+}
+
+/// Returns the unsigned bit length of a single 64-bit word.
+fn word_bit_len(w: Int) -> Int {
+  if w < 0 {
+    return 64
+  }
+  w.bit_len()
+}
+
+/// Returns the number of leading zero bits in an unsigned 64-bit word.
+fn word_leading_zeros(w: Int) -> Int {
+  if w < 0 {
+    return 0
+  }
+  w.leading_zeros()
+}
+
+/// Compares two unsigned limb slices in little-endian base 2^64.
+fn cmp_limbs(a: List[Int], b: List[Int]) -> Ordering {
+  if a.len() < b.len() {
+    return Ordering.Less
+  }
+  if a.len() > b.len() {
+    return Ordering.Greater
+  }
+  var i = a.len()
+  while i > 0 {
+    i -= 1
+    let ai = a[i]
+    let bi = b[i]
+    if ai != bi {
+      if ai.lt_unsigned(bi) {
+        return Ordering.Less
+      }
+      return Ordering.Greater
+    }
+  }
+  Ordering.Equal
+}
+
+/// Adds two unsigned limb slices `a + b`.
+fn add_limbs(a: List[Int], b: List[Int]) -> List[Int] {
+  var x = a
+  var y = b
+  if x.len() < y.len() {
+    x = b
+    y = a
+  }
+  let m = x.len()
+  let n = y.len()
+  var out = List[Int].with_capacity(m + 1)
+  var carry = 0
+  var i = 0
+  while i < n {
+    let (sum, c) = x[i].add_carry(y[i], carry)
+    out.push(sum)
+    carry = c
+    i += 1
+  }
+  while i < m {
+    let (sum, c) = x[i].add_carry(0, carry)
+    out.push(sum)
+    carry = c
+    i += 1
+  }
+  if carry != 0 {
+    out.push(carry)
+  }
+  out
+}
+
+/// Adds a single unsigned 64-bit word `w` to `a`.
+fn add_limb_word(a: List[Int], w: Int) -> List[Int] {
+  if w == 0 {
+    return a
+  }
+  if a.is_empty() {
+    return [w]
+  }
+  var out = List[Int].with_capacity(a.len() + 1)
+  let (s0, c0) = a[0].add_carry(w, 0)
+  out.push(s0)
+  var carry = c0
+  var i = 1
+  while i < a.len() {
+    let (s, c) = a[i].add_carry(0, carry)
+    out.push(s)
+    carry = c
+    i += 1
+  }
+  if carry != 0 {
+    out.push(carry)
+  }
+  out
+}
+
+/// Subtracts `b` from `a`, assuming `cmp_limbs(a, b) != Ordering.Less`.
+fn sub_limbs_ge(a: List[Int], b: List[Int]) -> List[Int] {
+  let m = a.len()
+  let n = b.len()
+  var out = List[Int].with_capacity(m)
+  var borrow = 0
+  var i = 0
+  while i < n {
+    let (diff, br) = a[i].sub_borrow(b[i], borrow)
+    out.push(diff)
+    borrow = br
+    i += 1
+  }
+  while i < m {
+    let (diff, br) = a[i].sub_borrow(0, borrow)
+    out.push(diff)
+    borrow = br
+    i += 1
+  }
+  out
+}
+
+/// Multiplies `a` by a single unsigned word `w` and returns uncanonicalized limbs.
+fn mul_limb_word(a: List[Int], w: Int) -> List[Int] {
+  if a.is_empty() || w == 0 {
+    return []
+  }
+  if w == 1 {
+    return a
+  }
+  var out = List[Int].with_capacity(a.len() + 1)
+  var carry = 0
+  for ai in a {
+    let lo = ai.wrapping_mul(w)
+    let hi = ai.mul_hi_unsigned(w)
+    let (s, c) = lo.add_carry(carry, 0)
+    out.push(s)
+    carry = hi.wrapping_add(c)
+  }
+  if carry != 0 {
+    out.push(carry)
+  }
+  out
+}
+
+/// Multiplies two unsigned limb slices `a * b`.
+fn mul_limbs(a: List[Int], b: List[Int]) -> List[Int] {
+  if a.is_empty() || b.is_empty() {
+    return []
+  }
+  if b.len() == 1 {
+    return mul_limb_word(a, b[0])
+  }
+  if a.len() == 1 {
+    return mul_limb_word(b, a[0])
+  }
+  let m = a.len()
+  let n = b.len()
+  var out = List.filled(m + n, 0)
+  var i = 0
+  while i < m {
+    let ai = a[i]
+    if ai != 0 {
+      var carry = 0
+      var j = 0
+      while j < n {
+        let lo = ai.wrapping_mul(b[j])
+        let hi = ai.mul_hi_unsigned(b[j])
+        let (s1, c1) = out[i + j].add_carry(lo, 0)
+        let (s2, c2) = s1.add_carry(carry, 0)
+        out[i + j] = s2
+        carry = hi.wrapping_add(c1).wrapping_add(c2)
+        j += 1
+      }
+      out[i + n] = out[i + n].wrapping_add(carry)
+    }
+    i += 1
+  }
+  out
+}
+
+/// Shifts unsigned limbs left by `shift` bits (`shift >= 0`).
+fn lsh_limbs(a: List[Int], shift: Int) -> List[Int] {
+  if a.is_empty() || shift <= 0 {
+    return a
+  }
+  let word_shift = shift / 64
+  let bit_shift = shift % 64
+  var out = List[Int].with_capacity(a.len() + word_shift + 1)
+  var z = 0
+  while z < word_shift {
+    out.push(0)
+    z += 1
+  }
+  if bit_shift == 0 {
+    for w in a {
+      out.push(w)
+    }
+    return out
+  }
+  let comp = 64 - bit_shift
+  var carry = 0
+  for w in a {
+    let lo = w.wrapping_shl(bit_shift) | carry
+    carry = w.shr_logical(comp)
+    out.push(lo)
+  }
+  if carry != 0 {
+    out.push(carry)
+  }
+  out
+}
+
+/// Shifts unsigned limbs right by `shift` bits (`shift >= 0`).
+fn rsh_limbs(a: List[Int], shift: Int) -> List[Int] {
+  if a.is_empty() || shift <= 0 {
+    return a
+  }
+  let word_shift = shift / 64
+  if word_shift >= a.len() {
+    return []
+  }
+  let bit_shift = shift % 64
+  if bit_shift == 0 {
+    return a[word_shift..a.len()]
+  }
+  let comp = 64 - bit_shift
+  let rem_len = a.len() - word_shift
+  var out = List[Int].with_capacity(rem_len)
+  var i = 0
+  while i < rem_len - 1 {
+    let cur = a[word_shift + i]
+    let nxt = a[word_shift + i + 1]
+    out.push(cur.shr_logical(bit_shift) | nxt.wrapping_shl(comp))
+    i += 1
+  }
+  let top = a[a.len() - 1].shr_logical(bit_shift)
+  if top != 0 {
+    out.push(top)
+  }
+  out
+}
+
+/// Divides unsigned `u` by non-zero single word `d`, returning `(quo_limbs, rem_word)`.
+fn div_limb_word(u: List[Int], d: Int) -> (List[Int], Int) {
+  var q = List.filled(u.len(), 0)
+  var rem = 0
+  var i = u.len()
+  while i > 0 {
+    i -= 1
+    (q[i], rem) = rem.div_wide_unsigned(u[i], d)
+  }
+  (q, rem)
+}
+
+/// Divides canonical unsigned limbs `u` by non-zero canonical unsigned limbs `v`
+/// using Knuth's Algorithm D in base 2^64.
+fn div_limbs(u: List[Int], v: List[Int]) -> (List[Int], List[Int]) {
+  if v.is_empty() {
+    fault("internal error: div_limbs called with zero divisor")
+  }
+  match cmp_limbs(u, v) {
+    Ordering.Less => return ([], u)
+    Ordering.Equal => return ([1], [])
+    Ordering.Greater => ()
+  }
+  if v.len() == 1 {
+    let (q, rem) = div_limb_word(u, v[0])
+    let rem_limbs = if rem == 0 { [] } else { [rem] }
+    return (q, rem_limbs)
+  }
+
+  let n = v.len()
+  let m = u.len() - n
+  let shift = word_leading_zeros(v[n - 1])
+  let vn = if shift == 0 { v } else { lsh_limbs(v, shift) }
+  var un = if shift == 0 { u[0..u.len()] } else { lsh_limbs(u, shift) }
+  while un.len() <= u.len() {
+    un.push(0)
+  }
+
+  let vn1 = vn[n - 1]
+  let vn2 = vn[n - 2]
+  var q = List.filled(m + 1, 0)
+
+  var j = m
+  while true {
+    let u2 = un[j + n]
+    let u1 = un[j + n - 1]
+    let u0 = un[j + n - 2]
+
+    var qhat = -1
+    var rhat = 0
+    var rhat_ov = false
+
+    if u2 == vn1 {
+      let (r_sum, ov) = u1.add_carry(vn1, 0)
+      rhat = r_sum
+      rhat_ov = ov != 0
+    } else {
+      (qhat, rhat) = u2.div_wide_unsigned(u1, vn1)
+    }
+
+    while !rhat_ov {
+      let qhi = qhat.mul_hi_unsigned(vn2)
+      let qlo = qhat.wrapping_mul(vn2)
+      let too_big = rhat.lt_unsigned(qhi) || (rhat == qhi && u0.lt_unsigned(qlo))
+      if !too_big {
+        break
+      }
+      qhat = qhat.wrapping_sub(1)
+      let (r_next, ov) = rhat.add_carry(vn1, 0)
+      rhat = r_next
+      if ov != 0 {
+        rhat_ov = true
+      }
+    }
+
+    // Multiply qhat * vn[0..n-1] and subtract from un[j..j+n].
+    var mul_carry = 0
+    var borrow = 0
+    var i = 0
+    while i < n {
+      let p_lo = qhat.wrapping_mul(vn[i])
+      let p_hi = qhat.mul_hi_unsigned(vn[i])
+      let (prod_lo, c1) = p_lo.add_carry(mul_carry, 0)
+      mul_carry = p_hi.wrapping_add(c1)
+      (un[j + i], borrow) = un[j + i].sub_borrow(prod_lo, borrow)
+      i += 1
+    }
+    let (top_diff, final_borrow) = un[j + n].sub_borrow(mul_carry, borrow)
+    un[j + n] = top_diff
+
+    if final_borrow != 0 {
+      qhat = qhat.wrapping_sub(1)
+      var c = 0
+      var k = 0
+      while k < n {
+        (un[j + k], c) = un[j + k].add_carry(vn[k], c)
+        k += 1
+      }
+      un[j + n] = un[j + n].wrapping_add(c)
+    }
+
+    q[j] = qhat
+    if j == 0 {
+      break
+    }
+    j -= 1
+  }
+
+  let rem_unnorm = un[0..n]
+  let rem = if shift == 0 { rem_unnorm } else { rsh_limbs(rem_unnorm, shift) }
+  (q, rem)
+}
+
+/// Checks if an ASCII byte is a decimal digit `'0'..'9'`.
+fn is_ascii_digit(b: UInt8) -> Bool {
+  b >= UInt8('0') && b <= UInt8('9')
+}
+
+/// Writes an unsigned non-negative 64-bit value `x` (`0 <= x < 10^19`) to `bb`.
+fn write_uint64_decimal(var bb: BytesBuilder, x: Int) {
+  if x == 0 {
+    bb.write_byte(UInt8('0'))
+    return ()
+  }
+  var buf = List[UInt8].with_capacity(20)
+  var v = x
+  while v != 0 {
+    let (q, r) = 0.div_wide_unsigned(v, 10)
+    buf.push(UInt8(Int(UInt8('0')) + r))
+    v = q
+  }
+  var i = buf.len()
+  while i > 0 {
+    i -= 1
+    bb.write_byte(buf[i])
+  }
+}
+
+/// Writes an unsigned value `< 10^18` as 18 zero-padded decimal digits into `bb`.
+fn write_18_digits(var bb: BytesBuilder, chunk: Int) {
+  var digits = List.filled(18, UInt8('0'))
+  var v = chunk
+  var i = 18
+  while i > 0 {
+    i -= 1
+    let d = v % 10
+    v /= 10
+    digits[i] = UInt8(Int(UInt8('0')) + d)
+  }
+  for b in digits {
+    bb.write_byte(b)
+  }
+}
+
+/// Creates a `BigInt` from a signed 64-bit `Int`.
+pub fn big_from_int(n: Int) -> BigInt {
+  if n == 0 {
+    return big_zero()
+  }
+  if n < 0 {
+    return BigInt{sign_neg: true, limbs: [0.wrapping_sub(n)]}
+  }
+  BigInt{sign_neg: false, limbs: [n]}
+}
+
+/// Creates a non-negative `BigInt` interpreting `u`'s 64 bits as an unsigned integer.
+pub fn big_from_uint64_bits(u: Int) -> BigInt {
+  if u == 0 {
+    return big_zero()
+  }
+  BigInt{sign_neg: false, limbs: [u]}
+}
+
+/// Parses an integer in base 10 with optional leading `+`/`-`.
+pub fn big_from_str(s: Str) -> BigInt ! DecimalErr {
+  big_from_str_with_underscores(s, false)
+}
+
+/// Parses a base-10 integer, optionally permitting interior digit-separator underscores `_`.
+pub fn big_from_str_with_underscores(s: Str, allow_underscores: Bool) -> BigInt ! DecimalErr {
+  let bytes = s.bytes()
+  let total = bytes.len()
+  if total == 0 {
+    return Err(DecimalErr.InvalidSyntax(msg: "empty integer string"))
+  }
+
+  var idx = 0
+  var neg = false
+  if bytes[0] == UInt8('-') {
+    neg = true
+    idx = 1
+  } else if bytes[0] == UInt8('+') {
+    idx = 1
+  }
+
+  if idx >= total {
+    return Err(DecimalErr.InvalidSyntax(msg: "sign with no digits"))
+  }
+
+  let pow18 = 1000000000000000000
+  var acc = big_zero()
+  var chunk = 0
+  var chunk_mul = 1
+  var saw_digit = false
+  var prev_underscore = false
+
+  while idx < total {
+    let b = bytes[idx]
+    if b == UInt8('_') {
+      if !allow_underscores || !saw_digit || prev_underscore || idx + 1 == total {
+        return Err(DecimalErr.InvalidSyntax(msg: "invalid underscore in integer"))
+      }
+      prev_underscore = true
+      idx += 1
+      continue
+    }
+    if !is_ascii_digit(b) {
+      return Err(DecimalErr.InvalidSyntax(msg: "unexpected character in integer"))
+    }
+    prev_underscore = false
+    saw_digit = true
+    let d = Int(b) - Int(UInt8('0'))
+    chunk = chunk * 10 + d
+    chunk_mul *= 10
+    if chunk_mul == pow18 {
+      let scaled = mul_limb_word(acc.limbs, pow18)
+      let added = add_limb_word(scaled, chunk)
+      acc = big_canon(false, added)
+      chunk = 0
+      chunk_mul = 1
+    }
+    idx += 1
+  }
+
+  if !saw_digit {
+    return Err(DecimalErr.InvalidSyntax(msg: "no digits found"))
+  }
+
+  if chunk_mul > 1 {
+    let scaled = mul_limb_word(acc.limbs, chunk_mul)
+    let added = add_limb_word(scaled, chunk)
+    acc = big_canon(false, added)
+  }
+
+  if acc.is_zero() {
+    return big_zero()
+  }
+  BigInt{sign_neg: neg, limbs: acc.limbs}
+}
+
+/// Parses a big-endian unsigned magnitude byte slice into a non-negative `BigInt`.
+pub fn big_from_bytes_be(b: Bytes) -> BigInt {
+  var first = 0
+  while first < b.len() && b[first] == UInt8(0) {
+    first += 1
+  }
+  if first == b.len() {
+    return big_zero()
+  }
+  let n = b.len() - first
+  let num_limbs = (n + 7) / 8
+  var limbs = List.filled(num_limbs, 0)
+  var limb_idx = 0
+  var pos = b.len()
+  while pos > first {
+    var word = 0
+    var shift = 0
+    while shift < 64 && pos > first {
+      pos -= 1
+      word = word | Int(b[pos]).wrapping_shl(shift)
+      shift += 8
+    }
+    limbs[limb_idx] = word
+    limb_idx += 1
+  }
+  big_canon(false, limbs)
+}
+
+/// Computes `10^n` for `n >= 0`.
+pub fn big_pow10(n: Int) -> BigInt ! DecimalErr {
+  big_ten().pow_int(n)
+}
+
+/// Encodes the magnitude of `self` (`|self|`) as big-endian unsigned bytes (empty for `0`).
+pub fn (self: BigInt) abs_bytes_be() -> Bytes {
+  if self.limbs.is_empty() {
+    return b""
+  }
+  let n = self.limbs.len()
+  let top = self.limbs[n - 1]
+  let top_bytes = (word_bit_len(top) + 7) / 8
+  var out = BytesBuilder.with_capacity((n - 1) * 8 + top_bytes)
+
+  var s = (top_bytes - 1) * 8
+  while s >= 0 {
+    out.write_byte(UInt8(top.shr_logical(s) & 0xFF))
+    s -= 8
+  }
+  var i = n - 1
+  while i > 0 {
+    i -= 1
+    let w = self.limbs[i]
+    var k = 56
+    while k >= 0 {
+      out.write_byte(UInt8(w.shr_logical(k) & 0xFF))
+      k -= 8
+    }
+  }
+  out.freeze()
+}
+
+/// Returns `-1` if `self < 0`, `0` if `self == 0`, `+1` if `self > 0`.
+pub fn (self: BigInt) sign() -> Int {
+  if self.limbs.is_empty() {
+    return 0
+  }
+  if self.sign_neg { -1 } else { 1 }
+}
+
+/// Returns `true` if `self == 0`.
+pub fn (self: BigInt) is_zero() -> Bool {
+  self.limbs.is_empty()
+}
+
+/// Returns `true` if `self` is even (`(self & 1) == 0`).
+pub fn (self: BigInt) is_even() -> Bool {
+  if self.limbs.is_empty() {
+    return true
+  }
+  (self.limbs[0] & 1) == 0
+}
+
+/// Returns the number of bits in `|self|` (`0` for `0`).
+pub fn (self: BigInt) bit_len() -> Int {
+  if self.limbs.is_empty() {
+    return 0
+  }
+  let n = self.limbs.len()
+  (n - 1) * 64 + word_bit_len(self.limbs[n - 1])
+}
+
+/// Returns bit `i` (`0` or `1`) of `|self|` (`i >= 0`).
+pub fn (self: BigInt) abs_bit(i: Int) -> Int {
+  if i < 0 {
+    return 0
+  }
+  let w = i / 64
+  if w >= self.limbs.len() {
+    return 0
+  }
+  let b = i % 64
+  self.limbs[w].shr_logical(b) & 1
+}
+
+/// Returns `|self|`.
+pub fn (self: BigInt) abs() -> BigInt {
+  if !self.sign_neg {
+    return self
+  }
+  BigInt{sign_neg: false, limbs: self.limbs}
+}
+
+/// Returns `-self`.
+pub fn (self: BigInt) neg() -> BigInt {
+  if self.limbs.is_empty() {
+    return self
+  }
+  BigInt{sign_neg: !self.sign_neg, limbs: self.limbs}
+}
+
+/// Compares `self` and `other`.
+pub fn (self: BigInt) cmp(other: BigInt) -> Ordering {
+  if self.sign_neg != other.sign_neg {
+    if self.sign_neg { Ordering.Less } else { Ordering.Greater }
+  } else if self.sign_neg {
+    cmp_limbs(other.limbs, self.limbs)
+  } else {
+    cmp_limbs(self.limbs, other.limbs)
+  }
+}
+
+/// Returns `true` if `self < other`.
+pub fn (self: BigInt) lt(other: BigInt) -> Bool { self.cmp(other) == Ordering.Less }
+
+/// Returns `true` if `self <= other`.
+pub fn (self: BigInt) le(other: BigInt) -> Bool { self.cmp(other) != Ordering.Greater }
+
+/// Returns `true` if `self > other`.
+pub fn (self: BigInt) gt(other: BigInt) -> Bool { self.cmp(other) == Ordering.Greater }
+
+/// Returns `true` if `self >= other`.
+pub fn (self: BigInt) ge(other: BigInt) -> Bool { self.cmp(other) != Ordering.Less }
+
+/// Compares `|self|` and `|other|`.
+pub fn (self: BigInt) cmp_abs(other: BigInt) -> Ordering {
+  cmp_limbs(self.limbs, other.limbs)
+}
+
+/// Returns `self + other`.
+pub fn (self: BigInt) add(other: BigInt) -> BigInt {
+  if self.limbs.is_empty() {
+    return other
+  }
+  if other.limbs.is_empty() {
+    return self
+  }
+  if self.sign_neg == other.sign_neg {
+    return big_canon(self.sign_neg, add_limbs(self.limbs, other.limbs))
+  }
+  match cmp_limbs(self.limbs, other.limbs) {
+    Ordering.Equal => big_zero()
+    Ordering.Greater => big_canon(self.sign_neg, sub_limbs_ge(self.limbs, other.limbs))
+    Ordering.Less => big_canon(other.sign_neg, sub_limbs_ge(other.limbs, self.limbs))
+  }
+}
+
+/// Returns `self - other`.
+pub fn (self: BigInt) sub(other: BigInt) -> BigInt {
+  self.add(other.neg())
+}
+
+/// Returns `self * other`.
+pub fn (self: BigInt) mul(other: BigInt) -> BigInt {
+  if self.limbs.is_empty() || other.limbs.is_empty() {
+    return big_zero()
+  }
+  let neg = self.sign_neg != other.sign_neg
+  big_canon(neg, mul_limbs(self.limbs, other.limbs))
+}
+
+/// Truncated division returning `(quo, rem)` such that `self == quo * other + rem`
+/// and `rem` has the sign of `self` (or is zero), matching Go `big.Int.QuoRem`.
+pub fn (self: BigInt) quo_rem(other: BigInt) -> (BigInt, BigInt) ! DecimalErr {
+  if other.limbs.is_empty() {
+    return Err(DecimalErr.DivisionByZero)
+  }
+  let (q_limbs, r_limbs) = div_limbs(self.limbs, other.limbs)
+  let q = big_canon(self.sign_neg != other.sign_neg, q_limbs)
+  let r = big_canon(self.sign_neg, r_limbs)
+  (q, r)
+}
+
+/// Truncated quotient `self / other`.
+pub fn (self: BigInt) quo(other: BigInt) -> BigInt ! DecimalErr {
+  let (q, _) = self.quo_rem(other)?
+  q
+}
+
+/// Truncated remainder `self % other`.
+pub fn (self: BigInt) rem(other: BigInt) -> BigInt ! DecimalErr {
+  let (_, r) = self.quo_rem(other)?
+  r
+}
+
+/// Shifts `self` left by `shift` bits (`shift >= 0`, preserving sign).
+pub fn (self: BigInt) lsh(shift: Int) -> BigInt {
+  if self.limbs.is_empty() || shift <= 0 {
+    return self
+  }
+  big_canon(self.sign_neg, lsh_limbs(self.limbs, shift))
+}
+
+/// Right-shifts `|self|` by `shift` bits (`shift >= 0`), preserving sign when non-zero.
+pub fn (self: BigInt) rsh(shift: Int) -> BigInt {
+  if self.limbs.is_empty() || shift <= 0 {
+    return self
+  }
+  big_canon(self.sign_neg, rsh_limbs(self.limbs, shift))
+}
+
+/// Raises `self` to a non-negative integer exponent `exp` (`exp >= 0`).
+pub fn (self: BigInt) pow_int(exp: Int) -> BigInt ! DecimalErr {
+  if exp < 0 {
+    return Err(DecimalErr.DomainError(msg: "BigInt.pow_int requires non-negative exponent"))
+  }
+  if exp == 0 {
+    return big_one()
+  }
+  if self.limbs.is_empty() {
+    return big_zero()
+  }
+  var base = self
+  var e = exp
+  var res = big_one()
+  while e > 0 {
+    if (e & 1) == 1 {
+      res = res.mul(base)
+    }
+    e /= 2
+    if e > 0 {
+      base = base.mul(base)
+    }
+  }
+  res
+}
+
+/// Returns the integer square root `floor(sqrt(self))` for `self >= 0`.
+pub fn (self: BigInt) sqrt() -> BigInt ! DecimalErr {
+  if self.sign_neg {
+    return Err(DecimalErr.DomainError(msg: "square root of negative integer"))
+  }
+  if self.limbs.is_empty() {
+    return big_zero()
+  }
+  if self == big_one() {
+    return big_one()
+  }
+  let bits = self.bit_len()
+  var x = big_one().lsh((bits + 1) / 2)
+  while true {
+    let (q, _) = self.quo_rem(x)?
+    let next = x.add(q).rsh(1)
+    if next.ge(x) {
+      return x
+    }
+    x = next
+  }
+  x
+}
+
+/// Converts `self` to signed 64-bit `Int`, returning an error on overflow.
+pub fn (self: BigInt) to_int() -> Int ! DecimalErr {
+  if self.limbs.is_empty() {
+    return 0
+  }
+  if self.limbs.len() > 1 {
+    return Err(DecimalErr.Overflow(msg: "BigInt exceeds 64-bit Int"))
+  }
+  let w = self.limbs[0]
+  if !self.sign_neg {
+    if w < 0 {
+      return Err(DecimalErr.Overflow(msg: "BigInt exceeds Int.max"))
+    }
+    return w
+  }
+  if w == Int.min {
+    return Int.min
+  }
+  if w < 0 {
+    return Err(DecimalErr.Overflow(msg: "BigInt below Int.min"))
+  }
+  0 - w
+}
+
+/// Converts non-negative `self` into an unsigned 64-bit bit pattern stored in `Int`.
+pub fn (self: BigInt) to_uint64_bits() -> Int ! DecimalErr {
+  if self.sign_neg {
+    return Err(DecimalErr.Overflow(msg: "negative BigInt cannot convert to UInt64"))
+  }
+  if self.limbs.len() > 1 {
+    return Err(DecimalErr.Overflow(msg: "BigInt exceeds UInt64"))
+  }
+  if self.limbs.is_empty() {
+    return 0
+  }
+  self.limbs[0]
+}
+
+/// Converts `self` to a base-10 string.
+pub fn (self: BigInt) to_str() -> Str {
+  if self.limbs.is_empty() {
+    return "0"
+  }
+  let pow18 = 1000000000000000000
+  var mag = self.limbs
+  var chunks = List[Int].with_capacity((self.limbs.len() * 20) / 18 + 1)
+  while mag.len() > 1 || (mag.len() == 1 && !mag[0].lt_unsigned(pow18)) {
+    let (q, rem) = div_limb_word(mag, pow18)
+    chunks.push(rem)
+    mag = big_canon(false, q).limbs
+  }
+  let top = if mag.is_empty() { 0 } else { mag[0] }
+  var bb = BytesBuilder.new()
+  if self.sign_neg {
+    bb.write_byte(UInt8('-'))
+  }
+  write_uint64_decimal(bb, top)
+  var i = chunks.len()
+  while i > 0 {
+    i -= 1
+    write_18_digits(bb, chunks[i])
+  }
+  bb.freeze().to_str() ?? "0"
+}
+
+/// Returns the decimal string representation (`Display`).
+pub fn (self: BigInt) display() -> Str { self.to_str() }

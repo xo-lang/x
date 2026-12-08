@@ -1,0 +1,303 @@
+// TOML 1.0 encoder reproducing BurntSushi/toml formatting and ordering.
+
+use std/json
+
+/// Encodes `TomlValue`, table maps, or `Json` values into canonical TOML 1.0 text.
+pub struct Encoder {
+  pub indent: Str = "  "
+}
+
+struct EncodeWriter {
+  indent: Str
+  has_written: Bool = false
+  sb: StrBuilder
+}
+
+/// Creates a default `Encoder` with two-space indentation.
+pub fn new_encoder(indent: Str = "  ") -> Encoder {
+  Encoder{indent: indent}
+}
+
+/// Encodes a `TomlValue.Table` into a TOML 1.0 string.
+pub fn (enc: Encoder) encode(v: TomlValue) -> Str ! TomlErr {
+  if let TomlValue.Table(entries) = v {
+    return enc.encode_table(entries)
+  }
+  Err(TomlErr.Encode("toml: top-level values must be tables"))
+}
+
+/// Encodes a `Map[Str, TomlValue]` as a top-level TOML 1.0 document.
+pub fn (enc: Encoder) encode_table(m: Map[Str, TomlValue]) -> Str ! TomlErr {
+  var w = EncodeWriter{indent: enc.indent, sb: StrBuilder.new()}
+  w.write_table_body(Key([]), m, inline: false)
+  w.sb.freeze()
+}
+
+/// Encodes any `Json` value `v` (via `json.to_value`) into a TOML 1.0 document.
+pub fn (enc: Encoder) encode_json[T: Json](v: T) -> Str ! TomlErr {
+  let tv = from_json_value(json.to_value[T](v))?
+  enc.encode(tv)
+}
+
+/// Marshals a `TomlValue.Table` into UTF-8 `Bytes`.
+pub fn (enc: Encoder) marshal(v: TomlValue) -> Bytes ! TomlErr {
+  let s = enc.encode(v)?
+  s.bytes().clone()
+}
+
+/// Convenience function encoding a `TomlValue` using default settings.
+pub fn marshal(v: TomlValue) -> Bytes ! TomlErr {
+  Encoder{}.marshal(v)
+}
+
+/// Converts a `json.Value` to a `TomlValue` for TOML encoding.
+///
+/// Null object fields are skipped, while null elements inside arrays return an
+/// encoding error. Non-empty arrays whose elements are all objects convert to
+/// `TomlValue.ArrayOfTables`.
+pub fn from_json_value(v: json.Value) -> TomlValue ! TomlErr {
+  match v {
+    Null => Err(TomlErr.Encode("toml: top-level values must be tables"))
+    Bool(b) => TomlValue.Bool(b)
+    Int(n) => TomlValue.Int(n)
+    Num(f) => TomlValue.Float(f)
+    Str(s) | Trusted(_, s) => TomlValue.Str(s)
+    List(items) => {
+      var elems: List[TomlValue] = List.with_capacity(items.len())
+      var all_tables = !items.is_empty()
+      for item in items {
+        if item is json.Value.Null {
+          return Err(TomlErr.Encode("toml: cannot encode array with nil element"))
+        }
+        let tv = from_json_value(item)?
+        if !(tv is TomlValue.Table(_)) {
+          all_tables = false
+        }
+        elems.push(tv)
+      }
+      if all_tables {
+        var tables: List[Map[Str, TomlValue]] = List.with_capacity(elems.len())
+        for elem in elems {
+          if let TomlValue.Table(m) = elem {
+            tables.push(m)
+          }
+        }
+        return TomlValue.ArrayOfTables(items: tables)
+      }
+      TomlValue.Array(items: elems)
+    }
+    Object(fields) => {
+      var m: Map[Str, TomlValue] = {}
+      for (k, fv) in fields {
+        if fv is json.Value.Null {
+          continue
+        }
+        m.put(k, from_json_value(fv)?)
+      }
+      TomlValue.Table(entries: m)
+    }
+  }
+}
+
+fn (var w: EncodeWriter) write(s: Str) {
+  w.sb.write(s)
+  w.has_written = true
+}
+
+fn (var w: EncodeWriter) newline() {
+  if w.has_written {
+    w.write("\n")
+  }
+}
+
+fn (w: EncodeWriter) indent_str(key: Key) -> Str {
+  if key.len() <= 1 {
+    return ""
+  }
+  w.indent.repeat(key.len() - 1)
+}
+
+fn (var w: EncodeWriter) encode_entry(key: Key, val: TomlValue) {
+  match val {
+    Table(entries) => w.write_header_table(key, entries)
+    ArrayOfTables(items) => {
+      if items.is_empty() {
+        w.write_key_value(key, TomlValue.Array(items: []), inline: false)
+      } else {
+        w.write_array_of_tables(key, items)
+      }
+    }
+    Array(items) => {
+      if is_table_array(items) {
+        w.write_array_of_tables(key, extract_tables(items))
+      } else {
+        w.write_key_value(key, val, inline: false)
+      }
+    }
+    Bool(_) | Int(_) | Float(_) | Str(_) | DateTime(_) => w.write_key_value(key, val, inline: false)
+  }
+}
+
+fn (var w: EncodeWriter) write_header_table(key: Key, entries: Map[Str, TomlValue]) {
+  if key.len() == 1 {
+    w.newline()
+  }
+  if !key.is_empty() {
+    w.write("${w.indent_str(key)}[${key}]\n")
+  }
+  w.write_table_body(key, entries, inline: false)
+}
+
+fn (var w: EncodeWriter) write_array_of_tables(key: Key, items: List[Map[Str, TomlValue]]) {
+  for tbl in items {
+    w.newline()
+    w.write("${w.indent_str(key)}[[${key}]]\n")
+    w.write_table_body(key, tbl, inline: false)
+  }
+}
+
+fn (var w: EncodeWriter) write_table_body(key: Key, entries: Map[Str, TomlValue], inline: Bool) {
+  var direct: List[Str] = []
+  var sub: List[Str] = []
+  for (k, v) in entries {
+    if is_sub_table_value(v) {
+      sub.push(k)
+    } else {
+      direct.push(k)
+    }
+  }
+  direct.sort_in_place()
+  sub.sort_in_place()
+
+  if inline {
+    w.write("{")
+    let has_sub = !sub.is_empty()
+    for (i, k) in direct.indexed() {
+      let v = entries.get_or_fault(k, "key came from map")
+      w.write_key_value(Key([k]), v, inline: true)
+      if has_sub || i != direct.len() - 1 {
+        w.write(", ")
+      }
+    }
+    for (i, k) in sub.indexed() {
+      let v = entries.get_or_fault(k, "key came from map")
+      w.write_key_value(Key([k]), v, inline: true)
+      if i != sub.len() - 1 {
+        w.write(", ")
+      }
+    }
+    w.write("}")
+    return ()
+  }
+
+  for k in direct {
+    let v = entries.get_or_fault(k, "key came from map")
+    w.encode_entry(key.add(k), v)
+  }
+  for k in sub {
+    let v = entries.get_or_fault(k, "key came from map")
+    w.encode_entry(key.add(k), v)
+  }
+}
+
+fn (var w: EncodeWriter) write_key_value(key: Key, val: TomlValue, inline: Bool) {
+  if key.is_empty() {
+    w.write_element(val)
+    return ()
+  }
+  w.write("${w.indent_str(key)}${key.maybe_quoted(key.len() - 1)} = ")
+  w.write_element(val)
+  if !inline {
+    w.newline()
+  }
+}
+
+fn (var w: EncodeWriter) write_element(val: TomlValue) {
+  match val {
+    Bool(b) => w.write(if b { "true" } else { "false" })
+    Int(n) => w.write("${n}")
+    Float(f) => w.write(format_toml_float(f))
+    Str(s) => w.write("\"" + dbl_quoted_escape(s) + "\"")
+    DateTime(dt) => w.write(dt.display())
+    Array(items) => {
+      w.write("[")
+      for (i, item) in items.indexed() {
+        w.write_element(item)
+        if i != items.len() - 1 {
+          w.write(", ")
+        }
+      }
+      w.write("]")
+    }
+    Table(entries) => w.write_table_body(Key([]), entries, inline: true)
+    ArrayOfTables(items) => {
+      w.write("[")
+      for (i, tbl) in items.indexed() {
+        w.write_table_body(Key([]), tbl, inline: true)
+        if i != items.len() - 1 {
+          w.write(", ")
+        }
+      }
+      w.write("]")
+    }
+  }
+}
+
+fn is_sub_table_value(v: TomlValue) -> Bool {
+  match v {
+    Table(_) => true
+    ArrayOfTables(items) => !items.is_empty()
+    Array(items) => is_table_array(items)
+    Bool(_) | Int(_) | Float(_) | Str(_) | DateTime(_) => false
+  }
+}
+
+fn is_table_array(items: List[TomlValue]) -> Bool {
+  if items.is_empty() {
+    return false
+  }
+  for item in items {
+    if !(item is TomlValue.Table(_)) {
+      return false
+    }
+  }
+  true
+}
+
+fn extract_tables(items: List[TomlValue]) -> List[Map[Str, TomlValue]] {
+  var out: List[Map[Str, TomlValue]] = List.with_capacity(items.len())
+  for item in items {
+    if let TomlValue.Table(m) = item {
+      out.push(m)
+    }
+  }
+  out
+}
+
+/// Formats a `Float` using TOML 1.0 rules (`.0` suffix for whole finite numbers,
+/// `inf`, `-inf`, `nan`, `-nan`).
+pub fn format_toml_float(f: Float) -> Str {
+  if f.is_nan() {
+    if f.signbit() {
+      return "-nan"
+    }
+    return "nan"
+  }
+  if f.is_inf() {
+    if f.signbit() {
+      return "-inf"
+    }
+    return "inf"
+  }
+  float_add_decimal(f.to_general(-1))
+}
+
+fn float_add_decimal(s: Str) -> Str {
+  let b = s.bytes()
+  for c in b {
+    if c == 0x65 || c == 0x45 || c == 0x2e {
+      return s
+    }
+  }
+  s + ".0"
+}

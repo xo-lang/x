@@ -1,0 +1,32 @@
+// Compact rune-to-index conversion helpers (skipping UTF-16 surrogate code points).
+
+const RUNE_SKIP_START: Int = 0xD800
+const RUNE_SKIP_END: Int = 0xDFFF + 1
+const RUNE_MAX_CODE: Int = 0x110000
+
+fn string_to_index(text: Str) -> List[Int] {
+  let runes = text.runes()
+  var indexes: List[Int] = List.with_capacity(runes.len())
+  for r in runes {
+    let cp = Int(r)
+    if cp < RUNE_SKIP_END {
+      indexes.push(cp)
+    } else {
+      indexes.push(cp - (RUNE_SKIP_END - RUNE_SKIP_START))
+    }
+  }
+  indexes
+}
+
+fn indexes_to_string(indexes: List[Int]) -> Str {
+  var b = BytesBuilder.with_capacity(indexes.len() * 3)
+  for idx in indexes {
+    let cp = if idx < RUNE_SKIP_START {
+      idx
+    } else {
+      idx + (RUNE_SKIP_END - RUNE_SKIP_START)
+    }
+    b.write_rune(Rune.try(cp) ?? fault("invalid rune index ${idx}"))
+  }
+  b.freeze().to_str() ?? ""
+}

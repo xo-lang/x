@@ -1,0 +1,252 @@
+/// Hierarchical CLI `Command` tree with flag parsing, subcommand routing, help, and reset.
+
+/// Declarative subcommand node combining a flag set, usage documentation, subcommands, and execution handler.
+pub struct Command[fx: Effects] {
+  /// Name used for subcommand matching and help rendering. Required.
+  pub name: Str
+  /// Single-line synopsis describing command syntax (`cmd [FLAGS] <ARG>`).
+  pub usage: Str = ""
+  /// One-line summary printed alongside the subcommand name in a parent's SUBCOMMANDS section.
+  pub short_help: Str = ""
+  /// Multi-line prose overview rendered in its own section of the command help output.
+  pub long_help: Str = ""
+  /// Flag collection parsed by this command (defaults to an empty `FlagSet` on first `parse`).
+  pub flags: Flags? = None
+  /// Subcommands reachable under this command (matched case-insensitively on first post-flag arg).
+  pub subcommands: List[Command[fx]] = []
+  /// Handler invoked by `run` / `parse_and_run` when this command is selected as the terminal command.
+  pub exec: (fn(Flags, List[Str]) -> () ! FfErr uses fx)? = None
+
+  is_parsed_cmd: Bool = false
+  selected_here: Bool = false
+  selected_path: List[Int] = []
+  parent_name: Str? = None
+  cmd_args: List[Str] = []
+}
+
+/// Constructs a pure `Command[()]` node.
+pub fn command(
+  name: Str,
+  usage: Str = "",
+  short_help: Str = "",
+  long_help: Str = "",
+  flags: Flags? = None,
+  subcommands: List[Command[()]] = [],
+  exec: (fn(Flags, List[Str]) -> () ! FfErr)? = None,
+) -> Command[()] {
+  Command[()]{
+    name: name,
+    usage: usage,
+    short_help: short_help,
+    long_help: long_help,
+    flags: flags,
+    subcommands: subcommands,
+    exec: exec,
+  }
+}
+
+/// Constructs an effect-parameterized `Command[fx]` node whose `exec` callbacks may perform `fx`.
+pub fn command_fx[fx: Effects](
+  name: Str,
+  usage: Str = "",
+  short_help: Str = "",
+  long_help: Str = "",
+  flags: Flags? = None,
+  subcommands: List[Command[fx]] = [],
+  exec: (fn(Flags, List[Str]) -> () ! FfErr uses fx)? = None,
+) -> Command[fx] {
+  Command[fx]{
+    name: name,
+    usage: usage,
+    short_help: short_help,
+    long_help: long_help,
+    flags: flags,
+    subcommands: subcommands,
+    exec: exec,
+  }
+}
+
+fn with_command_err_context(name: Str, err: FfErr) -> FfErr {
+  match err {
+    FfErr.Help(ctx) => {
+      if ctx == "" {
+        FfErr.Help(name)
+      } else {
+        FfErr.Help("${name}: ${ctx}")
+      }
+    }
+    FfErr.AlreadyParsed(ctx) => {
+      if ctx == "" {
+        FfErr.AlreadyParsed(name)
+      } else {
+        FfErr.AlreadyParsed("${name}: ${ctx}")
+      }
+    }
+    FfErr.DuplicateFlag(_, _, _) | FfErr.AmbiguousFlag(_) | FfErr.NotParsed | FfErr.UnknownFlag(_) | FfErr.NoExec(_) | FfErr.InvalidFlagConfig(_) | FfErr.FlagValueErr(_, _) | FfErr.InvalidLine(_) | FfErr.InvalidValue(_) | FfErr.MissingValue(_) | FfErr.ParseConfigErr(_) | FfErr.FsErr(_) | FfErr.JsonErr(_) | FfErr.Unsupported(_) => err
+  }
+}
+
+/// Parses CLI `args` and `options` recursively through `cmd` and matching subcommands.
+pub fn (var cmd: Command[fx]) parse(args: List[Str], options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read) {
+  if cmd.name == "" {
+    return Err(FfErr.InvalidFlagConfig("name is required"))
+  }
+  if cmd.is_parsed_cmd {
+    return Err(FfErr.AlreadyParsed(cmd.name))
+  }
+
+  var cur_flags = cmd.flags ?? new_flag_set(cmd.name)
+  let parse_res = parse_flags(cur_flags, args, options)
+  cmd.flags = Some(cur_flags)
+  match parse_res {
+    Ok(_) => ()
+    Err(err) => {
+      cmd.selected_here = true
+      cmd.selected_path = []
+      return Err(with_command_err_context(cmd.name, err))
+    }
+  }
+
+  cmd.is_parsed_cmd = true
+  cmd.cmd_args = cur_flags.get_args()
+
+  if cmd.cmd_args.len() > 0 {
+    let first = cmd.cmd_args[0]
+    var i = 0
+    while i < cmd.subcommands.len() {
+      if first.equal_fold(cmd.subcommands[i].name) {
+        if let Some(sub_fs_raw) = cmd.subcommands[i].flags {
+          var sub_fs = sub_fs_raw
+          if sub_fs.get_parent() is Some(_) {
+            sub_fs.replace_parent(Some(cur_flags))
+            cmd.subcommands[i].flags = Some(sub_fs)
+          }
+        }
+        cmd.subcommands[i].parent_name = Some(cmd.name)
+        let sub_args = cmd.cmd_args[1..cmd.cmd_args.len()]
+        let sub_res = cmd.subcommands[i].parse(sub_args, options)
+        // Propagate parent flag updates (e.g. root flags passed after subcommand) back up.
+        if let Some(sub_after) = cmd.subcommands[i].flags {
+          if let Some(updated_parent) = sub_after.get_parent() {
+            cmd.flags = Some(updated_parent)
+          }
+        }
+        cmd.selected_here = false
+        cmd.selected_path = [i] + cmd.subcommands[i].selected_path
+        sub_res?
+        return Ok(())
+      }
+      i += 1
+    }
+  }
+
+  cmd.selected_here = true
+  cmd.selected_path = []
+  Ok(())
+}
+
+/// Convenience variant of `Command.parse` that injects `env` and `files` capabilities automatically.
+pub fn (var cmd: Command[fx]) parse_with(args: List[Str], env: Env, files: Fs, options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read) {
+  let opts = [with_env(env), with_filesystem(files)] + options
+  cmd.parse(args, opts)
+}
+
+/// Returns the terminal `Command` selected during `parse`, or `None` if not yet selected.
+pub fn (cmd: Command[fx]) get_selected() -> Command[fx]? {
+  if !cmd.selected_here && cmd.selected_path.is_empty() {
+    return None
+  }
+  if cmd.selected_here || cmd.selected_path.is_empty() {
+    return Some(cmd)
+  }
+  let idx = cmd.selected_path[0]
+  if idx < 0 || idx >= cmd.subcommands.len() {
+    return None
+  }
+  cmd.subcommands[idx].get_selected()
+}
+
+/// Returns the immediate parent `Command` of the selected terminal command, or `None` at the root.
+pub fn (cmd: Command[fx]) get_selected_parent() -> Command[fx]? {
+  if cmd.selected_path.is_empty() {
+    return None
+  }
+  var cur = cmd
+  var i = 0
+  while i < cur.selected_path.len() - 1 {
+    let idx = cur.selected_path[i]
+    if idx < 0 || idx >= cur.subcommands.len() {
+      return None
+    }
+    cur = cur.subcommands[idx]
+    i += 1
+  }
+  Some(cur)
+}
+
+/// Returns the recorded parent command name set during subcommand traversal, if any.
+pub fn (cmd: Command[fx]) get_parent_name() -> Str? {
+  cmd.parent_name
+}
+
+/// Returns leftover positional args stored on `cmd`.
+pub fn (cmd: Command[fx]) get_args() -> List[Str] {
+  cmd.cmd_args
+}
+
+/// Executes the `exec` handler of the terminal selected command.
+pub fn (cmd: Command[fx]) run() -> () ! FfErr uses fx {
+  if !cmd.is_parsed_cmd {
+    return Err(FfErr.NotParsed)
+  }
+  let sel = cmd.get_selected() ?? return Err(FfErr.NotParsed)
+  if !sel.is_parsed_cmd {
+    return Err(FfErr.NotParsed)
+  }
+  let exec_fn = sel.exec ?? return Err(FfErr.NoExec(sel.name))
+  let fl = sel.flags ?? new_flag_set(sel.name)
+  exec_fn(fl, sel.cmd_args)
+}
+
+/// Calls `Command.parse` and, on success, `Command.run`.
+pub fn (var cmd: Command[fx]) parse_and_run(args: List[Str], options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read, fx) {
+  cmd.parse(args, options)?
+  cmd.run()
+}
+
+/// Calls `Command.parse_with` and, on success, `Command.run`.
+pub fn (var cmd: Command[fx]) parse_and_run_with(args: List[Str], env: Env, files: Fs, options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read, fx) {
+  cmd.parse_with(args, env, files, options)?
+  cmd.run()
+}
+
+/// Resets `cmd` and all subcommands recursively back to initial un-parsed state.
+pub fn (var cmd: Command[fx]) reset() -> () ! FfErr {
+  if let Some(fl_raw) = cmd.flags {
+    var fl = fl_raw
+    fl.reset()?
+    cmd.flags = Some(fl)
+  }
+  var i = 0
+  while i < cmd.subcommands.len() {
+    if let (Some(parent_fl), Some(sub_fs_raw)) = (cmd.flags, cmd.subcommands[i].flags) {
+      var sub_fs = sub_fs_raw
+      if sub_fs.get_parent() is Some(_) {
+        sub_fs.replace_parent(Some(parent_fl))
+        cmd.subcommands[i].flags = Some(sub_fs)
+      }
+    }
+    let res = cmd.subcommands[i].reset()
+    match res {
+      Ok(_) => ()
+      Err(err) => return Err(FfErr.FlagValueErr(flag_name: cmd.subcommands[i].name, msg: err.display()))
+    }
+    i += 1
+  }
+  cmd.is_parsed_cmd = false
+  cmd.selected_here = false
+  cmd.selected_path = []
+  cmd.parent_name = None
+  cmd.cmd_args = []
+  Ok(())
+}

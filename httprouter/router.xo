@@ -1,0 +1,284 @@
+// Radix-tree HTTP request router integrated with std/http, ported from
+// Julien Schmidt's httprouter (router.go).
+
+use std/http
+use std/task
+
+/// Handler function taking an `http.Request` and extracted `Params`.
+pub type Handle[fx: Effects] = fn(http.Request, Params) -> http.Response uses fx
+
+/// Standard `http.Request` handler with no explicit `Params` parameter.
+pub type HttpHandler[fx: Effects] = fn(http.Request) -> http.Response uses fx
+
+/// Fault recovery handler invoked when a route handler faults.
+pub type PanicHandler[fx: Effects] = fn(http.Request, Str) -> http.Response uses fx
+
+/// Request context key storing captured `Params` when using `Router.handler`.
+pub const PARAMS_KEY: http.Key[Params] = http.key[Params]("httprouter:params")
+
+/// Retrieves the `Params` attached to `req` via `Router.handler`, or `None`.
+pub fn params_from_request(req: http.Request) -> Params? { req.value(PARAMS_KEY) }
+
+/// Radix-tree HTTP request router supporting `:param` and `*catchall` routes,
+/// trailing-slash redirects, case-insensitive path fixing, automatic `OPTIONS`
+/// and `405 Method Not Allowed` responses, and `std/http` integration.
+pub struct Router[fx: Effects] {
+  trees: Map[Str, Tree[Handle[fx]]]
+  global_allowed: Str
+  /// Attaches the matched route pattern as `$matchedRoutePath` in `Params`
+  /// for routes registered while this flag is `true`.
+  pub save_matched_route_path: Bool
+  /// Automatically redirects to path with/without trailing slash when an exact
+  /// match is missing (`301` for GET, `308` otherwise). Enabled by default.
+  pub redirect_trailing_slash: Bool
+  /// Tries `clean_path` + case-insensitive lookup and redirects when no exact
+  /// match exists (`301` for GET, `308` otherwise). Enabled by default.
+  pub redirect_fixed_path: Bool
+  /// Automatically replies with `405 Method Not Allowed` and `Allow` header
+  /// when another HTTP method matches the path. Enabled by default.
+  pub handle_method_not_allowed: Bool
+  /// Automatically replies to `OPTIONS` requests with `Allow` header unless a
+  /// custom `OPTIONS` route matches. Enabled by default.
+  pub handle_options: Bool
+  /// Optional custom handler for automatic `OPTIONS` requests.
+  pub global_options: HttpHandler[fx]?
+  /// Optional custom handler when no route matches (`404`).
+  pub not_found: HttpHandler[fx]?
+  /// Optional custom handler for `405 Method Not Allowed`.
+  pub method_not_allowed: HttpHandler[fx]?
+  /// Optional handler invoked if a route handler faults.
+  pub panic_handler: PanicHandler[fx]?
+}
+
+/// Creates a new `Router` with `redirect_trailing_slash`, `redirect_fixed_path`,
+/// `handle_method_not_allowed`, and `handle_options` enabled.
+pub fn new[fx: Effects]() -> Router[fx] {
+  Router[fx]{
+    trees: {},
+    global_allowed: "",
+    save_matched_route_path: false,
+    redirect_trailing_slash: true,
+    redirect_fixed_path: true,
+    handle_method_not_allowed: true,
+    handle_options: true,
+    global_options: None,
+    not_found: None,
+    method_not_allowed: None,
+    panic_handler: None,
+  }
+}
+
+/// Shortcut for `router.handle("GET", path, h)`.
+pub fn (var r: Router[fx]) get(path: Str, h: Handle[fx]) { r.handle("GET", path, h) }
+
+/// Shortcut for `router.handle("HEAD", path, h)`.
+pub fn (var r: Router[fx]) head(path: Str, h: Handle[fx]) { r.handle("HEAD", path, h) }
+
+/// Shortcut for `router.handle("OPTIONS", path, h)`.
+pub fn (var r: Router[fx]) options(path: Str, h: Handle[fx]) { r.handle("OPTIONS", path, h) }
+
+/// Shortcut for `router.handle("POST", path, h)`.
+pub fn (var r: Router[fx]) post(path: Str, h: Handle[fx]) { r.handle("POST", path, h) }
+
+/// Shortcut for `router.handle("PUT", path, h)`.
+pub fn (var r: Router[fx]) put(path: Str, h: Handle[fx]) { r.handle("PUT", path, h) }
+
+/// Shortcut for `router.handle("PATCH", path, h)`.
+pub fn (var r: Router[fx]) patch(path: Str, h: Handle[fx]) { r.handle("PATCH", path, h) }
+
+/// Shortcut for `router.handle("DELETE", path, h)`.
+pub fn (var r: Router[fx]) delete(path: Str, h: Handle[fx]) { r.handle("DELETE", path, h) }
+
+/// Registers a route handler for `method` and `path`, returning `RouteErr` on
+/// invalid input or route conflict.
+pub fn (var r: Router[fx]) try_handle(method: Str, path: Str, h: Handle[fx]) -> () ! RouteErr {
+  if method.is_empty() {
+    return Err(RouteErr{msg: "method must not be empty"})
+  }
+  if path.is_empty() || path.bytes()[0] != '/' {
+    return Err(RouteErr{msg: "path must begin with '/' in path '${path}'"})
+  }
+
+  let wrapped = if r.save_matched_route_path {
+    let route_path = path
+    fn(req: http.Request, ps: Params) -> http.Response uses fx {
+      var items = ps.items
+      items.push(Param{key: MATCHED_ROUTE_PATH_PARAM, value: route_path})
+      h(req, Params{items: items})
+    }
+  } else {
+    h
+  }
+
+  var tree = match r.trees.get(method) {
+    Some(existing) => existing
+    None => new_tree()
+  }
+  let is_new_method = r.trees.get(method) is None
+  tree.try_add_route(path, wrapped)?
+  r.trees.put(method, tree)
+  if is_new_method {
+    r.global_allowed = r.allowed("*", "")
+  }
+  ()
+}
+
+/// Registers a route handler for `method` and `path`, faulting on invalid input
+/// or route conflicts.
+pub fn (var r: Router[fx]) handle(method: Str, path: Str, h: Handle[fx]) {
+  r.try_handle(method, path, h).or_fault("httprouter: handle failed")
+}
+
+/// Registers a standard `http.Request` handler for `method` and `path`.
+/// Captured route parameters are attached to the request via `PARAMS_KEY`
+/// and readable with `params_from_request(req)`.
+pub fn (var r: Router[fx]) handler(method: Str, path: Str, h: HttpHandler[fx]) {
+  r.handle(method, path, fn(req: http.Request, ps: Params) -> http.Response uses fx {
+    let req2 = if !ps.is_empty() { req.with_value(PARAMS_KEY, ps) } else { req }
+    h(req2)
+  })
+}
+
+/// Registers a static file handler backed by `fs` for a route ending with `/*filepath`.
+pub fn (var r: Router[fs.read]) serve_files(path: Str, fs: Fs) {
+  if !path.ends_with("/*filepath") {
+    fault("path must end with /*filepath in path '${path}'")
+  }
+  let fs_handler = http.file_server(fs)
+  r.get(path, fn(req: http.Request, ps: Params) -> http.Response uses fs.read {
+    let filepath = ps.by_name("filepath")
+    let sub_url = req.url with {path: filepath}
+    let sub_req = req with {path: filepath, url: sub_url}
+    fs_handler(sub_req)
+  })
+}
+
+/// Manually looks up `method` and `path`, returning `(handle, params, tsr)`.
+pub fn (r: Router[fx]) lookup(method: Str, path: Str) -> (Handle[fx]?, Params, Bool) {
+  match r.trees.get(method) {
+    Some(tree) => {
+      let res = tree.get_value(path)
+      (res.handle, res.params, res.tsr)
+    }
+    None => (None, empty_params(), false)
+  }
+}
+
+/// Returns the comma-separated sorted list of allowed HTTP methods for `path`.
+pub fn (r: Router[fx]) allowed(path: Str, req_method: Str) -> Str {
+  var allowed: List[Str] = []
+
+  if path == "*" {
+    if req_method.is_empty() {
+      for (method, _) in r.trees {
+        if method == "OPTIONS" {
+          continue
+        }
+        allowed.push(method)
+      }
+    } else {
+      return r.global_allowed
+    }
+  } else {
+    for (method, tree) in r.trees {
+      if method == req_method || method == "OPTIONS" {
+        continue
+      }
+      let res = tree.get_value(path, false)
+      if res.handle.is_some() {
+        allowed.push(method)
+      }
+    }
+  }
+
+  if !allowed.is_empty() {
+    if r.handle_options {
+      allowed.push("OPTIONS")
+    }
+    allowed.sort_in_place()
+    return allowed.join(", ")
+  }
+  ""
+}
+
+fn redirect_response(req: http.Request, new_path: Str, code: Int) -> http.Response {
+  let raw_q = req.raw_query()
+  let loc = if raw_q.is_empty() { new_path } else { "${new_path}?${raw_q}" }
+  http.redirect(req, loc, code)
+}
+
+fn (r: Router[fx]) dispatch(req: http.Request) -> http.Response uses fx {
+  let path = req.path
+
+  if let Some(root) = r.trees.get(req.method) {
+    let res = root.get_value(path)
+    if let Some(h) = res.handle {
+      return h(req, res.params)
+    } else if req.method != "CONNECT" && path != "/" {
+      let code = if req.method == "GET" { 301 } else { 308 }
+
+      if res.tsr && r.redirect_trailing_slash {
+        let target = if path.len() > 1 && path.ends_with("/") {
+          path[0..path.len() - 1]
+        } else {
+          path + "/"
+        }
+        return redirect_response(req, target, code)
+      }
+
+      if r.redirect_fixed_path {
+        if let Some(fixed_path) = root.find_case_insensitive_path(clean_path(path), r.redirect_trailing_slash) {
+          return redirect_response(req, fixed_path, code)
+        }
+      }
+    }
+  }
+
+  if req.method == "OPTIONS" && r.handle_options {
+    let allow = r.allowed(path, "OPTIONS")
+    if !allow.is_empty() {
+      let base = match r.global_options {
+        Some(gh) => gh(req)
+        None => http.empty(200)
+      }
+      return base.with_header("Allow", allow)
+    }
+  } else if r.handle_method_not_allowed {
+    let allow = r.allowed(path, req.method)
+    if !allow.is_empty() {
+      let base = match r.method_not_allowed {
+        Some(mh) => mh(req)
+        None => http.error_page(405, http.status_text(405))
+      }
+      return base.with_header("Allow", allow)
+    }
+  }
+
+  match r.not_found {
+    Some(nf) => nf(req)
+    None => http.not_found()
+  }
+}
+
+/// Dispatches an `http.Request` through the router and returns an `http.Response`.
+pub fn (r: Router[fx]) serve_http(req: http.Request) -> http.Response uses fx {
+  match r.panic_handler {
+    Some(ph) => {
+      match task.isolate(fn() -> http.Response ! () uses fx { r.dispatch(req) }) {
+        Ok(resp) => resp
+        Err(task.Isolated.Faulted(info)) => ph(req, info.msg)
+        Err(_) => http.error_page(500, "internal error")
+      }
+    }
+    None => r.dispatch(req)
+  }
+}
+
+/// Wraps this router as a `std/http` `http.Router` for use with `http.server`
+/// or `http.Router.call`.
+pub fn (r: Router[fx]) to_http_router() -> http.Router uses fx {
+  var hr = http.router()
+  let h = fn(req: http.Request) -> http.Response uses fx { r.serve_http(req) }
+  hr.handle("/{path...}", h)
+  hr
+}

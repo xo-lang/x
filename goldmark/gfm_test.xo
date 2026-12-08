@@ -1,0 +1,178 @@
+// GFM extension test suite (Tables, TaskLists, Strikethrough, Linkify) ported from Go goldmark.
+
+fn check_cases(md: Markdown, cases: List[(Int, Str, Str)]) {
+  for (no, src, want) in cases {
+    let got = md.convert(src).trim_suffix("\n")
+    expect((no, got)) == (no, want.trim_suffix("\n"))
+  }
+}
+
+test "GFM Table fixtures" {
+  let md = default_markdown().with_table().with_unsafe().with_xhtml()
+  check_cases(md, [
+    (1, "| foo | bar |\n| --- | --- |\n| baz | bim |", "<table>\n<thead>\n<tr>\n<th>foo</th>\n<th>bar</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>baz</td>\n<td>bim</td>\n</tr>\n</tbody>\n</table>"),
+    (2, "| abc | defghi |\n:-: | -----------:\nbar | baz", "<table>\n<thead>\n<tr>\n<th align=\"center\">abc</th>\n<th align=\"right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"center\">bar</td>\n<td align=\"right\">baz</td>\n</tr>\n</tbody>\n</table>"),
+    (3, "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |", "<table>\n<thead>\n<tr>\n<th>f|oo</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b <code>|</code> az</td>\n</tr>\n<tr>\n<td>b <strong>|</strong> im</td>\n</tr>\n</tbody>\n</table>"),
+    (4, "| abc | def |\n| --- | --- |\n| bar | baz |\n> bar", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>\n<blockquote>\n<p>bar</p>\n</blockquote>"),
+    (5, "| abc | def |\n| --- | --- |\n| bar | baz |\nbar\n\nbar", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n<tr>\n<td>bar</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n<p>bar</p>"),
+    (6, "| abc | def |\n| --- |\n| bar |", "<p>| abc | def |\n| --- |\n| bar |</p>"),
+    (7, "| abc | def |\n| --- | --- |\n| bar |\n| bar | baz | boo |", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td></td>\n</tr>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>"),
+    (8, "| abc | def |\n| --- | --- |", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n</table>"),
+    (9, "Foo|Bar\n---|---\n`Yoyo`|Dyne", "<table>\n<thead>\n<tr>\n<th>Foo</th>\n<th>Bar</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>Yoyo</code></td>\n<td>Dyne</td>\n</tr>\n</tbody>\n</table>"),
+    (10, "foo|bar\n---|---\n`\\` | second column", "<table>\n<thead>\n<tr>\n<th>foo</th>\n<th>bar</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>\\</code></td>\n<td>second column</td>\n</tr>\n</tbody>\n</table>"),
+    (11, "**xxx**\n| hello |   hi  |\n| :----: | :----:|", "<p><strong>xxx</strong></p>\n<table>\n<thead>\n<tr>\n<th align=\"center\">hello</th>\n<th align=\"center\">hi</th>\n</tr>\n</thead>\n</table>"),
+    (12, "Foo\n    ---", "<p>Foo\n---</p>"),
+    (13, "- aaa\n\n  Foo\n\t\t---", "<ul>\n<li>\n<p>aaa</p>\n<p>Foo\n---</p>\n</li>\n</ul>"),
+    (14, "- [Marketing](marketing/_index.md)\n--", "<ul>\n<li><a href=\"marketing/_index.md\">Marketing</a>\n--</li>\n</ul>"),
+    (15, "a\n| x | y |\n| - | - |\n| 1 | 2 |\n| - | - |", "<p>a</p>\n<table>\n<thead>\n<tr>\n<th>x</th>\n<th>y</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n<tr>\n<td>-</td>\n<td>-</td>\n</tr>\n</tbody>\n</table>"),
+  ])
+}
+
+test "GFM TaskList fixtures" {
+  let md = default_markdown().with_tasklist().with_unsafe()
+  check_cases(md, [
+    (1, "- [ ] foo\n- [x] bar", "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> foo</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> bar</li>\n</ul>"),
+    (2, "- [x] foo\n  - [ ] bar\n  - [x] baz\n- [ ] bim", "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> foo\n<ul>\n<li><input disabled=\"\" type=\"checkbox\"> bar</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> baz</li>\n</ul>\n</li>\n<li><input disabled=\"\" type=\"checkbox\"> bim</li>\n</ul>"),
+    (3, "- test[x]=[x]", "<ul>\n<li>test[x]=[x]</li>\n</ul>"),
+    (4, "+ [x] [x]", "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> [x]</li>\n</ul>"),
+  ])
+}
+
+test "GFM Strikethrough fixtures" {
+  let md = default_markdown().with_strikethrough().with_unsafe()
+  check_cases(md, [
+    (1, "~~Hi~~ Hello, world!", "<p><del>Hi</del> Hello, world!</p>"),
+    (2, "This ~~has a\n\nnew paragraph~~.", "<p>This ~~has a</p>\n<p>new paragraph~~.</p>"),
+    (3, "~Hi~ Hello, world!", "<p><del>Hi</del> Hello, world!</p>"),
+    (4, "This will ~~~not~~~ strike.", "<p>This will ~~~not~~~ strike.</p>"),
+    (5, "~~~Hi~~~ Hello, world!", "<pre><code class=\"language-Hi~~~\"></code></pre>"),
+  ])
+}
+
+test "GFM Linkify fixtures" {
+  let md = default_markdown().with_linkify().with_unsafe()
+  check_cases(md, [
+    (1, "www.commonmark.org", "<p><a href=\"http://www.commonmark.org\">www.commonmark.org</a></p>"),
+    (2, "Visit www.commonmark.org/help for more information.", "<p>Visit <a href=\"http://www.commonmark.org/help\">www.commonmark.org/help</a> for more information.</p>"),
+    (3, "www.google.com/search?q=Markup+(business)\n\nwww.google.com/search?q=Markup+(business)))\n\n(www.google.com/search?q=Markup+(business))\n\n(www.google.com/search?q=Markup+(business)", "<p><a href=\"http://www.google.com/search?q=Markup+(business)\">www.google.com/search?q=Markup+(business)</a></p>\n<p><a href=\"http://www.google.com/search?q=Markup+(business)\">www.google.com/search?q=Markup+(business)</a>))</p>\n<p>(<a href=\"http://www.google.com/search?q=Markup+(business)\">www.google.com/search?q=Markup+(business)</a>)</p>\n<p>(<a href=\"http://www.google.com/search?q=Markup+(business)\">www.google.com/search?q=Markup+(business)</a></p>"),
+    (4, "www.google.com/search?q=(business))+ok", "<p><a href=\"http://www.google.com/search?q=(business))+ok\">www.google.com/search?q=(business))+ok</a></p>"),
+    (5, "www.google.com/search?q=commonmark&hl=en\n\nwww.google.com/search?q=commonmark&hl;", "<p><a href=\"http://www.google.com/search?q=commonmark&amp;hl=en\">www.google.com/search?q=commonmark&amp;hl=en</a></p>\n<p><a href=\"http://www.google.com/search?q=commonmark\">www.google.com/search?q=commonmark</a>&amp;hl;</p>"),
+    (6, "www.commonmark.org/he<lp", "<p><a href=\"http://www.commonmark.org/he\">www.commonmark.org/he</a>&lt;lp</p>"),
+    (7, "http://commonmark.org\n\n(Visit https://encrypted.google.com/search?q=Markup+(business))\n\nAnonymous FTP is available at ftp://foo.bar.baz.", "<p><a href=\"http://commonmark.org\">http://commonmark.org</a></p>\n<p>(Visit <a href=\"https://encrypted.google.com/search?q=Markup+(business)\">https://encrypted.google.com/search?q=Markup+(business)</a>)</p>\n<p>Anonymous FTP is available at <a href=\"ftp://foo.bar.baz\">ftp://foo.bar.baz</a>.</p>"),
+    (8, "foo@bar.baz", "<p><a href=\"mailto:foo@bar.baz\">foo@bar.baz</a></p>"),
+    (9, "hello@mail+xyz.example isn't valid, but hello+xyz@mail.example is.", "<p>hello@mail+xyz.example isn't valid, but <a href=\"mailto:hello+xyz@mail.example\">hello+xyz@mail.example</a> is.</p>"),
+    (10, "a.b-c_d@a.b\n\na.b-c_d@a.b.\n\na.b-c_d@a.b-\n\na.b-c_d@a.b_", "<p><a href=\"mailto:a.b-c_d@a.b\">a.b-c_d@a.b</a></p>\n<p><a href=\"mailto:a.b-c_d@a.b\">a.b-c_d@a.b</a>.</p>\n<p>a.b-c_d@a.b-</p>\n<p>a.b-c_d@a.b_</p>"),
+    (11, "https://github.com#sun,mon", "<p><a href=\"https://github.com#sun,mon\">https://github.com#sun,mon</a></p>"),
+    (12, "https://github.com/sunday's", "<p><a href=\"https://github.com/sunday's\">https://github.com/sunday's</a></p>"),
+    (13, "https://github.com?q=stars:>1", "<p><a href=\"https://github.com?q=stars:%3E1\">https://github.com?q=stars:&gt;1</a></p>"),
+    (14, "[https://google.com](https://google.com)", "<p><a href=\"https://google.com\">https://google.com</a></p>"),
+    (15, "This is a `git@github.com:vim/vim`", "<p>This is a <code>git@github.com:vim/vim</code></p>"),
+    (16, "https://nic.college", "<p><a href=\"https://nic.college\">https://nic.college</a></p>"),
+    (17, "http://server.intranet.acme.com:1313", "<p><a href=\"http://server.intranet.acme.com:1313\">http://server.intranet.acme.com:1313</a></p>"),
+    (18, "https://g.page/foo", "<p><a href=\"https://g.page/foo\">https://g.page/foo</a></p>"),
+    (19, "__http://test.com/~/a__\n__http://test.com/~/__\n__http://test.com/~__\n__http://test.com/a/~__", "<p><strong><a href=\"http://test.com/~/a\">http://test.com/~/a</a></strong>\n<strong><a href=\"http://test.com/~/\">http://test.com/~/</a></strong>\n<strong><a href=\"http://test.com/\">http://test.com/</a>~</strong>\n<strong><a href=\"http://test.com/a/\">http://test.com/a/</a>~</strong></p>"),
+    (20, "(https://example.org/).\n\n(https://example.org/):\n\nhttps://example.org/).\n\n(https://example.org/path_(x)).", "<p>(<a href=\"https://example.org/\">https://example.org/</a>).</p>\n<p>(<a href=\"https://example.org/\">https://example.org/</a>):</p>\n<p><a href=\"https://example.org/\">https://example.org/</a>).</p>\n<p>(<a href=\"https://example.org/path_(x)\">https://example.org/path_(x)</a>).</p>"),
+    (21, "(https://example.com/path.)\n\n(https://example.com/path,)\n\n(www.example.com/x.)\n\n(https://example.com/a&amp;).\n\n(https://example.org/path_(x).)", "<p>(<a href=\"https://example.com/path\">https://example.com/path</a>.)</p>\n<p>(<a href=\"https://example.com/path\">https://example.com/path</a>,)</p>\n<p>(<a href=\"http://www.example.com/x\">www.example.com/x</a>.)</p>\n<p>(<a href=\"https://example.com/a\">https://example.com/a</a>&amp;).</p>\n<p>(<a href=\"https://example.org/path_(x)\">https://example.org/path_(x)</a>.)</p>"),
+    (22, "**http://www.example.com/**", "<p><strong><a href=\"http://www.example.com/\">http://www.example.com/</a></strong></p>"),
+    (23, "see https: and ftp:x\n\nhttps://\n\nwww.\n\nhttp://localhost", "<p>see https: and ftp:x</p>\n<p>https://</p>\n<p>www.</p>\n<p><a href=\"http://localhost\">http://localhost</a></p>"),
+    (24, "Docs live at https://example.com/docs\\\nnext line\n\nsee https://example.com\\_foo\n\nwww.example.com\\_bar", "<p>Docs live at <a href=\"https://example.com/docs\">https://example.com/docs</a><br>\nnext line</p>\n<p>see <a href=\"https://example.com\">https://example.com</a>_foo</p>\n<p><a href=\"http://www.example.com\">www.example.com</a>_bar</p>"),
+  ])
+}
+
+test "GFM Table alignment methods (Default, Attribute, Style, None, custom style preserve, fuzz)" {
+  let table_src = "| abc | defghi |\n:-: | -----------:\nbar | baz"
+
+  let xhtml_default = default_markdown()
+    .with_table()
+    .with_xhtml()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Default)
+  expect(xhtml_default.convert(table_src).trim_suffix("\n")) ==
+    "<table>\n<thead>\n<tr>\n<th align=\"center\">abc</th>\n<th align=\"right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"center\">bar</td>\n<td align=\"right\">baz</td>\n</tr>\n</tbody>\n</table>"
+
+  let html5_default = default_markdown()
+    .with_table()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Default)
+  expect(html5_default.convert(table_src).trim_suffix("\n")) ==
+    "<table>\n<thead>\n<tr>\n<th style=\"text-align:center\">abc</th>\n<th style=\"text-align:right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align:center\">bar</td>\n<td style=\"text-align:right\">baz</td>\n</tr>\n</tbody>\n</table>"
+
+  let attr_xhtml = default_markdown()
+    .with_table()
+    .with_xhtml()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Attribute)
+  expect(attr_xhtml.convert(table_src).trim_suffix("\n")) ==
+    xhtml_default.convert(table_src).trim_suffix("\n")
+
+  let attr_html5 = default_markdown()
+    .with_table()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Attribute)
+  expect(attr_html5.convert(table_src).trim_suffix("\n")) ==
+    xhtml_default.convert(table_src).trim_suffix("\n")
+
+  let style_xhtml = default_markdown()
+    .with_table()
+    .with_xhtml()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Style)
+  expect(style_xhtml.convert(table_src).trim_suffix("\n")) ==
+    html5_default.convert(table_src).trim_suffix("\n")
+
+  let styled = default_markdown()
+    .with_table()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.Style)
+    .with_ast_transformer(fn(var doc) {
+      let tbl = doc.nodes[0].first_child
+      let thead = doc.nodes[tbl].first_child
+      let cell = doc.nodes[thead].first_child
+      doc.set_attr(cell, "style", "font-size:1em")
+    })
+  expect(styled.convert(table_src).trim_suffix("\n")) ==
+    "<table>\n<thead>\n<tr>\n<th style=\"font-size:1em;text-align:center\">abc</th>\n<th style=\"text-align:right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td style=\"text-align:center\">bar</td>\n<td style=\"text-align:right\">baz</td>\n</tr>\n</tbody>\n</table>"
+
+  let align_none = default_markdown()
+    .with_table()
+    .with_xhtml()
+    .with_unsafe()
+    .with_table_cell_align_method(TableCellAlignMethod.None)
+  expect(align_none.convert(table_src).trim_suffix("\n")) ==
+    "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>"
+
+  expect(xhtml_default.convert("* 0\n-|\n\t0").trim_suffix("\n")) ==
+    "<ul>\n<li>\n<table>\n<thead>\n<tr>\n<th>0</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>0</td>\n</tr>\n</tbody>\n</table>\n</li>\n</ul>"
+}
+
+test "GFM Linkify options and emphasis fastpath" {
+  let ssh_md = default_markdown()
+    .with_linkify_allowed_protocols(["ssh:"])
+    .with_linkify_url_pattern("\\w+://[^\\s]+")
+    .with_xhtml()
+    .with_unsafe()
+  expect(ssh_md.convert("hoge ssh://user@hoge.com. http://example.com/").trim_suffix("\n")) ==
+    "<p>hoge <a href=\"ssh://user@hoge.com\">ssh://user@hoge.com</a>. http://example.com/</p>"
+
+  let www_md = default_markdown()
+    .with_linkify_www_pattern("www\\.example\\.com")
+    .with_xhtml()
+    .with_unsafe()
+  expect(www_md.convert("www.google.com www.example.com").trim_suffix("\n")) ==
+    "<p>www.google.com <a href=\"http://www.example.com\">www.example.com</a></p>"
+
+  let email_md = default_markdown()
+    .with_linkify_email_pattern("user@example\\.com")
+    .with_xhtml()
+    .with_unsafe()
+  expect(email_md.convert("hoge@example.com user@example.com").trim_suffix("\n")) ==
+    "<p>hoge@example.com <a href=\"mailto:user@example.com\">user@example.com</a></p>"
+
+  let fast_md = default_markdown().with_linkify().with_unsafe()
+  expect(fast_md.convert("a **http://www.example.com** b").trim_suffix("\n")) ==
+    "<p>a <strong><a href=\"http://www.example.com\">http://www.example.com</a></strong> b</p>"
+  expect(fast_md.convert("a **www.example.com** b").trim_suffix("\n")) ==
+    "<p>a <strong><a href=\"http://www.example.com\">www.example.com</a></strong> b</p>"
+  expect(fast_md.convert("a **user@example.com** b").trim_suffix("\n")) ==
+    "<p>a <strong><a href=\"mailto:user@example.com\">user@example.com</a></strong> b</p>"
+}

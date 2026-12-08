@@ -1,0 +1,259 @@
+// Unit and property tests ported from samber/lo slice_test.go.
+
+use std/random
+use std/task
+
+test "filter and filter_err" {
+  let evens = filter([1, 2, 3, 4], fn(x, _i) { x % 2 == 0 })
+  expect(evens) == [2, 4]
+
+  let empty_res = filter([1, 2, 3], fn(_x, _i) { false })
+  expect(empty_res) == []
+
+  let by_idx = filter(["a", "b", "c", "d"], fn(_x, i) { i % 2 == 0 })
+  expect(by_idx) == ["a", "c"]
+
+  let ok_res = filter_err([1, 2, 3, 4], fn(x, _i) -> Bool ! Str { Ok(x > 2) })?
+  expect(ok_res) == [3, 4]
+
+  let err_res = filter_err([1, 2, 3], fn(x, _i) -> Bool ! Str {
+    if x == 2 {
+      return Err("stop at 2")
+    }
+    Ok(true)
+  })
+  expect(err_res) == Err("stop at 2")
+}
+
+test "map, map_err, uniq_map, filter_map, flat_map, flat_map_err" {
+  let strs = map([1, 2, 3], fn(x, i) { "${i}:${x}" })
+  expect(strs) == ["0:1", "1:2", "2:3"]
+
+  let me = map_err([1, 2, 3], fn(x, _i) -> Int ! Str {
+    if x < 0 {
+      return Err("neg")
+    }
+    Ok(x * 10)
+  })?
+  expect(me) == [10, 20, 30]
+  expect(map_err([1, -1, 2], fn(x, _i) -> Int ! Str {
+    if x < 0 { Err("neg") } else { Ok(x) }
+  })) == Err("neg")
+
+  let um = uniq_map(["a", "bb", "c", "dd", "e"], fn(s, _i) { s.len() })
+  expect(um) == [1, 2]
+
+  let fm = filter_map([1, 2, 3, 4], fn(x, _i) {
+    if x % 2 == 0 { Some("${x}") } else { None }
+  })
+  expect(fm) == ["2", "4"]
+
+  let fl = flat_map([1, 2, 3], fn(x, _i) { [x, x * 10] })
+  expect(fl) == [1, 10, 2, 20, 3, 30]
+
+  let fle = flat_map_err([1, 2], fn(x, _i) -> List[Int] ! Str {
+    if x == 2 { Err("boom") } else { Ok([x]) }
+  })
+  expect(fle) == Err("boom")
+}
+
+test "reduce, reduce_right, for_each, times" {
+  expect(reduce([1, 2, 3, 4], fn(agg, x, _i) { agg + x }, 0)) == 10
+  expect(reduce(["a", "b", "c"], fn(agg, s, i) { "${agg}${i}:${s};" }, "")) == "0:a;1:b;2:c;"
+
+  expect(reduce_right(["a", "b", "c"], fn(agg, s, _i) { agg + s }, "")) == "cba"
+  expect(reduce_err([1, 2, 3], fn(agg, x, _i) -> Int ! Str {
+    if x == 2 { Err("err") } else { Ok(agg + x) }
+  }, 0)) == Err("err")
+  expect(reduce_right_err([1, 2, 3], fn(agg, x, _i) -> Int ! Str {
+    if x == 2 { Err("err") } else { Ok(agg + x) }
+  }, 0)) == Err("err")
+
+  let visited = Mutex.new([])
+  for_each(["x", "y", "z"], fn(s, i) { visited.with(fn(var xs) { xs.push("${i}:${s}") }) })
+  expect(visited.with_read(fn(xs) { xs })) == ["0:x", "1:y", "2:z"]
+
+  let stopped = Mutex.new([])
+  for_each_while([1, 2, 3, 4], fn(x, _i) {
+    if x == 3 {
+      return false
+    }
+    stopped.with(fn(var xs) { xs.push(x) })
+    true
+  })
+  expect(stopped.with_read(fn(xs) { xs })) == [1, 2]
+
+  expect(for_each_err([1, 2, 3], fn(x, _i) -> () ! Str {
+    if x == 2 { Err("e") } else { Ok(()) }
+  })) == Err("e")
+
+  expect(times(3, fn(i) { "${i}" })) == ["0", "1", "2"]
+  expect(times(0, fn(i) { i })) == []
+  expect(times(-2, fn(i) { i })) == []
+}
+
+test "uniq, uniq_by, is_uniq, group_by, partition_by" {
+  expect(uniq([1, 2, 2, 1, 3, 1])) == [1, 2, 3]
+  expect(uniq_by([0, 1, 2, 3, 4, 5], fn(x) { x % 3 })) == [0, 1, 2]
+  expect(uniq_by_err([1, 2], fn(x) -> Int ! Str {
+    if x == 2 { Err("u") } else { Ok(x) }
+  })) == Err("u")
+
+  expect(is_uniq([1, 2, 3])) == true
+  expect(is_uniq([1, 2, 1])) == false
+  expect(is_uniq_by(["a", "bb", "ccc"], fn(s) { s.len() })) == true
+  expect(is_uniq_by(["a", "bb", "cc"], fn(s) { s.len() })) == false
+
+  let gb = group_by([0, 1, 2, 3, 4, 5], fn(x) { x % 3 })
+  expect(gb.get(0)) == Some([0, 3])
+  expect(gb.get(1)) == Some([1, 4])
+  expect(gb.get(2)) == Some([2, 5])
+
+  let gbm = group_by_map(["a", "bb", "ccc"], fn(s) { (s.len(), s + "!") })
+  expect(gbm.get(2)) == Some(["bb!"])
+  expect(group_by_err([1, 2], fn(x) -> Int ! Str {
+    if x == 2 { Err("g") } else { Ok(x) }
+  })) == Err("g")
+  expect(group_by_map_err([1, 2], fn(x) -> (Int, Int) ! Str {
+    if x == 2 { Err("gm") } else { Ok((x, x)) }
+  })) == Err("gm")
+
+  let parts = partition_by([-2, -1, 0, 1, 2, 3, 4, 5], fn(x) {
+    if x < 0 { "neg" } else if x % 2 == 0 { "even" } else { "odd" }
+  })
+  expect(parts) == [[-2, -1], [0, 2, 4], [1, 3, 5]]
+  expect(partition_by_err([1, 2], fn(x) -> Int ! Str {
+    if x == 2 { Err("p") } else { Ok(x) }
+  })) == Err("p")
+}
+
+test "chunk, flatten, concat, window, sliding, interleave, shuffle, reverse, fill, repeat" {
+  expect(chunk([0, 1, 2, 3, 4], 2)) == [[0, 1], [2, 3], [4]]
+  expect(chunk([0, 1, 2, 3, 4], 6)) == [[0, 1, 2, 3, 4]]
+  let empty_ints: List[Int] = []
+  expect(chunk(empty_ints, 2)) == []
+  expect(task.isolate(fn() { chunk([1, 2], 0) }).is_err()) == true
+
+  expect(flatten([[1, 2], [], [3, 4]])) == [1, 2, 3, 4]
+  expect(concat([[1], [2, 3]])) == [1, 2, 3]
+  expect(window([1, 2, 3, 4], 2)) == [[1, 2], [2, 3], [3, 4]]
+  expect(sliding([1, 2, 3, 4, 5], 2, 2)) == [[1, 2], [3, 4]]
+  expect(sliding([1, 2], 5, 1)) == []
+
+  expect(interleave([[1, 4, 7], [2, 5], [3]])) == [1, 2, 3, 4, 5, 7]
+  expect(interleave([empty_ints, empty_ints])) == []
+
+  let rng = random.seeded(Bytes.zeroed(32))
+  let base = [1, 2, 3, 4, 5]
+  let shuf = shuffle(base, rng)
+  expect(shuf.len()) == 5
+  expect(elements_match(shuf, base)) == true
+
+  expect(reverse([1, 2, 3, 4])) == [4, 3, 2, 1]
+  expect(fill([1, 2, 3], 9)) == [9, 9, 9]
+  expect(repeat(3, "a")) == ["a", "a", "a"]
+  expect(repeat(0, "a")) == []
+  expect(repeat_by(3, fn(i) { i * 2 })) == [0, 2, 4]
+  expect(repeat_by_err(3, fn(i) -> Int ! Str {
+    if i == 1 { Err("r") } else { Ok(i) }
+  })) == Err("r")
+}
+
+test "key_by, key_by_and_filter, associate, slice_to_map, filter_slice_to_map, keyify" {
+  let kb = key_by(["a", "bb", "ccc"], fn(s) { s.len() })
+  expect(kb.get(1)) == Some("a")
+  expect(kb.get(2)) == Some("bb")
+  expect(kb.get(3)) == Some("ccc")
+  expect(key_by_err(["a", ""], fn(s) -> Int ! Str {
+    if s == "" { Err("empty") } else { Ok(s.len()) }
+  })) == Err("empty")
+
+  let kbf = key_by_and_filter(["apple", "hi", "banana", "no"], fn(s) {
+    if s.len() > 2 { Some(s[..1]) } else { None }
+  })
+  expect(kbf.len()) == 2
+  expect(kbf.get("a")) == Some("apple")
+  expect(kbf.get("b")) == Some("banana")
+
+  let assoc = associate(["a", "bb"], fn(s) { (s, s.len()) })
+  expect(assoc.get("bb")) == Some(2)
+  let assoc_i = associate_i(["x", "y"], fn(s, i) { (i, s) })
+  expect(assoc_i.get(1)) == Some("y")
+
+  let s2m = slice_to_map(["k1", "k2"], fn(k) { (k, k.len()) })
+  expect(s2m.get("k1")) == Some(2)
+  let fs2m = filter_slice_to_map(["ok", "skip", "yes"], fn(s) {
+    if s == "skip" { None } else { Some((s, s.len())) }
+  })
+  expect(fs2m.contains("skip")) == false
+  expect(fs2m.get("yes")) == Some(3)
+
+  let ks = keyify([1, 2, 2, 3])
+  expect(ks) == #{1, 2, 3}
+}
+
+test "drop, drop_while, drop_while_right, take, take_while, reject, slice, subset, replace, compact, splice" {
+  expect(drop([0, 1, 2, 3, 4], 2)) == [2, 3, 4]
+  expect(drop([0, 1], 5)) == []
+  expect(task.isolate(fn() { drop([1], -1) }).is_err()) == true
+
+  expect(drop_right([0, 1, 2, 3, 4], 2)) == [0, 1, 2]
+  expect(drop_right([0, 1], 5)) == []
+  expect(drop_while(["a", "aa", "bbb", "cc"], fn(s) { s.len() <= 2 })) == ["bbb", "cc"]
+  expect(drop_while_right(["a", "bb", "ccc", "dd"], fn(s) { s.len() <= 3 })) == []
+  expect(drop_while_right([1, 2, 5, 4, 3], fn(x) { x < 5 })) == [1, 2, 5]
+  expect(drop_by_index([0, 1, 2, 3, 4], [1, -1, 99])) == [0, 2, 3]
+
+  expect(take([0, 1, 2, 3], 2)) == [0, 1]
+  expect(take([0, 1], 10)) == [0, 1]
+  expect(take_while([1, 2, 3, 1], fn(x) { x < 3 })) == [1, 2]
+  expect(take_filter([1, 2, 3, 4, 5, 6], 2, fn(x, _i) { x % 2 == 0 })) == [2, 4]
+
+  expect(reject([1, 2, 3, 4], fn(x, _i) { x % 2 == 0 })) == [1, 3]
+  let (kept, rej) = filter_reject([1, 2, 3, 4], fn(x, _i) { x % 2 == 0 })
+  expect(kept) == [2, 4]
+  expect(rej) == [1, 3]
+
+  expect(subset([0, 1, 2, 3, 4], 2, 2)) == [2, 3]
+  expect(subset([0, 1, 2, 3, 4], -3, 2)) == [2, 3]
+  expect(subset([0, 1, 2], -10, 2)) == [0, 1]
+  expect(subset([0, 1, 2], 10, 2)) == []
+
+  expect(slice([0, 1, 2, 3, 4], 1, 4)) == [1, 2, 3]
+  expect(slice([0, 1, 2], -5, 10)) == [0, 1, 2]
+  expect(slice([0, 1, 2], 3, 1)) == []
+
+  expect(replace([0, 1, 0, 1, 2, 3, 0], 0, 42, 2)) == [42, 1, 42, 1, 2, 3, 0]
+  expect(replace([0, 1, 0], 0, 9, 0)) == [0, 1, 0]
+  expect(replace_all([0, 1, 0, 2, 0], 0, 9)) == [9, 1, 9, 2, 9]
+
+  expect(compact([Some(1), None, Some(2), None, Some(3)])) == [1, 2, 3]
+  expect(compact_by(["", "foo", "", "bar", ""], "")) == ["foo", "bar"]
+
+  expect(splice([1, 2, 5], 2, [3, 4])) == [1, 2, 3, 4, 5]
+  expect(splice([1, 2, 3], -1, [9])) == [1, 2, 9, 3]
+  expect(splice([1, 2], 99, [3, 4])) == [1, 2, 3, 4]
+  expect(splice([1, 2], -99, [0])) == [0, 1, 2]
+}
+
+test "is_sorted, cut, cut_prefix, cut_suffix, trim" {
+  expect(is_sorted([1, 2, 2, 5])) == true
+  expect(is_sorted([1, 3, 2])) == false
+  expect(is_sorted_by(["a", "bb", "ccc"], fn(s) { s.len() })) == true
+
+  expect(cut([1, 2, 0, 0, 3, 4], [0, 0])) == ([1, 2], [3, 4], true)
+  expect(cut([1, 2, 3], [9])) == ([1, 2, 3], [], false)
+  expect(cut_prefix([1, 2, 3], [1, 2])) == ([3], true)
+  expect(cut_suffix([1, 2, 3], [2, 3])) == ([1], true)
+
+  expect(trim([0, 1, 2, 3, 0, 1], [0, 1])) == [2, 3]
+  expect(trim_left([0, 1, 2, 3, 0], [0, 1])) == [2, 3, 0]
+  expect(trim_right([0, 1, 2, 3, 0, 1], [0, 1])) == [0, 1, 2, 3]
+}
+
+test "property: uniq elements length <= input and every input element survives" for xs: List[Int] {
+  let u = uniq(xs)
+  expect(u.len() <= xs.len()) == true
+  expect(is_uniq(u)) == true
+  expect(every(u, xs)) == true
+}

@@ -1,0 +1,76 @@
+// Direct radix trie tests ported from go_refs/chi/tree_test.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+test "tree insert and find precedence" {
+  let tr = new_tree()
+  let h_root: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "root") }
+  let h_static: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "static") }
+  let h_regex: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "regex") }
+  let h_param: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "param") }
+  let h_wild: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "wild") }
+
+  let _ = tr.insert_route(routectx.M_GET, "/", h_root)
+  let _ = tr.insert_route(routectx.M_GET, "/users/{id:[0-9]+}", h_regex)
+  let _ = tr.insert_route(routectx.M_GET, "/users/{name}", h_param)
+  let _ = tr.insert_route(routectx.M_GET, "/users/profile", h_static)
+  let _ = tr.insert_route(routectx.M_GET, "/users/*", h_wild)
+
+  let c1 = new_route_context()
+  let m1 = tr.find_route(c1, routectx.M_GET, "/")
+  expect(m1.matched) == true
+  expect(m1.handler.or_fault("h")(http.new_request("GET", "/")).text()) == Some("root")
+
+  // Static wins over regex, param, and catch-all.
+  let c2 = new_route_context()
+  let m2 = tr.find_route(c2, routectx.M_GET, "/users/profile")
+  expect(m2.matched) == true
+  expect(m2.handler.or_fault("h")(http.new_request("GET", "/users/profile")).text()) == Some("static")
+
+  // Regexp wins over param and catch-all.
+  let c3 = new_route_context()
+  let m3 = tr.find_route(c3, routectx.M_GET, "/users/123")
+  expect(m3.matched) == true
+  expect(c3.url_param("id")) == "123"
+  expect(m3.handler.or_fault("h")(http.new_request("GET", "/users/123")).text()) == Some("regex")
+
+  // Param wins over catch-all.
+  let c4 = new_route_context()
+  let m4 = tr.find_route(c4, routectx.M_GET, "/users/alice")
+  expect(m4.matched) == true
+  expect(c4.url_param("name")) == "alice"
+  expect(m4.handler.or_fault("h")(http.new_request("GET", "/users/alice")).text()) == Some("param")
+
+  // Catch-all catches multi-segment.
+  let c5 = new_route_context()
+  let m5 = tr.find_route(c5, routectx.M_GET, "/users/alice/settings")
+  expect(m5.matched) == true
+  expect(c5.url_param("*")) == "alice/settings"
+  expect(m5.handler.or_fault("h")(http.new_request("GET", "/users/alice/settings")).text()) == Some("wild")
+}
+
+test "tree trailing static prefix split and method not allowed" {
+  let tr = new_tree()
+  let h1: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "articles") }
+  let h2: Handler = fn(_req: http.Request) -> http.Response uses sync { http.text(200, "article") }
+
+  let _ = tr.insert_route(routectx.M_GET, "/articles", h1)
+  let _ = tr.insert_route(routectx.M_POST, "/articles/{id}", h2)
+  let _ = tr.insert_route(routectx.M_PUT, "/articles/{id}", h2)
+
+  let c_get = new_route_context()
+  let res_405 = tr.find_route(c_get, routectx.M_GET, "/articles/42")
+  expect(res_405.matched) == false
+  let (mna, allowed) = c_get.with_state_read(fn(s: routectx.RouteContextState) -> (Bool, List[Str]) {
+    (s.method_not_allowed, s.method_names_allowed.clone())
+  })
+  expect(mna) == true
+  expect(allowed.contains("POST")) == true
+  expect(allowed.contains("PUT")) == true
+  expect(allowed.len()) == 2
+
+  expect(tr.find_pattern("/articles")) == true
+  expect(tr.find_pattern("/articles/{id}")) == true
+  expect(tr.find_pattern("/articles/unknown/path")) == false
+}

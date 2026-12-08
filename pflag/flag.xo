@@ -1,0 +1,993 @@
+/// Internal control error raised when an unknown flag should be passed through to `args()`.
+struct UnknownPassErr {
+  raw_flag: Str
+}
+
+/// Represents the state of a defined CLI flag inside a `FlagSet`.
+pub struct Flag {
+  /// Canonical (possibly normalized) long name without leading `--`.
+  pub name: Str
+  /// Optional single-ASCII-character short name without leading `-`.
+  pub shorthand: Str = ""
+  /// Help description, optionally containing a backquoted placeholder name.
+  pub usage: Str = ""
+  /// Underlying typed value implementation.
+  pub value: Value
+  /// Initial string representation recorded when registered.
+  pub def_value: Str = ""
+  /// `true` if the user explicitly set this flag during parsing or `set`.
+  pub changed: Bool = false
+  /// Default value assigned when the flag appears without `=value` (e.g. `"true"` for bool).
+  pub no_opt_def_val: Str = ""
+  /// Non-empty deprecation notice shown when the flag is used.
+  pub deprecated: Str = ""
+  /// When `true`, omitted from `flag_usages` / `print_defaults`.
+  pub hidden: Bool = false
+  /// Non-empty deprecation notice shown when the shorthand is used.
+  pub shorthand_deprecated: Str = ""
+  /// Arbitrary key/value metadata annotations (such as bash completion hints).
+  pub annotations: Map[Str, List[Str]] = {}
+  /// `true` for boolean flags implementing `BoolFlag` semantics.
+  pub is_bool_flag: Bool = false
+}
+
+/// Returns `true` if `flag.def_value` represents the zero value for its flag kind.
+pub fn (f: Flag) default_is_zero_value() -> Bool {
+  if f.is_bool_flag {
+    return f.def_value == "false" || f.def_value == ""
+  }
+  match f.value.kind() {
+    "duration" => f.def_value == "0" || f.def_value == "0s"
+    "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "count" => f.def_value == "0"
+    "float32" | "float64" => f.def_value == "0" || f.def_value == "0.0"
+    "string" => f.def_value == ""
+    "ip" | "ipMask" | "ipNet" => f.def_value == "<nil>"
+    "intSlice" | "stringSlice" | "stringArray" => f.def_value == "[]"
+    _ => f.def_value == "false" || f.def_value == "<nil>" || f.def_value == "" || f.def_value == "0"
+  }
+}
+
+/// Extracts an optional backquoted placeholder name from `flag.usage` and returns `(placeholder, unquoted_usage)`.
+pub fn unquote_usage(flag: Flag) -> (Str, Str) {
+  let u = flag.usage
+  let b = u.bytes()
+  var i = 0
+  while i < b.len() {
+    if b[i] == '`' {
+      var j = i + 1
+      while j < b.len() {
+        if b[j] == '`' {
+          let ph = u[i + 1..j]
+          let cleaned = "${u[0..i]}${ph}${u[j + 1..]}"
+          return (ph, cleaned)
+        }
+        j += 1
+      }
+      break
+    }
+    i += 1
+  }
+
+  var name = flag.value.kind()
+  if flag.is_bool_flag {
+    name = ""
+  }
+  name = match name {
+    "bool" | "boolfunc" => ""
+    "func" => "value"
+    "float64" => "float"
+    "int64" => "int"
+    "uint64" => "uint"
+    "stringSlice" => "strings"
+    "intSlice" => "ints"
+    "uintSlice" => "uints"
+    "boolSlice" => "bools"
+    _ => name
+  }
+  (name, u)
+}
+
+/// Splits `s` on whitespace into an initial chunk up to `limit` bytes plus remainder,
+/// wrapping whole over-wide tokens cleanly onto their own line.
+fn wrap_n(limit: Int, slop: Int, s: Str) -> (Str, Str) {
+  let b = s.bytes()
+  if limit + slop > b.len() {
+    return (s, "")
+  }
+  var w = -1
+  var nl_pos = -1
+  var k = if limit < b.len() { limit - 1 } else { b.len() - 1 }
+  while k >= 0 {
+    let ch = b[k]
+    if w < 0 && (ch == ' ' || ch == '\t' || ch == '\n') {
+      w = k
+    } else if w >= 0 && nl_pos < 0 && ch == '\n' {
+      nl_pos = k
+    }
+    k -= 1
+  }
+  if w <= 0 {
+    var next = 0
+    while next < b.len() {
+      let ch = b[next]
+      if ch == ' ' || ch == '\t' || ch == '\n' {
+        break
+      }
+      next += 1
+    }
+    if next <= 0 || next >= b.len() {
+      return (s, "")
+    }
+    return (s[0..next], s[next + 1..])
+  }
+  if nl_pos > 0 && nl_pos < w {
+    return (s[0..nl_pos], s[nl_pos + 1..])
+  }
+  (s[0..w], s[w + 1..])
+}
+
+/// Wraps `s` to column width `w` with continuation indent `indent_in` (`w == 0` disables wrapping).
+fn wrap_usage(indent_in: Int, width: Int, s: Str) -> Str {
+  if width == 0 {
+    return s.replace("\n", "\n${" ".repeat(indent_in)}")
+  }
+  var indent = indent_in
+  var w = width - indent
+  var out = StrBuilder.new()
+
+  if w < 24 {
+    indent = 16
+    w = width - indent
+    out.write("\n")
+    out.write(" ".repeat(indent))
+  }
+  if w < 24 {
+    return s.replace("\n", "\n${" ".repeat(indent_in)}")
+  }
+
+  let slop = 5
+  w = w - slop
+  let pad = " ".repeat(indent)
+
+  let (first, rest_init) = wrap_n(w, slop, s)
+  var rest = rest_init
+  out.write(first.replace("\n", "\n${pad}"))
+  while !rest.is_empty() {
+    let (chunk, next_rest) = wrap_n(w, slop, rest)
+    rest = next_rest
+    out.write("\n")
+    out.write(pad)
+    out.write(chunk.replace("\n", "\n${pad}"))
+  }
+  out.freeze()
+}
+
+/// A set of defined POSIX/GNU command-line flags.
+pub struct FlagSet {
+  /// Sort flags lexicographically in `visit`, `visit_all`, and `flag_usages` (default `true`).
+  pub sort_flags: Bool = true
+  /// Controls unknown-flag tolerance during parsing.
+  pub parse_errors_allowlist: ParseErrorsAllowlist = ParseErrorsAllowlist{}
+  name: Str = ""
+  parsed_done: Bool = false
+  flags: List[Flag] = []
+  actual: Map[Str, Int] = {}
+  ordered_actual: List[Int] = []
+  formal: Map[Str, Int] = {}
+  ordered_formal: List[Int] = []
+  shorthands: Map[UInt8, Int] = {}
+  args_list: List[Str] = []
+  dash_args_len: Int = -1
+  error_handling: ErrorHandling = ErrorHandling.ContinueOnError
+  interspersed: Bool = true
+  normalize_fn: (fn(Str) -> Str uses sync)? = None
+  custom_usage: (fn() -> () uses sync)? = None
+  out: OutputSink = new_output_sink()
+}
+
+/// Creates a new, empty `FlagSet` with the specified name and error-handling policy.
+pub fn new_flag_set(name: Str, error_handling: ErrorHandling = ErrorHandling.ContinueOnError) -> FlagSet {
+  FlagSet{
+    sort_flags: true,
+    parse_errors_allowlist: ParseErrorsAllowlist{},
+    name: name,
+    parsed_done: false,
+    flags: [],
+    actual: {},
+    ordered_actual: [],
+    formal: {},
+    ordered_formal: [],
+    shorthands: {},
+    args_list: [],
+    dash_args_len: -1,
+    error_handling: error_handling,
+    interspersed: true,
+    normalize_fn: None,
+    custom_usage: None,
+    out: new_output_sink(),
+  }
+}
+
+/// Re-initializes `f` with a new `name` and `error_handling` policy.
+pub fn (var f: FlagSet) init(name: Str, error_handling: ErrorHandling) {
+  f.name = name
+  f.error_handling = error_handling
+  f.dash_args_len = -1
+}
+
+/// Returns the `FlagSet` name.
+pub fn (f: FlagSet) set_name() -> Str { f.name }
+
+/// Returns `true` if `parse` or `parse_all` has been called.
+pub fn (f: FlagSet) parsed() -> Bool { f.parsed_done }
+
+/// Sets whether non-option positional arguments may interleave with flags (default `true`).
+pub fn (var f: FlagSet) set_interspersed(interspersed: Bool) {
+  f.interspersed = interspersed
+}
+
+/// Replaces the output destination sink used for defaults, usage, and deprecation messages.
+pub fn (var f: FlagSet) set_output(out: OutputSink) {
+  f.out = out
+}
+
+/// Returns the configured `OutputSink`.
+pub fn (f: FlagSet) output() -> OutputSink { f.out }
+
+/// Returns all text written to `f`'s output sink so far.
+pub fn (f: FlagSet) output_text() -> Str { f.out.text() }
+
+/// Installs a custom usage callback invoked on `-h`/`--help` or non-`ContinueOnError` parse failure.
+pub fn (var f: FlagSet) set_usage(u: fn() uses sync) {
+  f.custom_usage = Some(u)
+}
+
+/// Invokes the custom usage callback if configured, or prints the default header + `flag_usages`.
+pub fn (f: FlagSet) run_usage() {
+  if let Some(u) = f.custom_usage {
+    u()
+  } else {
+    default_usage(f)
+  }
+}
+
+/// Default usage printer writing `"Usage of <name>:\n"` followed by `flag_usages`.
+pub fn default_usage(f: FlagSet) {
+  f.out.write_line("Usage of ${f.name}:")
+  f.print_defaults()
+}
+
+/// Installs a flag-name normalization function and re-indexes already-registered flags.
+pub fn (var f: FlagSet) set_normalize_func(n: fn(Str) -> Str uses sync) {
+  f.normalize_fn = Some(n)
+  var new_formal: Map[Str, Int] = {}
+  var new_actual: Map[Str, Int] = {}
+  for id in f.ordered_formal {
+    var flag = f.flags[id]
+    let old_name = flag.name
+    let norm = n(old_name)
+    flag.name = norm
+    f.flags[id] = flag
+    new_formal.put(norm, id)
+    if let Some(act_id) = f.actual.get(old_name) {
+      new_actual.put(norm, act_id)
+    }
+  }
+  f.formal = new_formal
+  f.actual = new_actual
+}
+
+/// Applies the configured normalization function to `name`, or returns `name` unchanged.
+pub fn (f: FlagSet) normalize_flag_name(name: Str) -> Str {
+  if let Some(n) = f.normalize_fn {
+    n(name)
+  } else {
+    name
+  }
+}
+
+/// Returns the number of flags explicitly set.
+pub fn (f: FlagSet) n_flag() -> Int { f.actual.len() }
+
+/// Returns the `i`-th remaining positional argument, or `""` if out of range.
+pub fn (f: FlagSet) arg(i: Int) -> Str {
+  if i < 0 || i >= f.args_list.len() {
+    return ""
+  }
+  f.args_list[i]
+}
+
+/// Returns the number of remaining non-flag positional arguments.
+pub fn (f: FlagSet) n_arg() -> Int { f.args_list.len() }
+
+/// Returns all remaining non-flag positional arguments.
+pub fn (f: FlagSet) args() -> List[Str] { f.args_list }
+
+/// Returns the index in `args()` where `--` terminated flag parsing, or `-1` if no `--` was seen.
+pub fn (f: FlagSet) args_len_at_dash() -> Int { f.dash_args_len }
+
+/// Returns `true` if any flag has been registered.
+pub fn (f: FlagSet) has_flags() -> Bool { !f.formal.is_empty() }
+
+/// Returns `true` if at least one non-hidden flag is registered.
+pub fn (f: FlagSet) has_available_flags() -> Bool {
+  for id in f.ordered_formal {
+    if !f.flags[id].hidden {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns ordered flag IDs according to `f.sort_flags`.
+fn (f: FlagSet) ordered_ids(ids: List[Int]) -> List[Int] {
+  if !f.sort_flags || ids.len() <= 1 {
+    return ids
+  }
+  var pairs: List[(Str, Int)] = []
+  for id in ids {
+    pairs.push((f.flags[id].name, id))
+  }
+  pairs = pairs.sort()
+  var out: List[Int] = []
+  for (_, id) in pairs {
+    out.push(id)
+  }
+  out
+}
+
+/// Returns all registered flags in lexicographical (`sort_flags = true`) or registration order.
+pub fn (f: FlagSet) list_flags() -> List[Flag] {
+  var out: List[Flag] = []
+  for id in f.ordered_ids(f.ordered_formal) {
+    out.push(f.flags[id])
+  }
+  out
+}
+
+/// Visits every registered flag in lexicographical (`sort_flags = true`) or registration order.
+pub fn (f: FlagSet) visit_all[fx: Effects](visit_fn: fn(Flag) uses fx) uses fx {
+  for id in f.ordered_ids(f.ordered_formal) {
+    visit_fn(f.flags[id])
+  }
+}
+
+/// Visits every explicitly set flag in lexicographical (`sort_flags = true`) or registration order.
+pub fn (f: FlagSet) visit[fx: Effects](visit_fn: fn(Flag) uses fx) uses fx {
+  for id in f.ordered_ids(f.ordered_actual) {
+    visit_fn(f.flags[id])
+  }
+}
+
+/// Looks up a flag by (normalized) long name.
+pub fn (f: FlagSet) lookup(name: Str) -> Flag? {
+  let id = f.formal.get(f.normalize_flag_name(name))?
+  Some(f.flags[id])
+}
+
+/// Looks up a flag by single-character shorthand name; returns `None` for `""` and faults if length > 1.
+pub fn (f: FlagSet) shorthand_lookup(name: Str) -> Flag? {
+  if name.is_empty() {
+    return None
+  }
+  if name.len() > 1 {
+    let msg = "can not look up shorthand which is more than one ASCII character: ${name.quote()}"
+    f.out.write(msg)
+    fault(msg)
+  }
+  let id = f.shorthands.get(name.bytes()[0])?
+  Some(f.flags[id])
+}
+
+/// Returns `true` if `name` exists and was explicitly modified.
+pub fn (f: FlagSet) changed(name: Str) -> Bool {
+  if let Some(flg) = f.lookup(name) {
+    flg.changed
+  } else {
+    false
+  }
+}
+
+/// Registers a custom `Flag` definition, validating duplicate names and single-ASCII shorthands.
+pub fn (var f: FlagSet) add_flag(flag_in: Flag) {
+  var flag = flag_in
+  let norm = f.normalize_flag_name(flag.name)
+  if f.formal.contains(norm) {
+    let msg = "${f.name} flag redefined: ${flag.name}"
+    f.out.write_line(msg)
+    fault(msg)
+  }
+  flag.name = norm
+  if flag.value.kind() == "bool" || flag.value.kind() == "boolfunc" {
+    flag.is_bool_flag = true
+  }
+  if flag.no_opt_def_val.is_empty() && flag.is_bool_flag {
+    flag.no_opt_def_val = "true"
+  }
+
+  if !flag.shorthand.is_empty() {
+    if flag.shorthand.len() > 1 {
+      let msg = "${flag.shorthand.quote()} shorthand is more than one ASCII character"
+      f.out.write(msg)
+      fault(msg)
+    }
+    let ch = flag.shorthand.bytes()[0]
+    if let Some(used_id) = f.shorthands.get(ch) {
+      let used = f.flags[used_id]
+      let msg = "unable to redefine ${quote_first_rune(flag.shorthand)} shorthand in ${f.name.quote()} flagset: it's already used for ${used.name.quote()} flag"
+      f.out.write(msg)
+      fault(msg)
+    }
+    let id = f.flags.len()
+    f.shorthands.put(ch, id)
+  }
+
+  let id = f.flags.len()
+  f.flags.push(flag)
+  f.formal.put(norm, id)
+  f.ordered_formal.push(id)
+}
+
+/// Merges flags from `other` into `f`, ignoring any flag whose normalized name already exists in `f`.
+pub fn (var f: FlagSet) add_flag_set(other: FlagSet) {
+  for flag in other.list_flags() {
+    if f.lookup(flag.name) == None {
+      f.add_flag(flag)
+    }
+  }
+}
+
+/// Defines a flag with an arbitrary `Value` implementation, returning its `Flag` snapshot.
+pub fn (var f: FlagSet) var_pf(value: Value, name: Str, shorthand: Str, usage: Str) -> Flag {
+  let flag = Flag{
+    name: name,
+    shorthand: shorthand,
+    usage: usage,
+    value: value,
+    def_value: value.string(),
+    is_bool_flag: value.kind() == "bool" || value.kind() == "boolfunc",
+  }
+  f.add_flag(flag)
+  f.lookup(name).or_fault("flag just added")
+}
+
+/// Defines a `BoolFlag`-implementing custom flag, marking `is_bool_flag = true` and `no_opt_def_val = "true"`.
+pub fn (var f: FlagSet) bool_var_pf[B: BoolFlag](value: B, name: Str, shorthand: Str, usage: Str) -> Flag {
+  let is_b = value.is_bool_flag()
+  let flag = Flag{
+    name: name,
+    shorthand: shorthand,
+    usage: usage,
+    value: value,
+    def_value: value.string(),
+    is_bool_flag: is_b,
+  }
+  f.add_flag(flag)
+  f.lookup(name).or_fault("flag just added")
+}
+
+/// Defines a custom `Value` flag without a shorthand.
+pub fn (var f: FlagSet) var_flag(value: Value, name: Str, usage: Str) {
+  let _ = f.var_pf(value, name, "", usage)
+}
+
+/// Defines a custom `Value` flag with a shorthand.
+pub fn (var f: FlagSet) var_p(value: Value, name: Str, shorthand: Str, usage: Str) {
+  let _ = f.var_pf(value, name, shorthand, usage)
+}
+
+/// Sets the `no_opt_def_val` on an existing flag.
+pub fn (var f: FlagSet) set_no_opt_def_val(name: Str, val: Str) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  var flag = f.flags[id]
+  flag.no_opt_def_val = val
+  f.flags[id] = flag
+  Ok(())
+}
+
+/// Sets the value of the named flag, updating `changed` state and printing deprecation notices if set.
+pub fn (var f: FlagSet) set(name: Str, value: Str) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NoSuchFlag, name))
+
+  var flag = f.flags[id]
+  var v = flag.value
+  if let Err(cause) = v.set(value) {
+    return Err(FlagErr.InvalidValue(
+      flag_name: flag.name,
+      shorthand: flag.shorthand,
+      shorthand_deprecated: flag.shorthand_deprecated,
+      value: value,
+      cause: cause,
+    ))
+  }
+  flag.value = v
+  if !flag.changed {
+    f.actual.put(norm, id)
+    f.ordered_actual.push(id)
+    flag.changed = true
+  }
+  f.flags[id] = flag
+
+  if !flag.deprecated.is_empty() {
+    f.out.write_line("Flag --${name} has been deprecated, ${flag.deprecated}")
+  }
+  Ok(())
+}
+
+/// Adds or replaces an annotation entry on the named flag.
+pub fn (var f: FlagSet) set_annotation(name: Str, key: Str, values: List[Str]) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NoSuchFlag, name))
+  var flag = f.flags[id]
+  var ann = flag.annotations
+  ann.put(key, values)
+  flag.annotations = ann
+  f.flags[id] = flag
+  Ok(())
+}
+
+/// Marks `name` as deprecated and hidden with `usage_message`.
+pub fn (var f: FlagSet) mark_deprecated(name: Str, usage_message: Str) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  if usage_message.is_empty() {
+    return Err(FlagErr.ValidationErr("deprecated message for flag ${name.quote()} must be set"))
+  }
+  var flag = f.flags[id]
+  flag.deprecated = usage_message
+  flag.hidden = true
+  f.flags[id] = flag
+  Ok(())
+}
+
+/// Marks the shorthand of `name` as deprecated without hiding the long flag.
+pub fn (var f: FlagSet) mark_shorthand_deprecated(name: Str, usage_message: Str) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  if usage_message.is_empty() {
+    return Err(FlagErr.ValidationErr("deprecated message for flag ${name.quote()} must be set"))
+  }
+  var flag = f.flags[id]
+  flag.shorthand_deprecated = usage_message
+  f.flags[id] = flag
+  Ok(())
+}
+
+/// Marks `name` as hidden from help/usage messages.
+pub fn (var f: FlagSet) mark_hidden(name: Str) -> () ! FlagErr {
+  f.set_hidden(name, true)
+}
+
+/// Explicitly sets or clears `hidden` on `name`.
+pub fn (var f: FlagSet) set_hidden(name: Str, hidden: Bool) -> () ! FlagErr {
+  let norm = f.normalize_flag_name(name)
+  let id = f.formal.get(norm) ?? return Err(err_not_exist(NotExistKind.NotExist, name))
+  var flag = f.flags[id]
+  flag.hidden = hidden
+  f.flags[id] = flag
+  Ok(())
+}
+
+/// Returns formatted usage text for all non-hidden flags, wrapped at `cols` (`0` = unwrapped).
+pub fn (f: FlagSet) flag_usages_wrapped(cols: Int) -> Str {
+  var entries: List[(Str, Str)] = []
+  var maxlen = 0
+
+  for flag in f.list_flags() {
+    if flag.hidden {
+      continue
+    }
+    var left = if !flag.shorthand.is_empty() && flag.shorthand_deprecated.is_empty() {
+      "  -${flag.shorthand}, --${flag.name}"
+    } else {
+      "      --${flag.name}"
+    }
+
+    let (varname, usage) = unquote_usage(flag)
+    if flag.is_bool_flag && flag.value.kind() == "bool" {
+      left = "${left}[=true|false]"
+    } else if !varname.is_empty() {
+      left = "${left} ${varname}"
+    }
+
+    if !flag.no_opt_def_val.is_empty() {
+      let opt_suffix = match flag.value.kind() {
+        "string" => "[=\"${flag.no_opt_def_val}\"]"
+        "bool" | "boolfunc" => if flag.no_opt_def_val != "true" { "[=${flag.no_opt_def_val}]" } else { "" }
+        "count" => if flag.no_opt_def_val != "+1" { "[=${flag.no_opt_def_val}]" } else { "" }
+        _ => "[=${flag.no_opt_def_val}]"
+      }
+      left = "${left}${opt_suffix}"
+    }
+
+    let sidx = left.len()
+    if sidx + 1 > maxlen {
+      maxlen = sidx + 1
+    }
+
+    var right = usage
+    if !flag.default_is_zero_value() {
+      if flag.value.kind() == "string" {
+        right = "${right} (default ${flag.def_value.quote()})"
+      } else {
+        right = "${right} (default ${flag.def_value})"
+      }
+    }
+    if !flag.deprecated.is_empty() {
+      right = "${right} (DEPRECATED: ${flag.deprecated})"
+    }
+
+    entries.push((left, right))
+  }
+
+  var sb = StrBuilder.new()
+  for (left, right) in entries {
+    let spacing = " ".repeat(maxlen - left.len())
+    let wrapped = wrap_usage(maxlen + 2, cols, right)
+    sb.write("${left} ${spacing} ${wrapped}\n")
+  }
+  sb.freeze()
+}
+
+/// Returns formatted usage text without wrapping (`flag_usages_wrapped(0)`).
+pub fn (f: FlagSet) flag_usages() -> Str {
+  f.flag_usages_wrapped(0)
+}
+
+/// Writes formatted flag usages to `f`'s output sink.
+pub fn (f: FlagSet) print_defaults() {
+  f.out.write(f.flag_usages())
+}
+
+/// Writes formatted flag usages to `io`.
+pub fn (f: FlagSet) print_defaults_to(io: Stdio) uses stdio {
+  io.eprint(f.flag_usages())
+}
+
+fn (f: FlagSet) fail_err(err: FlagErr) -> FlagErr {
+  match f.error_handling {
+    ErrorHandling.ContinueOnError => ()
+    ErrorHandling.ExitOnError | ErrorHandling.FaultOnError => f.run_usage()
+  }
+  err
+}
+
+/// Strips a value token following an unknown flag when ignoring unknown flags.
+fn strip_unknown_flag_value(args: List[Str], var idx: Int) {
+  if idx >= args.len() {
+    return
+  }
+  let next = args[idx]
+  if !next.is_empty() && next.bytes()[0] == '-' {
+    return
+  }
+  idx += 1
+}
+
+fn (var f: FlagSet) apply_parsed_flag[fx: Effects](
+  flag: Flag,
+  name: Str,
+  value: Str,
+  cb: (fn(Flag, Str) -> () ! FlagErr uses fx)?,
+) -> () ! FlagErr uses fx {
+  if let Some(c) = cb {
+    c(flag, value)
+  } else {
+    f.set(name, value)
+  }
+}
+
+fn (var f: FlagSet) parse_long_arg[fx: Effects](
+  s: Str,
+  all_args: List[Str],
+  var idx: Int,
+  cb: (fn(Flag, Str) -> () ! FlagErr uses fx)?,
+) -> Result[(), UnknownPassErr] ! FlagErr uses fx {
+  let raw = s[2..]
+  let rb = raw.bytes()
+  if rb.is_empty() || rb[0] == '-' || rb[0] == '=' {
+    return Err(f.fail_err(FlagErr.InvalidSyntax(specified_flag: s)))
+  }
+
+  var has_eq = false
+  var name = ""
+  var eq_val = ""
+  if let Some((n, v)) = raw.cut("=") {
+    has_eq = true
+    name = n
+    eq_val = v
+  } else {
+    name = raw
+  }
+
+  let opt_flag = f.lookup(name)
+  let handling = f.parse_errors_allowlist.effective_handling()
+
+  let flag = match opt_flag {
+    Some(fl) => fl
+    None => {
+      if name == "help" {
+        f.run_usage()
+        return Err(FlagErr.HelpErr)
+      }
+      match handling {
+        UnknownFlagsHandling.IgnoreUnknownFlag => {
+          if !has_eq {
+            strip_unknown_flag_value(all_args, idx)
+          }
+          return Ok(Ok(()))
+        }
+        UnknownFlagsHandling.PassUnknownFlagToArgs => {
+          return Ok(Err(UnknownPassErr{raw_flag: s}))
+        }
+        UnknownFlagsHandling.ErrorOnUnknownFlag => {
+          return Err(f.fail_err(err_not_exist(NotExistKind.UnknownFlag, name)))
+        }
+      }
+    }
+  }
+
+  let value = if has_eq {
+    eq_val
+  } else if !flag.no_opt_def_val.is_empty() {
+    flag.no_opt_def_val
+  } else if idx < all_args.len() {
+    let v = all_args[idx]
+    idx += 1
+    v
+  } else {
+    return Err(f.fail_err(FlagErr.ValueRequired(
+      flag_name: flag.name,
+      shorthand: flag.shorthand,
+      specified_name: name,
+      shorthands: "",
+    )))
+  }
+
+  if let Err(e) = f.apply_parsed_flag(flag, name, value, cb) {
+    return Err(f.fail_err(e))
+  }
+  Ok(Ok(()))
+}
+
+fn (var f: FlagSet) parse_single_short_arg[fx: Effects](
+  shorthands: Str,
+  all_args: List[Str],
+  var idx: Int,
+  cb: (fn(Flag, Str) -> () ! FlagErr uses fx)?,
+) -> (Str, Result[(), UnknownPassErr]) ! FlagErr uses fx {
+  let sb = shorthands.bytes()
+  let ch = sb[0]
+  let ch_str = shorthands[0..1]
+  var out_shorts = shorthands[1..]
+
+  let opt_id = f.shorthands.get(ch)
+  let flag = match opt_id {
+    Some(id) => f.flags[id]
+    None => {
+      let handling = f.parse_errors_allowlist.effective_handling()
+      if ch == 'h' {
+        f.run_usage()
+        return Err(FlagErr.HelpErr)
+      }
+      match handling {
+        UnknownFlagsHandling.IgnoreUnknownFlag => {
+          if sb.len() > 2 && sb[1] == '=' {
+            out_shorts = ""
+            return Ok((out_shorts, Ok(())))
+          }
+          strip_unknown_flag_value(all_args, idx)
+          return Ok((out_shorts, Ok(())))
+        }
+        UnknownFlagsHandling.PassUnknownFlagToArgs => {
+          if sb.len() > 2 && sb[1] == '=' {
+            return Ok(("", Err(UnknownPassErr{raw_flag: shorthands})))
+          }
+          return Ok((out_shorts, Err(UnknownPassErr{raw_flag: ch_str})))
+        }
+        UnknownFlagsHandling.ErrorOnUnknownFlag => {
+          return Err(f.fail_err(FlagErr.NotExist(
+            kind: NotExistKind.UnknownShorthand,
+            name: ch_str,
+            shorthands: shorthands,
+          )))
+        }
+      }
+    }
+  }
+
+  let value = if sb.len() > 2 && sb[1] == '=' {
+    let v = shorthands[2..]
+    out_shorts = ""
+    v
+  } else if sb.len() > 1 && flag.no_opt_def_val.is_empty() {
+    let v = shorthands[1..]
+    out_shorts = ""
+    v
+  } else if sb.len() == 1 && idx < all_args.len() && (flag.no_opt_def_val.is_empty() || (!all_args[idx].starts_with("-") && !flag.is_bool_flag)) {
+    let v = all_args[idx]
+    idx += 1
+    v
+  } else if !flag.no_opt_def_val.is_empty() {
+    flag.no_opt_def_val
+  } else {
+    return Err(f.fail_err(FlagErr.ValueRequired(
+      flag_name: flag.name,
+      shorthand: flag.shorthand,
+      specified_name: ch_str,
+      shorthands: shorthands,
+    )))
+  }
+
+  if !flag.shorthand_deprecated.is_empty() {
+    f.out.write_line("Flag shorthand -${flag.shorthand} has been deprecated, ${flag.shorthand_deprecated}")
+  }
+
+  if let Err(e) = f.apply_parsed_flag(flag, flag.name, value, cb) {
+    return Err(f.fail_err(e))
+  }
+  Ok((out_shorts, Ok(())))
+}
+
+fn (var f: FlagSet) parse_short_arg[fx: Effects](
+  s: Str,
+  all_args: List[Str],
+  var idx: Int,
+  cb: (fn(Flag, Str) -> () ! FlagErr uses fx)?,
+) -> Result[(), UnknownPassErr] ! FlagErr uses fx {
+  var shorthands = s[1..]
+  var unknown_all: Str? = None
+
+  while !shorthands.is_empty() {
+    let (next_shorts, step_res) = f.parse_single_short_arg(shorthands, all_args, idx, cb)?
+    shorthands = next_shorts
+    if let Err(u) = step_res {
+      let prefix = unknown_all ?? "-"
+      var acc = "${prefix}${u.raw_flag}"
+      if !f.interspersed {
+        acc = "${acc}${shorthands}"
+        unknown_all = Some(acc)
+        break
+      }
+      unknown_all = Some(acc)
+    }
+  }
+
+  if let Some(raw_flag) = unknown_all {
+    return Ok(Err(UnknownPassErr{raw_flag: raw_flag}))
+  }
+  Ok(Ok(()))
+}
+
+fn (var f: FlagSet) parse_args_core[fx: Effects](
+  arguments: List[Str],
+  cb: (fn(Flag, Str) -> () ! FlagErr uses fx)?,
+) -> () ! FlagErr uses fx {
+  var idx = 0
+  while idx < arguments.len() {
+    let s = arguments[idx]
+    idx += 1
+    let sb = s.bytes()
+    if sb.is_empty() || sb[0] != '-' || sb.len() == 1 {
+      f.args_list.push(s)
+      if !f.interspersed {
+        while idx < arguments.len() {
+          f.args_list.push(arguments[idx])
+          idx += 1
+        }
+        return Ok(())
+      }
+      continue
+    }
+
+    if sb[1] == '-' {
+      if sb.len() == 2 {
+        f.dash_args_len = f.args_list.len()
+        while idx < arguments.len() {
+          f.args_list.push(arguments[idx])
+          idx += 1
+        }
+        break
+      }
+      let res = f.parse_long_arg(s, arguments, idx, cb)?
+      if let Err(u) = res {
+        f.args_list.push(u.raw_flag)
+        if !f.interspersed {
+          while idx < arguments.len() {
+            f.args_list.push(arguments[idx])
+            idx += 1
+          }
+          return Ok(())
+        }
+      }
+    } else {
+      let res = f.parse_short_arg(s, arguments, idx, cb)?
+      if let Err(u) = res {
+        f.args_list.push(u.raw_flag)
+        if !f.interspersed {
+          while idx < arguments.len() {
+            f.args_list.push(arguments[idx])
+            idx += 1
+          }
+          return Ok(())
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn apply_parse_error_policy(f: FlagSet, err: FlagErr) -> () ! FlagErr {
+  match f.error_handling {
+    ErrorHandling.ContinueOnError => Err(err)
+    ErrorHandling.ExitOnError => {
+      if let FlagErr.HelpErr = err {
+        return Err(err)
+      }
+      f.out.write_line(err.display())
+      Err(err)
+    }
+    ErrorHandling.FaultOnError => fault(err.display())
+  }
+}
+
+/// Parses flag definitions from `arguments` (excluding program name).
+///
+/// On `ErrorHandling.FaultOnError`, faults after invoking usage; on `ErrorHandling.ExitOnError` in pure
+/// code, records output and returns `Err(err)` (use `parse_with_stdio` to exit the process).
+pub fn (var f: FlagSet) parse(arguments: List[Str]) -> () ! FlagErr {
+  f.parsed_done = true
+  f.args_list = []
+  if arguments.is_empty() {
+    return Ok(())
+  }
+  let no_cb: (fn(Flag, Str) -> () ! FlagErr)? = None
+  if let Err(e) = f.parse_args_core(arguments, no_cb) {
+    return apply_parse_error_policy(f, e)
+  }
+  Ok(())
+}
+
+/// Parses `arguments` invoking `cb(flag, value)` for each encountered flag without mutating flag values automatically.
+pub fn (var f: FlagSet) parse_all[fx: Effects](
+  arguments: List[Str],
+  cb: fn(Flag, Str) -> () ! FlagErr uses fx,
+) -> () ! FlagErr uses fx {
+  f.parsed_done = true
+  f.args_list = []
+  if let Err(e) = f.parse_args_core(arguments, Some(cb)) {
+    return apply_parse_error_policy(f, e)
+  }
+  Ok(())
+}
+
+/// Parses `arguments` with real `Stdio` and `Proc` capabilities so `ErrorHandling.ExitOnError`
+/// writes usage/error text to stderr and calls `p.exit(0)` on `--help` or `p.exit(2)` on error.
+pub fn (var f: FlagSet) parse_with_io(arguments: List[Str], io: Stdio, p: Proc) -> () ! FlagErr uses (stdio, proc) {
+  f.parsed_done = true
+  f.args_list = []
+  if arguments.is_empty() {
+    return Ok(())
+  }
+  let no_cb: (fn(Flag, Str) -> () ! FlagErr)? = None
+  if let Err(e) = f.parse_args_core(arguments, no_cb) {
+    let buffered = f.out.text()
+    if !buffered.is_empty() {
+      io.eprint(buffered)
+    }
+    match f.error_handling {
+      ErrorHandling.ContinueOnError => return Err(e)
+      ErrorHandling.ExitOnError => {
+        if let FlagErr.HelpErr = e {
+          p.exit(0)
+        }
+        io.eprintln(e.display())
+        p.exit(2)
+      }
+      ErrorHandling.FaultOnError => fault(e.display())
+    }
+  }
+  Ok(())
+}

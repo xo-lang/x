@@ -1,0 +1,1026 @@
+// Comprehensive unit, concurrency, cancellation, fault-isolation, and stress tests
+// for xsync (errors/CancelToken, errgroup, singleflight, semaphore, syncmap),
+// ported from golang.org/x/sync and extended for Xo 0.58 structured concurrency.
+use std/task
+
+// ---------------------------------------------------------------------------
+// SyncErr and CancelToken tests
+
+test "SyncErr display and equality" {
+  let errs: List[(SyncErr, Str)] = [
+    (SyncErr.Canceled, "xsync: canceled"),
+    (SyncErr.TimedOut, "xsync: timed out"),
+    (SyncErr.InvalidLimit(n: -3), "xsync: invalid limit -3"),
+    (SyncErr.InvalidWeight(n: -1), "xsync: invalid weight -1"),
+    (SyncErr.TooManyReleased, "xsync: released more permits than held"),
+  ]
+  for (e, want) in errs {
+    expect(e.display()) == want
+  }
+  expect(SyncErr.Canceled == SyncErr.Canceled) == true
+  expect(SyncErr.Canceled == SyncErr.TimedOut) == false
+  expect(SyncErr.InvalidLimit(n: 0) == SyncErr.InvalidLimit(n: 0)) == true
+  expect(SyncErr.InvalidLimit(n: 0) == SyncErr.InvalidLimit(n: 1)) == false
+}
+
+test "CancelToken is idempotent, thread-safe, and closes done()" {
+  let tok = new_cancel_token()
+  expect(tok.is_canceled()) == false
+  let done_ch = tok.done()
+  expect(done_ch.try_recv()) == None
+
+  let woken = Atomic[Int].new(0)
+  scope s {
+    for _ in 0..16 {
+      s.spawn(fn() {
+        let _ = tok.done().recv()
+        expect(tok.is_canceled()) == true
+        let _ = woken.add(1)
+      })
+    }
+    for _ in 0..8 {
+      s.spawn(fn() {
+        tok.cancel()
+        expect(tok.is_canceled()) == true
+      })
+    }
+  }
+  expect(woken.get()) == 16
+  expect(tok.is_canceled()) == true
+  // Subsequent cancel calls remain idempotent and done() yields None immediately.
+  tok.cancel()
+  let got = select {
+    v = done_ch.recv() => v
+    after 1s => Some(())
+  }
+  expect(got) == None
+}
+
+// ---------------------------------------------------------------------------
+// errgroup tests (ported from errgroup/errgroup_test.go)
+
+fn run_group_errs(errs: List[Str]) -> () ! Str {
+  scope s {
+    var g = new_group[Str](s.group())
+    var first_err: Str? = None
+    for e_str in errs {
+      let msg = e_str
+      g.go(fn() -> () ! Str {
+        if msg != "" {
+          return Err(msg)
+        }
+      })
+      if first_err is None && msg != "" {
+        first_err = Some(msg)
+      }
+      let res = g.wait()
+      match (res, first_err) {
+        (Ok(_), None) => ()
+        (Err(got), Some(want)) => {
+          if got != want {
+            return Err("wait mismatch: got ${got}, want ${want}")
+          }
+        }
+        (Ok(_), Some(want)) => return Err("expected err ${want}, got Ok")
+        (Err(got), None) => return Err("expected Ok, got err ${got}")
+      }
+    }
+    ()
+  }
+}
+
+test "errgroup TestZeroGroup sequential Go and Wait" {
+  let err1 = "errgroup_test: 1"
+  let err2 = "errgroup_test: 2"
+  let cases: List[List[Str]] = [
+    [],
+    [""],
+    [err1],
+    [err1, ""],
+    [err1, "", err2],
+  ]
+  for tc in cases {
+    run_group_errs(tc)?
+  }
+}
+
+test "errgroup TestWithContext cancels token on error and on wait" {
+  let err_doom = "group_test: doomed"
+  let cases: List[(List[Str], Str?)] = [
+    ([], None),
+    ([""], None),
+    ([err_doom], Some(err_doom)),
+    ([err_doom, ""], Some(err_doom)),
+  ]
+  for (errs, want) in cases {
+    scope s {
+      var (g, tok) = with_context[Str](s.group())
+      for msg in errs {
+        let item = msg
+        g.go(fn() -> () ! Str {
+          if item != "" {
+            return Err(item)
+          }
+        })
+      }
+      let got = g.wait()
+      match want {
+        None => expect(got) == Ok(())
+        Some(w) => expect(got) == Err(w)
+      }
+      expect(tok.is_canceled()) == true
+      let closed_check = select {
+        _ = tok.done().recv() => true
+        after 1s => false
+      }
+      expect(closed_check) == true
+    }
+  }
+}
+
+test "errgroup TestWithContext unblocks sibling waiting on token" {
+  let log = Mutex[List[Str]].new([])
+  let res: Result[(), Str] = scope s {
+    var (g, tok) = with_cancel[Str](s.group())
+    g.go(fn() -> () ! Str {
+      let _ = tok.done().recv()
+      log.with(fn(var l) { l.push("sibling saw cancel") })
+    })
+    g.go(fn() -> () ! Str {
+      os.clock.sleep(2ms)
+      Err("boom")
+    })
+    g.wait()
+  }
+  expect(res) == Err("boom")
+  expect(log.with(fn(l) { l })) == ["sibling saw cancel"]
+}
+
+test "errgroup TestTryGo" {
+  scope s {
+    var g = new_group[Str](s.group())
+    let n = 42
+    g.set_limit(n)
+    let ch = Chan[()].new(cap: 0)
+    let work = fn() -> () ! Str { ch.send(()) }
+    for i in 0..n {
+      if !g.try_go(work) {
+        expect("try_go failed at ${i}") == "succeeded"
+      }
+    }
+    expect(g.try_go(work)) == false
+    s.spawn(fn() {
+      for _ in 0..n {
+        let _ = ch.recv()
+      }
+    })
+    g.wait()?
+
+    expect(g.try_go(work)) == true
+    s.spawn(fn() { let _ = ch.recv() })
+    g.wait()?
+
+    // Switch limit to 1.
+    g.set_limit(1)
+    expect(g.try_go(work)) == true
+    expect(g.try_go(work)) == false
+    s.spawn(fn() { let _ = ch.recv() })
+    g.wait()?
+
+    // Limit 0 blocks all try_go calls.
+    g.set_limit(0)
+    for _ in 0..1024 {
+      expect(g.try_go(work)) == false
+    }
+    g.wait()?
+  }
+}
+
+test "errgroup TestGoLimit enforces max active tasks" {
+  let limit = 10
+  scope s {
+    var g = new_group[Str](s.group())
+    g.set_limit(limit)
+    let active = Atomic[Int].new(0)
+    let max_seen = Atomic[Int].new(0)
+    let count = Atomic[Int].new(0)
+    for _ in 0..=1024 {
+      g.go(fn() -> () ! Str {
+        let n = active.add(1)
+        let _ = max_seen.max(n)
+        if n > limit {
+          return Err("saw ${n} active tasks; want <= ${limit}")
+        }
+        os.clock.sleep(1us)
+        let _ = active.add(-1)
+        let _ = count.add(1)
+      })
+    }
+    g.wait()?
+    expect(active.get()) == 0
+    expect(max_seen.get() <= limit) == true
+    expect(count.get()) == 1025
+  }
+}
+
+test "errgroup set_limit negative removes limit and faults when active > 0" {
+  scope s {
+    var g = new_group[Str](s.group())
+    g.set_limit(2)
+    g.set_limit(-1)
+    let gate = Chan[()].new(cap: 0)
+    let started = Chan[()].new(cap: 1)
+    g.go(fn() -> () ! Str {
+      started.send(())
+      let _ = gate.recv()
+    })
+    let _ = started.recv()
+    let faulted = task.isolate(fn() {
+      var g2 = g
+      g2.set_limit(1)
+    })
+    expect(faulted.is_err()) == true
+    gate.close()
+    g.wait()?
+  }
+}
+
+test "errgroup run helper and cancel/token methods" {
+  let ran = Atomic[Int].new(0)
+  let r1: Result[(), Str] = run(fn(var g: Group[Str]) -> () ! Str {
+    g.go(fn() -> () ! Str { let _ = ran.add(1) })
+    g.go(fn() -> () ! Str {
+      let _ = g.token().done().recv()
+      let _ = ran.add(1)
+    })
+    g.cancel()
+  })
+  expect(r1) == Ok(())
+  expect(ran.get()) == 2
+
+  let r2: Result[(), Str] = run(fn(var g: Group[Str]) -> () ! Str {
+    g.go(fn() -> () ! Str { Err("worker failed") })
+  })
+  expect(r2) == Err("worker failed")
+
+  let r3: Result[(), Str] = run(fn(var g: Group[Str]) -> () ! Str {
+    let never = Chan[()].new(cap: 0)
+    g.go(fn() -> () ! Str { let _ = never.recv() })
+    Err("body failed")
+  })
+  expect(r3) == Err("body failed")
+}
+
+test "errgroup TestCancelCause with try_go" {
+  let err_doom = "group_test: doomed"
+  let cases: List[(List[Str], Str?)] = [
+    ([], None),
+    ([""], None),
+    ([err_doom], Some(err_doom)),
+    ([err_doom, ""], Some(err_doom)),
+  ]
+  for (errs, want) in cases {
+    scope s {
+      var (g, tok) = with_context[Str](s.group())
+      for msg in errs {
+        let item = msg
+        expect(g.try_go(fn() -> () ! Str {
+          if item != "" {
+            return Err(item)
+          }
+        })) == true
+      }
+      let got = g.wait()
+      match want {
+        None => expect(got) == Ok(())
+        Some(w) => expect(got) == Err(w)
+      }
+      expect(tok.is_canceled()) == true
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// singleflight tests (ported from singleflight/singleflight_test.go)
+
+test "singleflight TestDo" {
+  let sf = new_singleflight[Str, Str, Str]()
+  let (v, shared) = sf.do_call("key", fn() -> Str ! Str { "bar" })?
+  expect(v) == "bar"
+  expect(shared) == false
+}
+
+test "singleflight TestDoErr" {
+  let sf = new_singleflight[Str, Str, Str]()
+  let r = sf.do_call("key", fn() -> Str ! Str { Err("some error") })
+  expect(r) == Err("some error")
+}
+
+test "singleflight TestDoDupSuppress coalesces 32 concurrent callers" {
+  let sf = new_singleflight[Str, Str, Str]()
+  let calls = Atomic[Int].new(0)
+  let started = Chan[()].new(cap: 1)
+  let gate = Chan[Str].new(cap: 1)
+  let n = 32
+  let results = Mutex[List[(Str, Bool)]].new([])
+
+  scope s {
+    for _ in 0..n {
+      s.spawn(fn() {
+        let res = sf.do_call("key", fn() -> Str ! Str {
+          if calls.add(1) == 1 {
+            started.send(())
+          }
+          let v = gate.recv() ?? "none"
+          gate.send(v)
+          os.clock.sleep(10ms)
+          v
+        })
+        match res {
+          Ok(pair) => results.with(fn(var l) { l.push(pair) })
+          Err(e) => expect("unexpected err: ${e}") == "ok"
+        }
+      })
+    }
+    let _ = started.recv()
+    gate.send("bar")
+  }
+
+  let c = calls.get()
+  expect(c > 0 && c < n) == true
+  let got = results.with(fn(l) { l })
+  expect(got.len()) == n
+  for (v, _) in got {
+    expect(v) == "bar"
+  }
+  expect(got.any(fn(p) { p.1 })) == true
+}
+
+test "singleflight TestDoErr shares error across duplicates" {
+  let sf = new_singleflight[Str, Int, Str]()
+  let calls = Atomic[Int].new(0)
+  let gate = Chan[()].new(cap: 0)
+  let errs = Mutex[List[Str]].new([])
+  scope s {
+    for _ in 0..8 {
+      s.spawn(fn() {
+        let res = sf.do_call("k", fn() -> Int ! Str {
+          let _ = calls.add(1)
+          let _ = gate.recv()
+          Err("shared boom")
+        })
+        match res {
+          Ok((v, _)) => expect("unexpected ok ${v}") == "err"
+          Err(e) => errs.with(fn(var l) { l.push(e) })
+        }
+      })
+    }
+    os.clock.sleep(5ms)
+    gate.close()
+  }
+  expect(calls.get()) == 1
+  let list = errs.with(fn(l) { l })
+  expect(list.len()) == 8
+  expect(list.all(fn(e) { e == "shared boom" })) == true
+}
+
+test "singleflight TestForget" {
+  let sf = new_singleflight[Str, Int, Str]()
+  let first_started = Chan[()].new(cap: 0)
+  let unblock_first = Chan[()].new(cap: 0)
+  let first_finished = Chan[()].new(cap: 0)
+  let unblock_second = Chan[()].new(cap: 0)
+
+  scope s {
+    s.spawn(fn() {
+      let r = sf.do_call("key", fn() -> Int ! Str {
+        first_started.close()
+        let _ = unblock_first.recv()
+        first_finished.close()
+        1
+      })
+      expect(r) == Ok((1, false))
+    })
+    let _ = first_started.recv()
+    sf.forget("key")
+
+    let second_res = sf.do_chan(s.group(), "key", fn() -> Int ! Str {
+      let _ = unblock_second.recv()
+      2
+    })
+
+    unblock_first.close()
+    let _ = first_finished.recv()
+
+    let third_res = sf.do_chan(s.group(), "key", fn() -> Int ! Str { 3 })
+
+    unblock_second.close()
+    let r2 = second_res.recv()?
+    let r3 = third_res.recv()?
+    expect(r2.val) == Ok(2)
+    expect(r2.shared) == true
+    expect(r3.val) == Ok(2)
+    expect(r3.shared) == true
+  }
+}
+
+test "singleflight TestDoChan sharing" {
+  let sf = new_singleflight[Str, Str, Str]()
+  let block = Chan[()].new(cap: 0)
+  let calls = Atomic[Int].new(0)
+  scope s {
+    let c1 = sf.do_chan(s.group(), "key", fn() -> Str ! Str {
+      let _ = calls.add(1)
+      let _ = block.recv()
+      "func 1"
+    })
+    let c2 = sf.do_chan(s.group(), "key", fn() -> Str ! Str {
+      let _ = calls.add(1)
+      let _ = block.recv()
+      "func 2"
+    })
+    block.close()
+    let r1 = c1.recv()?
+    let r2 = c2.recv()?
+    expect(calls.get()) == 1
+    expect(r1.shared) == true
+    expect(r2.shared) == true
+    expect(r1.val) == Ok("func 1")
+    expect(r2.val) == Ok("func 1")
+  }
+}
+
+test "singleflight fault isolation wakes all waiters and cleans up key" {
+  let sf = new_singleflight[Str, Int, Str]()
+  let gate = Chan[()].new(cap: 0)
+  let n = 5
+  let fault_count = Atomic[Int].new(0)
+  scope s {
+    for _ in 0..n {
+      s.spawn(fn() {
+        let res = task.isolate(fn() -> (Int, Bool) ! Str {
+          sf.do_call("bad", fn() -> Int ! Str {
+            let _ = gate.recv()
+            fault("singleflight boom")
+          })
+        })
+        if let Err(task.Isolated.Faulted(info)) = res {
+          if info.msg == "singleflight boom" {
+            let _ = fault_count.add(1)
+          }
+        }
+      })
+    }
+    os.clock.sleep(5ms)
+    gate.close()
+  }
+  expect(fault_count.get()) == n
+  // Key must be cleaned up so a subsequent call runs normally.
+  let (v, shared) = sf.do_call("bad", fn() -> Int ! Str { 99 })?
+  expect((v, shared)) == (99, false)
+}
+
+test "singleflight runner cancellation lets waiter retry cleanly" {
+  let sf = new_singleflight[Str, Int, Str]()
+  let started = Chan[()].new(cap: 1)
+  scope s {
+    let t1 = s.spawn(fn() {
+      let r = task.with_timeout(os.clock, 5ms, fn() -> (Int, Bool) ! Str {
+        sf.do_call("k", fn() -> Int ! Str {
+          started.send(())
+          os.clock.sleep(1h)
+          1
+        })
+      })
+      expect(r) == Err(task.Timed.TimedOut)
+    })
+    let _ = started.recv()
+    let t2 = s.spawn(fn() -> (Int, Bool) ! Str {
+      sf.do_call("k", fn() -> Int ! Str { 42 })
+    })
+    t1.await
+    expect(t2.await) == Ok((42, false))
+  }
+}
+
+test "singleflight do_chan fault cleans up key and propagates fault" {
+  let sf = new_singleflight[Str, Int, Str]()
+  let isolated = task.isolate(fn() {
+    scope s {
+      let ch = sf.do_chan(s.group(), "boom_key", fn() -> Int ! Str {
+        fault("do_chan boom")
+      })
+      let _ = ch.recv()
+    }
+  })
+  match isolated {
+    Err(task.Isolated.Faulted(info)) => expect(info.msg) == "do_chan boom"
+    _ => expect("no fault") == "faulted"
+  }
+  // Key must be cleaned up after fault.
+  let (v, shared) = sf.do_call("boom_key", fn() -> Int ! Str { 77 })?
+  expect((v, shared)) == (77, false)
+}
+
+// ---------------------------------------------------------------------------
+// semaphore tests (ported from semaphore/semaphore_test.go)
+
+test "semaphore TestWeighted hammer" {
+  let n = 8
+  let loops = 200
+  let sem = new_weighted(n)
+  scope s {
+    for i in 0..n {
+      let weight = i
+      s.spawn(fn() {
+        for _ in 0..loops {
+          sem.acquire(weight)
+          os.clock.sleep(10us)
+          sem.release(weight)
+        }
+      })
+    }
+  }
+  expect(sem.try_acquire(n)) == true
+  sem.release(n)
+}
+
+test "semaphore TestWeightedPanic and negative parameter faults" {
+  let w1 = new_weighted(1)
+  expect(task.isolate(fn() { w1.release(1) }).is_err()) == true
+  // Mutex must not be poisoned after release fault.
+  expect(w1.try_acquire(1)) == true
+  w1.release(1)
+
+  expect(task.isolate(fn() -> Weighted { new_weighted(-1) }).is_err()) == true
+
+  let w2 = new_weighted(1)
+  let tok = new_cancel_token()
+  expect(task.isolate(fn() { w2.acquire(-1) }).is_err()) == true
+  expect(task.isolate(fn() -> Bool { w2.try_acquire(-1) }).is_err()) == true
+  expect(task.isolate(fn() { w2.release(-1) }).is_err()) == true
+  expect(task.isolate(fn() -> () ! SyncErr { w2.acquire_or_cancel(tok, -1) }).is_err()) == true
+  expect(task.isolate(fn() -> () ! SyncErr uses clock, sync { w2.acquire_timeout(1ms, -1) }).is_err()) == true
+}
+
+test "semaphore TestWeightedZeroSize" {
+  let w = new_weighted(0)
+  expect(w.try_acquire(0)) == true
+  w.acquire(0)
+  w.release(0)
+}
+
+test "semaphore TestWeightedTryAcquire" {
+  let sem = new_weighted(2)
+  var tries: List[Bool] = []
+  sem.acquire(1)
+  tries.push(sem.try_acquire(1))
+  tries.push(sem.try_acquire(1))
+  sem.release(2)
+  tries.push(sem.try_acquire(1))
+  sem.acquire(1)
+  tries.push(sem.try_acquire(1))
+  expect(tries) == [true, false, true, false]
+}
+
+test "semaphore TestWeightedAcquire with timeout" {
+  let sem = new_weighted(2)
+  var tries: List[Bool] = []
+  sem.acquire(1)
+  tries.push(sem.acquire_timeout(10ms, 1).is_ok())
+  tries.push(sem.acquire_timeout(10ms, 1).is_ok())
+  sem.release(2)
+  tries.push(sem.acquire_timeout(10ms, 1).is_ok())
+  sem.acquire(1)
+  tries.push(sem.acquire_timeout(10ms, 1).is_ok())
+  expect(tries) == [true, false, true, false]
+  sem.release(2)
+  expect(sem.acquire_timeout(0s, 1)) == Err(SyncErr.TimedOut)
+}
+
+test "semaphore TestWeightedDoesntBlockIfTooBig" {
+  let n = 2
+  let sem = new_weighted(n)
+  let tok = new_cancel_token()
+  scope s {
+    s.spawn(fn() {
+      let r = sem.acquire_or_cancel(tok, n + 1)
+      expect(r) == Err(SyncErr.Canceled)
+    })
+    os.clock.sleep(1ms)
+    scope inner {
+      for _ in 0..(n * 3) {
+        inner.spawn(fn() -> () ! SyncErr {
+          sem.acquire_or_cancel(tok, 1)?
+          os.clock.sleep(1ms)
+          sem.release(1)
+        })
+      }
+    }
+    tok.cancel()
+  }
+  expect(sem.try_acquire(n)) == true
+  sem.release(n)
+}
+
+test "semaphore TestLargeAcquireDoesntStarve" {
+  let n = 6
+  let sem = new_weighted(n)
+  let running = Atomic[Bool].new(true)
+  scope s {
+    for _ in 0..n {
+      sem.acquire(1)
+      s.spawn(fn() {
+        defer sem.release(1)
+        while running.get() {
+          os.clock.sleep(1ms)
+          sem.release(1)
+          sem.acquire(1)
+        }
+      })
+    }
+    sem.acquire(n)
+    running.set(false)
+    sem.release(n)
+  }
+  expect(sem.try_acquire(n)) == true
+  sem.release(n)
+}
+
+test "semaphore TestAllocCancelDoesntStarve" {
+  let sem = new_weighted(10)
+  sem.acquire(1)
+  let tok = new_cancel_token()
+  scope s {
+    s.spawn(fn() {
+      expect(sem.acquire_or_cancel(tok, 10)) == Err(SyncErr.Canceled)
+    })
+    while sem.try_acquire(1) {
+      sem.release(1)
+      os.clock.sleep(100us)
+    }
+    s.spawn(fn() { tok.cancel() })
+    sem.acquire(1)
+    sem.release(1)
+  }
+  sem.release(1)
+  expect(sem.try_acquire(10)) == true
+  sem.release(10)
+}
+
+test "semaphore TestWeightedAcquireCanceled does not leak tokens" {
+  let sem = new_weighted(2)
+  let tok = new_cancel_token()
+  sem.acquire(1)
+  let done_ch = Chan[()].new(cap: 0)
+  scope s {
+    s.spawn(fn() {
+      while sem.try_acquire(1) {
+        sem.release(1)
+        os.clock.sleep(50us)
+      }
+      tok.cancel()
+      sem.release(1)
+      done_ch.close()
+    })
+    expect(sem.acquire_or_cancel(tok, 2)) == Err(SyncErr.Canceled)
+    let _ = done_ch.recv()
+    expect(sem.try_acquire(2)) == true
+    sem.release(2)
+    expect(sem.acquire_or_cancel(tok, 1)) == Err(SyncErr.Canceled)
+  }
+  expect(sem.try_acquire(2)) == true
+  sem.release(2)
+}
+
+test "semaphore Xo with_timeout cleanup never leaks permits or stalls waiters" {
+  let sem = new_weighted(2)
+  sem.acquire(2)
+  scope s {
+    // Holder releases after 20ms.
+    s.spawn(fn() {
+      os.clock.sleep(20ms)
+      sem.release(2)
+    })
+    // Waiter 1 (weight 2) times out at 5ms via task.with_timeout.
+    let r = task.with_timeout(os.clock, 5ms, fn() { sem.acquire(2) })
+    expect(r) == Err(task.Timed.TimedOut)
+    // Waiter 2 (weight 1) waits for release; must succeed once holder releases.
+    sem.acquire(1)
+    sem.release(1)
+  }
+  // Test canceling front large waiter wakes smaller waiter behind it.
+  sem.acquire(1)
+  let tok_front = new_cancel_token()
+  let got_back = Atomic[Bool].new(false)
+  scope s {
+    s.spawn(fn() {
+      let res = sem.acquire_or_cancel(tok_front, 2)
+      expect(res) == Err(SyncErr.Canceled)
+    })
+    while sem.try_acquire(1) {
+      sem.release(1)
+      os.clock.sleep(50us)
+    }
+    s.spawn(fn() {
+      sem.acquire(1)
+      got_back.set(true)
+      sem.release(1)
+    })
+    os.clock.sleep(2ms)
+    expect(got_back.get()) == false
+    tok_front.cancel()
+  }
+  expect(got_back.get()) == true
+  sem.release(1)
+  expect(sem.try_acquire(2)) == true
+  sem.release(2)
+
+  // acquire_timeout with n > size does not block smaller acquire_timeout calls.
+  scope s {
+    let t_big = s.spawn(fn() -> Result[(), SyncErr] {
+      sem.acquire_timeout(20ms, 3)
+    })
+    os.clock.sleep(1ms)
+    expect(sem.acquire_timeout(5ms, 1)) == Ok(())
+    sem.release(1)
+    expect(t_big.await) == Err(SyncErr.TimedOut)
+  }
+
+  // Definitive with_timeout cancellation while waiting never leaks permits.
+  sem.acquire(1)
+  scope s {
+    s.spawn(fn() {
+      os.clock.sleep(40ms)
+      sem.release(1)
+    })
+    let timed = task.with_timeout(os.clock, 5ms, fn() { sem.acquire(2) })
+    expect(timed) == Err(task.Timed.TimedOut)
+  }
+  expect(sem.try_acquire(2)) == true
+  sem.release(2)
+
+  // Contended release vs with_timeout boundary never leaks permits either way.
+  sem.acquire(1)
+  let acquired_in_body = Atomic[Bool].new(false)
+  scope s {
+    s.spawn(fn() {
+      os.clock.sleep(5ms)
+      sem.release(1)
+    })
+    let timed = task.with_timeout(os.clock, 5ms, fn() {
+      sem.acquire(2)
+      acquired_in_body.set(true)
+    })
+    if timed.is_ok() || acquired_in_body.get() {
+      sem.release(2)
+    }
+  }
+  expect(sem.try_acquire(2)) == true
+  sem.release(2)
+}
+
+// ---------------------------------------------------------------------------
+// syncmap tests (ported from syncmap/map_test.go and extended)
+
+enum MapOpKind {
+  Load
+  Store
+  LoadOrStore
+  LoadAndDelete
+  Delete
+  Swap
+  CompareAndSwap
+  CompareAndDelete
+}
+
+struct MapOp {
+  kind: MapOpKind
+  k: Str
+  v: Str
+  old: Str
+}
+
+fn apply_sync_map(m: SyncMap[Str, Str], op: MapOp) -> (Str?, Bool) {
+  match op.kind {
+    MapOpKind.Load => (m.load(op.k), false)
+    MapOpKind.Store => {
+      m.store(op.k, op.v)
+      (None, false)
+    }
+    MapOpKind.LoadOrStore => {
+      let (actual, loaded) = m.load_or_store(op.k, op.v)
+      (Some(actual), loaded)
+    }
+    MapOpKind.LoadAndDelete => (m.load_and_delete(op.k), false)
+    MapOpKind.Delete => {
+      m.delete(op.k)
+      (None, false)
+    }
+    MapOpKind.Swap => (m.swap(op.k, op.v), false)
+    MapOpKind.CompareAndSwap => (None, m.compare_and_swap(op.k, op.old, op.v))
+    MapOpKind.CompareAndDelete => (None, m.compare_and_delete(op.k, op.old))
+  }
+}
+
+fn apply_ref_map(var mp: Map[Str, Str], op: MapOp) -> (Str?, Bool) {
+  match op.kind {
+    MapOpKind.Load => (mp.get(op.k), false)
+    MapOpKind.Store => {
+      mp.put(op.k, op.v)
+      (None, false)
+    }
+    MapOpKind.LoadOrStore => match mp.get(op.k) {
+      Some(existing) => (Some(existing), true)
+      None => {
+        mp.put(op.k, op.v)
+        (Some(op.v), false)
+      }
+    }
+    MapOpKind.LoadAndDelete => (mp.remove(op.k), false)
+    MapOpKind.Delete => {
+      let _ = mp.remove(op.k)
+      (None, false)
+    }
+    MapOpKind.Swap => {
+      let prev = mp.get(op.k)
+      mp.put(op.k, op.v)
+      (prev, false)
+    }
+    MapOpKind.CompareAndSwap => match mp.get(op.k) {
+      Some(cur) if cur == op.old => {
+        mp.put(op.k, op.v)
+        (None, true)
+      }
+      _ => (None, false)
+    }
+    MapOpKind.CompareAndDelete => match mp.get(op.k) {
+      Some(cur) if cur == op.old => {
+        let _ = mp.remove(op.k)
+        (None, true)
+      }
+      _ => (None, false)
+    }
+  }
+}
+
+test "syncmap basic operations, range, clear, and reentrant range" {
+  let m = new_sync_map[Str, Int]()
+  expect(m.len()) == 0
+  expect(m.load("a")) == None
+
+  m.store("a", 1)
+  expect(m.load("a")) == Some(1)
+  expect(m.len()) == 1
+
+  expect(m.load_or_store("a", 2)) == (1, true)
+  expect(m.load_or_store("b", 2)) == (2, false)
+  expect(m.len()) == 2
+
+  expect(m.swap("a", 10)) == Some(1)
+  expect(m.swap("c", 30)) == None
+  expect(m.len()) == 3
+
+  expect(m.compare_and_swap("a", 99, 100)) == false
+  expect(m.compare_and_swap("a", 10, 100)) == true
+  expect(m.load("a")) == Some(100)
+
+  expect(m.compare_and_delete("a", 10)) == false
+  expect(m.compare_and_delete("a", 100)) == true
+  expect(m.load("a")) == None
+
+  expect(m.load_and_delete("b")) == Some(2)
+  expect(m.load_and_delete("b")) == None
+  m.delete("c")
+  expect(m.len()) == 0
+
+  m.store("k1", 1)
+  m.store("k2", 2)
+  m.store("k3", 3)
+  let visited = Mutex[List[(Str, Int)]].new([])
+  m.range(fn(k, v) -> Bool {
+    let keep_going = visited.with(fn(var l) -> Bool {
+      l.push((k, v))
+      l.len() < 2
+    })
+    // Mutating map inside range callback must not deadlock and does not disrupt snapshot.
+    if k == "k1" {
+      m.store("k4", 4)
+    }
+    keep_going
+  })
+  expect(visited.with(fn(l) { l.len() })) == 2
+  expect(m.load("k4")) == Some(4)
+
+  m.clear()
+  expect(m.len()) == 0
+  expect(m.load("k1")) == None
+}
+
+fn mod_idx(x: Int, n: Int) -> Int {
+  let r = x % n
+  if r < 0 { r + n } else { r }
+}
+
+test "syncmap TestMapMatchesMutex property check" for ops: List[(Int, Int, Int, Int)] {
+  let m = new_sync_map[Str, Str]()
+  var ref: Map[Str, Str] = {}
+  let keys = ["", "a", "b", "c", "ab"]
+  let vals = ["", "x", "y", "z"]
+  let kinds = [
+    MapOpKind.Load,
+    MapOpKind.Store,
+    MapOpKind.LoadOrStore,
+    MapOpKind.LoadAndDelete,
+    MapOpKind.Delete,
+    MapOpKind.Swap,
+    MapOpKind.CompareAndSwap,
+    MapOpKind.CompareAndDelete,
+  ]
+  for (ki, k_idx, v_idx, o_idx) in ops {
+    let op = MapOp{
+      kind: kinds[mod_idx(ki, kinds.len())],
+      k: keys[mod_idx(k_idx, keys.len())],
+      v: vals[mod_idx(v_idx, vals.len())],
+      old: vals[mod_idx(o_idx, vals.len())],
+    }
+    expect(apply_sync_map(m, op)) == apply_ref_map(ref, op)
+  }
+  let got_final = Mutex[Map[Str, Str]].new({})
+  m.range(fn(k, v) -> Bool {
+    got_final.with(fn(var mp) { mp.put(k, v) })
+    true
+  })
+  expect(got_final.with(fn(mp) { mp })) == ref
+  expect(m.len()) == ref.len()
+}
+
+test "syncmap TestConcurrentRange" {
+  let map_size = 256
+  let m = new_sync_map[Int, Int]()
+  for n in 1..=map_size {
+    m.store(n, n)
+  }
+
+  scope s {
+    for g in 1..=4 {
+      let worker_id = g
+      s.spawn_background(fn() {
+        var iter = 0
+        while true {
+          iter += 1
+          for n in 1..map_size {
+            if (n + iter + worker_id) % 16 == 0 {
+              m.store(n, n * iter * worker_id)
+            } else {
+              let _ = m.load(n)
+            }
+          }
+          os.clock.sleep(10us)
+        }
+      })
+    }
+
+    for _ in 0..32 {
+      let seen = Mutex[Map[Int, Bool]].new({})
+      m.range(fn(k, v) -> Bool {
+        expect(v % k) == 0
+        let dup = seen.with(fn(var mp) -> Bool {
+          let was = mp.contains(k)
+          mp.put(k, true)
+          was
+        })
+        expect(dup) == false
+        true
+      })
+      expect(seen.with(fn(mp) { mp.len() })) == map_size
+      os.clock.sleep(10us)
+    }
+  }
+}
+
+test "syncmap concurrent hammer on swap, cas, and load_or_store" {
+  let m = new_sync_map[Int, Int]()
+  let won_first = Atomic[Int].new(0)
+  let cas_wins = Atomic[Int].new(0)
+  scope s {
+    for t_id in 0..16 {
+      let id = t_id
+      s.spawn(fn() {
+        let (_, loaded) = m.load_or_store(1, id)
+        if !loaded {
+          let _ = won_first.add(1)
+        }
+        let _ = m.swap(2, id)
+        if m.compare_and_swap(3, 0, id + 1) {
+          let _ = cas_wins.add(1)
+        }
+      })
+    }
+    m.store(3, 0)
+  }
+  expect(won_first.get()) == 1
+  expect(cas_wins.get() <= 1) == true
+  expect(m.load(1).is_some()) == true
+  expect(m.load(2).is_some()) == true
+}

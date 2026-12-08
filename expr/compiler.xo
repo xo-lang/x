@@ -1,0 +1,1703 @@
+// AST optimizer (constant folding, ConstExpr, and predicate fusion) and bytecode
+// compiler producing `Program`, faithfully ported from optimizer/ and compiler/.
+
+use std/regexp
+
+/// Configuration passed to the compiler and optimizer stages.
+pub struct CompileConfig {
+  pub expect: ExpectType? = None
+  pub expect_any: Bool = true
+  pub optimize: Bool = true
+  pub short_circuit: Bool = true
+  pub custom_funcs: Map[Str, ExprFn] = {}
+  pub const_exprs: Map[Str, Bool] = {}
+  pub timezone: Str? = None
+}
+
+/// Optimizes and compiles a checked `Tree` into a `Program`.
+pub fn compile_tree(tree: Tree, config: CompileConfig = CompileConfig{}) -> Program ! ExprError {
+  var root = tree.node
+  if config.optimize {
+    root = optimize_node(root, tree.source, config)?
+  }
+
+  var c = CompilerState{
+    source: tree.source,
+    short_circuit: config.short_circuit,
+    custom_funcs: config.custom_funcs,
+    timezone: config.timezone,
+  }
+  c.compile(root)?
+  c.emit_expect_cast(root.typ, config.expect)
+
+  Program{
+    bytecode: c.bytecode,
+    arguments: c.arguments,
+    constants: c.constants,
+    source: tree.source,
+    node: root,
+    locations: c.locations,
+    variables: c.max_vars,
+    builtin_names: c.builtin_names,
+    function_names: c.function_names,
+    custom_funcs: config.custom_funcs,
+    regexes: c.regexes,
+    closures: c.closures,
+    debug_info: c.debug_info,
+    timezone: config.timezone,
+  }
+}
+
+struct OptPassResult {
+  node: Node
+  applied: Bool
+}
+
+/// Applies constant folding, ConstExpr evaluation, and structural predicate optimizations.
+pub fn optimize_node(root: Node, source: Source, config: CompileConfig) -> Node ! ExprError {
+  var cur = opt_in_array(root)
+
+  var iter = 0
+  while iter < 1000 {
+    let res = opt_fold(cur, source)?
+    cur = res.node
+    if !res.applied {
+      break
+    }
+    iter += 1
+  }
+
+  if !config.const_exprs.is_empty() {
+    var citer = 0
+    while citer < 100 {
+      let res = opt_const_exprs(cur, source, config)?
+      cur = res.node
+      if !res.applied {
+        break
+      }
+      citer += 1
+    }
+  }
+
+  cur = opt_in_range(cur)
+  cur = opt_filter_map(cur)
+  cur = opt_filter_len(cur)
+  cur = opt_filter_last(cur)
+  cur = opt_filter_first(cur)
+  cur = opt_count_any(cur)
+  cur
+}
+
+fn opt_in_array(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_in_array)
+  if let NodeKind.BinaryNode(op: op, left: l, right: r) = visited.kind {
+    if op == "in" || op == "not in" {
+      if let NodeKind.ArrayNode(nodes: xs) = r.kind {
+        if xs.len() == 0 {
+          return Node{kind: NodeKind.BoolNode(value: op == "not in"), loc: visited.loc, typ: ExprType.Bool}
+        }
+        if xs.len() == 1 {
+          let cmp_op = if op == "in" { "==" } else { "!=" }
+          return Node{
+            kind: NodeKind.BinaryNode(op: cmp_op, left: l, right: xs[0]),
+            loc: visited.loc,
+            typ: ExprType.Bool,
+          }
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_in_range(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_in_range)
+  if let NodeKind.BinaryNode(op: op, left: l, right: r) = visited.kind {
+    if op == "in" {
+      if let NodeKind.BinaryNode(op: rop, left: lo, right: hi) = r.kind {
+        if rop == ".." {
+          if let (Some(a), Some(b)) = (int_const(lo), int_const(hi)) {
+            if let Some(x) = int_const(l) {
+              return Node{kind: NodeKind.BoolNode(value: x >= a && x <= b), loc: visited.loc, typ: ExprType.Bool}
+            }
+          }
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_filter_map(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_filter_map)
+  if let NodeKind.BuiltinNode(name: "map", arguments: margs, ..) = visited.kind {
+    if margs.len() == 2 {
+      if let NodeKind.BuiltinNode(name: "filter", arguments: fargs, throws: th, map_body: None, threshold: tr) = margs[0].kind {
+        if fargs.len() == 2 && !uses_index_pointer(margs[1]) {
+          return Node{
+            kind: NodeKind.BuiltinNode(
+              name: "filter",
+              arguments: fargs,
+              throws: th,
+              map_body: Some(margs[1]),
+              threshold: tr,
+            ),
+            loc: visited.loc,
+            typ: visited.typ,
+          }
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn uses_index_pointer(node: Node) -> Bool {
+  match node.kind {
+    NodeKind.PointerNode(name: n) => n == "index"
+    NodeKind.UnaryNode(node: inner, ..) | NodeKind.ChainNode(node: inner) | NodeKind.ClosureNode(body: inner) => {
+      uses_index_pointer(inner)
+    }
+    NodeKind.BinaryNode(left: l, right: r, ..) => uses_index_pointer(l) || uses_index_pointer(r)
+    NodeKind.ConditionalNode(cond: c, exp1: e1, exp2: e2, ..) => {
+      uses_index_pointer(c) || uses_index_pointer(e1) || uses_index_pointer(e2)
+    }
+    NodeKind.ArrayNode(nodes: xs) | NodeKind.SequenceNode(nodes: xs) => {
+      for x in xs {
+        if uses_index_pointer(x) {
+          return true
+        }
+      }
+      false
+    }
+    NodeKind.MapNode(pairs: ps) => {
+      for p in ps {
+        if uses_index_pointer(p.key) || uses_index_pointer(p.value) {
+          return true
+        }
+      }
+      false
+    }
+    NodeKind.MemberNode(node: b, property: p, ..) => uses_index_pointer(b) || uses_index_pointer(p)
+    NodeKind.SliceNode(node: b, from: f, to: t, ..) => {
+      if uses_index_pointer(b) {
+        return true
+      }
+      if let Some(fn_n) = f {
+        if uses_index_pointer(fn_n) {
+          return true
+        }
+      }
+      if let Some(tn) = t {
+        if uses_index_pointer(tn) {
+          return true
+        }
+      }
+      false
+    }
+    NodeKind.CallNode(callee: c, arguments: args) => {
+      if uses_index_pointer(c) {
+        return true
+      }
+      for a in args {
+        if uses_index_pointer(a) {
+          return true
+        }
+      }
+      false
+    }
+    NodeKind.BuiltinNode(arguments: args, map_body: mb, ..) => {
+      for a in args {
+        if uses_index_pointer(a) {
+          return true
+        }
+      }
+      if let Some(m) = mb {
+        return uses_index_pointer(m)
+      }
+      false
+    }
+    NodeKind.PipeNode(left: l, arguments: args, ..) => {
+      if uses_index_pointer(l) {
+        return true
+      }
+      for a in args {
+        if uses_index_pointer(a) {
+          return true
+        }
+      }
+      false
+    }
+    NodeKind.VariableDeclaratorNode(value: v, expr: e, ..) => uses_index_pointer(v) || uses_index_pointer(e)
+    NodeKind.NilNode | NodeKind.BoolNode(..) | NodeKind.IntegerNode(..) | NodeKind.FloatNode(..) | NodeKind.StringNode(..) | NodeKind.BytesNode(..) | NodeKind.IdentifierNode(..) => false
+  }
+}
+
+fn opt_filter_len(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_filter_len)
+  if let NodeKind.BuiltinNode(name: "len", arguments: largs, ..) = visited.kind {
+    if largs.len() == 1 {
+      if let NodeKind.BuiltinNode(name: "filter", arguments: fargs, map_body: None, ..) = largs[0].kind {
+        return Node{
+          kind: NodeKind.BuiltinNode(name: "count", arguments: fargs, throws: false, map_body: None, threshold: None),
+          loc: visited.loc,
+          typ: ExprType.Int,
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_filter_first(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_filter_first)
+  if let NodeKind.BuiltinNode(name: "first", arguments: fargs, ..) = visited.kind {
+    if fargs.len() == 1 {
+      if let NodeKind.BuiltinNode(name: "filter", arguments: inner_args, map_body: None, ..) = fargs[0].kind {
+        return Node{
+          kind: NodeKind.BuiltinNode(name: "find", arguments: inner_args, throws: false, map_body: None, threshold: None),
+          loc: visited.loc,
+          typ: visited.typ,
+        }
+      }
+    }
+  }
+  if let NodeKind.MemberNode(node: base, property: prop, optional: false, method: false) = visited.kind {
+    if int_const(prop) == Some(0) {
+      if let NodeKind.BuiltinNode(name: "filter", arguments: inner_args, map_body: None, ..) = base.kind {
+        return Node{
+          kind: NodeKind.BuiltinNode(name: "find", arguments: inner_args, throws: true, map_body: None, threshold: None),
+          loc: visited.loc,
+          typ: visited.typ,
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_filter_last(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_filter_last)
+  if let NodeKind.BuiltinNode(name: "last", arguments: largs, ..) = visited.kind {
+    if largs.len() == 1 {
+      if let NodeKind.BuiltinNode(name: "filter", arguments: inner_args, map_body: None, ..) = largs[0].kind {
+        return Node{
+          kind: NodeKind.BuiltinNode(name: "findLast", arguments: inner_args, throws: false, map_body: None, threshold: None),
+          loc: visited.loc,
+          typ: visited.typ,
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_count_any(node: Node) -> Node {
+  let visited = map_opt_children(node, opt_count_any)
+  if let NodeKind.BinaryNode(op: op, left: l, right: r) = visited.kind {
+    if let NodeKind.BuiltinNode(name: "count", arguments: cargs, ..) = l.kind {
+      if cargs.len() == 2 && int_const(r) == Some(0) {
+        if op == ">" {
+          return Node{
+            kind: NodeKind.BuiltinNode(name: "any", arguments: cargs, throws: false, map_body: None, threshold: None),
+            loc: visited.loc,
+            typ: ExprType.Bool,
+          }
+        }
+        if op == "==" {
+          return Node{
+            kind: NodeKind.BuiltinNode(name: "none", arguments: cargs, throws: false, map_body: None, threshold: None),
+            loc: visited.loc,
+            typ: ExprType.Bool,
+          }
+        }
+      }
+    }
+  }
+  visited
+}
+
+fn opt_fold(node: Node, source: Source) -> OptPassResult ! ExprError {
+  var applied = false
+  let cur = match node.kind {
+    NodeKind.UnaryNode(op: op, node: inner) => {
+      let ri = opt_fold(inner, source)?
+      applied = applied || ri.applied
+      Node{kind: NodeKind.UnaryNode(op: op, node: ri.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.BinaryNode(op: op, left: l, right: r) => {
+      let rl = opt_fold(l, source)?
+      let rr = opt_fold(r, source)?
+      applied = applied || rl.applied || rr.applied
+      Node{kind: NodeKind.BinaryNode(op: op, left: rl.node, right: rr.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2) => {
+      let rc = opt_fold(c, source)?
+      let r1 = opt_fold(e1, source)?
+      let r2 = opt_fold(e2, source)?
+      applied = applied || rc.applied || r1.applied || r2.applied
+      Node{kind: NodeKind.ConditionalNode(ternary: t, cond: rc.node, exp1: r1.node, exp2: r2.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ArrayNode(nodes: xs) => {
+      var out: List[Node] = []
+      for x in xs {
+        let rx = opt_fold(x, source)?
+        applied = applied || rx.applied
+        out.push(rx.node)
+      }
+      Node{kind: NodeKind.ArrayNode(nodes: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.MapNode(pairs: ps) => {
+      var out: List[PairNode] = []
+      for p in ps {
+        let rk = opt_fold(p.key, source)?
+        let rv = opt_fold(p.value, source)?
+        applied = applied || rk.applied || rv.applied
+        out.push(PairNode{loc: p.loc, key: rk.node, value: rv.node})
+      }
+      Node{kind: NodeKind.MapNode(pairs: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ChainNode(node: inner) => {
+      let ri = opt_fold(inner, source)?
+      applied = applied || ri.applied
+      Node{kind: NodeKind.ChainNode(node: ri.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.MemberNode(node: b, property: p, optional: o, method: m) => {
+      let rb = opt_fold(b, source)?
+      let rp = opt_fold(p, source)?
+      applied = applied || rb.applied || rp.applied
+      Node{kind: NodeKind.MemberNode(node: rb.node, property: rp.node, optional: o, method: m), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.SliceNode(node: b, from: f, to: t, optional: o) => {
+      let rb = opt_fold(b, source)?
+      applied = applied || rb.applied
+      var nf: Node? = None
+      if let Some(fn_n) = f {
+        let rf = opt_fold(fn_n, source)?
+        applied = applied || rf.applied
+        nf = Some(rf.node)
+      }
+      var nt: Node? = None
+      if let Some(tn) = t {
+        let rt = opt_fold(tn, source)?
+        applied = applied || rt.applied
+        nt = Some(rt.node)
+      }
+      Node{kind: NodeKind.SliceNode(node: rb.node, from: nf, to: nt, optional: o), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.CallNode(callee: c, arguments: args) => {
+      let rc = opt_fold(c, source)?
+      applied = applied || rc.applied
+      var out: List[Node] = []
+      for a in args {
+        let ra = opt_fold(a, source)?
+        applied = applied || ra.applied
+        out.push(ra.node)
+      }
+      Node{kind: NodeKind.CallNode(callee: rc.node, arguments: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, threshold: tr) => {
+      var out: List[Node] = []
+      for a in args {
+        let ra = opt_fold(a, source)?
+        applied = applied || ra.applied
+        out.push(ra.node)
+      }
+      var nmb: Node? = None
+      if let Some(m) = mb {
+        let rm = opt_fold(m, source)?
+        applied = applied || rm.applied
+        nmb = Some(rm.node)
+      }
+      Node{kind: NodeKind.BuiltinNode(name: nm, arguments: out, throws: th, map_body: nmb, threshold: tr), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ClosureNode(body: b) => {
+      let rb = opt_fold(b, source)?
+      applied = applied || rb.applied
+      Node{kind: NodeKind.ClosureNode(body: rb.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      let rl = opt_fold(l, source)?
+      applied = applied || rl.applied
+      var out: List[Node] = []
+      for a in args {
+        let ra = opt_fold(a, source)?
+        applied = applied || ra.applied
+        out.push(ra.node)
+      }
+      Node{kind: NodeKind.PipeNode(left: rl.node, name: nm, arguments: out, is_builtin: ib), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.SequenceNode(nodes: ns) => {
+      var out: List[Node] = []
+      for n in ns {
+        let rn = opt_fold(n, source)?
+        applied = applied || rn.applied
+        out.push(rn.node)
+      }
+      Node{kind: NodeKind.SequenceNode(nodes: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.VariableDeclaratorNode(name: nm, value: v, expr: e) => {
+      let rv = opt_fold(v, source)?
+      let re = opt_fold(e, source)?
+      applied = applied || rv.applied || re.applied
+      Node{kind: NodeKind.VariableDeclaratorNode(name: nm, value: rv.node, expr: re.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.NilNode | NodeKind.BoolNode(..) | NodeKind.IntegerNode(..) | NodeKind.FloatNode(..) | NodeKind.StringNode(..) | NodeKind.BytesNode(..) | NodeKind.IdentifierNode(..) | NodeKind.PointerNode(..) => node
+  }
+
+  match cur.kind {
+    NodeKind.UnaryNode(op: op, node: inner) => {
+      match (op, inner.kind) {
+        ("!", NodeKind.BoolNode(value: b)) | ("not", NodeKind.BoolNode(value: b)) => {
+          return OptPassResult{node: Node{kind: NodeKind.BoolNode(value: !b), loc: cur.loc, typ: ExprType.Bool}, applied: true}
+        }
+        ("-", NodeKind.IntegerNode(value: v)) => {
+          return OptPassResult{node: Node{kind: NodeKind.IntegerNode(value: -v), loc: cur.loc, typ: ExprType.Int}, applied: true}
+        }
+        ("-", NodeKind.FloatNode(value: v)) => {
+          return OptPassResult{node: Node{kind: NodeKind.FloatNode(value: -v), loc: cur.loc, typ: ExprType.Float}, applied: true}
+        }
+        ("+", NodeKind.IntegerNode(..)) | ("+", NodeKind.FloatNode(..)) => {
+          return OptPassResult{node: inner with {loc: cur.loc}, applied: true}
+        }
+        _ => {}
+      }
+    }
+    NodeKind.BinaryNode(op: op, left: l, right: r) => {
+      if let Some(folded) = fold_binary(cur.loc, op, l, r, source)? {
+        return OptPassResult{node: folded, applied: true}
+      }
+    }
+    NodeKind.ConditionalNode(cond: c, exp1: e1, exp2: e2, ..) => {
+      if let NodeKind.BoolNode(value: cb) = c.kind {
+        let chosen = if cb { e1 } else { e2 }
+        return OptPassResult{node: chosen, applied: true}
+      }
+    }
+    _ => {}
+  }
+
+  OptPassResult{node: cur, applied: applied}
+}
+
+fn fold_binary(loc: Location, op: Str, l: Node, r: Node, source: Source) -> Node? ! ExprError {
+  match op {
+    "+" => match (l.kind, r.kind) {
+      (NodeKind.IntegerNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.IntegerNode(value: a + b), loc: loc, typ: ExprType.Int})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a + b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.IntegerNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: Float(a) + b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a + Float(b)), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.StringNode(value: a), NodeKind.StringNode(value: b)) => {
+        Some(Node{kind: NodeKind.StringNode(value: a + b), loc: loc, typ: ExprType.Str})
+      }
+      _ => None
+    }
+    "-" => match (l.kind, r.kind) {
+      (NodeKind.IntegerNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.IntegerNode(value: a - b), loc: loc, typ: ExprType.Int})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a - b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.IntegerNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: Float(a) - b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a - Float(b)), loc: loc, typ: ExprType.Float})
+      }
+      _ => None
+    }
+    "*" => match (l.kind, r.kind) {
+      (NodeKind.IntegerNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.IntegerNode(value: a * b), loc: loc, typ: ExprType.Int})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a * b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.IntegerNode(value: a), NodeKind.FloatNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: Float(a) * b), loc: loc, typ: ExprType.Float})
+      }
+      (NodeKind.FloatNode(value: a), NodeKind.IntegerNode(value: b)) => {
+        Some(Node{kind: NodeKind.FloatNode(value: a * Float(b)), loc: loc, typ: ExprType.Float})
+      }
+      _ => None
+    }
+    "/" => {
+      if let (Some(a), Some(b)) = (float_const(l), float_const(r)) {
+        return Some(Node{kind: NodeKind.FloatNode(value: a / b), loc: loc, typ: ExprType.Float})
+      }
+      None
+    }
+    "**" | "^" => {
+      if let (Some(a), Some(b)) = (float_const(l), float_const(r)) {
+        return Some(Node{kind: NodeKind.FloatNode(value: a.pow(b)), loc: loc, typ: ExprType.Float})
+      }
+      None
+    }
+    "%" => {
+      if let (Some(a), Some(b)) = (int_const(l), int_const(r)) {
+        if b == 0 {
+          return Err(compile_error(loc, "integer divide by zero", source))
+        }
+        return Some(Node{kind: NodeKind.IntegerNode(value: a % b), loc: loc, typ: ExprType.Int})
+      }
+      None
+    }
+    "&&" | "and" => match (l.kind, r.kind) {
+      (NodeKind.BoolNode(value: a), NodeKind.BoolNode(value: b)) => {
+        Some(Node{kind: NodeKind.BoolNode(value: a && b), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    "||" | "or" => match (l.kind, r.kind) {
+      (NodeKind.BoolNode(value: a), NodeKind.BoolNode(value: b)) => {
+        Some(Node{kind: NodeKind.BoolNode(value: a || b), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    "==" | "!=" => {
+      if let (Some(lv), Some(rv)) = (literal_to_value(l), literal_to_value(r)) {
+        let eq = runtime_equal(lv, rv)
+        let res = if op == "==" { eq } else { !eq }
+        return Some(Node{kind: NodeKind.BoolNode(value: res), loc: loc, typ: ExprType.Bool})
+      }
+      None
+    }
+    "<" | "<=" | ">" | ">=" => {
+      if let (Some(lv), Some(rv)) = (literal_to_value(l), literal_to_value(r)) {
+        if let Ok(ord) = val_cmp(lv, rv) {
+          let b = match op {
+            "<" => ord == Ordering.Less
+            "<=" => ord == Ordering.Less || ord == Ordering.Equal
+            ">" => ord == Ordering.Greater
+            ">=" => ord == Ordering.Greater || ord == Ordering.Equal
+            _ => false
+          }
+          return Some(Node{kind: NodeKind.BoolNode(value: b), loc: loc, typ: ExprType.Bool})
+        }
+      }
+      None
+    }
+    "contains" => match (l.kind, r.kind) {
+      (NodeKind.StringNode(value: a), NodeKind.StringNode(value: b)) => {
+        Some(Node{kind: NodeKind.BoolNode(value: a.contains(b)), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    "startsWith" => match (l.kind, r.kind) {
+      (NodeKind.StringNode(value: a), NodeKind.StringNode(value: b)) => {
+        Some(Node{kind: NodeKind.BoolNode(value: a.starts_with(b)), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    "endsWith" => match (l.kind, r.kind) {
+      (NodeKind.StringNode(value: a), NodeKind.StringNode(value: b)) => {
+        Some(Node{kind: NodeKind.BoolNode(value: a.ends_with(b)), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    "matches" => match (l.kind, r.kind) {
+      (NodeKind.StringNode(value: a), NodeKind.StringNode(value: pat)) => {
+        let re = regexp.compile(pat).map_err(fn(e) { compile_error(r.loc, e.display(), source) })?
+        Some(Node{kind: NodeKind.BoolNode(value: re.is_match(a)), loc: loc, typ: ExprType.Bool})
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn opt_const_exprs(node: Node, source: Source, config: CompileConfig) -> OptPassResult ! ExprError {
+  var applied = false
+  let cur = match node.kind {
+    NodeKind.CallNode(callee: c, arguments: args) => {
+      var out_args: List[Node] = []
+      for a in args {
+        let ra = opt_const_exprs(a, source, config)?
+        applied = applied || ra.applied
+        out_args.push(ra.node)
+      }
+      Node{kind: NodeKind.CallNode(callee: c, arguments: out_args), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.UnaryNode(op: op, node: inner) => {
+      let ri = opt_const_exprs(inner, source, config)?
+      applied = applied || ri.applied
+      Node{kind: NodeKind.UnaryNode(op: op, node: ri.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.BinaryNode(op: op, left: l, right: r) => {
+      let rl = opt_const_exprs(l, source, config)?
+      let rr = opt_const_exprs(r, source, config)?
+      applied = applied || rl.applied || rr.applied
+      Node{kind: NodeKind.BinaryNode(op: op, left: rl.node, right: rr.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2) => {
+      let rc = opt_const_exprs(c, source, config)?
+      let r1 = opt_const_exprs(e1, source, config)?
+      let r2 = opt_const_exprs(e2, source, config)?
+      applied = applied || rc.applied || r1.applied || r2.applied
+      Node{kind: NodeKind.ConditionalNode(ternary: t, cond: rc.node, exp1: r1.node, exp2: r2.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ArrayNode(nodes: xs) => {
+      var out: List[Node] = []
+      for x in xs {
+        let rx = opt_const_exprs(x, source, config)?
+        applied = applied || rx.applied
+        out.push(rx.node)
+      }
+      Node{kind: NodeKind.ArrayNode(nodes: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.SequenceNode(nodes: ns) => {
+      var out: List[Node] = []
+      for n in ns {
+        let rn = opt_const_exprs(n, source, config)?
+        applied = applied || rn.applied
+        out.push(rn.node)
+      }
+      Node{kind: NodeKind.SequenceNode(nodes: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.VariableDeclaratorNode(name: nm, value: v, expr: e) => {
+      let rv = opt_const_exprs(v, source, config)?
+      let re = opt_const_exprs(e, source, config)?
+      applied = applied || rv.applied || re.applied
+      Node{kind: NodeKind.VariableDeclaratorNode(name: nm, value: rv.node, expr: re.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.MapNode(pairs: ps) => {
+      var out: List[PairNode] = []
+      for p in ps {
+        let rk = opt_const_exprs(p.key, source, config)?
+        let rv = opt_const_exprs(p.value, source, config)?
+        applied = applied || rk.applied || rv.applied
+        out.push(PairNode{loc: p.loc, key: rk.node, value: rv.node})
+      }
+      Node{kind: NodeKind.MapNode(pairs: out), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ChainNode(node: inner) => {
+      let ri = opt_const_exprs(inner, source, config)?
+      applied = applied || ri.applied
+      Node{kind: NodeKind.ChainNode(node: ri.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.MemberNode(node: b, property: p, optional: o, method: m) => {
+      let rb = opt_const_exprs(b, source, config)?
+      let rp = opt_const_exprs(p, source, config)?
+      applied = applied || rb.applied || rp.applied
+      Node{kind: NodeKind.MemberNode(node: rb.node, property: rp.node, optional: o, method: m), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.SliceNode(node: b, from: f, to: t, optional: o) => {
+      let rb = opt_const_exprs(b, source, config)?
+      applied = applied || rb.applied
+      var nf: Node? = None
+      if let Some(fn_n) = f {
+        let rf = opt_const_exprs(fn_n, source, config)?
+        applied = applied || rf.applied
+        nf = Some(rf.node)
+      }
+      var nt: Node? = None
+      if let Some(tn) = t {
+        let rt = opt_const_exprs(tn, source, config)?
+        applied = applied || rt.applied
+        nt = Some(rt.node)
+      }
+      Node{kind: NodeKind.SliceNode(node: rb.node, from: nf, to: nt, optional: o), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, threshold: tr) => {
+      var out: List[Node] = []
+      for a in args {
+        let ra = opt_const_exprs(a, source, config)?
+        applied = applied || ra.applied
+        out.push(ra.node)
+      }
+      var nmb: Node? = None
+      if let Some(m) = mb {
+        let rm = opt_const_exprs(m, source, config)?
+        applied = applied || rm.applied
+        nmb = Some(rm.node)
+      }
+      Node{kind: NodeKind.BuiltinNode(name: nm, arguments: out, throws: th, map_body: nmb, threshold: tr), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.ClosureNode(body: b) => {
+      let rb = opt_const_exprs(b, source, config)?
+      applied = applied || rb.applied
+      Node{kind: NodeKind.ClosureNode(body: rb.node), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      let rl = opt_const_exprs(l, source, config)?
+      applied = applied || rl.applied
+      var out: List[Node] = []
+      for a in args {
+        let ra = opt_const_exprs(a, source, config)?
+        applied = applied || ra.applied
+        out.push(ra.node)
+      }
+      Node{kind: NodeKind.PipeNode(left: rl.node, name: nm, arguments: out, is_builtin: ib), loc: node.loc, typ: node.typ}
+    }
+    NodeKind.NilNode | NodeKind.BoolNode(..) | NodeKind.IntegerNode(..) | NodeKind.FloatNode(..) | NodeKind.StringNode(..) | NodeKind.BytesNode(..) | NodeKind.IdentifierNode(..) | NodeKind.PointerNode(..) => node
+  }
+
+  if let NodeKind.CallNode(callee: c, arguments: args) = cur.kind {
+    if let NodeKind.IdentifierNode(value: fname) = c.kind {
+      if config.const_exprs.get(fname) ?? false {
+        if let Some(f) = config.custom_funcs.get(fname) {
+          var arg_vals: List[Value] = []
+          var all_const = true
+          for a in args {
+            match literal_to_value(a) {
+              Some(v) => arg_vals.push(v)
+              None => {
+                all_const = false
+                break
+              }
+            }
+          }
+          if all_const {
+            let out_v = f(arg_vals).map_err(fn(m) { compile_error(cur.loc, m, source) })?
+            if let Some(rep) = value_to_node(out_v, cur.loc, cur.typ) {
+              return OptPassResult{node: rep, applied: true}
+            }
+          }
+        }
+      }
+    }
+  }
+  OptPassResult{node: cur, applied: applied}
+}
+
+fn map_opt_children(node: Node, f: fn(Node) -> Node) -> Node {
+  let k = match node.kind {
+    NodeKind.UnaryNode(op: op, node: inner) => NodeKind.UnaryNode(op: op, node: f(inner))
+    NodeKind.BinaryNode(op: op, left: l, right: r) => NodeKind.BinaryNode(op: op, left: f(l), right: f(r))
+    NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2) => {
+      NodeKind.ConditionalNode(ternary: t, cond: f(c), exp1: f(e1), exp2: f(e2))
+    }
+    NodeKind.ArrayNode(nodes: xs) => NodeKind.ArrayNode(nodes: xs.map(f))
+    NodeKind.MapNode(pairs: ps) => {
+      var out: List[PairNode] = []
+      for p in ps {
+        out.push(PairNode{loc: p.loc, key: f(p.key), value: f(p.value)})
+      }
+      NodeKind.MapNode(pairs: out)
+    }
+    NodeKind.ChainNode(node: inner) => NodeKind.ChainNode(node: f(inner))
+    NodeKind.MemberNode(node: b, property: p, optional: o, method: m) => {
+      NodeKind.MemberNode(node: f(b), property: f(p), optional: o, method: m)
+    }
+    NodeKind.SliceNode(node: b, from: fr, to: t, optional: o) => {
+      var nf: Node? = None
+      if let Some(fv) = fr {
+        nf = Some(f(fv))
+      }
+      var nt: Node? = None
+      if let Some(tv) = t {
+        nt = Some(f(tv))
+      }
+      NodeKind.SliceNode(node: f(b), from: nf, to: nt, optional: o)
+    }
+    NodeKind.CallNode(callee: c, arguments: args) => NodeKind.CallNode(callee: f(c), arguments: args.map(f))
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, threshold: tr) => {
+      var nmb: Node? = None
+      if let Some(m) = mb {
+        nmb = Some(f(m))
+      }
+      NodeKind.BuiltinNode(name: nm, arguments: args.map(f), throws: th, map_body: nmb, threshold: tr)
+    }
+    NodeKind.ClosureNode(body: b) => NodeKind.ClosureNode(body: f(b))
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      NodeKind.PipeNode(left: f(l), name: nm, arguments: args.map(f), is_builtin: ib)
+    }
+    NodeKind.SequenceNode(nodes: ns) => NodeKind.SequenceNode(nodes: ns.map(f))
+    NodeKind.VariableDeclaratorNode(name: nm, value: v, expr: e) => {
+      NodeKind.VariableDeclaratorNode(name: nm, value: f(v), expr: f(e))
+    }
+    NodeKind.NilNode | NodeKind.BoolNode(..) | NodeKind.IntegerNode(..) | NodeKind.FloatNode(..) | NodeKind.StringNode(..) | NodeKind.BytesNode(..) | NodeKind.IdentifierNode(..) | NodeKind.PointerNode(..) => node.kind
+  }
+  Node{kind: k, loc: node.loc, typ: node.typ}
+}
+
+fn int_const(n: Node) -> Int? {
+  match n.kind {
+    NodeKind.IntegerNode(value: v) => Some(v)
+    _ => None
+  }
+}
+
+fn float_const(n: Node) -> Float? {
+  match n.kind {
+    NodeKind.FloatNode(value: v) => Some(v)
+    NodeKind.IntegerNode(value: v) => Some(Float(v))
+    _ => None
+  }
+}
+
+fn literal_to_value(n: Node) -> Value? {
+  match n.kind {
+    NodeKind.NilNode => Some(Value.Nil)
+    NodeKind.BoolNode(value: b) => Some(Value.Bool(v: b))
+    NodeKind.IntegerNode(value: v) => Some(Value.Int(v: v))
+    NodeKind.FloatNode(value: f) => Some(Value.Float(v: f))
+    NodeKind.StringNode(value: s) => Some(Value.Str(v: s))
+    NodeKind.BytesNode(value: bs) => Some(Value.Bytes(v: bs))
+    NodeKind.ArrayNode(nodes: xs) => {
+      var items: List[Value] = []
+      for x in xs {
+        let v = literal_to_value(x) ?? return None
+        items.push(v)
+      }
+      Some(Value.List(items: items))
+    }
+    NodeKind.MapNode(pairs: ps) => {
+      var m: Map[Str, Value] = {}
+      for p in ps {
+        let k = match p.key.kind {
+          NodeKind.StringNode(value: s) => s
+          _ => return None
+        }
+        let v = literal_to_value(p.value) ?? return None
+        m[k] = v
+      }
+      Some(Value.Map(entries: m))
+    }
+    _ => None
+  }
+}
+
+fn value_to_node(v: Value, loc: Location, typ: ExprType) -> Node? {
+  match v {
+    Value.Nil => Some(Node{kind: NodeKind.NilNode, loc: loc, typ: ExprType.Nil})
+    Value.Bool(v: b) => Some(Node{kind: NodeKind.BoolNode(value: b), loc: loc, typ: ExprType.Bool})
+    Value.Int(v: n) => Some(Node{kind: NodeKind.IntegerNode(value: n), loc: loc, typ: ExprType.Int})
+    Value.Float(v: f) => Some(Node{kind: NodeKind.FloatNode(value: f), loc: loc, typ: ExprType.Float})
+    Value.Str(v: s) => Some(Node{kind: NodeKind.StringNode(value: s), loc: loc, typ: ExprType.Str})
+    Value.Bytes(v: bs) => Some(Node{kind: NodeKind.BytesNode(value: bs), loc: loc, typ: ExprType.Bytes})
+    Value.List(items: xs) => {
+      var ns: List[Node] = []
+      for x in xs {
+        let xn = value_to_node(x, loc, ExprType.Any) ?? return None
+        ns.push(xn)
+      }
+      Some(Node{kind: NodeKind.ArrayNode(nodes: ns), loc: loc, typ: typ})
+    }
+    Value.Map(entries: m) => {
+      var ps: List[PairNode] = []
+      for (k, mv) in m {
+        let kn = Node{kind: NodeKind.StringNode(value: k), loc: loc, typ: ExprType.Str}
+        let vn = value_to_node(mv, loc, ExprType.Any) ?? return None
+        ps.push(PairNode{loc: loc, key: kn, value: vn})
+      }
+      Some(Node{kind: NodeKind.MapNode(pairs: ps), loc: loc, typ: typ})
+    }
+    Value.Duration(..) | Value.Time(..) | Value.Timezone(..) | Value.Struct(..) | Value.FuncRef(..) | Value.MethodRef(..) => None
+  }
+}
+
+struct CompilerState {
+  source: Source
+  short_circuit: Bool = true
+  custom_funcs: Map[Str, ExprFn] = {}
+  timezone: Str? = None
+  bytecode: List[Opcode] = []
+  arguments: List[Int] = []
+  constants: List[Value] = []
+  locations: List[Location] = []
+  builtin_names: List[Str] = []
+  function_names: List[Str] = []
+  regexes: List[regexp.Regex] = []
+  closures: List[ClosureDef] = []
+  debug_info: Map[Str, Str] = {}
+  var_slots: Map[Str, Int] = {}
+  next_var: Int = 0
+  max_vars: Int = 0
+  chain_jumps: List[List[Int]] = []
+}
+
+fn (var c: CompilerState) emit(op: Opcode, arg: Int, loc: Location) -> Int {
+  let idx = c.bytecode.len()
+  c.bytecode.push(op)
+  c.arguments.push(arg)
+  c.locations.push(loc)
+  idx
+}
+
+fn (var c: CompilerState) emit_op(op: Opcode, loc: Location) -> Int {
+  c.emit(op, 0, loc)
+}
+
+fn (var c: CompilerState) patch_jump(jump_ip: Int) {
+  let offset = c.bytecode.len() - jump_ip - 1
+  c.arguments[jump_ip] = offset
+}
+
+fn (var c: CompilerState) add_const(v: Value) -> Int {
+  for (i, existing) in c.constants.indexed() {
+    if existing == v {
+      return i
+    }
+  }
+  let idx = c.constants.len()
+  c.constants.push(v)
+  idx
+}
+
+fn (var c: CompilerState) add_builtin_name(name: Str) -> Int {
+  for (i, existing) in c.builtin_names.indexed() {
+    if existing == name {
+      return i
+    }
+  }
+  let idx = c.builtin_names.len()
+  c.builtin_names.push(name)
+  idx
+}
+
+fn (var c: CompilerState) add_function_name(name: Str) -> Int {
+  for (i, existing) in c.function_names.indexed() {
+    if existing == name {
+      return i
+    }
+  }
+  let idx = c.function_names.len()
+  c.function_names.push(name)
+  idx
+}
+
+fn (var c: CompilerState) emit_expect_cast(actual: ExprType, expect: ExpectType?) {
+  if let Some(exp) = expect {
+    let loc = Location{}
+    match exp {
+      ExpectType.Any => {}
+      ExpectType.Bool => if !actual.is_bool() {
+        let _ = c.emit(Opcode.OpCast, 1, loc)
+      }
+      ExpectType.Int => if !actual.is_int() {
+        let _ = c.emit(Opcode.OpCast, 2, loc)
+      }
+      ExpectType.Float => if !actual.is_float() {
+        let _ = c.emit(Opcode.OpCast, 3, loc)
+      }
+      ExpectType.Str => if !actual.is_str() {
+        let _ = c.emit(Opcode.OpCast, 4, loc)
+      }
+      ExpectType.Array => if !actual.is_array() {
+        let _ = c.emit(Opcode.OpCast, 5, loc)
+      }
+      ExpectType.Map => if !actual.is_map() {
+        let _ = c.emit(Opcode.OpCast, 6, loc)
+      }
+    }
+  }
+}
+
+fn (var c: CompilerState) compile(node: Node) -> () ! ExprError {
+  match node.kind {
+    NodeKind.NilNode => {
+      let _ = c.emit_op(Opcode.OpNil, node.loc)
+    }
+    NodeKind.BoolNode(value: b) => {
+      let _ = c.emit_op(if b { Opcode.OpTrue } else { Opcode.OpFalse }, node.loc)
+    }
+    NodeKind.IntegerNode(value: n) => {
+      let ci = c.add_const(Value.Int(v: n))
+      let _ = c.emit(Opcode.OpPush, ci, node.loc)
+    }
+    NodeKind.FloatNode(value: f) => {
+      let ci = c.add_const(Value.Float(v: f))
+      let _ = c.emit(Opcode.OpPush, ci, node.loc)
+    }
+    NodeKind.StringNode(value: s) => {
+      let ci = c.add_const(Value.Str(v: s))
+      let _ = c.emit(Opcode.OpPush, ci, node.loc)
+    }
+    NodeKind.BytesNode(value: bs) => {
+      let ci = c.add_const(Value.Bytes(v: bs))
+      let _ = c.emit(Opcode.OpPush, ci, node.loc)
+    }
+    NodeKind.IdentifierNode(value: name) => c.compile_identifier(node, name)
+    NodeKind.UnaryNode(op: op, node: inner) => c.compile_unary(node, op, inner)?
+    NodeKind.BinaryNode(op: op, left: l, right: r) => c.compile_binary(node, op, l, r)?
+    NodeKind.ConditionalNode(cond: cond, exp1: e1, exp2: e2, ..) => c.compile_cond(node, cond, e1, e2)?
+    NodeKind.ArrayNode(nodes: xs) => c.compile_array(node, xs)?
+    NodeKind.MapNode(pairs: ps) => c.compile_map(node, ps)?
+    NodeKind.ChainNode(node: inner) => c.compile_chain(inner)?
+    NodeKind.MemberNode(node: base, property: prop, optional: opt, method: m) => {
+      c.compile_member(node, base, prop, opt, m)?
+    }
+    NodeKind.SliceNode(node: base, from: f, to: t, optional: opt) => {
+      c.compile_slice(node, base, f, t, opt)?
+    }
+    NodeKind.CallNode(callee: callee, arguments: args) => c.compile_call(node, callee, args)?
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, ..) => {
+      c.compile_builtin(node, nm, args, th, mb)?
+    }
+    NodeKind.ClosureNode(body: b) => c.compile(b)?
+    NodeKind.PointerNode(name: nm) => c.compile_pointer(node, nm)
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      let all_args = [l] + args
+      if ib {
+        c.compile_builtin(node, nm, all_args, false, None)?
+      } else {
+        let fn_node = Node{kind: NodeKind.IdentifierNode(value: nm), loc: node.loc}
+        c.compile_call(node, fn_node, all_args)?
+      }
+    }
+    NodeKind.SequenceNode(nodes: ns) => {
+      for (i, sub) in ns.indexed() {
+        c.compile(sub)?
+        if i < ns.len() - 1 {
+          let _ = c.emit_op(Opcode.OpPop, sub.loc)
+        }
+      }
+    }
+    NodeKind.VariableDeclaratorNode(name: name, value: val, expr: expr) => {
+      c.compile(val)?
+      let slot = c.next_var
+      c.next_var += 1
+      if c.next_var > c.max_vars {
+        c.max_vars = c.next_var
+      }
+      c.debug_info["var_${slot}"] = name
+      let prev = c.var_slots.get(name)
+      c.var_slots[name] = slot
+      let _ = c.emit(Opcode.OpStore, slot, node.loc)
+      c.compile(expr)?
+      c.next_var -= 1
+      match prev {
+        Some(old) => c.var_slots[name] = old
+        None => {
+          let _ = c.var_slots.remove(name)
+        }
+      }
+    }
+  }
+  ()
+}
+
+fn (var c: CompilerState) compile_identifier(node: Node, name: Str) {
+  if let Some(slot) = c.var_slots.get(name) {
+    let _ = c.emit(Opcode.OpLoadVar, slot, node.loc)
+    return
+  }
+  if name == "$env" {
+    let _ = c.emit_op(Opcode.OpLoadEnv, node.loc)
+    return
+  }
+  if c.custom_funcs.contains(name) {
+    let fi = c.add_function_name(name)
+    let _ = c.emit(Opcode.OpLoadFunc, fi, node.loc)
+    return
+  }
+  let ci = c.add_const(Value.Str(v: name))
+  let _ = c.emit(Opcode.OpLoadField, ci, node.loc)
+}
+
+fn (var c: CompilerState) compile_unary(node: Node, op: Str, inner: Node) -> () ! ExprError {
+  c.compile(inner)?
+  match op {
+    "!" | "not" => {
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "-" => {
+      let _ = c.emit_op(Opcode.OpNegate, node.loc)
+    }
+    "+" => {}
+    _ => return Err(compile_error(node.loc, "unknown unary operator ${op}", c.source))
+  }
+  ()
+}
+
+fn (var c: CompilerState) compile_binary(node: Node, op: Str, l: Node, r: Node) -> () ! ExprError {
+  match op {
+    "&&" | "and" => {
+      c.compile(l)?
+      if !c.short_circuit {
+        c.compile(r)?
+        let _ = c.emit_op(Opcode.OpAnd, node.loc)
+      } else {
+        let end_j = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+        let _ = c.emit_op(Opcode.OpPop, node.loc)
+        c.compile(r)?
+        c.patch_jump(end_j)
+      }
+    }
+    "||" | "or" => {
+      c.compile(l)?
+      if !c.short_circuit {
+        c.compile(r)?
+        let _ = c.emit_op(Opcode.OpOr, node.loc)
+      } else {
+        let end_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+        let _ = c.emit_op(Opcode.OpPop, node.loc)
+        c.compile(r)?
+        c.patch_jump(end_j)
+      }
+    }
+    "??" => {
+      c.compile(l)?
+      let end_j = c.emit_op(Opcode.OpJumpIfNotNil, node.loc)
+      let _ = c.emit_op(Opcode.OpPop, node.loc)
+      c.compile(r)?
+      c.patch_jump(end_j)
+    }
+    "not in" => {
+      c.compile(l)?
+      c.compile(r)?
+      let _ = c.emit_op(Opcode.OpIn, node.loc)
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "not matches" => {
+      c.compile_matches(node, l, r)?
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "not contains" => {
+      c.compile(l)?
+      c.compile(r)?
+      let _ = c.emit_op(Opcode.OpContains, node.loc)
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "not startsWith" => {
+      c.compile(l)?
+      c.compile(r)?
+      let _ = c.emit_op(Opcode.OpStartsWith, node.loc)
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "not endsWith" => {
+      c.compile(l)?
+      c.compile(r)?
+      let _ = c.emit_op(Opcode.OpEndsWith, node.loc)
+      let _ = c.emit_op(Opcode.OpNot, node.loc)
+    }
+    "matches" => c.compile_matches(node, l, r)?
+    _ => {
+      c.compile(l)?
+      c.compile(r)?
+      let opc = match op {
+        "+" => Opcode.OpAdd
+        "-" => Opcode.OpSub
+        "*" => Opcode.OpMul
+        "/" => Opcode.OpDiv
+        "%" => Opcode.OpMod
+        "**" | "^" => Opcode.OpExp
+        "==" => Opcode.OpEq
+        "!=" => Opcode.OpNe
+        "<" => Opcode.OpLt
+        "<=" => Opcode.OpLe
+        ">" => Opcode.OpGt
+        ">=" => Opcode.OpGe
+        "in" => Opcode.OpIn
+        "contains" => Opcode.OpContains
+        "startsWith" => Opcode.OpStartsWith
+        "endsWith" => Opcode.OpEndsWith
+        ".." => Opcode.OpRange
+        _ => return Err(compile_error(node.loc, "unknown operator ${op}", c.source))
+      }
+      let _ = c.emit_op(opc, node.loc)
+    }
+  }
+  ()
+}
+
+fn (var c: CompilerState) compile_matches(node: Node, l: Node, r: Node) -> () ! ExprError {
+  if let NodeKind.StringNode(value: pat) = r.kind {
+    let re = regexp.compile(pat).map_err(fn(e) { compile_error(r.loc, e.display(), c.source) })?
+    c.compile(l)?
+    let ri = c.regexes.len()
+    c.regexes.push(re)
+    let _ = c.emit(Opcode.OpMatchesConst, ri, node.loc)
+    return ()
+  }
+  c.compile(l)?
+  c.compile(r)?
+  let _ = c.emit_op(Opcode.OpMatches, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_cond(node: Node, cond: Node, e1: Node, e2: Node) -> () ! ExprError {
+  c.compile(cond)?
+  let jf = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  c.compile(e1)?
+  let je = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(jf)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  c.compile(e2)?
+  c.patch_jump(je)
+  ()
+}
+
+fn (var c: CompilerState) compile_array(node: Node, xs: List[Node]) -> () ! ExprError {
+  for x in xs {
+    c.compile(x)?
+  }
+  let _ = c.emit(Opcode.OpInt, xs.len(), node.loc)
+  let _ = c.emit_op(Opcode.OpArray, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_map(node: Node, pairs: List[PairNode]) -> () ! ExprError {
+  for p in pairs {
+    c.compile(p.key)?
+    c.compile(p.value)?
+  }
+  let _ = c.emit(Opcode.OpInt, pairs.len(), node.loc)
+  let _ = c.emit_op(Opcode.OpMap, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_chain(inner: Node) -> () ! ExprError {
+  c.chain_jumps.push([])
+  c.compile(inner)?
+  let jumps = c.chain_jumps[c.chain_jumps.len() - 1]
+  c.chain_jumps = c.chain_jumps[0..(c.chain_jumps.len() - 1)]
+  for jip in jumps {
+    c.patch_jump(jip)
+  }
+  ()
+}
+
+fn (var c: CompilerState) emit_chain_nil_check(loc: Location) {
+  let jip = c.emit_op(Opcode.OpJumpIfNil, loc)
+  if !c.chain_jumps.is_empty() {
+    let top = c.chain_jumps.len() - 1
+    c.chain_jumps[top].push(jip)
+  }
+}
+
+fn (var c: CompilerState) compile_member(
+  node: Node,
+  base: Node,
+  prop: Node,
+  opt: Bool,
+  method: Bool,
+) -> () ! ExprError {
+  c.compile(base)?
+  if opt {
+    c.emit_chain_nil_check(node.loc)
+  }
+  if let NodeKind.StringNode(value: name) = prop.kind {
+    let ci = c.add_const(Value.Str(v: name))
+    let opc = if method { Opcode.OpFetchMethod } else { Opcode.OpFetchField }
+    let _ = c.emit(opc, ci, node.loc)
+    return ()
+  }
+  c.compile(prop)?
+  let _ = c.emit_op(Opcode.OpLoadIndex, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_slice(
+  node: Node,
+  base: Node,
+  from: Node?,
+  to: Node?,
+  opt: Bool,
+) -> () ! ExprError {
+  c.compile(base)?
+  if opt {
+    c.emit_chain_nil_check(node.loc)
+  }
+  match from {
+    Some(f) => c.compile(f)?
+    None => {
+      let _ = c.emit_op(Opcode.OpNil, node.loc)
+    }
+  }
+  match to {
+    Some(t) => c.compile(t)?
+    None => {
+      let _ = c.emit_op(Opcode.OpNil, node.loc)
+    }
+  }
+  let _ = c.emit_op(Opcode.OpSlice, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_call(node: Node, callee: Node, args: List[Node]) -> () ! ExprError {
+  c.compile(callee)?
+  for a in args {
+    c.compile(a)?
+  }
+  let _ = c.emit(Opcode.OpCall, args.len(), node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_pointer(node: Node, name: Str) {
+  match name {
+    "" | "this" => {
+      let _ = c.emit_op(Opcode.OpPointer, node.loc)
+    }
+    "index" => {
+      let _ = c.emit_op(Opcode.OpGetIndex, node.loc)
+    }
+    "acc" => {
+      let _ = c.emit_op(Opcode.OpGetAcc, node.loc)
+    }
+    _ => {
+      let _ = c.emit_op(Opcode.OpPointer, node.loc)
+    }
+  }
+}
+
+fn (var c: CompilerState) compile_builtin(
+  node: Node,
+  name: Str,
+  args: List[Node],
+  throws: Bool,
+  map_body: Node?,
+) -> () ! ExprError {
+  match name {
+    "all" => c.compile_all(node, args[0], args[1])?
+    "none" => c.compile_none(node, args[0], args[1])?
+    "any" => c.compile_any(node, args[0], args[1])?
+    "one" => c.compile_one(node, args[0], args[1])?
+    "filter" => c.compile_filter(node, args[0], args[1], map_body)?
+    "map" => c.compile_map_builtin(node, args[0], args[1])?
+    "count" => if args.len() == 2 {
+      c.compile_count(node, args[0], args[1])?
+    } else {
+      c.compile_std_builtin(node, name, args)?
+    }
+    "find" => c.compile_find(node, args[0], args[1], throws, false)?
+    "findIndex" => c.compile_find(node, args[0], args[1], throws, true)?
+    "findLast" => c.compile_find_last(node, args[0], args[1], throws, false)?
+    "findLastIndex" => c.compile_find_last(node, args[0], args[1], throws, true)?
+    "sum" => if args.len() == 2 {
+      c.compile_sum_pred(node, args[0], args[1])?
+    } else {
+      c.compile_std_builtin(node, name, args)?
+    }
+    "reduce" => {
+      let init = if args.len() == 3 { Some(args[2]) } else { None }
+      c.compile_reduce(node, args[0], args[1], init)?
+    }
+    "groupBy" => c.compile_group_by(node, args[0], args[1])?
+    "sortBy" => {
+      let ord = if args.len() == 3 { Some(args[2]) } else { None }
+      c.compile_sort_by(node, args[0], args[1], ord)?
+    }
+    _ => c.compile_std_builtin(node, name, args)?
+  }
+  ()
+}
+
+fn (var c: CompilerState) compile_std_builtin(node: Node, name: Str, args: List[Node]) -> () ! ExprError {
+  for a in args {
+    c.compile(a)?
+  }
+  let bi = c.add_builtin_name(name)
+  let _ = c.emit(Opcode.OpBuiltin, encode_builtin_arg(bi, args.len()), node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_all(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let fail_j = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpTrue, node.loc)
+  c.patch_jump(fail_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_none(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let fail_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpTrue, node.loc)
+  let done_j = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(fail_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpFalse, node.loc)
+  c.patch_jump(done_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_any(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let ok_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpFalse, node.loc)
+  c.patch_jump(ok_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_one(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let skip_j = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementCount, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpGetCount, node.loc)
+  let _ = c.emit(Opcode.OpInt, 1, node.loc)
+  let _ = c.emit_op(Opcode.OpGt, node.loc)
+  let fail_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  c.patch_jump(skip_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetCount, node.loc)
+  let _ = c.emit(Opcode.OpInt, 1, node.loc)
+  let _ = c.emit_op(Opcode.OpEq, node.loc)
+  let done_j = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(fail_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpFalse, node.loc)
+  c.patch_jump(done_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_count(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let skip_j = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementCount, node.loc)
+  c.patch_jump(skip_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetCount, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_filter(
+  node: Node,
+  col: Node,
+  pred: Node,
+  map_body: Node?,
+) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let skip_j = c.emit_op(Opcode.OpJumpIfFalse, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementCount, node.loc)
+  match map_body {
+    Some(mb) => c.compile(mb)?
+    None => {
+      let _ = c.emit_op(Opcode.OpPointer, node.loc)
+    }
+  }
+  let next_j = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(skip_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  c.patch_jump(next_j)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetCount, node.loc)
+  let _ = c.emit_op(Opcode.OpArray, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_map_builtin(node: Node, col: Node, body: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(body)?
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetLen, node.loc)
+  let _ = c.emit_op(Opcode.OpArray, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_find(
+  node: Node,
+  col: Node,
+  pred: Node,
+  throws: Bool,
+  as_index: Bool,
+) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let ok_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  if throws {
+    let ci = c.add_const(Value.Str(v: "index out of range: 0 (array length is 0)"))
+    let _ = c.emit(Opcode.OpThrow, ci, node.loc)
+  } else {
+    let _ = c.emit_op(Opcode.OpNil, node.loc)
+  }
+  let done_j = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(ok_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(if as_index { Opcode.OpGetIndex } else { Opcode.OpPointer }, node.loc)
+  c.patch_jump(done_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_find_last(
+  node: Node,
+  col: Node,
+  pred: Node,
+  throws: Bool,
+  as_index: Bool,
+) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let _ = c.emit_op(Opcode.OpGetLen, node.loc)
+  let _ = c.emit(Opcode.OpInt, 1, node.loc)
+  let _ = c.emit_op(Opcode.OpSub, node.loc)
+  let _ = c.emit_op(Opcode.OpSetIndex, node.loc)
+  let loop_start = c.bytecode.len()
+  let _ = c.emit_op(Opcode.OpGetIndex, node.loc)
+  let _ = c.emit(Opcode.OpInt, 0, node.loc)
+  let _ = c.emit_op(Opcode.OpLt, node.loc)
+  let end_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  c.compile(pred)?
+  let ok_j = c.emit_op(Opcode.OpJumpIfTrue, node.loc)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(Opcode.OpDecrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  if throws {
+    let ci = c.add_const(Value.Str(v: "index out of range: 0 (array length is 0)"))
+    let _ = c.emit(Opcode.OpThrow, ci, node.loc)
+  } else {
+    let _ = c.emit_op(Opcode.OpNil, node.loc)
+  }
+  let done_j = c.emit_op(Opcode.OpJump, node.loc)
+  c.patch_jump(ok_j)
+  let _ = c.emit_op(Opcode.OpPop, node.loc)
+  let _ = c.emit_op(if as_index { Opcode.OpGetIndex } else { Opcode.OpPointer }, node.loc)
+  c.patch_jump(done_j)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_sum_pred(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let _ = c.emit(Opcode.OpInt, 0, node.loc)
+  let _ = c.emit_op(Opcode.OpSetAcc, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  let _ = c.emit_op(Opcode.OpGetAcc, node.loc)
+  c.compile(pred)?
+  let _ = c.emit_op(Opcode.OpAdd, node.loc)
+  let _ = c.emit_op(Opcode.OpSetAcc, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetAcc, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_reduce(node: Node, col: Node, pred: Node, init: Node?) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  match init {
+    Some(in_node) => c.compile(in_node)?
+    None => {
+      let _ = c.emit_op(Opcode.OpNil, node.loc)
+    }
+  }
+  let _ = c.emit_op(Opcode.OpSetAcc, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let _ = c.emit_op(Opcode.OpSetAcc, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetAcc, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_group_by(node: Node, col: Node, pred: Node) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  let _ = c.emit(Opcode.OpCreate, 1, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let _ = c.emit_op(Opcode.OpGroupBy, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpGetAcc, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}
+
+fn (var c: CompilerState) compile_sort_by(
+  node: Node,
+  col: Node,
+  pred: Node,
+  order: Node?,
+) -> () ! ExprError {
+  c.compile(col)?
+  let _ = c.emit_op(Opcode.OpBegin, node.loc)
+  match order {
+    Some(ord_n) => c.compile(ord_n)?
+    None => {
+      let ci = c.add_const(Value.Str(v: "asc"))
+      let _ = c.emit(Opcode.OpPush, ci, node.loc)
+    }
+  }
+  let _ = c.emit(Opcode.OpCreate, 2, node.loc)
+  let loop_start = c.bytecode.len()
+  let end_j = c.emit_op(Opcode.OpJumpIfEnd, node.loc)
+  c.compile(pred)?
+  let _ = c.emit_op(Opcode.OpSortBy, node.loc)
+  let _ = c.emit_op(Opcode.OpIncrementIndex, node.loc)
+  let _ = c.emit(Opcode.OpJumpBackward, c.bytecode.len() + 1 - loop_start, node.loc)
+  c.patch_jump(end_j)
+  let _ = c.emit_op(Opcode.OpSort, node.loc)
+  let _ = c.emit_op(Opcode.OpEnd, node.loc)
+  ()
+}

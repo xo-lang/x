@@ -1,0 +1,122 @@
+// Relative time formatting ("3 weeks ago", "1 second from now", custom magnitudes).
+
+/// Number of nanoseconds in a day (24 hours).
+pub const DAY: Duration = 24h
+/// Number of nanoseconds in a week (7 days).
+pub const WEEK: Duration = 7 * DAY
+/// Number of nanoseconds in a month (30 days).
+pub const MONTH: Duration = 30 * DAY
+/// Number of nanoseconds in a year (12 * 30 days).
+pub const YEAR: Duration = 12 * MONTH
+/// Threshold beyond which `rel_time` renders `"a long while"`.
+pub const LONG_TIME: Duration = 37 * YEAR
+
+/// Defines a duration threshold and format template for `custom_rel_time`.
+pub struct RelTimeMagnitude {
+  pub d: Duration
+  pub format: Str
+  pub div_by: Duration
+} derive Debug, Eq
+
+/// Default relative-time magnitude table matching dustin/go-humanize.
+pub const DEFAULT_MAGNITUDES: List[RelTimeMagnitude] = [
+  RelTimeMagnitude{d: 1s, format: "now", div_by: 1s},
+  RelTimeMagnitude{d: 2s, format: "1 second %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: 1m, format: "%d seconds %s", div_by: 1s},
+  RelTimeMagnitude{d: 2m, format: "1 minute %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: 1h, format: "%d minutes %s", div_by: 1m},
+  RelTimeMagnitude{d: 2h, format: "1 hour %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: DAY, format: "%d hours %s", div_by: 1h},
+  RelTimeMagnitude{d: 2 * DAY, format: "1 day %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: WEEK, format: "%d days %s", div_by: DAY},
+  RelTimeMagnitude{d: 2 * WEEK, format: "1 week %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: MONTH, format: "%d weeks %s", div_by: WEEK},
+  RelTimeMagnitude{d: 2 * MONTH, format: "1 month %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: YEAR, format: "%d months %s", div_by: MONTH},
+  RelTimeMagnitude{d: 18 * MONTH, format: "1 year %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: 2 * YEAR, format: "2 years %s", div_by: Duration.from_nanos(1)},
+  RelTimeMagnitude{d: LONG_TIME, format: "%d years %s", div_by: YEAR},
+  RelTimeMagnitude{d: Duration.from_nanos(Int.max), format: "a long while %s", div_by: Duration.from_nanos(1)},
+]
+
+/// Formats `then` relative to the clock's current time using `"ago"` and `"from now"`.
+pub fn time[fx: Effects](then: Time, clock: Clock[fx]) -> Str uses fx {
+  rel_time(then, clock.now(), "ago", "from now")
+}
+
+/// Formats `a` relative to `b` using the default magnitude table.
+pub fn rel_time(a: Time, b: Time, a_lbl: Str = "ago", b_lbl: Str = "from now") -> Str {
+  custom_rel_time(a, b, a_lbl, b_lbl, DEFAULT_MAGNITUDES)
+}
+
+/// Formats a relative-time template string (`%s` for label, `%d` for `diff / div_by`).
+fn format_rel_template(tmpl: Str, lbl: Str, qty: Int) -> Str {
+  var b = StrBuilder.new()
+  let bs = tmpl.bytes()
+  var start = 0
+  var i = 0
+  while i < bs.len() {
+    if bs[i] == '%' && i + 1 < bs.len() {
+      let next = bs[i + 1]
+      if next == 's' || next == 'd' || next == '%' {
+        if i > start {
+          b.write(tmpl[start..i])
+        }
+        if next == 's' {
+          b.write(lbl)
+        } else if next == 'd' {
+          b.write("${qty}")
+        } else {
+          b.write("%")
+        }
+        i += 2
+        start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if start < bs.len() {
+    b.write(tmpl[start..])
+  }
+  b.freeze()
+}
+
+/// Formats `a` relative to `b` using a custom list of ascending `RelTimeMagnitude` entries.
+pub fn custom_rel_time(
+  a: Time,
+  b: Time,
+  a_lbl: Str,
+  b_lbl: Str,
+  magnitudes: List[RelTimeMagnitude],
+) -> Str
+  requires !magnitudes.is_empty()
+{
+  var lbl = a_lbl
+  let diff_ns = if a > b {
+    lbl = b_lbl
+    a.unix_nanos().checked_sub(b.unix_nanos()) ?? Int.max
+  } else {
+    b.unix_nanos().checked_sub(a.unix_nanos()) ?? Int.max
+  }
+  let diff = Duration.from_nanos(diff_ns)
+
+  var lo = 0
+  var hi = magnitudes.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if magnitudes[mid].d > diff {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  let idx = if lo >= magnitudes.len() { magnitudes.len() - 1 } else { lo }
+  let mag = magnitudes[idx]
+  let qty = if mag.div_by == 0s { 0 } else { diff / mag.div_by }
+  let s = format_rel_template(mag.format, lbl, qty)
+  if lbl.is_empty() {
+    return s.trim_end_chars(" ")
+  }
+  s
+}

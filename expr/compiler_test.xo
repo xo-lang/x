@@ -1,0 +1,155 @@
+// Tests for bytecode emission, jump offset patching, constant folding, ConstExpr,
+// predicate fusion optimizations, and disassembly, ported from compiler/compiler_test.go.
+
+test "compiler basic opcodes and constant folding" {
+  // With Optimize(false), constant arithmetic emits explicit instructions.
+  let p_unopt = compile("1 + 2", [ExprOption.Optimize(enabled: false)])?
+  expect(p_unopt.constants) == [Value.Int(v: 1), Value.Int(v: 2)]
+  expect(p_unopt.bytecode) == [Opcode.OpPush, Opcode.OpPush, Opcode.OpAdd]
+  expect(p_unopt.arguments) == [0, 1, 0]
+
+  // With Optimize(true), constant arithmetic folds at compile time.
+  let p_opt = compile("1 + 2", [ExprOption.Optimize(enabled: true)])?
+  expect(p_opt.constants) == [Value.Int(v: 3)]
+  expect(p_opt.bytecode) == [Opcode.OpPush]
+  expect(p_opt.arguments) == [0]
+
+  let p_true = compile("true")?
+  expect(p_true.bytecode) == [Opcode.OpTrue]
+
+  let p_false = compile("false")?
+  expect(p_false.bytecode) == [Opcode.OpFalse]
+
+  let p_nil = compile("nil")?
+  expect(p_nil.bytecode) == [Opcode.OpNil]
+
+  let p_neg = compile("-x", [ExprOption.AllowUndefined])?
+  expect(p_neg.bytecode) == [Opcode.OpLoadField, Opcode.OpNegate]
+
+  // Deduplicated constant pool for identical string literals
+  let p_eq = compile("\"hello\" == \"hello\"", [ExprOption.Optimize(enabled: false)])?
+  expect(p_eq.constants) == [Value.Str(v: "hello")]
+  expect(p_eq.bytecode) == [Opcode.OpPush, Opcode.OpPush, Opcode.OpEq]
+  expect(p_eq.arguments) == [0, 0, 0]
+}
+
+test "compiler short-circuit jump offsets vs non-short-circuit" {
+  let p_sc = compile("a && b || c", [ExprOption.Optimize(enabled: false)])?
+  expect(p_sc.bytecode) == [
+    Opcode.OpLoadField,
+    Opcode.OpJumpIfFalse,
+    Opcode.OpPop,
+    Opcode.OpLoadField,
+    Opcode.OpJumpIfTrue,
+    Opcode.OpPop,
+    Opcode.OpLoadField,
+  ]
+  expect(p_sc.arguments) == [0, 2, 0, 1, 2, 0, 2]
+
+  let p_nosc = compile("a && b || c", [
+    ExprOption.Optimize(enabled: false),
+    ExprOption.ShortCircuit(enabled: false),
+  ])?
+  expect(p_nosc.bytecode) == [
+    Opcode.OpLoadField,
+    Opcode.OpLoadField,
+    Opcode.OpAnd,
+    Opcode.OpLoadField,
+    Opcode.OpOr,
+  ]
+}
+
+test "compiler optional chaining jumps and matches const regex" {
+  let p_chain = compile("A?.B.C")?
+  expect(p_chain.constants) == [Value.Str(v: "A"), Value.Str(v: "B"), Value.Str(v: "C")]
+  expect(p_chain.bytecode) == [
+    Opcode.OpLoadField,
+    Opcode.OpJumpIfNil,
+    Opcode.OpFetchField,
+    Opcode.OpFetchField,
+  ]
+  expect(p_chain.arguments) == [0, 2, 1, 2]
+
+  let p_re = compile("name matches \"^[a-z]+$\"")?
+  expect(p_re.bytecode) == [Opcode.OpLoadField, Opcode.OpMatchesConst]
+  expect(p_re.regexes.len()) == 1
+}
+
+test "compiler structural predicate optimizations" {
+  // len(filter(arr, pred)) -> count(arr, pred) (no OpArray allocated)
+  let p_flen = compile("len(filter(1..10, # > 5))")?
+  expect(p_flen.bytecode.contains(Opcode.OpArray)) == false
+  expect(p_flen.bytecode.contains(Opcode.OpGetCount)) == true
+
+  // first(filter(arr, pred)) -> find(arr, pred, throws: false)
+  let p_ffirst = compile("first(filter(1..10, # > 5))")?
+  expect(p_ffirst.bytecode.contains(Opcode.OpArray)) == false
+  expect(p_ffirst.bytecode.contains(Opcode.OpThrow)) == false
+
+  // filter(arr, pred)[0] -> find(arr, pred, throws: true)
+  let p_fzero = compile("filter(1..10, # > 5)[0]")?
+  expect(p_fzero.bytecode.contains(Opcode.OpArray)) == false
+  expect(p_fzero.bytecode.contains(Opcode.OpThrow)) == true
+
+  // last(filter(arr, pred)) -> findLast(arr, pred)
+  let p_flast = compile("last(filter(1..10, # > 5))")?
+  expect(p_flast.bytecode.contains(Opcode.OpDecrementIndex)) == true
+
+  // map(filter(arr, pred), # * 2) -> fused filter+map
+  let p_fmap = compile("map(filter(1..10, # > 5), # * 2)")?
+  var begin_cnt = 0
+  for op in p_fmap.bytecode {
+    if op == Opcode.OpBegin {
+      begin_cnt += 1
+    }
+  }
+  expect(begin_cnt) == 1
+
+  // count(arr, pred) > 0 -> any; == 0 -> none
+  let p_any = compile("count(1..10, # > 5) > 0")?
+  expect(p_any.bytecode.contains(Opcode.OpIncrementCount)) == false
+  expect(p_any.bytecode.contains(Opcode.OpJumpIfTrue)) == true
+
+  // in [] -> false; in [single] -> ==
+  let p_in_empty = compile("x in []")?
+  expect(p_in_empty.bytecode) == [Opcode.OpFalse]
+  let p_in_one = compile("x in [42]")?
+  expect(p_in_one.bytecode.contains(Opcode.OpEq)) == true
+  expect(p_in_one.bytecode.contains(Opcode.OpIn)) == false
+}
+
+test "compiler ConstExpr folding and compile-time modulo zero" {
+  let double_fn: ExprFn = fn(args: List[Value]) -> Value ! Str {
+    match args[0] {
+      Value.Int(v: n) => Value.Int(v: n * 2)
+      _ => Err("expected int")
+    }
+  }
+  let p = compile("double(21)", [
+    ExprOption.Function(
+      name: "double",
+      func: double_fn,
+      sig: FuncSig{params: [ExprType.Int], ret: ExprType.Int},
+    ),
+    ExprOption.ConstExpr(name: "double"),
+  ])?
+  expect(p.bytecode) == [Opcode.OpPush]
+  expect(p.constants) == [Value.Int(v: 42)]
+  expect(run(p)?) == Value.Int(v: 42)
+
+  match compile("1 % 0") {
+    Ok(_) => fault("expected compile-time modulo zero error")
+    Err(e) => expect(e.display().contains("integer divide by zero")) == true
+  }
+}
+
+test "compiler program disassemble formatting" {
+  let p = compile("let x = 1; x + y", [ExprOption.AllowUndefined])?
+  let dis = p.disassemble()
+  expect(dis.contains("OpPush")) == true
+  expect(dis.contains("OpStore")) == true
+  expect(dis.contains("OpLoadVar")) == true
+  expect(dis.contains("x")) == true
+  expect(dis.contains("OpLoadField")) == true
+  expect(dis.contains("OpAdd")) == true
+}

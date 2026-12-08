@@ -1,0 +1,328 @@
+// Response compression middleware matching go-chi/chi/v5/middleware/compress.go.
+
+use std/compress
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Default compressible MIME content types used when no explicit types are provided.
+pub const DEFAULT_COMPRESSIBLE_CONTENT_TYPES: List[Str] = [
+  "text/html",
+  "text/css",
+  "text/plain",
+  "text/javascript",
+  "text/markdown",
+  "text/csv",
+  "text/vtt",
+  "application/javascript",
+  "application/x-javascript",
+  "application/json",
+  "application/atom+xml",
+  "application/rss+xml",
+  "application/xml",
+  "text/xml",
+  "image/svg+xml",
+]
+
+/// Function compressing a response payload buffer at `level`.
+pub type EncoderFunc = fn(Bytes, Int) -> Bytes uses sync
+
+struct CompressorState {
+  encoders: Map[Str, EncoderFunc]
+  encoding_precedence: List[Str]
+  allowed_types: Map[Str, Bool]
+  allowed_wildcards: Map[Str, Bool]
+  level: Int
+}
+
+/// Configurable response compressor supporting `gzip`, `deflate`, and custom encodings.
+pub struct Compressor {
+  state: Mutex[CompressorState]
+}
+
+/// Returns middleware compressing responses whose `Content-Type` matches `types`
+/// (or `DEFAULT_COMPRESSIBLE_CONTENT_TYPES` when empty).
+pub fn compress(level: Int = 5, types: List[Str] = []) -> routectx.Middleware {
+  new_compressor(level, types).handler()
+}
+
+/// Creates a `Compressor` preconfigured with built-in `"deflate"` and `"gzip"` encoders
+/// (with `"gzip"` preferred over `"deflate"`).
+pub fn new_compressor(level: Int = 5, types: List[Str] = []) -> Compressor {
+  var allowed_types: Map[Str, Bool] = {}
+  var allowed_wildcards: Map[Str, Bool] = {}
+
+  if !types.is_empty() {
+    for raw_t in types {
+      let t = raw_t.to_lower().trim()
+      if t.is_empty() {
+        continue
+      }
+      let without_suffix = if t.ends_with("/*") { t[0..t.len() - 2] } else { t }
+      if without_suffix.contains("*") {
+        fault("middleware/compress: Unsupported content-type wildcard pattern '${raw_t}'. Only '<type>/*' supported")
+      }
+      if t.ends_with("/*") {
+        if without_suffix.is_empty() {
+          fault("middleware/compress: Unsupported content-type wildcard pattern '${raw_t}'. Only '<type>/*' supported")
+        }
+        allowed_wildcards[without_suffix] = true
+      } else {
+        allowed_types[t] = true
+      }
+    }
+  } else {
+    for t in DEFAULT_COMPRESSIBLE_CONTENT_TYPES {
+      allowed_types[t] = true
+    }
+  }
+
+  let comp = Compressor{
+    state: Mutex.new(CompressorState{
+      encoders: {},
+      encoding_precedence: [],
+      allowed_types: allowed_types,
+      allowed_wildcards: allowed_wildcards,
+      level: level,
+    }),
+  }
+  comp.set_encoder("deflate", encoder_deflate)
+  comp.set_encoder("gzip", encoder_gzip)
+  comp
+}
+
+/// Registers or replaces an encoding algorithm, placing it at highest precedence.
+pub fn (c: Compressor) set_encoder(encoding: Str, enc_fn: EncoderFunc) {
+  let enc = encoding.to_lower().trim()
+  if enc.is_empty() {
+    fault("the encoding can not be empty")
+  }
+  c.state.with(fn(var s: CompressorState) {
+    s.encoders[enc] = enc_fn
+    var next_prec: List[Str] = [enc]
+    for existing in s.encoding_precedence {
+      if existing != enc {
+        next_prec.push(existing)
+      }
+    }
+    s.encoding_precedence = next_prec
+  })
+}
+
+/// Returns a chi `Middleware` compressing eligible responses using negotiated `Accept-Encoding`.
+pub fn (c: Compressor) handler() -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let accepted = req.header_values("Accept-Encoding")
+      let chosen = c.select_encoder(accepted)
+      let resp = next(req)
+
+      let (enc_name, enc_fn_opt) = chosen
+      if enc_name.is_empty() {
+        return resp
+      }
+      let enc_fn = enc_fn_opt ?? return resp
+
+      // Do not double-compress responses that already specify Content-Encoding.
+      if let Some(existing_ce) = resp.header("Content-Encoding") {
+        if !existing_ce.is_empty() {
+          return resp
+        }
+      }
+
+      let ct = resp.header("Content-Type") ?? ""
+      if !c.is_compressible(ct) {
+        return resp
+      }
+
+      let level = c.state.with_read(fn(s: CompressorState) -> Int { s.level })
+      let compressed = enc_fn(resp.body, level)
+      let resp2 = resp
+        .with_header("Content-Encoding", enc_name)
+        .add_header("Vary", "Accept-Encoding")
+        .without_header("Content-Length")
+      resp2 with {body: compressed}
+    }
+  }
+}
+
+fn (c: Compressor) is_compressible(raw_ct: Str) -> Bool {
+  let media = cut_ct_param(raw_ct).to_lower().trim()
+  c.state.with_read(fn(s: CompressorState) -> Bool {
+    if s.allowed_types.contains(media) {
+      return true
+    }
+    if let Some(slash) = media.find("/") {
+      return s.allowed_wildcards.contains(media[0..slash])
+    }
+    false
+  })
+}
+
+fn (c: Compressor) select_encoder(accepted: List[Str]) -> (Str, EncoderFunc?) {
+  c.state.with_read(fn(s: CompressorState) -> (Str, EncoderFunc?) {
+    for name in s.encoding_precedence {
+      if match_accept_encoding(accepted, name) {
+        return (name, s.encoders.get(name))
+      }
+    }
+    ("", None)
+  })
+}
+
+/// Reports whether `encoding` is accepted by the `Accept-Encoding` header values
+/// per RFC 9110 q-weight and alias precedence rules.
+pub fn match_accept_encoding(accepted: List[Str], encoding: Str) -> Bool {
+  let alias = if encoding == "gzip" {
+    "x-gzip"
+  } else if encoding == "compress" {
+    "x-compress"
+  } else {
+    ""
+  }
+
+  var exact_accepted = false
+  var alias_accepted = false
+  var alias_refused = false
+
+  for line in accepted {
+    let members = line.split(",")
+    for raw_member in members {
+      let (raw_name, weight_opt) = split_once_char(raw_member, 59) // ';'
+      let name = raw_name.trim()
+      let exact = match_coding_token(name, encoding)
+      let is_alias = !alias.is_empty() && match_coding_token(name, alias)
+      if !exact && !is_alias {
+        continue
+      }
+
+      var positive = true
+      if let Some(weight) = weight_opt {
+        let (pos, valid) = parse_encoding_weight(weight)
+        if !valid {
+          continue
+        }
+        positive = pos
+      }
+
+      if exact {
+        if !positive {
+          return false
+        }
+        exact_accepted = true
+      } else if positive {
+        alias_accepted = true
+      } else {
+        alias_refused = true
+      }
+    }
+  }
+
+  exact_accepted || (alias_accepted && !alias_refused)
+}
+
+fn match_coding_token(token: Str, encoding: Str) -> Bool {
+  if token.is_empty() || token.len() != encoding.len() {
+    return false
+  }
+  let tb = token.bytes()
+  let eb = encoding.bytes()
+  var i = 0
+  while i < tb.len() {
+    var c = Int(tb[i])
+    if c >= 65 && c <= 90 {
+      c += 32
+    }
+    if c != Int(eb[i]) {
+      return false
+    }
+    let is_alnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+    if !is_alnum && !is_token_sym(c) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn is_token_sym(c: Int) -> Bool {
+  c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 ||
+    c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 ||
+    c == 96 || c == 124 || c == 126
+}
+
+/// Parses an RFC 9110 `q=<weight>` parameter, returning `(positive, valid)`.
+pub fn parse_encoding_weight(weight: Str) -> (Bool, Bool) {
+  let (raw_key, val_opt) = split_once_char(weight, 61) // '='
+  let val = match val_opt {
+    Some(v) => v.trim()
+    None => return (false, false)
+  }
+  let key = raw_key.trim()
+  if key != "q" && key != "Q" {
+    return (false, false)
+  }
+
+  let (integer, frac_opt) = split_once_char(val, 46) // '.'
+  let fraction = frac_opt ?? ""
+  if (integer != "0" && integer != "1") || fraction.len() > 3 {
+    return (false, false)
+  }
+
+  var positive = integer == "1"
+  for b in fraction.bytes() {
+    let d = Int(b)
+    if d < 48 || d > 57 || (integer == "1" && d != 48) {
+      return (false, false)
+    }
+    if d != 48 {
+      positive = true
+    }
+  }
+  (positive, true)
+}
+
+fn encoder_gzip(data: Bytes, level: Int) -> Bytes {
+  compress.gzip(data, compress_level(level))
+}
+
+fn encoder_deflate(data: Bytes, level: Int) -> Bytes {
+  compress.deflate(data, compress_level(level))
+}
+
+fn compress_level(level: Int) -> compress.Level {
+  if level == -2 {
+    return compress.Level.HuffmanOnly
+  }
+  if level == -1 {
+    return compress.Level.Default
+  }
+  if level == 0 {
+    return compress.Level.NoCompression
+  }
+  if level == 1 {
+    return compress.Level.BestSpeed
+  }
+  if level == 9 {
+    return compress.Level.BestCompression
+  }
+  compress.Level.Of(level)
+}
+
+fn cut_ct_param(s: Str) -> Str {
+  match s.find(";") {
+    Some(idx) => s[0..idx]
+    None => s
+  }
+}
+
+fn split_once_char(s: Str, target: Int) -> (Str, Str?) {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    if Int(bs[i]) == target {
+      return (s[0..i], Some(s[i + 1..]))
+    }
+    i += 1
+  }
+  (s, None)
+}

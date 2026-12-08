@@ -1,0 +1,455 @@
+// Tests for layered CLI + Env + Config File parsing ported from go_refs/ff/parse_test.go.
+
+struct TestVars {
+  s: Str = ""
+  i: Int = 0
+  f: Float = 0.0
+  a: Bool = false
+  b: Bool = false
+  c: Bool = false
+  d: Duration = 0s
+  x: List[Str] = []
+  args: List[Str] = []
+}
+
+fn make_core_set(def: TestVars = TestVars{}) -> FlagSet {
+  var fs = new_flag_set("fftest")
+  let _ = fs.str_flag(Some('s'), "str", def.s, "string")
+  let _ = fs.int_flag(Some('i'), "int", def.i, "int")
+  let _ = fs.float_flag(Some('f'), "flt", def.f, "float64")
+  let _ = fs.bool_default(Some('a'), "aflag", def.a, "bool a")
+  let _ = fs.bool_default(Some('b'), "bflag", def.b, "bool b")
+  let _ = fs.bool_default(Some('c'), "cflag", def.c, "bool c")
+  let _ = fs.duration_flag(Some('d'), "dur", def.d, "time.Duration")
+  let _ = fs.add_flag(FlagConfig{
+    short_name: Some('x'),
+    long_name: "xxx",
+    placeholder: "STR",
+    usage: "collection of strings (repeatable)",
+    storage: FlagStorage.StrListVal(v: str_list_value()),
+  }) ?? err => fault(err.display())
+  fs
+}
+
+fn make_std_set(def: TestVars = TestVars{}) -> FlagSet {
+  var fs = new_flag_set("fftest")
+  let _ = fs.add_std_flag("s", FlagStorage.StrVal(v: str_value(def.s)), "string") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("i", FlagStorage.IntVal(v: int_value(def.i)), "int") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("f", FlagStorage.FloatVal(v: float_value(def.f)), "float64") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("a", FlagStorage.BoolVal(v: bool_value(def.a)), "bool a") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("b", FlagStorage.BoolVal(v: bool_value(def.b)), "bool b") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("c", FlagStorage.BoolVal(v: bool_value(def.c)), "bool c") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("d", FlagStorage.DurationVal(v: duration_value(def.d)), "time.Duration") ?? err => fault(err.display())
+  let _ = fs.add_std_flag("x", FlagStorage.StrListVal(v: str_list_value()), "collection of strings (repeatable)") ?? err => fault(err.display())
+  fs.mark_std_adapter()
+}
+
+fn check_core_vars(fs: FlagSet, want: TestVars, check_args: Bool = false) ! FfErr {
+  expect(fs.get_str("s")?) == want.s
+  expect(fs.get_int("i")?) == want.i
+  expect(fs.get_float("f")?) == want.f
+  expect(fs.get_bool("a")?) == want.a
+  expect(fs.get_bool("b")?) == want.b
+  expect(fs.get_bool("c")?) == want.c
+  expect(fs.get_duration("d")?) == want.d
+  let x_vals = fs.get_str_list("x")?
+  expect(x_vals) == want.x
+  if check_args {
+    expect(fs.get_args()) == want.args
+  }
+}
+
+fn run_both_parse_modes(
+  env: Env,
+  files: Fs,
+  def: TestVars,
+  args: List[Str],
+  opts: List[ParseOpt],
+  want: TestVars,
+) ! FfErr uses (env, fs.read) {
+  var core = make_core_set(def)
+  parse_with(core, args, env, files, opts)?
+  check_core_vars(core, want)?
+
+  var stdfs = make_std_set(def)
+  parse_with(stdfs, args, env, files, opts)?
+  check_core_vars(stdfs, want)?
+}
+
+test "parse priority order: CLI > Env > Plain config file" {
+  os.fs.create_dir_all("testdata")?
+  os.fs.write("testdata/1.conf", "s bar\ni 99\nb true\nd 1h".bytes())?
+  os.fs.write("testdata/2.conf", "\ns should be overridden\n\nd 3s".bytes())?
+  os.fs.write("testdata/3.conf", "s bar\ni 99\nd 34s\n# comment line\n".bytes())?
+  os.fs.write("testdata/4.conf", "s from file\ni 200 # comment\nd 1m\nf 2.3".bytes())?
+  os.fs.write("testdata/5.conf", "s s.file.1\ns s.file.2\n\nx x.file.1\nx x.file.2\n".bytes())?
+
+  // Empty
+  run_both_parse_modes(os.env, os.fs, TestVars{}, [], [], TestVars{})?
+
+  // Args only
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    ["-s", "foo", "-i", "123", "-b", "-d", "24m"],
+    [],
+    TestVars{s: "foo", i: 123, b: true, d: 1440s},
+  )?
+
+  // File only
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/1.conf"), with_config_file_parser(plain_parser)],
+    TestVars{s: "bar", i: 99, b: true, d: 3600s},
+  )?
+
+  // Env only
+  os.env.set("TEST_PARSE_S", "baz")
+  os.env.set("TEST_PARSE_F", "0.99")
+  os.env.set("TEST_PARSE_D", "100s")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_var_prefix("TEST_PARSE"), with_env_var_short_names()],
+    TestVars{s: "baz", f: 0.99, d: 100s},
+  )?
+
+  // File + Args
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    ["-s", "foo", "-i", "1234"],
+    [with_config_file("testdata/2.conf"), with_config_file_parser(plain_parser)],
+    TestVars{s: "foo", i: 1234, d: 3s},
+  )?
+
+  // File + Env + Args (uses distinct env prefix so earlier sub-cases don't bleed in)
+  os.env.set("TEST_LAYER_S", "from env")
+  os.env.set("TEST_LAYER_I", "300")
+  os.env.set("TEST_LAYER_F", "0.15")
+  os.env.set("TEST_LAYER_B", "true")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    ["-s", "from arg", "-i", "100"],
+    [
+      with_config_file("testdata/4.conf"),
+      with_config_file_parser(plain_parser),
+      with_env_var_prefix("TEST_LAYER"),
+      with_env_var_short_names(),
+    ],
+    TestVars{s: "from arg", i: 100, f: 0.15, b: true, d: 60s},
+  )?
+
+  // Env + Args
+  os.env.set("TEST_ENV_ARGS_S", "should be overridden")
+  os.env.set("TEST_ENV_ARGS_B", "true")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    ["-s", "explicit wins", "-i", "7"],
+    [with_env_var_prefix("TEST_ENV_ARGS"), with_env_var_short_names()],
+    TestVars{s: "explicit wins", i: 7, b: true},
+  )?
+
+  // File + Env
+  os.env.set("TEST_FILE_ENV_S", "env takes priority")
+  os.env.set("TEST_FILE_ENV_B", "true")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [
+      with_config_file("testdata/3.conf"),
+      with_config_file_parser(plain_parser),
+      with_env_var_prefix("TEST_FILE_ENV"),
+      with_env_var_short_names(),
+    ],
+    TestVars{s: "env takes priority", i: 99, b: true, d: 34s},
+  )?
+
+  // File repeats and priority repeats
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/5.conf"), with_config_file_parser(plain_parser)],
+    TestVars{s: "s.file.2", x: ["x.file.1", "x.file.2"]},
+  )?
+
+  os.env.set("TEST_PRIO_S", "s.env")
+  os.env.set("TEST_PRIO_X", "x.env.1")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    ["-s", "s.arg.1", "-s", "s.arg.2", "-x", "x.arg.1", "-x", "x.arg.2"],
+    [
+      with_config_file("testdata/5.conf"),
+      with_config_file_parser(plain_parser),
+      with_env_var_prefix("TEST_PRIO"),
+      with_env_var_short_names(),
+    ],
+    TestVars{s: "s.arg.2", x: ["x.arg.1", "x.arg.2"]},
+  )?
+}
+
+test "parse env options: with_env_vars, no prefix, prefix, split, escaping, empty override" {
+  os.env.set("TEST_PARSE_S", "foo")
+  os.env.set("S", "bar")
+
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_var_prefix("TEST_PARSE"), with_env_var_short_names()],
+    TestVars{s: "foo"},
+  )?
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_vars(), with_env_var_short_names()],
+    TestVars{s: "bar"},
+  )?
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_var_no_prefix(), with_env_var_short_names()],
+    TestVars{s: "bar"},
+  )?
+
+  // Split with commas and whitespace preservation
+  os.env.set("TEST_SPLIT_S", "one, two, three ")
+  os.env.set("TEST_SPLIT_X", "one,two\\,three")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_var_prefix("TEST_SPLIT"), with_env_var_short_names(), with_env_var_split(",")],
+    TestVars{s: " three ", x: ["one", "two,three"]},
+  )?
+
+  // Multichar split escaping
+  os.env.set("TEST_MULTI_S", "a\\xxb")
+  os.env.set("TEST_MULTI_X", "onexxtwo\\xxthree")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_env_var_prefix("TEST_MULTI"), with_env_var_short_names(), with_env_var_split("xx")],
+    TestVars{s: "axxb", x: ["one", "twoxxthree"]},
+  )?
+
+  // Env var provided as empty string overrides non-empty default
+  os.env.set("TEST_EMPTY_S", "")
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{s: "non-empty-default", i: 42, f: 1.23},
+    [],
+    [with_env_var_prefix("TEST_EMPTY"), with_env_var_short_names()],
+    TestVars{s: "", i: 42, f: 1.23},
+  )?
+}
+
+test "FlagSet short cluster, equal, bool, and help combinations" {
+  let cases: List[(TestVars, List[Str], TestVars, Str)] = [
+    (TestVars{}, ["--str=foo", "--int", "123", "--bflag", "-d", "13m"], TestVars{s: "foo", i: 123, b: true, d: 780s}, ""),
+    (TestVars{}, ["-s=xxx"], TestVars{s: "=xxx"}, ""),
+    (TestVars{}, ["-str=xxx"], TestVars{s: "tr=xxx"}, ""),
+    (TestVars{}, ["-s", "-b"], TestVars{s: "-b"}, ""),
+    (TestVars{}, ["-ab", "-sfoo", "-bc"], TestVars{a: true, b: true, c: true, s: "foo"}, ""),
+    (TestVars{}, ["-absfoo", "-c"], TestVars{a: true, b: true, c: true, s: "foo"}, ""),
+    (TestVars{}, ["-acs", "foo", "-b"], TestVars{a: true, b: true, c: true, s: "foo"}, ""),
+    (TestVars{}, ["-a", "true", "-b", "false", "-c", "true"], TestVars{a: true, args: ["true", "-b", "false", "-c", "true"]}, ""),
+    (TestVars{}, ["--aflag", "true", "--cflag", "true"], TestVars{a: true, c: true, args: []}, ""),
+    (TestVars{a: true, b: true}, ["-a", "--bflag=false"], TestVars{a: true, b: false, args: []}, ""),
+    (TestVars{a: true, b: true}, ["-a", "false"], TestVars{a: true, b: true, args: ["false"]}, ""),
+    (TestVars{}, ["--str", "foo", "-h"], TestVars{}, "help"),
+    (TestVars{}, ["--str", "foo", "--help", "-b"], TestVars{}, "help"),
+  ]
+
+  for (def, args, want, want_err) in cases {
+    var fs = make_core_set(def)
+    let res = fs.parse(args)
+    if want_err == "" {
+      expect(res is Ok(_))
+      check_core_vars(fs, want, true)?
+    } else {
+      match res {
+        Ok(_) => expect(false)
+        Err(e) => expect(e.is_help())
+      }
+    }
+  }
+}
+
+test "PlainParser comments, spaces, solo bool, newlines, missing/undefined files, and config flag" {
+  os.fs.create_dir_all("testdata")?
+  os.fs.write("testdata/solo_bool.conf", "b\ns x".bytes())?
+  os.fs.write("testdata/spaces.conf", "s i am the very model of a modern major general".bytes())?
+  os.fs.write(
+    "testdata/comments.conf",
+    "#s this should not be set\n# i 123 # also ignored\nx foo#bar        # <- adds foo#bar\nx foo# bar       # <- adds foo# bar\nx foo #bar       # <- adds foo\nx foo # bar      # <- adds foo\nx \"foo#bar\"#baz  # <- adds quoted\nx \"foo#bar\" #baz # <- adds quoted\nx \"foo #bar\"#baz # <- adds partial".bytes(),
+  )?
+  os.fs.write("testdata/newlines.conf", "x hello\\nworld\\n   # escaped\nx \"hello\\nworld\\n\" # quoted".bytes())?
+  os.fs.write("testdata/undefined.conf", "undef undefined variable\ns one\n".bytes())?
+
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/solo_bool.conf"), with_config_file_parser(plain_parser)],
+    TestVars{s: "x", b: true},
+  )?
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/spaces.conf"), with_config_file_parser(plain_parser)],
+    TestVars{s: "i am the very model of a modern major general"},
+  )?
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/comments.conf"), with_config_file_parser(plain_parser)],
+    TestVars{x: [
+      "foo#bar",
+      "foo# bar",
+      "foo",
+      "foo",
+      "\"foo#bar\"#baz",
+      "\"foo#bar\"",
+      "\"foo",
+    ]},
+  )?
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [with_config_file("testdata/newlines.conf"), with_config_file_parser(plain_parser)],
+    TestVars{x: ["hello\\nworld\\n", "\"hello\\nworld\\n\""]},
+  )?
+
+  var fs_undef = make_core_set()
+  let undef_err = parse_with(
+    fs_undef,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("testdata/undefined.conf"), with_config_file_parser(plain_parser)],
+  )
+  match undef_err {
+    Ok(_) => expect(false)
+    Err(e) => {
+      expect(e.is_unknown_flag())
+      expect(e.get_flag_name()) == "undef"
+    }
+  }
+
+  run_both_parse_modes(
+    os.env,
+    os.fs,
+    TestVars{},
+    [],
+    [
+      with_config_file("testdata/undefined.conf"),
+      with_config_file_parser(plain_parser),
+      with_config_ignore_undefined_flags(),
+    ],
+    TestVars{s: "one"},
+  )?
+
+  // Missing config file fails unless allow missing is set
+  var fs_miss = make_core_set()
+  let miss_res = parse_with(
+    fs_miss,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("testdata/missing.conf"), with_config_file_parser(plain_parser)],
+  )
+  match miss_res {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_not_found())
+  }
+
+  var fs_allow = make_core_set()
+  parse_with(
+    fs_allow,
+    ["-s", "ok"],
+    os.env,
+    os.fs,
+    [
+      with_config_file("testdata/missing.conf"),
+      with_config_file_parser(plain_parser),
+      with_config_allow_missing_file(),
+    ],
+  )?
+  expect(fs_allow.get_str("s")?) == "ok"
+
+  // Config file path provided via flag (-config)
+  os.fs.write("testdata/fromflag.conf", "foo hello\n".bytes())?
+  var fs_cfgflag = new_flag_set("cfgflag")
+  let _ = fs_cfgflag.str_long("foo", "abc", "foo string")
+  let _ = fs_cfgflag.str_long("config", "", "config file")
+  parse_with(
+    fs_cfgflag,
+    ["--config", "testdata/fromflag.conf"],
+    os.env,
+    os.fs,
+    [with_config_file_flag("config"), with_config_file_parser(plain_parser)],
+  )?
+  expect(fs_cfgflag.get_str("foo")?) == "hello"
+}
+
+test "parse supports custom ConfigFileParseFn" {
+  os.fs.create_dir_all("testdata")?
+  os.fs.write("testdata/custom.cfg", "s=>alpha\ni=>77\n".bytes())?
+
+  let arrow_parser = fn(content: Str, var target: ConfigTarget) -> () ! FfErr {
+    for raw_line in content.lines() {
+      let line = raw_line.trim()
+      if line == "" {
+        continue
+      }
+      let (k, v) = line.cut("=>") ?? return Err(FfErr.InvalidLine(line))
+      target.set(k.trim(), v.trim())?
+    }
+    Ok(())
+  }
+
+  var fs = make_core_set()
+  parse_with(
+    fs,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("testdata/custom.cfg"), with_config_file_parser(arrow_parser)],
+  )?
+  expect(fs.get_str("s")?) == "alpha"
+  expect(fs.get_int("i")?) == 77
+}

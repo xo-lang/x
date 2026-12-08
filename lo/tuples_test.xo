@@ -1,0 +1,117 @@
+// Unit tests ported from samber/lo tuples_test.go.
+
+test "t2..t9 constructors and unpack methods/functions" {
+  let x2 = t2("a", 1)
+  expect(x2) == Tuple2{a: "a", b: 1}
+  expect(x2.unpack()) == ("a", 1)
+  expect(unpack2(x2)) == ("a", 1)
+
+  let x3 = t3("a", 1, true)
+  expect(unpack3(x3)) == ("a", 1, true)
+  expect(x3.unpack()) == ("a", 1, true)
+
+  let x4 = t4("a", 1, true, 2.5)
+  expect(unpack4(x4)) == ("a", 1, true, 2.5)
+
+  let x5 = t5(1, 2, 3, 4, 5)
+  expect(unpack5(x5)) == (1, 2, 3, 4, 5)
+
+  let x6 = t6(1, 2, 3, 4, 5, 6)
+  expect(unpack6(x6)) == (1, 2, 3, 4, 5, 6)
+
+  let x7 = t7(1, 2, 3, 4, 5, 6, 7)
+  expect(unpack7(x7)) == (1, 2, 3, 4, 5, 6, 7)
+
+  let x8 = t8(1, 2, 3, 4, 5, 6, 7, 8)
+  expect(unpack8(x8)) == (1, 2, 3, 4, 5, 6, 7, 8)
+
+  let x9 = t9(1, 2, 3, 4, 5, 6, 7, 8, 9)
+  expect(unpack9(x9)) == (1, 2, 3, 4, 5, 6, 7, 8, 9)
+}
+
+test "zip2..zip9 and unzip2..unzip9" {
+  let z2 = zip2(["a", "b"], [1, 2, 3])
+  expect(z2) == [t2("a", 1), t2("b", 2)]
+  expect(unzip2(z2)) == (["a", "b"], [1, 2])
+
+  let z3 = zip3([1, 2], ["x", "y"], [true, false])
+  expect(unzip3(z3)) == ([1, 2], ["x", "y"], [true, false])
+
+  let z4 = zip4([1], [2], [3], [4])
+  expect(unzip4(z4)) == ([1], [2], [3], [4])
+
+  let z5 = zip5([1], [2], [3], [4], [5])
+  expect(unzip5(z5)) == ([1], [2], [3], [4], [5])
+
+  let z6 = zip6([1], [2], [3], [4], [5], [6])
+  expect(unzip6(z6)) == ([1], [2], [3], [4], [5], [6])
+
+  let z7 = zip7([1], [2], [3], [4], [5], [6], [7])
+  expect(unzip7(z7)) == ([1], [2], [3], [4], [5], [6], [7])
+
+  let z8 = zip8([1], [2], [3], [4], [5], [6], [7], [8])
+  expect(unzip8(z8)) == ([1], [2], [3], [4], [5], [6], [7], [8])
+
+  let z9 = zip9([1], [2], [3], [4], [5], [6], [7], [8], [9])
+  expect(unzip9(z9)) == ([1], [2], [3], [4], [5], [6], [7], [8], [9])
+}
+
+test "zip_longest and zip_with_default" {
+  let zl2 = zip_longest2(["a"], [1, 2])
+  expect(zl2) == [t2(Some("a"), Some(1)), t2(None, Some(2))]
+
+  let zl3 = zip_longest3([1], [2, 3], [4])
+  expect(zl3.len()) == 2
+  expect(zl3[1]) == t3(None, Some(3), None)
+
+  expect(zip_longest4([1], [2, 3], [4], [5]).len()) == 2
+  expect(zip_longest5([1], [2], [3], [4], [5, 6]).len()) == 2
+  expect(zip_longest6([1], [2], [3], [4], [5], [6, 7]).len()) == 2
+  expect(zip_longest7([1], [2], [3], [4], [5], [6], [7, 8]).len()) == 2
+  expect(zip_longest8([1], [2], [3], [4], [5], [6], [7], [8, 9]).len()) == 2
+  expect(zip_longest9([1], [2], [3], [4], [5], [6], [7], [8], [9, 10]).len()) == 2
+
+  let zd = zip_with_default2(["a"], [1, 2], "_", 0)
+  expect(zd) == [t2("a", 1), t2("_", 2)]
+}
+
+test "zip_by, zip_by_err, unzip_by, and cross_join" {
+  expect(zip_by2(["a", "b"], [1, 2], fn(s, n) { "${s}${n}" })) == ["a1", "b2"]
+  expect(zip_by3([1, 2], [10, 20], [100, 200], fn(a, b, c) { a + b + c })) == [111, 222]
+  expect(zip_by4([1], [2], [3], [4], fn(a, b, c, d) { a + b + c + d })) == [10]
+  expect(zip_by5([1], [2], [3], [4], [5], fn(a, b, c, d, e) { a + b + c + d + e })) == [15]
+  expect(zip_by6([1], [2], [3], [4], [5], [6], fn(a, b, c, d, e, f) {
+    a + b + c + d + e + f
+  })) == [21]
+  expect(zip_by7([1], [2], [3], [4], [5], [6], [7], fn(a, b, c, d, e, f, g) {
+    a + b + c + d + e + f + g
+  })) == [28]
+  expect(zip_by8([1], [2], [3], [4], [5], [6], [7], [8], fn(a, b, c, d, e, f, g, h) {
+    a + b + c + d + e + f + g + h
+  })) == [36]
+  expect(zip_by9([1], [2], [3], [4], [5], [6], [7], [8], [9], fn(a, b, c, d, e, f, g, h, ii) {
+    a + b + c + d + e + f + g + h + ii
+  })) == [45]
+
+  expect(zip_by_err2([1, 2], [3, 0], fn(a, b) -> Int ! Str {
+    if b == 0 { Err("zero") } else { Ok(a + b) }
+  })) == Err("zero")
+  expect(zip_by_err3([1], [2], [3], fn(a, b, c) -> Int ! Str { Ok(a + b + c) })) == Ok([6])
+
+  let (ua, ub) = unzip_by2(["a:1", "b:2"], fn(s) {
+    let parts = s.split(":")
+    (parts[0], parts[1])
+  })
+  expect(ua) == ["a", "b"]
+  expect(ub) == ["1", "2"]
+
+  let (u1, u2, u3) = unzip_by3([1, 2], fn(x) { (x, x * 2, x * 3) })
+  expect(u1) == [1, 2]
+  expect(u2) == [2, 4]
+  expect(u3) == [3, 6]
+
+  expect(cross_join2([1, 2], ["a", "b"])) == [t2(1, "a"), t2(1, "b"), t2(2, "a"), t2(2, "b")]
+  expect(cross_join3([1], [2, 3], [4]).len()) == 2
+  expect(cross_join4([1], [2], [3, 4], [5, 6]).len()) == 4
+  expect(cross_join_by2([1, 2], [10, 20], fn(a, b) { a + b })) == [11, 21, 12, 22]
+}

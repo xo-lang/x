@@ -1,0 +1,326 @@
+// Package xxhash implements the 64-bit variant of xxHash (XXH64) as described
+// at https://xxhash.com/, ported faithfully from cespare/xxhash.
+
+const PRIME1_U: UInt64 = 11400714785074694791
+const PRIME2_U: UInt64 = 14029467366897019727
+const PRIME3_U: UInt64 = 1609587929392839161
+const PRIME4_U: UInt64 = 9650029242287828579
+const PRIME5_U: UInt64 = 2870177450012600261
+
+const PRIME1: Int = -7046029288634856825
+const PRIME2: Int = -4417276706812531889
+const PRIME3: Int = 1609587929392839161
+const PRIME4: Int = -8796714831421723037
+const PRIME5: Int = 2870177450012600261
+
+const MAGIC: Bytes = b"xxh\x06"
+const MARSHALED_SIZE: Int = 76
+const BLOCK_SIZE: Int = 32
+
+/// Error returned when unmarshaling an invalid binary digest state.
+pub struct UnmarshalErr {
+  pub msg: Str
+}
+
+/// Returns the human-readable error message.
+pub fn (e: UnmarshalErr) display() -> Str { e.msg }
+
+/// Streaming 64-bit xxHash (XXH64) state.
+///
+/// Construct with `new()` or `new_with_seed(seed)`.
+pub struct Digest {
+  v1: Int
+  v2: Int
+  v3: Int
+  v4: Int
+  total: Int
+  mem: List[UInt8]
+  n: Int
+}
+
+/// Creates a new `Digest` with a zero seed.
+pub fn new() -> Digest { new_with_seed(0) }
+
+/// Creates a new `Digest` initialized with `seed`.
+pub fn new_with_seed(seed: UInt64) -> Digest {
+  var d = Digest{
+    v1: 0,
+    v2: 0,
+    v3: 0,
+    v4: 0,
+    total: 0,
+    mem: List[UInt8].filled(BLOCK_SIZE, UInt8(0)),
+    n: 0,
+  }
+  d.reset_with_seed(seed)
+  d
+}
+
+/// Resets the `Digest` state to use a zero seed.
+pub fn (var d: Digest) reset() { d.reset_with_seed(0) }
+
+/// Resets the `Digest` state to use `seed`.
+pub fn (var d: Digest) reset_with_seed(seed: UInt64) {
+  let s = seed.to_bits()
+  d.v1 = s.wrapping_add(PRIME1).wrapping_add(PRIME2)
+  d.v2 = s.wrapping_add(PRIME2)
+  d.v3 = s
+  d.v4 = s.wrapping_sub(PRIME1)
+  d.total = 0
+  d.n = 0
+}
+
+/// Returns the hash output size in bytes (always 8).
+pub fn (d: Digest) size() -> Int { 8 }
+
+/// Returns the internal block size in bytes (always 32).
+pub fn (d: Digest) block_size() -> Int { BLOCK_SIZE }
+
+/// Feeds `b` into the digest and returns `b.len()`.
+pub fn (var d: Digest) write(b: Bytes) -> Int {
+  let n = b.len()
+  d.total = d.total.wrapping_add(n)
+
+  var offset = 0
+  if d.n + n < BLOCK_SIZE {
+    for i in 0..n {
+      d.mem.set(d.n + i, b[i])
+    }
+    d.n += n
+    return n
+  }
+
+  if d.n > 0 {
+    let fill = BLOCK_SIZE - d.n
+    for i in 0..fill {
+      d.mem.set(d.n + i, b[i])
+    }
+    d.v1 = round(d.v1, u64_list(d.mem, 0))
+    d.v2 = round(d.v2, u64_list(d.mem, 8))
+    d.v3 = round(d.v3, u64_list(d.mem, 16))
+    d.v4 = round(d.v4, u64_list(d.mem, 24))
+    offset = fill
+    d.n = 0
+  }
+
+  var v1 = d.v1
+  var v2 = d.v2
+  var v3 = d.v3
+  var v4 = d.v4
+  while offset + BLOCK_SIZE <= n {
+    v1 = round(v1, u64_bytes(b, offset))
+    v2 = round(v2, u64_bytes(b, offset + 8))
+    v3 = round(v3, u64_bytes(b, offset + 16))
+    v4 = round(v4, u64_bytes(b, offset + 24))
+    offset += BLOCK_SIZE
+  }
+  d.v1 = v1
+  d.v2 = v2
+  d.v3 = v3
+  d.v4 = v4
+
+  let rem = n - offset
+  for i in 0..rem {
+    d.mem.set(i, b[offset + i])
+  }
+  d.n = rem
+  n
+}
+
+/// Feeds the UTF-8 bytes of `s` into the digest and returns `s.len()`.
+pub fn (var d: Digest) write_str(s: Str) -> Int { d.write(s.bytes()) }
+
+/// Returns the current 64-bit hash value without mutating `d`.
+pub fn (d: Digest) sum64() -> UInt64 {
+  var h = 0
+  if !d.total.lt_unsigned(BLOCK_SIZE) {
+    let v1 = d.v1
+    let v2 = d.v2
+    let v3 = d.v3
+    let v4 = d.v4
+    h = rol1(v1).wrapping_add(rol7(v2)).wrapping_add(rol12(v3)).wrapping_add(rol18(v4))
+    h = merge_round(h, v1)
+    h = merge_round(h, v2)
+    h = merge_round(h, v3)
+    h = merge_round(h, v4)
+  } else {
+    h = d.v3.wrapping_add(PRIME5)
+  }
+
+  h = h.wrapping_add(d.total)
+
+  var i = 0
+  let limit = d.n & 31
+  while i + 8 <= limit {
+    let k1 = round(0, u64_list(d.mem, i))
+    h = h ^ k1
+    h = rol27(h).wrapping_mul(PRIME1).wrapping_add(PRIME4)
+    i += 8
+  }
+  if i + 4 <= limit {
+    h = h ^ u32_list(d.mem, i).wrapping_mul(PRIME1)
+    h = rol23(h).wrapping_mul(PRIME2).wrapping_add(PRIME3)
+    i += 4
+  }
+  while i < limit {
+    h = h ^ Int(d.mem[i]).wrapping_mul(PRIME5)
+    h = rol11(h).wrapping_mul(PRIME1)
+    i += 1
+  }
+
+  UInt64.from_bits(avalanche(h))
+}
+
+/// Appends the big-endian 64-bit hash to `b` (default empty) and returns the result.
+pub fn (d: Digest) sum(b: Bytes = b"") -> Bytes {
+  let s = d.sum64().to_bits()
+  var out = BytesBuilder.with_capacity(b.len() + 8)
+  out.write(b)
+  out.write_be(s, 8)
+  out.freeze()
+}
+
+/// Serializes the internal hash state into a 76-byte binary representation.
+pub fn (d: Digest) marshal_binary() -> Bytes {
+  var out = BytesBuilder.with_capacity(MARSHALED_SIZE)
+  out.write(MAGIC)
+  out.write_le(d.v1, 8)
+  out.write_le(d.v2, 8)
+  out.write_le(d.v3, 8)
+  out.write_le(d.v4, 8)
+  out.write_le(d.total, 8)
+  for i in 0..d.n {
+    out.write_byte(d.mem[i])
+  }
+  for _ in d.n..BLOCK_SIZE {
+    out.write_byte(UInt8(0))
+  }
+  out.freeze()
+}
+
+/// Restores the internal hash state from a binary representation produced by `marshal_binary`.
+pub fn (var d: Digest) unmarshal_binary(b: Bytes) -> () ! UnmarshalErr {
+  if b.len() < MAGIC.len() || !b.starts_with(MAGIC) {
+    return Err(UnmarshalErr{msg: "xxhash: invalid hash state identifier"})
+  }
+  if b.len() != MARSHALED_SIZE {
+    return Err(UnmarshalErr{msg: "xxhash: invalid hash state size"})
+  }
+  d.v1 = u64_bytes(b, 4)
+  d.v2 = u64_bytes(b, 12)
+  d.v3 = u64_bytes(b, 20)
+  d.v4 = u64_bytes(b, 28)
+  d.total = u64_bytes(b, 36)
+  if d.mem.len() != BLOCK_SIZE {
+    d.mem = List[UInt8].filled(BLOCK_SIZE, UInt8(0))
+  }
+  for i in 0..BLOCK_SIZE {
+    d.mem.set(i, b[44 + i])
+  }
+  d.n = d.total & 31
+  ()
+}
+
+/// Computes the 64-bit xxHash digest of `b` with a zero seed.
+pub fn sum64(b: Bytes) -> UInt64 {
+  let n = b.len()
+  var h = 0
+  var offset = 0
+
+  if n >= BLOCK_SIZE {
+    var v1 = PRIME1.wrapping_add(PRIME2)
+    var v2 = PRIME2
+    var v3 = 0
+    var v4 = 0.wrapping_sub(PRIME1)
+    while offset + BLOCK_SIZE <= n {
+      v1 = round(v1, u64_bytes(b, offset))
+      v2 = round(v2, u64_bytes(b, offset + 8))
+      v3 = round(v3, u64_bytes(b, offset + 16))
+      v4 = round(v4, u64_bytes(b, offset + 24))
+      offset += BLOCK_SIZE
+    }
+    h = rol1(v1).wrapping_add(rol7(v2)).wrapping_add(rol12(v3)).wrapping_add(rol18(v4))
+    h = merge_round(h, v1)
+    h = merge_round(h, v2)
+    h = merge_round(h, v3)
+    h = merge_round(h, v4)
+  } else {
+    h = PRIME5
+  }
+
+  h = h.wrapping_add(n)
+
+  while offset + 8 <= n {
+    let k1 = round(0, u64_bytes(b, offset))
+    h = h ^ k1
+    h = rol27(h).wrapping_mul(PRIME1).wrapping_add(PRIME4)
+    offset += 8
+  }
+  if offset + 4 <= n {
+    h = h ^ u32_bytes(b, offset).wrapping_mul(PRIME1)
+    h = rol23(h).wrapping_mul(PRIME2).wrapping_add(PRIME3)
+    offset += 4
+  }
+  while offset < n {
+    h = h ^ Int(b[offset]).wrapping_mul(PRIME5)
+    h = rol11(h).wrapping_mul(PRIME1)
+    offset += 1
+  }
+
+  UInt64.from_bits(avalanche(h))
+}
+
+/// Computes the 64-bit xxHash digest of the UTF-8 bytes of `s` with a zero seed.
+pub fn sum64_str(s: Str) -> UInt64 { sum64(s.bytes()) }
+
+/// Computes the 64-bit xxHash digest of `b` with `seed`.
+pub fn sum64_with_seed(b: Bytes, seed: UInt64) -> UInt64 {
+  var d = new_with_seed(seed)
+  let _ = d.write(b)
+  d.sum64()
+}
+
+fn avalanche(h0: Int) -> Int {
+  var h = h0
+  h = h ^ h.shr_logical(33)
+  h = h.wrapping_mul(PRIME2)
+  h = h ^ h.shr_logical(29)
+  h = h.wrapping_mul(PRIME3)
+  h ^ h.shr_logical(32)
+}
+
+fn round(acc: Int, input: Int) -> Int {
+  let a = acc.wrapping_add(input.wrapping_mul(PRIME2))
+  rol31(a).wrapping_mul(PRIME1)
+}
+
+fn merge_round(acc: Int, val: Int) -> Int {
+  let v = round(0, val)
+  let a = acc ^ v
+  a.wrapping_mul(PRIME1).wrapping_add(PRIME4)
+}
+
+fn rol1(x: Int) -> Int { x.rotate_right(63) }
+fn rol7(x: Int) -> Int { x.rotate_right(57) }
+fn rol11(x: Int) -> Int { x.rotate_right(53) }
+fn rol12(x: Int) -> Int { x.rotate_right(52) }
+fn rol18(x: Int) -> Int { x.rotate_right(46) }
+fn rol23(x: Int) -> Int { x.rotate_right(41) }
+fn rol27(x: Int) -> Int { x.rotate_right(37) }
+fn rol31(x: Int) -> Int { x.rotate_right(33) }
+
+fn u64_bytes(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]) << 8 | Int(b[at + 2]) << 16 | Int(b[at + 3]) << 24 | Int(b[at + 4]) << 32 | Int(b[at + 5]) << 40 | Int(b[at + 6]) << 48 | Int(b[at + 7]).wrapping_shl(56)
+}
+
+fn u32_bytes(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]) << 8 | Int(b[at + 2]) << 16 | Int(b[at + 3]) << 24
+}
+
+fn u64_list(b: List[UInt8], at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]) << 8 | Int(b[at + 2]) << 16 | Int(b[at + 3]) << 24 | Int(b[at + 4]) << 32 | Int(b[at + 5]) << 40 | Int(b[at + 6]) << 48 | Int(b[at + 7]).wrapping_shl(56)
+}
+
+fn u32_list(b: List[UInt8], at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]) << 8 | Int(b[at + 2]) << 16 | Int(b[at + 3]) << 24
+}

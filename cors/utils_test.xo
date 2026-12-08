@@ -1,0 +1,43 @@
+// Tests for wildcard matching and header utility helpers.
+// Ported from github.com/rs/cors/utils_test.go.
+
+test "Wildcard matching" {
+  let w = Wildcard{prefix: "foo", suffix: "bar"}
+  expect(w.is_match("foobar")) == true
+  expect(w.is_match("foobazbar")) == true
+  expect(w.is_match("foobaz")) == false
+
+  let overlap = Wildcard{prefix: "foo", suffix: "oof"}
+  expect(overlap.is_match("foof")) == false
+
+  let any_all = parse_wildcard("*")?
+  expect(any_all) == Wildcard{prefix: "", suffix: ""}
+  expect(any_all.is_match("")) == true
+  expect(any_all.is_match("https://example.com")) == true
+
+  let sub = parse_wildcard("https://*.example.com")?
+  expect(sub.is_match("https://api.example.com")) == true
+  expect(sub.is_match("https://.example.com")) == true
+  expect(sub.is_match("https://a.b.example.com")) == true
+  expect(sub.is_match("http://api.example.com")) == false
+  expect(sub.is_match("https://example.com")) == false
+
+  let host_sub = parse_wildcard("*.example.com")?
+  expect(host_sub.is_match("app.example.com")) == true
+  expect(host_sub.is_match("example.com")) == false
+
+  expect(parse_wildcard("https://example.com")) == None
+}
+
+test "convert utility" {
+  let got = convert(["A", "b", "C"], fn(s) { s.to_lower() })
+  expect(got) == ["a", "b", "c"]
+  expect(convert([], fn(s) { s.to_upper() })) == []
+}
+
+test "header normalization and parsing utilities" {
+  expect(canonicalize_headers(["x-header-1", "content-type", "X-CUSTOM-KEY"])) == ["X-Header-1", "Content-Type", "X-Custom-Key"]
+  expect(normalize_headers(["X-Header-1", "Content-Type", "Accept"])) == ["x-header-1", "content-type", "accept"]
+  expect(parse_header_list("")) == []
+  expect(parse_header_list(" X-One , x-two,,\tX-Three ")) == ["X-One", "x-two", "X-Three"]
+}

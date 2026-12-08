@@ -1,0 +1,326 @@
+// Tests for the expr lexer and token/source location formatting,
+// ported from parser/lexer/lexer_test.go and file/source_test.go.
+
+fn tok(kind: TokenKind, value: Str = "") -> Token {
+  Token{kind: kind, value: value}
+}
+
+fn btok(raw: Bytes) -> Token {
+  Token{kind: TokenKind.Bytes, raw_bytes: raw}
+}
+
+fn same_tokens(got: List[Token], want: List[Token]) -> Bool {
+  if got.len() != want.len() {
+    return false
+  }
+  for (i, g) in got.indexed() {
+    let w = want[i]
+    if g.kind != w.kind || g.value != w.value || g.raw_bytes != w.raw_bytes {
+      return false
+    }
+  }
+  true
+}
+
+test "lex numbers, strings, backticks, bytes, operators, and comments" {
+  let cases: List[(Str, List[Token])] = [
+    ("1", [tok(TokenKind.Number, "1"), tok(TokenKind.Eof)]),
+    (
+      ".5 0.025 1 02 1e3 0xFF 0b0101 0o600 1.2e-4 1_000_000 _42 -.5",
+      [
+        tok(TokenKind.Number, ".5"),
+        tok(TokenKind.Number, "0.025"),
+        tok(TokenKind.Number, "1"),
+        tok(TokenKind.Number, "02"),
+        tok(TokenKind.Number, "1e3"),
+        tok(TokenKind.Number, "0xFF"),
+        tok(TokenKind.Number, "0b0101"),
+        tok(TokenKind.Number, "0o600"),
+        tok(TokenKind.Number, "1.2e-4"),
+        tok(TokenKind.Number, "1_000_000"),
+        tok(TokenKind.Identifier, "_42"),
+        tok(TokenKind.Operator, "-"),
+        tok(TokenKind.Number, ".5"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "\"double\" 'single' \"abc \\n\\t\\\"\\\\\" '\"\\'' \"'\\\"\" \"\\xC3\\xBF\\u263A\\U000003A8\" '❤️'",
+      [
+        tok(TokenKind.String, "double"),
+        tok(TokenKind.String, "single"),
+        tok(TokenKind.String, "abc \n\t\"\\"),
+        tok(TokenKind.String, "\"'"),
+        tok(TokenKind.String, "'\""),
+        tok(TokenKind.String, "Ã¿☺Ψ"),
+        tok(TokenKind.String, "❤️"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "`backtick` `hello☺world` `hello\n\tworld` `hello\"world'`  `ÿ☺Ψ` `❤️`",
+      [
+        tok(TokenKind.String, "backtick"),
+        tok(TokenKind.String, "hello☺world"),
+        tok(TokenKind.String, "hello\n\tworld"),
+        tok(TokenKind.String, "hello\"world'"),
+        tok(TokenKind.String, "ÿ☺Ψ"),
+        tok(TokenKind.String, "❤️"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "`escaped backticks` `` `a``b` ```` `a``` ```b` ```a````b``` ```````` ```a````` `````b```",
+      [
+        tok(TokenKind.String, "escaped backticks"),
+        tok(TokenKind.String, ""),
+        tok(TokenKind.String, "a`b"),
+        tok(TokenKind.String, "`"),
+        tok(TokenKind.String, "a`"),
+        tok(TokenKind.String, "`b"),
+        tok(TokenKind.String, "`a``b`"),
+        tok(TokenKind.String, "```"),
+        tok(TokenKind.String, "`a``"),
+        tok(TokenKind.String, "``b`"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "a and orb().val #.",
+      [
+        tok(TokenKind.Identifier, "a"),
+        tok(TokenKind.Operator, "and"),
+        tok(TokenKind.Identifier, "orb"),
+        tok(TokenKind.Bracket, "("),
+        tok(TokenKind.Bracket, ")"),
+        tok(TokenKind.Operator, "."),
+        tok(TokenKind.Identifier, "val"),
+        tok(TokenKind.Operator, "#"),
+        tok(TokenKind.Operator, "."),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "foo?.bar",
+      [
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Operator, "?."),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "foo ? .bar : .baz",
+      [
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Operator, "?"),
+        tok(TokenKind.Operator, "."),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Operator, ":"),
+        tok(TokenKind.Operator, "."),
+        tok(TokenKind.Identifier, "baz"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "not in not abc not i not(false) not  in not   in",
+      [
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Operator, "in"),
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Identifier, "abc"),
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Identifier, "i"),
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Bracket, "("),
+        tok(TokenKind.Identifier, "false"),
+        tok(TokenKind.Bracket, ")"),
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Operator, "in"),
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Operator, "in"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "not in_var",
+      [
+        tok(TokenKind.Operator, "not"),
+        tok(TokenKind.Identifier, "in_var"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "1..5",
+      [
+        tok(TokenKind.Number, "1"),
+        tok(TokenKind.Operator, ".."),
+        tok(TokenKind.Number, "5"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "\$i _0 früh",
+      [
+        tok(TokenKind.Identifier, "\$i"),
+        tok(TokenKind.Identifier, "_0"),
+        tok(TokenKind.Identifier, "früh"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "foo // comment\n\t\tbar // comment",
+      [
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "foo /* comment */ bar",
+      [
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "foo ?? bar | baz",
+      [
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Operator, "??"),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Operator, "|"),
+        tok(TokenKind.Identifier, "baz"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "let foo = bar;",
+      [
+        tok(TokenKind.Operator, "let"),
+        tok(TokenKind.Identifier, "foo"),
+        tok(TokenKind.Operator, "="),
+        tok(TokenKind.Identifier, "bar"),
+        tok(TokenKind.Operator, ";"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "#index #1 #",
+      [
+        tok(TokenKind.Operator, "#"),
+        tok(TokenKind.Identifier, "index"),
+        tok(TokenKind.Operator, "#"),
+        tok(TokenKind.Identifier, "1"),
+        tok(TokenKind.Operator, "#"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "\"\\u{61}\\u{1F600}\" '\\u{61}\\u{1F600}'",
+      [
+        tok(TokenKind.String, "a😀"),
+        tok(TokenKind.String, "a😀"),
+        tok(TokenKind.Eof),
+      ],
+    ),
+    (
+      "b\"hello\" b'world'",
+      [btok(b"hello"), btok(b"world"), tok(TokenKind.Eof)],
+    ),
+    (
+      "b\"\\x00\\xff\" b'\\x41\\x42\\x43'",
+      [btok(b"\x00\xff"), btok(b"ABC"), tok(TokenKind.Eof)],
+    ),
+    (
+      "b\"\\101\\102\\103\" b'\\n\\t\\r'",
+      [btok(b"ABC"), btok(b"\n\t\r"), tok(TokenKind.Eof)],
+    ),
+    (
+      "b\"\"",
+      [btok(b""), tok(TokenKind.Eof)],
+    ),
+    (
+      "B\"hello\" B'world'",
+      [btok(b"hello"), btok(b"world"), tok(TokenKind.Eof)],
+    ),
+    (
+      "b\"ÿ\"",
+      [btok(b"\xc3\xbf"), tok(TokenKind.Eof)],
+    ),
+  ]
+
+  for (input, want) in cases {
+    let got = lex(new_source(input))?
+    expect(same_tokens(got, want)) == true
+  }
+}
+
+test "lex locations across multiple lines" {
+  let source = new_source("1..2\n3..4")
+  let tokens = lex(source)?
+  expect(tokens) == [
+    Token{loc: Location{from: 0, to: 1}, kind: TokenKind.Number, value: "1"},
+    Token{loc: Location{from: 1, to: 3}, kind: TokenKind.Operator, value: ".."},
+    Token{loc: Location{from: 3, to: 4}, kind: TokenKind.Number, value: "2"},
+    Token{loc: Location{from: 5, to: 6}, kind: TokenKind.Number, value: "3"},
+    Token{loc: Location{from: 6, to: 8}, kind: TokenKind.Operator, value: ".."},
+    Token{loc: Location{from: 8, to: 9}, kind: TokenKind.Number, value: "4"},
+    Token{loc: Location{from: 8, to: 9}, kind: TokenKind.Eof},
+  ]
+}
+
+test "lex errors format with line, column, and snippet carets" {
+  let cases: List[(Str, Str)] = [
+    (
+      "\"\\xQA\"",
+      "invalid char escape (1:4)\n | \"\\xQA\"\n | ...^",
+    ),
+    (
+      "id \"hello",
+      "literal not terminated (1:10)\n | id \"hello\n | .........^",
+    ),
+    (
+      "id `hello",
+      "literal not terminated (1:10)\n | id `hello\n | .........^",
+    ),
+    (
+      "id `hello``",
+      "literal not terminated (1:12)\n | id `hello``\n | ...........^",
+    ),
+    (
+      "früh ♥︎",
+      "unrecognized character: U+2665 '♥' (1:6)\n | früh ♥︎\n | .....^",
+    ),
+    (
+      "b\"\\u0041\"",
+      "unable to unescape string (1:9)\n | b\"\\u0041\"\n | ........^",
+    ),
+    (
+      "b'\\U00000041'",
+      "unable to unescape string (1:13)\n | b'\\U00000041'\n | ............^",
+    ),
+  ]
+
+  for (input, want) in cases {
+    match lex(new_source(input)) {
+      Ok(_) => fault("expected lex error for ${input}")
+      Err(e) => expect(e.display()) == want
+    }
+  }
+}
+
+test "lex disable_if_operator and source snippet" {
+  let toks = lex(new_source("if(1) else 2"), disable_if_operator: true)?
+  expect(toks[0].kind) == TokenKind.Identifier
+  expect(toks[0].value) == "if"
+  expect(toks[4].kind) == TokenKind.Identifier
+  expect(toks[4].value) == "else"
+
+  let src = new_source("a\nb\nc")
+  expect(src.snippet(1)) == Some("a")
+  expect(src.snippet(2)) == Some("b")
+  expect(src.snippet(3)) == Some("c")
+  expect(src.snippet(4)) == None
+}

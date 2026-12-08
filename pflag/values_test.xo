@@ -1,0 +1,263 @@
+use std/time
+use std/timego
+
+enum TriState: Int {
+  TriFalse = 0
+  TriTrue = 1
+  TriMaybe = 2
+} derive Ord
+
+struct TriStateValue {
+  val: Var[TriState]
+}
+
+fn (v: TriStateValue) string() -> Str {
+  match v.val.get() {
+    TriState.TriFalse => "false"
+    TriState.TriTrue => "true"
+    TriState.TriMaybe => "maybe"
+  }
+}
+
+fn (var v: TriStateValue) set(s: Str) -> () ! Str {
+  if s == "maybe" {
+    v.val.set(TriState.TriMaybe)
+    return Ok(())
+  }
+  let b = Bool.parse(s).or_err("must be true, false, or maybe")?
+  v.val.set(if b { TriState.TriTrue } else { TriState.TriFalse })
+  Ok(())
+}
+
+fn (v: TriStateValue) kind() -> Str { "version" }
+fn (v: TriStateValue) is_bool_flag() -> Bool { true }
+
+struct SampleText {
+  raw: Str = ""
+} derive Ord
+
+fn (s: SampleText) marshal_text() -> Bytes ! Str { Ok(s.raw.bytes()) }
+fn (var s: SampleText) unmarshal_text(data: Bytes) -> () ! Str {
+  let text = data.to_str().or_err("invalid utf8")?
+  if !text.starts_with("ok:") {
+    return Err("must start with ok:")
+  }
+  s.raw = text
+  Ok(())
+}
+fn (s: SampleText) text_type() -> Str { "SampleText" }
+
+struct AltText {
+  raw: Str = ""
+}
+
+fn (s: AltText) marshal_text() -> Bytes ! Str { Ok(s.raw.bytes()) }
+fn (var s: AltText) unmarshal_text(data: Bytes) -> () ! Str {
+  s.raw = data.to_str() ?? ""
+  Ok(())
+}
+fn (s: AltText) text_type() -> Str { "AltText" }
+
+test "BoolFlag custom tri-state flag behavior" {
+  let cases: List[(List[Str], Bool, TriState, List[Str])] = [
+    (["--tristate=true"], true, TriState.TriTrue, []),
+    (["--tristate"], true, TriState.TriTrue, []),
+    (["-t"], true, TriState.TriTrue, []),
+    (["-t", "maybe"], true, TriState.TriTrue, ["maybe"]),
+    (["--tristate=false"], true, TriState.TriFalse, []),
+    (["--tristate=maybe"], true, TriState.TriMaybe, []),
+    (["--tristate", "maybe"], true, TriState.TriTrue, ["maybe"]),
+    (["--tristate=invalid"], false, TriState.TriFalse, []),
+  ]
+  for (args, ok, expected, expected_args) in cases {
+    let tv = new_var(TriState.TriFalse)
+    var f = new_flag_set("test")
+    let _ = f.bool_var_pf(TriStateValue{val: tv}, "tristate", "t", "tristate value")
+    let res = f.parse(args)
+    if ok {
+      res?
+      expect(tv.get()) == expected
+      expect(f.args()) == expected_args
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+}
+
+test "Count flag combinations and error preservation" {
+  let cases: List[(List[Str], Bool, Int)] = [
+    ([], true, 0),
+    (["-v"], true, 1),
+    (["-vvv"], true, 3),
+    (["-v", "-v", "-v"], true, 3),
+    (["-v", "--verbose", "-v"], true, 3),
+    (["-v=3", "-v"], true, 4),
+    (["--verbose=0"], true, 0),
+    (["-v=0"], true, 0),
+    (["-v=a"], false, 0),
+  ]
+  for (args, ok, expected) in cases {
+    var f = new_flag_set("test")
+    let _ = f.count_p("verbose", "v", "a counter")
+    let res = f.parse(args)
+    if ok {
+      res?
+      expect(f.get_count("verbose")?) == expected
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+
+  for bad in ["invalid", "999999999999999999999999999999999999"] {
+    let count = new_var(0)
+    var f = new_flag_set("test")
+    f.count_var_p(count, "verbose", "v", "a counter")
+    f.parse(["-vv"])?
+    expect(f.set("verbose", bad).is_err()) == true
+    expect(count.get()) == 2
+    f.set("verbose", "+1")?
+    expect(count.get()) == 3
+  }
+}
+
+test "Func and BoolFunc flags and usages" {
+  let seen: Mutex[List[Str]] = Mutex.new([])
+  var fset = new_flag_set("test")
+  fset.func_p("fnflag", "f", "Callback function", fn(s) {
+    seen.with(fn(var xs) { xs.push(s) })
+    Ok(())
+  })
+  fset.parse(["--fnflag=a", "--fnflag", "b", "-fc", "-f=d", "-f", "e"])?
+  expect(seen.with_read(fn(xs) { xs })) == ["a", "b", "c", "d", "e"]
+
+  let calls = Atomic.new(0)
+  var bfset = new_flag_set("test")
+  bfset.bool_func_p("bfunc", "b", "Callback function", fn(_) {
+    let _ = calls.add(1)
+    Ok(())
+  })
+  bfset.parse(["--bfunc", "--bfunc=1", "--bfunc=false", "-b", "-b=0"])?
+  expect(calls.get()) == 5
+
+  var u1 = new_flag_set("unittest")
+  u1.func("flag1", "usage message", fn(_) { Ok(()) })
+  expect(u1.flag_usages_wrapped(80).trim()) == "--flag1 value   usage message"
+
+  var u2 = new_flag_set("unittest")
+  u2.func("flag2", "usage message with `name` placeholder", fn(_) { Ok(()) })
+  expect(u2.flag_usages_wrapped(80).trim()) == "--flag2 name   usage message with name placeholder"
+
+  var bu1 = new_flag_set("unittest")
+  bu1.bool_func("flag1", "usage message", fn(_) { Ok(()) })
+  expect(bu1.flag_usages_wrapped(80).trim()) == "--flag1   usage message"
+
+  var bu2 = new_flag_set("unittest")
+  bu2.bool_func("flag2", "usage message with `name` placeholder", fn(_) { Ok(()) })
+  expect(bu2.flag_usages_wrapped(80).trim()) == "--flag2 name   usage message with name placeholder"
+}
+
+test "BytesHex and BytesBase64 flags" {
+  let hex_cases: List[(Str, Bool, Str)] = [
+    ("", true, ""),
+    ("01", true, "01"),
+    ("0101", true, "0101"),
+    ("1234567890abcdef", true, "1234567890ABCDEF"),
+    ("1234567890ABCDEF", true, "1234567890ABCDEF"),
+    ("0", false, ""),
+    ("000", false, ""),
+    ("qq", false, ""),
+  ]
+  for (input, ok, expected) in hex_cases {
+    for args in [["--bytes=${input}"], ["-B  ${input}"], ["--bytes2=${input}"]] {
+      var f = new_flag_set("test")
+      let b = f.bytes_hex("bytes", b"\x01\x02", "hex")
+      f.bytes_hex_var_p(b, "bytes2", "B", b"\x01\x02", "hex2")
+      let res = f.parse(args)
+      if ok {
+        res?
+        expect(f.get_bytes_hex("bytes")?.to_hex().to_upper()) == expected
+      } else {
+        expect(res.is_err()) == true
+      }
+    }
+  }
+
+  let b64_cases: List[(Str, Bool, Str)] = [
+    ("", true, ""),
+    ("AQ==", true, "AQ=="),
+    ("AQ", false, ""),
+    ("!", false, ""),
+  ]
+  for (input, ok, expected) in b64_cases {
+    var f = new_flag_set("test")
+    let _ = f.bytes_base64_p("bytes", "B", b"\x01\x02", "b64")
+    let res = f.parse(["--bytes=${input}"])
+    if ok {
+      res?
+      expect(f.get_bytes_base64("bytes")?.to_base64()) == expected
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+}
+
+test "Time flags parse multiple Go layouts and omit zero default in usage" {
+  let formats = [timego.RFC3339_NANO, timego.RFC1123Z]
+  let t1 = timego.parse("2022-01-01T01:01:01Z", timego.RFC3339, time.utc())?
+  let t2 = timego.parse("2022-01-01T01:01:01+02:00", timego.RFC3339, time.utc())?
+  let t3 = timego.parse("2022-01-01T01:01:01.01+02:00", timego.RFC3339_NANO, time.utc())?
+
+  let cases: List[(Str, Bool, Time?)] = [
+    ("2022-01-01T01:01:01+00:00", true, Some(t1)),
+    (" 2022-01-01T01:01:01+00:00 ", true, Some(t1)),
+    ("2022-01-01T01:01:01+02:00", true, Some(t2)),
+    ("2022-01-01T01:01:01.01+02:00", true, Some(t3)),
+    ("Sat, 01 Jan 2022 01:01:01 +0000", true, Some(t1)),
+    ("Sat, 01 Jan 2022 01:01:01 +0200", true, Some(t2)),
+    ("", false, None),
+    ("not a date", false, None),
+    ("2022-01-01 01:01:01", false, None),
+    ("2022-01-01T01:01:01", false, None),
+  ]
+  for (input, ok, expected) in cases {
+    var f = new_flag_set("test")
+    let tv = f.time("time", None, formats, "Time")
+    let res = f.parse(["--time=${input}"])
+    if ok {
+      res?
+      expect(f.get_time("time")?) == expected.or_fault("expected")
+      expect(tv.get()) == expected
+    } else {
+      expect(res.is_err()) == true
+    }
+  }
+
+  var f_zero = new_flag_set("test")
+  let _ = f_zero.time("time", None, formats, "Time")
+  expect(f_zero.flag_usages().contains("default")) == false
+
+  var f_non_zero = new_flag_set("test")
+  let t2025 = timego.parse("2025-01-01T01:01:01Z", timego.RFC3339, time.utc())?
+  let _ = f_non_zero.time("time", t2025, formats, "Time")
+  let u = f_non_zero.flag_usages()
+  expect(u.contains("default") && u.contains("2025")) == true
+}
+
+test "TextVar and GetText type checking" {
+  var f = new_flag_set("test")
+  let p = new_var(SampleText{raw: "ok:init"})
+  f.text_var(p, "sample", SampleText{raw: "ok:init"}, "sample text")
+  expect(f.lookup("sample").or_fault("sample").value.kind()) == "SampleText"
+
+  f.parse(["--sample=ok:hello"])?
+  var out = SampleText{}
+  f.get_text("sample", out)?
+  expect(out.raw) == "ok:hello"
+
+  var wrong = AltText{raw: "unchanged"}
+  let err = f.get_text("sample", wrong).err().or_fault("expected error")
+  expect(err.display().contains("trying to get AltText value of flag of type SampleText")) == true
+  expect(wrong.raw) == "unchanged"
+
+  expect(f.parse(["--sample=bad"]).is_err()) == true
+}

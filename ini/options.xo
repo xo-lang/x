@@ -1,0 +1,141 @@
+// Configuration options and data source descriptors for INI loading and writing.
+
+/// Default name of the implicit section holding keys before the first `[section]` header.
+pub const DEFAULT_SECTION: Str = "DEFAULT"
+
+/// Maximum recursion depth for `%(name)s` variable expansion.
+pub const MAX_EXPANSION_DEPTH: Int = 99
+
+/// Maximum number of `%(name)s` substitutions in one expansion.
+pub const MAX_SUBSTITUTIONS: Int = 10000
+
+/// Maximum output byte length produced by one expansion (1 MiB).
+pub const MAX_EXPANDED_LEN: Int = 1 << 20
+
+/// An INI input source for `load_sources`.
+pub enum DataSource {
+  /// Raw INI bytes in memory.
+  Bytes(data: Bytes)
+  /// INI text in memory.
+  Text(text: Str)
+  /// Path to a file read through `Fs`.
+  File(path: Str)
+}
+
+/// Options controlling how INI inputs are parsed and queried.
+pub struct LoadOptions {
+  /// Skips missing `DataSource.File` entries instead of failing.
+  pub ignore_missing_files: Bool = false
+  /// Lowercases both section and key names.
+  pub case_insensitive: Bool = false
+  /// Lowercases section names.
+  pub case_insensitive_sections: Bool = false
+  /// Lowercases key names.
+  pub case_insensitive_keys: Bool = false
+  /// Treats a trailing `\` at end of line as literal rather than line continuation.
+  pub ignore_continuation: Bool = false
+  /// Keeps comment symbols after values as part of the value.
+  pub ignore_inline_comment: Bool = false
+  /// Skips unrecognizable lines instead of returning a `Parse` error.
+  pub skip_unrecognizable_lines: Bool = false
+  /// Stops loading after the first source that loads without missing-file skip.
+  pub first_source_only: Bool = false
+  /// Reads lines without a delimiter as boolean keys with value `"true"`.
+  pub allow_boolean_keys: Bool = false
+  /// Keeps every occurrence of a repeated key in a section as shadow values.
+  pub allow_shadows: Bool = false
+  /// Reads indented lines following a key with an empty value as nested values.
+  pub allow_nested_values: Bool = false
+  /// Continues values onto following indented lines (Python configparser style).
+  pub allow_python_multiline_values: Bool = false
+  /// Starts an inline comment only when preceded by an ASCII space.
+  pub space_before_inline_comment: Bool = false
+  /// Unescapes `\"` inside double-quoted values.
+  pub unescape_value_double_quotes: Bool = false
+  /// Unescapes `\#` and `\;` (escaped configured comment symbols) in unquoted values.
+  pub unescape_value_comment_symbols: Bool = false
+  /// Names of sections whose bodies are kept unparsed as raw text (`Section.body()`).
+  pub raw_sections: List[Str] = []
+  /// Characters that separate keys from values (empty keeps default `"=:"`).
+  pub key_value_delimiters: Str = "=:"
+  /// Delimiter separating parent and child section names (empty keeps default `"."`).
+  pub child_section_delimiter: Str = "."
+  /// Preserves surrounding `'` or `"` quotes on plain values.
+  pub preserve_surrounding_quotes: Bool = false
+  /// Keeps sections with repeated names as distinct sections instead of merging.
+  pub allow_non_unique_sections: Bool = false
+  /// Keeps duplicate shadow values instead of deduplicating them.
+  pub allow_duplicate_shadow_values: Bool = false
+  /// Keeps empty values in `Key.values()` and retains duplicate empty shadows.
+  pub preserve_empty_shadow_values: Bool = false
+  /// Name of the implicit default section (empty keeps `DEFAULT_SECTION`).
+  pub default_section: Str = DEFAULT_SECTION
+  /// Characters that start comments (`""` disables comment parsing).
+  pub comment_symbols: Str = "#;"
+  /// Optional value mapper applied before `%(name)s` expansion.
+  pub value_mapper: (fn(Str) -> Str)? = None
+  /// Optional name mapper for converting field/identifier names.
+  pub name_mapper: (fn(Str) -> Str)? = None
+}
+
+/// Options controlling how an INI `File` is formatted when written.
+pub struct WriteOptions {
+  /// Prefix written before non-default section keys and key comments.
+  pub indent: Str = ""
+  /// Line break sequence (`"\n"` by default, or `"\r\n"`).
+  pub line_break: Str = "\n"
+  /// Delimiter written between keys and values (`"="` by default).
+  pub key_value_delimiter: Str = "="
+  /// Writes the `[DEFAULT]` header even for the leading default section.
+  pub default_header: Bool = false
+  /// Inserts an empty line between sections.
+  pub blank_line_between_sections: Bool = true
+  /// Pads keys within each section so delimiters align vertically.
+  pub align_delimiters: Bool = true
+  /// Left spacing around delimiter when `align_delimiters` is false.
+  pub format_left: Str = ""
+  /// Right spacing around delimiter when `align_delimiters` is false.
+  pub format_right: Str = ""
+}
+
+/// Converts a CamelCase name into `SNAKE_CASE`.
+pub fn snake_case_mapper(raw: Str) -> Str {
+  var out = StrBuilder.new()
+  for (i, ch) in raw.runes().indexed() {
+    if ch >= 'A' && ch <= 'Z' && i > 0 {
+      out.write("_")
+    }
+    out.write("${ch.to_upper()}")
+  }
+  out.freeze()
+}
+
+/// Converts a CamelCase name into `title_underscore` lowercase.
+pub fn title_underscore_mapper(raw: Str) -> Str {
+  var out = StrBuilder.new()
+  for (i, ch) in raw.runes().indexed() {
+    if ch >= 'A' && ch <= 'Z' {
+      if i > 0 {
+        out.write("_")
+      }
+      out.write("${ch.to_lower()}")
+    } else {
+      out.write("${ch}")
+    }
+  }
+  out.freeze()
+}
+
+fn normalize_load_options(opts: LoadOptions) -> LoadOptions {
+  var out = opts
+  if out.key_value_delimiters == "" {
+    out.key_value_delimiters = "=:"
+  }
+  if out.child_section_delimiter == "" {
+    out.child_section_delimiter = "."
+  }
+  if out.default_section == "" {
+    out.default_section = DEFAULT_SECTION
+  }
+  out
+}

@@ -1,0 +1,326 @@
+// Tests for FlagSet invariants, bool handling, placeholders, invalid configs, func flags, and duplicate env keys.
+use std/task
+
+fn validate_flags(fs_in: FlagSet, args: List[Str]) ! FfErr {
+  var fs = fs_in
+  expect(fs.get_name() != "")
+  expect(!fs.is_parsed())
+  expect(fs.get_args()) == []
+
+  let walked = fs.walk_flags_list()
+  expect(walked.len() >= 2)
+
+  let count = Atomic[Int].new(0)
+  let stop_res = walk_flags(fs, fn(_f: Flag) -> () ! FfErr uses sync {
+    let _ = count.add(1)
+    Err(FfErr.InvalidValue("early"))
+  })
+  expect(stop_res is Err(_))
+  expect(count.get()) == 1
+  expect(fs.get_flag("") is None)
+
+  for f in walked {
+    let short_opt = f.get_short_name()
+    let long_opt = f.get_long_name()
+    expect(short_opt is Some(_) || long_opt is Some(_))
+    expect(!f.is_set())
+    expect(f.get_flags_name() != "")
+
+    if let Some(s) = short_opt {
+      expect(is_valid_short_name(s))
+      let found = fs.get_flag("${s}")
+      expect(found is Some(_))
+      if let Some(got) = found {
+        expect(get_flag_name_string(got)) == get_flag_name_string(f)
+      }
+    }
+    if let Some(l) = long_opt {
+      expect(is_valid_long_name(l))
+      let found = fs.get_flag(l)
+      expect(found is Some(_))
+      if let Some(got) = found {
+        expect(get_flag_name_string(got)) == get_flag_name_string(f)
+      }
+    }
+  }
+
+  fs.parse(args)?
+  expect(fs.is_parsed())
+  let second = fs.parse(args)
+  match second {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_already_parsed())
+  }
+  fs.reset()?
+  expect(!fs.is_parsed())
+  expect(fs.get_args()) == []
+  for f in fs.walk_flags_list() {
+    expect(!f.is_set())
+  }
+}
+
+test "FlagSet basics and ValidateFlags invariants" {
+  for argstr in [
+    "",
+    "-b",
+    "-d 250ms",
+    "-b -d250ms",
+    "-bd250ms",
+    "--duration 250ms --string=nondefault",
+  ] {
+    var fs = new_flag_set("myset")
+    let _ = fs.bool_flag(Some('b'), "boolean", "boolean flag")
+    let _ = fs.str_long("string", "default", "string flag")
+    let _ = fs.duration_flag(Some('d'), "duration", 250ms, "duration flag")
+    validate_flags(fs, argstr.fields())?
+  }
+}
+
+test "FlagSet Bool validation and argument parsing" {
+  var fs0 = new_flag_set("add_bool")
+  let bad = fs0.add_flag(FlagConfig{
+    short_name: Some('b'),
+    storage: FlagStorage.BoolVal(v: bool_value(true)),
+  })
+  expect(bad is Err(_))
+  let ok = fs0.add_flag(FlagConfig{
+    short_name: Some('b'),
+    long_name: "bflag",
+    storage: FlagStorage.BoolVal(v: bool_value(true)),
+  })
+  expect(ok is Ok(_))
+
+  let cases: List[(List[Str], Bool, Bool, Str)] = [
+    (["--xflag"], true, true, ""),
+    (["--xflag=true"], true, true, ""),
+    (["--xflag", "true"], true, true, ""),
+    (["-x=true"], false, true, "unknown"),
+    (["-x"], true, true, ""),
+    (["-x", "false"], true, true, ""),
+    (["-y"], false, true, ""),
+    (["--yflag=false"], false, false, ""),
+    (["--yflag", "false"], false, false, ""),
+    (["--yflag", "false", "-y"], false, true, ""),
+    (["-y=false"], false, false, "unknown"),
+    (["-h"], false, true, "help"),
+    (["--help"], false, true, "help"),
+    (["--xflag", "-h"], true, true, "help"),
+    (["-y", "--help"], false, false, "help"),
+  ]
+
+  for (args, want_x, want_y, want_err) in cases {
+    var fs = new_flag_set("bools")
+    let _ = fs.bool_flag(Some('x'), "xflag", "one boolean flag")
+    let _ = fs.bool_default(Some('y'), "yflag", true, "another boolean flag")
+    let res = fs.parse(args)
+    if want_err == "" {
+      expect(res is Ok(_))
+      expect(fs.get_bool("xflag")?) == want_x
+      expect(fs.get_bool("yflag")?) == want_y
+    } else if want_err == "help" {
+      match res {
+        Ok(_) => expect(false)
+        Err(e) => expect(e.is_help())
+      }
+    } else {
+      match res {
+        Ok(_) => expect(false)
+        Err(e) => expect(e.is_unknown_flag())
+      }
+    }
+  }
+}
+
+test "StdFlagSet adapter single-dash long flag parsing" {
+  let cases: List[(List[Str], Bool, Bool, Str)] = [
+    (["-xflag"], true, true, ""),
+    (["-xflag=true"], true, true, ""),
+    (["-xflag", "true"], true, true, ""),
+    (["--xflag", "true"], true, true, ""),
+    (["--xflag=true"], true, true, ""),
+    (["-y"], false, true, ""),
+    (["-y=false"], false, false, ""),
+    (["-y", "false"], false, false, ""),
+    (["--y=false"], false, false, ""),
+    (["--y", "false"], false, false, ""),
+    (["--y", "false", "-y"], false, true, ""),
+    (["-h"], false, true, "help"),
+    (["--help"], false, true, "help"),
+    (["-xflag", "-h"], true, true, "help"),
+    (["--y=false", "--help"], false, false, "help"),
+  ]
+
+  for (args, want_x, want_y, want_err) in cases {
+    var fs = new_flag_set("stdbools")
+    let _ = fs.add_std_flag("xflag", FlagStorage.BoolVal(v: bool_value(false)), "one boolean flag")?
+    let _ = fs.add_std_flag("y", FlagStorage.BoolVal(v: bool_value(true)), "another boolean flag")?
+    fs = fs.mark_std_adapter()
+    let res = fs.parse(args)
+    if want_err == "" {
+      expect(res is Ok(_))
+      expect(fs.get_bool("xflag")?) == want_x
+      expect(fs.get_bool("y")?) == want_y
+    } else {
+      match res {
+        Ok(_) => expect(false)
+        Err(e) => expect(e.is_help())
+      }
+    }
+  }
+}
+
+test "FlagSet explicit --help overrides default help while -h still triggers Help" {
+  var fs = new_flag_set("helpflag")
+  let _ = fs.bool_long("help", "alternative help flag")
+
+  match fs.parse(["-h"]) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_help())
+  }
+
+  fs.reset()?
+  fs.parse(["--help"])?
+  expect(fs.get_bool("help")?)
+}
+
+test "FlagSet get_flag, NoDefault, NoPlaceholder, and explicit Placeholder" {
+  var fs = new_flag_set("meta")
+  let _ = fs.int_long("foo", 0, "first flag")
+  let _ = fs.int_short('f', 0, "second flag")
+
+  let f1 = fs.get_flag("foo").or_fault("foo missing")
+  expect(f1.get_usage()) == "first flag"
+  let f2 = fs.get_flag("f").or_fault("f missing")
+  expect(f2.get_usage()) == "second flag"
+
+  let alpha = fs.add_flag(FlagConfig{
+    long_name: "alpha",
+    usage: "zero duration",
+    storage: FlagStorage.DurationVal(v: duration_value(0s)),
+  })?
+  let beta = fs.add_flag(FlagConfig{
+    long_name: "beta",
+    usage: "zero duration with NoDefault",
+    storage: FlagStorage.DurationVal(v: duration_value(0s)),
+    no_default: true,
+  })?
+  expect(alpha.get_default()) == "0s"
+  expect(beta.get_default()) == ""
+
+  let b1 = fs.add_flag(FlagConfig{
+    long_name: "b1",
+    usage: "delta `D` flag",
+    storage: FlagStorage.BoolVal(v: bool_value(true)),
+    no_placeholder: true,
+  })?
+  expect(b1.get_placeholder()) == ""
+
+  let x1 = fs.add_flag(FlagConfig{
+    long_name: "x1",
+    storage: FlagStorage.IntVal(v: int_value(0)),
+    placeholder: "X",
+  })?
+  expect(x1.get_default()) == "0"
+  expect(x1.get_placeholder()) == "X"
+}
+
+test "FlagSet invalid configurations fault in typed helpers" {
+  let iso1 = task.isolate(fn() -> CoreFlag {
+    var fs = new_flag_set("bad1")
+    fs.bool_flag(Some('b'), "b", "same short and long")
+  })
+  expect(iso1 is Err(_))
+
+  let iso2 = task.isolate(fn() -> CoreFlag {
+    var fs = new_flag_set("bad2")
+    let _ = fs.bool_flag(Some('a'), "alpha", "ok")
+    fs.bool_flag(Some('a'), "apple", "dup short")
+  })
+  expect(iso2 is Err(_))
+
+  let iso3 = task.isolate(fn() -> CoreFlag {
+    var fs = new_flag_set("bad3")
+    let _ = fs.bool_flag(Some('a'), "alpha", "ok")
+    fs.bool_flag(Some('b'), "alpha", "dup long")
+  })
+  expect(iso3 is Err(_))
+}
+
+test "FlagSet func_config and AddFlag FuncVal validation" {
+  let cb = fn(s: Str) -> () ! FfErr {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+      return Err(FfErr.InvalidValue("invalid IPv4 ${s}"))
+    }
+    for part in parts {
+      let oct = Int.parse(part) ?? return Err(FfErr.InvalidValue("bad octet ${part}"))
+      if oct < 0 || oct > 255 {
+        return Err(FfErr.InvalidValue("octet out of range ${part}"))
+      }
+    }
+    Ok(())
+  }
+
+  var fs1 = new_flag_set("func1")
+  let f1 = fs1.func_config(
+    FlagConfig{
+      long_name: "ip",
+      placeholder: "IPADDR",
+      usage: "`IP` address to check",
+      storage: FlagStorage.BoolVal(v: bool_value(false)),
+    },
+    cb,
+  )
+  expect(f1.get_default()) == ""
+  expect(f1.get_placeholder()) == "IPADDR"
+  expect(f1.get_usage()) == "`IP` address to check"
+  expect(!f1.is_set())
+
+  fs1.parse(["--ip", "192.168.2.1"])?
+  let f1_after = fs1.get_flag("ip").or_fault("ip missing")
+  expect(f1_after.is_set())
+  fs1.reset()?
+  match fs1.parse(["--ip", "999.1.1.1"]) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.display().contains("octet out of range"))
+  }
+
+  var fs2 = new_flag_set("func2")
+  let _ = fs2.func_flag(Some('i'), "ip", cb, "check IP")
+  expect(fs2.parse(["-i", "notanip"]) is Err(_))
+
+  var fs3 = new_flag_set("func3")
+  let _ = fs3.func_short('i', cb, "check IP")
+  fs3.parse(["-i", "10.0.0.1"])?
+  expect(fs3.get_flag("i").or_fault("i missing").is_set())
+
+  var fs4 = new_flag_set("func4")
+  let _ = fs4.func_long("ip", cb, "check IP")
+  expect(fs4.parse(["--ip", "1.2.3"]) is Err(_))
+}
+
+test "FlagSet env var duplicate detection" {
+  let foo_cfg = FlagConfig{long_name: "foo", storage: FlagStorage.StrVal(v: str_value(""))}
+  let big_foo_cfg = FlagConfig{long_name: "Foo", storage: FlagStorage.StrVal(v: str_value(""))}
+  let v_cfg = FlagConfig{short_name: Some('v'), long_name: "verbose", storage: FlagStorage.BoolVal(v: bool_value(false))}
+  let big_v_cfg = FlagConfig{short_name: Some('V'), long_name: "version", storage: FlagStorage.BoolVal(v: bool_value(false))}
+
+  let cases: List[(Str, List[FlagConfig], List[ParseOpt], Bool)] = [
+    ("foo+Foo no env", [foo_cfg, big_foo_cfg], [], false),
+    ("foo+Foo with env", [foo_cfg, big_foo_cfg], [with_env_vars()], true),
+    ("foo+Foo with env case sensitive", [foo_cfg, big_foo_cfg], [with_env_vars(), with_env_var_case_sensitive()], false),
+    ("v+V no env", [v_cfg, big_v_cfg], [], false),
+    ("v+V with env", [v_cfg, big_v_cfg], [with_env_vars()], false),
+    ("v+V with env short", [v_cfg, big_v_cfg], [with_env_vars(), with_env_var_short_names()], true),
+    ("v+V with env short+case", [v_cfg, big_v_cfg], [with_env_vars(), with_env_var_short_names(), with_env_var_case_sensitive()], false),
+  ]
+
+  for (_name, cfgs, opts, want_err) in cases {
+    var fs = new_flag_set("dups")
+    for cfg in cfgs {
+      let _ = fs.add_flag(cfg)?
+    }
+    let res = parse_with(fs, ["--"], os.env, os.fs, opts)
+    expect(res is Err(_)) == want_err
+  }
+}

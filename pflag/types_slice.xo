@@ -1,0 +1,510 @@
+/// Splits comma-separated tokens and parses each item via `parse_fn`.
+fn parse_comma_slice[T](val: Str, parse_fn: fn(Str) -> T ! Str) -> List[T] ! Str {
+  let parts = val.split(",")
+  var out: List[T] = []
+  for part in parts {
+    out.push(parse_fn(part)?)
+  }
+  Ok(out)
+}
+
+/// Parses CSV tokens (after optional quote stripping) via `parse_fn`.
+fn parse_csv_slice[T](val: Str, strip_quotes: Bool, parse_fn: fn(Str) -> T ! Str) -> List[T] ! Str {
+  let cleaned = if strip_quotes { strip_slice_quotes(val) } else { val }
+  let parts = read_as_csv(cleaned)?
+  var out: List[T] = []
+  for part in parts {
+    out.push(parse_fn(part)?)
+  }
+  Ok(out)
+}
+
+/// Applies Go's replace-on-first-set, append-afterward semantics to `cell`.
+fn commit_slice_set[T](var changed: Bool, cell: Var[List[T]], items: List[T]) {
+  if !changed {
+    cell.set(items)
+  } else {
+    cell.update(fn(var cur) {
+      for item in items {
+        cur.push(item)
+      }
+    })
+  }
+  changed = true
+}
+
+/// Parses and appends a single slice item into `cell`.
+fn append_slice_item[T](cell: Var[List[T]], val: Str, parse_fn: fn(Str) -> T ! Str) -> () ! Str {
+  let item = parse_fn(val)?
+  cell.update(fn(var cur) { cur.push(item) })
+  Ok(())
+}
+
+/// Replaces all elements in `cell` from string representations.
+fn replace_slice_items[T](cell: Var[List[T]], vals: List[Str], parse_fn: fn(Str) -> T ! Str) -> () ! Str {
+  var out: List[T] = []
+  for v in vals {
+    out.push(parse_fn(v)?)
+  }
+  cell.set(out)
+  Ok(())
+}
+
+/// Formats `cell` elements as `[a,b,c]` using `fmt_fn`.
+fn format_bracket_items[T](cell: Var[List[T]], fmt_fn: fn(T) -> Str) -> Str {
+  let items = cell.get()
+  var strs: List[Str] = []
+  for item in items {
+    strs.push(fmt_fn(item))
+  }
+  "[${strs.join(",")}]"
+}
+
+/// Formats `cell` elements as CSV inside brackets `[a,b,c]`.
+fn format_csv_bracket_items[T](cell: Var[List[T]], fmt_fn: fn(T) -> Str) -> Str {
+  let items = cell.get()
+  var strs: List[Str] = []
+  for item in items {
+    strs.push(fmt_fn(item))
+  }
+  "[${write_as_csv(strs)}]"
+}
+
+/// Maps all items in `cell` to strings via `fmt_fn`.
+fn map_slice_strings[T](cell: Var[List[T]], fmt_fn: fn(T) -> Str) -> List[Str] {
+  var out: List[Str] = []
+  for item in cell.get() {
+    out.push(fmt_fn(item))
+  }
+  out
+}
+
+/// Shared converter helper for bracketed comma-separated list representations.
+pub fn conv_bracket_comma_slice[T](val: Str, parse_fn: fn(Str) -> T ! Str) -> List[T] ! Str {
+  let inner = strip_brackets(val)
+  if inner.is_empty() {
+    return Ok([])
+  }
+  parse_comma_slice(inner, parse_fn)
+}
+
+/// Shared converter helper for bracketed CSV list representations.
+pub fn conv_bracket_csv_slice[T](val: Str, parse_fn: fn(Str) -> T ! Str) -> List[T] ! Str {
+  let inner = unwrap_brackets(val)
+  if inner.is_empty() {
+    return Ok([])
+  }
+  parse_csv_slice(inner, false, parse_fn)
+}
+
+fn parse_bool_trimmed(s: Str) -> Bool ! Str {
+  Bool.parse(s.trim()).or_err("invalid boolean value: ${s.quote()}")
+}
+
+fn parse_bool_strict(s: Str) -> Bool ! Str {
+  Bool.parse(s).or_err("invalid boolean value: ${s.quote()}")
+}
+
+fn parse_int_strict(s: Str) -> Int ! Str {
+  parse_signed_checked(s, Int.min, Int.max, "must be an integer")
+}
+
+fn parse_int32_strict(s: Str) -> Int32 ! Str {
+  let v = parse_signed_checked(s, Int(Int32.min), Int(Int32.max), "must be an integer")?
+  Int32.try(v).or_err("value out of range")
+}
+
+fn parse_int64_strict(s: Str) -> Int64 ! Str {
+  let v = parse_signed_checked(s, Int.min, Int.max, "must be an integer")?
+  Int64.try(v).or_err("value out of range")
+}
+
+fn parse_uint_strict(s: Str) -> UInt64 ! Str {
+  parse_uint64_checked(s, UInt64.max, "must be a non-negative integer")
+}
+
+fn parse_duration_strict(s: Str) -> Duration ! Str {
+  Duration.parse(s) ?? e => Err(e.display())
+}
+
+/// Comma-separated `List[Str]` flag value backed by CSV parsing (`kind() == "stringSlice"`).
+pub struct StringSliceValue {
+  pub val: Var[List[Str]]
+  changed: Bool = false
+}
+
+/// Formats the string slice as bracketed CSV (`[a,b]`).
+pub fn (s: StringSliceValue) string() -> Str {
+  "[${write_as_csv(s.val.get())}]"
+}
+
+/// Parses CSV elements and replaces defaults on first invocation or appends thereafter.
+pub fn (var s: StringSliceValue) set(val: Str) -> () ! Str {
+  let items = read_as_csv(val)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"stringSlice"`.
+pub fn (s: StringSliceValue) kind() -> Str { "stringSlice" }
+
+/// Appends one literal string element.
+pub fn (var s: StringSliceValue) append_val(val: Str) -> () ! Str {
+  s.val.update(fn(var cur) { cur.push(val) })
+  Ok(())
+}
+
+/// Replaces all elements.
+pub fn (var s: StringSliceValue) replace(vals: List[Str]) -> () ! Str {
+  s.val.set(vals)
+  Ok(())
+}
+
+/// Returns a copy of the stored string list.
+pub fn (s: StringSliceValue) get_slice() -> List[Str] { s.val.get() }
+
+/// Multi-occurrence `List[Str]` flag value preserving commas inside each argument (`kind() == "stringArray"`).
+pub struct StringArrayValue {
+  pub val: Var[List[Str]]
+  changed: Bool = false
+}
+
+/// Formats elements as bracketed CSV.
+pub fn (s: StringArrayValue) string() -> Str {
+  "[${write_as_csv(s.val.get())}]"
+}
+
+/// Stores `val` verbatim as a single element (replacing defaults on first invocation).
+pub fn (var s: StringArrayValue) set(val: Str) -> () ! Str {
+  if !s.changed {
+    s.val.set([val])
+    s.changed = true
+  } else {
+    s.val.update(fn(var cur) { cur.push(val) })
+  }
+  Ok(())
+}
+
+/// Returns `"stringArray"`.
+pub fn (s: StringArrayValue) kind() -> Str { "stringArray" }
+
+/// Appends one element.
+pub fn (var s: StringArrayValue) append_val(val: Str) -> () ! Str {
+  s.val.update(fn(var cur) { cur.push(val) })
+  Ok(())
+}
+
+/// Replaces all elements.
+pub fn (var s: StringArrayValue) replace(vals: List[Str]) -> () ! Str {
+  s.val.set(vals)
+  Ok(())
+}
+
+/// Returns a copy of the stored string list.
+pub fn (s: StringArrayValue) get_slice() -> List[Str] { s.val.get() }
+
+/// Comma/CSV-separated `List[Bool]` flag value (`kind() == "boolSlice"`).
+pub struct BoolSliceValue {
+  pub val: Var[List[Bool]]
+  changed: Bool = false
+}
+
+/// Formats as bracketed CSV booleans.
+pub fn (s: BoolSliceValue) string() -> Str {
+  format_csv_bracket_items(s.val, fn(b) { "${b}" })
+}
+
+/// Parses CSV booleans after stripping quote characters.
+pub fn (var s: BoolSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_csv_slice(val, true, parse_bool_trimmed)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"boolSlice"`.
+pub fn (s: BoolSliceValue) kind() -> Str { "boolSlice" }
+
+/// Appends one parsed boolean.
+pub fn (var s: BoolSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_bool_strict)
+}
+
+/// Replaces slice elements from boolean strings.
+pub fn (var s: BoolSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_bool_strict)
+}
+
+/// Returns formatted boolean strings.
+pub fn (s: BoolSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(b) { "${b}" })
+}
+
+/// Comma-separated `List[Int]` flag value (`kind() == "intSlice"`).
+pub struct IntSliceValue {
+  pub val: Var[List[Int]]
+  changed: Bool = false
+}
+
+/// Formats as `[1,2,3]`.
+pub fn (s: IntSliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(n) { "${n}" })
+}
+
+/// Parses comma-separated integers.
+pub fn (var s: IntSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_int_strict)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"intSlice"`.
+pub fn (s: IntSliceValue) kind() -> Str { "intSlice" }
+
+/// Appends one integer.
+pub fn (var s: IntSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_int_strict)
+}
+
+/// Replaces all elements.
+pub fn (var s: IntSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_int_strict)
+}
+
+/// Returns decimal strings of all elements.
+pub fn (s: IntSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(n) { "${n}" })
+}
+
+/// Comma-separated `List[Int32]` flag value (`kind() == "int32Slice"`).
+pub struct Int32SliceValue {
+  pub val: Var[List[Int32]]
+  changed: Bool = false
+}
+
+/// Formats as `[1,2,3]`.
+pub fn (s: Int32SliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(n) { "${n}" })
+}
+
+/// Parses comma-separated `Int32` values.
+pub fn (var s: Int32SliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_int32_strict)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"int32Slice"`.
+pub fn (s: Int32SliceValue) kind() -> Str { "int32Slice" }
+
+/// Appends one `Int32`.
+pub fn (var s: Int32SliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_int32_strict)
+}
+
+/// Replaces all elements.
+pub fn (var s: Int32SliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_int32_strict)
+}
+
+/// Returns decimal strings of all elements.
+pub fn (s: Int32SliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(n) { "${n}" })
+}
+
+/// Comma-separated `List[Int64]` flag value (`kind() == "int64Slice"`).
+pub struct Int64SliceValue {
+  pub val: Var[List[Int64]]
+  changed: Bool = false
+}
+
+/// Formats as `[1,2,3]`.
+pub fn (s: Int64SliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(n) { "${n}" })
+}
+
+/// Parses comma-separated `Int64` values.
+pub fn (var s: Int64SliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_int64_strict)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"int64Slice"`.
+pub fn (s: Int64SliceValue) kind() -> Str { "int64Slice" }
+
+/// Appends one `Int64`.
+pub fn (var s: Int64SliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_int64_strict)
+}
+
+/// Replaces all elements.
+pub fn (var s: Int64SliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_int64_strict)
+}
+
+/// Returns decimal strings of all elements.
+pub fn (s: Int64SliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(n) { "${n}" })
+}
+
+/// Comma-separated `List[UInt64]` flag value (`kind() == "uintSlice"`).
+pub struct UIntSliceValue {
+  pub val: Var[List[UInt64]]
+  changed: Bool = false
+}
+
+/// Formats as `[1,2,3]`.
+pub fn (s: UIntSliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(n) { "${n}" })
+}
+
+/// Parses comma-separated unsigned integers.
+pub fn (var s: UIntSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_uint_strict)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"uintSlice"`.
+pub fn (s: UIntSliceValue) kind() -> Str { "uintSlice" }
+
+/// Appends one unsigned integer.
+pub fn (var s: UIntSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_uint_strict)
+}
+
+/// Replaces all elements.
+pub fn (var s: UIntSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_uint_strict)
+}
+
+/// Returns decimal strings of all elements.
+pub fn (s: UIntSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(n) { "${n}" })
+}
+
+/// Comma-separated `List[Float32]` flag value (`kind() == "float32Slice"`).
+pub struct Float32SliceValue {
+  pub val: Var[List[Float32]]
+  changed: Bool = false
+}
+
+/// Formats as `[1.000000,2.000000]` matching Go `%f`.
+pub fn (s: Float32SliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(f) { Float(f).to_fixed(6) })
+}
+
+/// Parses comma-separated 32-bit floats.
+pub fn (var s: Float32SliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_float32_checked)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"float32Slice"`.
+pub fn (s: Float32SliceValue) kind() -> Str { "float32Slice" }
+
+/// Appends one `Float32`.
+pub fn (var s: Float32SliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_float32_checked)
+}
+
+/// Replaces all elements.
+pub fn (var s: Float32SliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_float32_checked)
+}
+
+/// Returns `%f`-formatted strings of all elements.
+pub fn (s: Float32SliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(f) { Float(f).to_fixed(6) })
+}
+
+/// Comma-separated `List[Float]` flag value (`kind() == "float64Slice"`).
+pub struct Float64SliceValue {
+  pub val: Var[List[Float]]
+  changed: Bool = false
+}
+
+/// Formats as `[1.000000,2.000000]` matching Go `%f`.
+pub fn (s: Float64SliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(f) { f.to_fixed(6) })
+}
+
+/// Parses comma-separated 64-bit floats.
+pub fn (var s: Float64SliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_float64_checked)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"float64Slice"`.
+pub fn (s: Float64SliceValue) kind() -> Str { "float64Slice" }
+
+/// Appends one `Float`.
+pub fn (var s: Float64SliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_float64_checked)
+}
+
+/// Replaces all elements.
+pub fn (var s: Float64SliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_float64_checked)
+}
+
+/// Returns `%f`-formatted strings of all elements.
+pub fn (s: Float64SliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(f) { f.to_fixed(6) })
+}
+
+/// Comma-separated `List[Duration]` flag value (`kind() == "durationSlice"`).
+pub struct DurationSliceValue {
+  pub val: Var[List[Duration]]
+  changed: Bool = false
+}
+
+/// Formats as `[1s,2m0s]`.
+pub fn (s: DurationSliceValue) string() -> Str {
+  format_bracket_items(s.val, fn(d) { "${d}" })
+}
+
+/// Parses comma-separated durations.
+pub fn (var s: DurationSliceValue) set(val: Str) -> () ! Str {
+  let items = parse_comma_slice(val, parse_duration_strict)?
+  var ch = s.changed
+  commit_slice_set(ch, s.val, items)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"durationSlice"`.
+pub fn (s: DurationSliceValue) kind() -> Str { "durationSlice" }
+
+/// Appends one duration.
+pub fn (var s: DurationSliceValue) append_val(val: Str) -> () ! Str {
+  append_slice_item(s.val, val, parse_duration_strict)
+}
+
+/// Replaces all durations.
+pub fn (var s: DurationSliceValue) replace(vals: List[Str]) -> () ! Str {
+  replace_slice_items(s.val, vals, parse_duration_strict)
+}
+
+/// Returns formatted duration strings of all elements.
+pub fn (s: DurationSliceValue) get_slice() -> List[Str] {
+  map_slice_strings(s.val, fn(d) { "${d}" })
+}

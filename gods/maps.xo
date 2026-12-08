@@ -1,0 +1,589 @@
+// Map implementations: `HashBidiMap[K, V]`, `LinkedHashMap[K, V]`,
+// `HashMap[K, V]`, `TreeMap[K, V]`, and `TreeBidiMap[K, V]`, with iterators and JSON codecs.
+
+use std/json
+
+// ============================================================================
+// HashBidiMap[K, V]
+// ============================================================================
+
+/// Bidirectional one-to-one hash map (`key <-> value`).
+/// Inserting a key or value that already maps elsewhere cleanly removes stale associations.
+pub struct HashBidiMap[K: Hash, V: Hash] {
+  forward: Map[K, V]
+  inverse: Map[V, K]
+}
+
+/// Creates a new empty `HashBidiMap[K, V]`.
+pub fn hash_bidi_map[K: Hash, V: Hash]() -> HashBidiMap[K, V] {
+  HashBidiMap[K, V]{forward: {}, inverse: {}}
+}
+
+/// Associates `key` with `value`, maintaining one-to-one bijection invariants.
+pub fn (var self: HashBidiMap[K, V]) put(key: K, value: V) {
+  match self.forward.get(key) {
+    Some(old_val) => {
+      let _ = self.inverse.remove(old_val)
+    }
+    None => ()
+  }
+  match self.inverse.get(value) {
+    Some(old_key) => {
+      let _ = self.forward.remove(old_key)
+    }
+    None => ()
+  }
+  self.forward.put(key, value)
+  self.inverse.put(value, key)
+}
+
+/// Returns `Some(value)` associated with `key`, or `None`.
+pub fn (self: HashBidiMap[K, V]) get(key: K) -> V? {
+  self.forward.get(key)
+}
+
+/// Returns `Some(key)` associated with `value`, or `None`.
+pub fn (self: HashBidiMap[K, V]) get_key(value: V) -> K? {
+  self.inverse.get(value)
+}
+
+/// Removes the association for `key` (and its reverse entry) if present.
+pub fn (var self: HashBidiMap[K, V]) remove(key: K) {
+  match self.forward.remove(key) {
+    Some(v) => {
+      let _ = self.inverse.remove(v)
+    }
+    None => ()
+  }
+}
+
+/// Returns `true` if empty.
+pub fn (self: HashBidiMap[K, V]) empty() -> Bool { self.forward.is_empty() }
+
+/// Returns number of key-value pairs.
+pub fn (self: HashBidiMap[K, V]) size() -> Int { self.forward.len() }
+
+/// Removes all entries.
+pub fn (var self: HashBidiMap[K, V]) clear() {
+  self.forward = {}
+  self.inverse = {}
+}
+
+/// Returns all keys (unspecified order).
+pub fn (self: HashBidiMap[K, V]) keys() -> List[K] {
+  var out = List[K].with_capacity(self.size())
+  for (k, _) in self.forward.entries() {
+    out.push(k)
+  }
+  out
+}
+
+/// Returns all values (unspecified order).
+pub fn (self: HashBidiMap[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.size())
+  for (v, _) in self.inverse.entries() {
+    out.push(v)
+  }
+  out
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: HashBidiMap[K, V]) display() -> Str {
+  "HashBidiMap\n" + self.forward.debug()
+}
+
+/// Encodes `HashBidiMap[Str, V]` as a JSON object.
+pub fn hash_bidi_map_to_json[V: Json](m: HashBidiMap[Str, V]) -> Bytes {
+  json.encode(m.forward)
+}
+
+/// Decodes a JSON object into a `HashBidiMap[Str, V]`.
+pub fn hash_bidi_map_from_json[V: Json](data: Bytes) -> HashBidiMap[Str, V] ! GodsErr {
+  let decoded = json.decode[Map[Str, V]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  var m = hash_bidi_map[Str, V]()
+  for (k, v) in decoded.entries() {
+    m.put(k, v)
+  }
+  m
+}
+
+// ============================================================================
+// LinkedHashMap[K, V] (insertion-order preserving map with O(1) put/get/remove)
+// ============================================================================
+
+struct LhmEntry[V] {
+  value: V
+  node_idx: Int
+}
+
+/// Insertion-order preserving hash map backed by `Map[K, LhmEntry[V]]` and
+/// an arena-indexed `DoublyLinkedList[K]` (`0` RC cycles, O(1) `put`/`get`/`remove`).
+pub struct LinkedHashMap[K: Hash, V] {
+  table: Map[K, LhmEntry[V]]
+  ordering: DoublyLinkedList[K]
+}
+
+/// Stateful bidirectional iterator over `LinkedHashMap[K, V]` in insertion order.
+pub struct LinkedHashMapIterator[K: Hash, V] {
+  it: DoublyLinkedListIterator[K]
+  table: Map[K, LhmEntry[V]]
+}
+
+/// Creates a new empty `LinkedHashMap[K, V]`.
+pub fn linked_hash_map[K: Hash, V]() -> LinkedHashMap[K, V] {
+  LinkedHashMap[K, V]{table: {}, ordering: doubly_linked_list[K]()}
+}
+
+/// Inserts or updates `key` -> `value`. Updating an existing key preserves its insertion position.
+pub fn (var self: LinkedHashMap[K, V]) put(key: K, value: V) {
+  match self.table.get(key) {
+    Some(existing) => {
+      self.table.put(key, LhmEntry[V]{value: value, node_idx: existing.node_idx})
+    }
+    None => {
+      let node = self.ordering.push_back_node(key)
+      self.table.put(key, LhmEntry[V]{value: value, node_idx: node})
+    }
+  }
+}
+
+/// Returns `Some(value)` for `key`, or `None` if absent.
+pub fn (self: LinkedHashMap[K, V]) get(key: K) -> V? {
+  match self.table.get(key) {
+    Some(entry) => Some(entry.value)
+    None => None
+  }
+}
+
+/// Removes `key` and its ordering entry in O(1).
+pub fn (var self: LinkedHashMap[K, V]) remove(key: K) {
+  match self.table.remove(key) {
+    Some(entry) => self.ordering.unlink_node(entry.node_idx)
+    None => ()
+  }
+}
+
+/// Returns `true` if empty.
+pub fn (self: LinkedHashMap[K, V]) empty() -> Bool { self.ordering.empty() }
+
+/// Returns the number of entries.
+pub fn (self: LinkedHashMap[K, V]) size() -> Int { self.ordering.size() }
+
+/// Returns all keys in insertion order.
+pub fn (self: LinkedHashMap[K, V]) keys() -> List[K] {
+  self.ordering.values()
+}
+
+/// Returns all values in key insertion order.
+pub fn (self: LinkedHashMap[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.size())
+  var it = self.iterator()
+  while it.next() {
+    out.push(it.value())
+  }
+  out
+}
+
+/// Removes all entries.
+pub fn (var self: LinkedHashMap[K, V]) clear() {
+  self.table = {}
+  self.ordering.clear()
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: LinkedHashMap[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("LinkedHashMap\nmap[")
+  var it = self.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      sb.write(" ")
+    }
+    first = false
+    sb.write(it.key().debug())
+    sb.write(":")
+    sb.write(it.value().debug())
+  }
+  sb.write("]")
+  sb.freeze()
+}
+
+/// Encodes `LinkedHashMap[Str, V]` as a JSON object preserving exact insertion order.
+pub fn linked_hash_map_to_json[V: Json](m: LinkedHashMap[Str, V]) -> Bytes {
+  var bb = BytesBuilder.new()
+  bb.write_byte(UInt8('{'))
+  var it = m.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      bb.write_byte(UInt8(','))
+    }
+    first = false
+    bb.write(json.encode(it.key()))
+    bb.write_byte(UInt8(':'))
+    bb.write(json.encode(it.value()))
+  }
+  bb.write_byte(UInt8('}'))
+  bb.freeze()
+}
+
+/// Decodes a JSON object into `LinkedHashMap[Str, V]` preserving JSON key order.
+pub fn linked_hash_map_from_json[V: Json](data: Bytes) -> LinkedHashMap[Str, V] ! GodsErr {
+  let text = data.to_str() ?? return Err(GodsErr.InvalidJson(msg: "invalid UTF-8 JSON"))
+  let root = json.parse_value(text) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  match root {
+    Object(fields: fs) => {
+      var m = linked_hash_map[Str, V]()
+      for (k, fv) in fs {
+        let encoded_val = json.encode(fv)
+        let decoded_val = json.decode[V](encoded_val) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+        m.put(k, decoded_val)
+      }
+      m
+    }
+    _ => Err(GodsErr.InvalidJson(msg: "expected JSON object for LinkedHashMap"))
+  }
+}
+
+// --- EnumerableWithKey ---
+
+/// Calls `f(key, value)` once per entry in insertion order.
+pub fn (self: LinkedHashMap[K, V]) each[fx: Effects](f: fn(K, V) uses fx) uses fx {
+  var it = self.iterator()
+  while it.next() {
+    f(it.key(), it.value())
+  }
+}
+
+/// Returns a new `LinkedHashMap[K, V]` produced by applying `f(key, value) -> (key2, val2)`.
+pub fn (self: LinkedHashMap[K, V]) map[fx: Effects](f: fn(K, V) -> (K, V) uses fx) -> LinkedHashMap[K, V] uses fx {
+  var out = linked_hash_map[K, V]()
+  var it = self.iterator()
+  while it.next() {
+    let (k2, v2) = f(it.key(), it.value())
+    out.put(k2, v2)
+  }
+  out
+}
+
+/// Returns a new `LinkedHashMap[K, V]` keeping entries where `f(key, value)` is `true`.
+pub fn (self: LinkedHashMap[K, V]) filter[fx: Effects](f: fn(K, V) -> Bool uses fx) -> LinkedHashMap[K, V] uses fx {
+  var out = linked_hash_map[K, V]()
+  var it = self.iterator()
+  while it.next() {
+    let k = it.key()
+    let v = it.value()
+    if f(k, v) {
+      out.put(k, v)
+    }
+  }
+  out
+}
+
+/// Returns `true` if `f(key, value)` returns `true` for at least one entry.
+pub fn (self: LinkedHashMap[K, V]) any[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Returns `true` if `f(key, value)` returns `true` for all entries.
+pub fn (self: LinkedHashMap[K, V]) all[fx: Effects](f: fn(K, V) -> Bool uses fx) -> Bool uses fx {
+  var it = self.iterator()
+  while it.next() {
+    if !f(it.key(), it.value()) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns `Some((key, value))` for the first matching entry, or `None`.
+pub fn (self: LinkedHashMap[K, V]) find[fx: Effects](f: fn(K, V) -> Bool uses fx) -> (K, V)? uses fx {
+  var it = self.iterator()
+  while it.next() {
+    let k = it.key()
+    let v = it.value()
+    if f(k, v) {
+      return Some((k, v))
+    }
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a bidirectional iterator over entries in insertion order.
+pub fn (self: LinkedHashMap[K, V]) iterator() -> LinkedHashMapIterator[K, V] {
+  LinkedHashMapIterator[K, V]{it: self.ordering.iterator(), table: self.table}
+}
+
+/// Advances to next entry in insertion order.
+pub fn (var it: LinkedHashMapIterator[K, V]) next() -> Bool { it.it.next() }
+
+/// Moves backward to previous entry in reverse insertion order.
+pub fn (var it: LinkedHashMapIterator[K, V]) prev() -> Bool { it.it.prev() }
+
+/// Returns current key.
+pub fn (it: LinkedHashMapIterator[K, V]) key() -> K { it.it.value() }
+
+/// Returns current value.
+pub fn (it: LinkedHashMapIterator[K, V]) value() -> V {
+  it.table.get_or_fault(it.key(), "LinkedHashMapIterator out of sync").value
+}
+
+/// Resets iterator to before first entry.
+pub fn (var it: LinkedHashMapIterator[K, V]) begin() { it.it.begin() }
+
+/// Moves iterator past last entry.
+pub fn (var it: LinkedHashMapIterator[K, V]) end() { it.it.end() }
+
+/// Moves to first inserted entry.
+pub fn (var it: LinkedHashMapIterator[K, V]) first() -> Bool { it.it.first() }
+
+/// Moves to last inserted entry.
+pub fn (var it: LinkedHashMapIterator[K, V]) last() -> Bool { it.it.last() }
+
+/// Advances until `f(key, value)` returns `true`.
+pub fn (var it: LinkedHashMapIterator[K, V]) next_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(key, value)` returns `true`.
+pub fn (var it: LinkedHashMapIterator[K, V]) prev_to(f: fn(K, V) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.key(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+// ============================================================================
+// HashMap[K, V], TreeMap[K, V], TreeBidiMap[K, V]
+// ============================================================================
+
+/// Unordered hash map wrapping Xo's `Map[K, V]` under `gods` conventions.
+pub struct HashMap[K: Hash, V] {
+  m: Map[K, V]
+}
+
+/// Creates a new empty `HashMap[K, V]`.
+pub fn hash_map[K: Hash, V]() -> HashMap[K, V] { HashMap[K, V]{m: {}} }
+
+/// Inserts or updates `key` -> `value`.
+pub fn (var self: HashMap[K, V]) put(key: K, value: V) { self.m.put(key, value) }
+
+/// Returns `Some(value)` or `None`.
+pub fn (self: HashMap[K, V]) get(key: K) -> V? { self.m.get(key) }
+
+/// Removes `key` if present.
+pub fn (var self: HashMap[K, V]) remove(key: K) {
+  let _ = self.m.remove(key)
+}
+
+/// Returns `true` if empty.
+pub fn (self: HashMap[K, V]) empty() -> Bool { self.m.is_empty() }
+
+/// Returns entry count.
+pub fn (self: HashMap[K, V]) size() -> Int { self.m.len() }
+
+/// Removes all entries.
+pub fn (var self: HashMap[K, V]) clear() { self.m = {} }
+
+/// Returns all keys.
+pub fn (self: HashMap[K, V]) keys() -> List[K] {
+  var out = List[K].with_capacity(self.m.len())
+  for (k, _) in self.m.entries() {
+    out.push(k)
+  }
+  out
+}
+
+/// Returns all values.
+pub fn (self: HashMap[K, V]) values() -> List[V] {
+  var out = List[V].with_capacity(self.m.len())
+  for (_, v) in self.m.entries() {
+    out.push(v)
+  }
+  out
+}
+
+/// Returns string representation matching `gods`.
+pub fn (self: HashMap[K, V]) display() -> Str { "HashMap\n" + self.m.debug() }
+
+/// Key-sorted associative map backed by `RedBlackTree[K, V]`.
+pub struct TreeMap[K, V] {
+  tree: RedBlackTree[K, V]
+}
+
+/// Creates a `TreeMap[K, V]` ordered by natural `Ord` on `K`.
+pub fn tree_map[K: Ord, V]() -> TreeMap[K, V] {
+  TreeMap[K, V]{tree: red_black_tree[K, V]()}
+}
+
+/// Creates a `TreeMap[K, V]` ordered by custom comparator `cmp`.
+pub fn tree_map_with[K, V](cmp: fn(K, K) -> Ordering) -> TreeMap[K, V] {
+  TreeMap[K, V]{tree: red_black_tree_with[K, V](cmp)}
+}
+
+/// Inserts or updates `key` -> `value`.
+pub fn (var self: TreeMap[K, V]) put(key: K, value: V) { self.tree.put(key, value) }
+
+/// Returns `Some(value)` or `None`.
+pub fn (self: TreeMap[K, V]) get(key: K) -> V? { self.tree.get(key) }
+
+/// Removes `key` if present.
+pub fn (var self: TreeMap[K, V]) remove(key: K) { self.tree.remove(key) }
+
+/// Returns `true` if empty.
+pub fn (self: TreeMap[K, V]) empty() -> Bool { self.tree.empty() }
+
+/// Returns entry count.
+pub fn (self: TreeMap[K, V]) size() -> Int { self.tree.size() }
+
+/// Returns keys in sorted order.
+pub fn (self: TreeMap[K, V]) keys() -> List[K] { self.tree.keys() }
+
+/// Returns values in sorted key order.
+pub fn (self: TreeMap[K, V]) values() -> List[V] { self.tree.values() }
+
+/// Removes all entries.
+pub fn (var self: TreeMap[K, V]) clear() { self.tree.clear() }
+
+/// Returns minimum `(key, value)` pair or `None`.
+pub fn (self: TreeMap[K, V]) min_entry() -> (K, V)? { self.tree.left() }
+
+/// Returns maximum `(key, value)` pair or `None`.
+pub fn (self: TreeMap[K, V]) max_entry() -> (K, V)? { self.tree.right() }
+
+/// Returns floor `(key, value)` pair or `None`.
+pub fn (self: TreeMap[K, V]) floor(key: K) -> (K, V)? { self.tree.floor(key) }
+
+/// Returns ceiling `(key, value)` pair or `None`.
+pub fn (self: TreeMap[K, V]) ceiling(key: K) -> (K, V)? { self.tree.ceiling(key) }
+
+/// Returns a bidirectional in-order iterator.
+pub fn (self: TreeMap[K, V]) iterator() -> RbtIterator[K, V] { self.tree.iterator() }
+
+/// Returns string representation matching `gods`.
+pub fn (self: TreeMap[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("TreeMap\nmap[")
+  var it = self.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      sb.write(" ")
+    }
+    first = false
+    sb.write(it.key().debug())
+    sb.write(":")
+    sb.write(it.value().debug())
+  }
+  sb.write("]")
+  sb.freeze()
+}
+
+/// Ordered bidirectional one-to-one map backed by two `RedBlackTree`s.
+pub struct TreeBidiMap[K, V] {
+  forward: RedBlackTree[K, V]
+  inverse: RedBlackTree[V, K]
+}
+
+/// Creates a `TreeBidiMap[K, V]` using natural `Ord` on both `K` and `V`.
+pub fn tree_bidi_map[K: Ord, V: Ord]() -> TreeBidiMap[K, V] {
+  TreeBidiMap[K, V]{
+    forward: red_black_tree[K, V](),
+    inverse: red_black_tree[V, K](),
+  }
+}
+
+/// Creates a `TreeBidiMap[K, V]` using custom comparators on keys and values.
+pub fn tree_bidi_map_with[K, V](key_cmp: fn(K, K) -> Ordering, val_cmp: fn(V, V) -> Ordering) -> TreeBidiMap[K, V] {
+  TreeBidiMap[K, V]{
+    forward: red_black_tree_with[K, V](key_cmp),
+    inverse: red_black_tree_with[V, K](val_cmp),
+  }
+}
+
+/// Inserts or updates a bijective `key <-> value` pair.
+pub fn (var self: TreeBidiMap[K, V]) put(key: K, value: V) {
+  match self.forward.get(key) {
+    Some(old_val) => self.inverse.remove(old_val)
+    None => ()
+  }
+  match self.inverse.get(value) {
+    Some(old_key) => self.forward.remove(old_key)
+    None => ()
+  }
+  self.forward.put(key, value)
+  self.inverse.put(value, key)
+}
+
+/// Returns `Some(value)` for `key`, or `None`.
+pub fn (self: TreeBidiMap[K, V]) get(key: K) -> V? { self.forward.get(key) }
+
+/// Returns `Some(key)` for `value`, or `None`.
+pub fn (self: TreeBidiMap[K, V]) get_key(value: V) -> K? { self.inverse.get(value) }
+
+/// Removes the entry for `key` (and its reverse mapping).
+pub fn (var self: TreeBidiMap[K, V]) remove(key: K) {
+  match self.forward.get(key) {
+    Some(v) => {
+      self.forward.remove(key)
+      self.inverse.remove(v)
+    }
+    None => ()
+  }
+}
+
+/// Returns `true` if empty.
+pub fn (self: TreeBidiMap[K, V]) empty() -> Bool { self.forward.empty() }
+
+/// Returns entry count.
+pub fn (self: TreeBidiMap[K, V]) size() -> Int { self.forward.size() }
+
+/// Removes all entries.
+pub fn (var self: TreeBidiMap[K, V]) clear() {
+  self.forward.clear()
+  self.inverse.clear()
+}
+
+/// Returns keys in key-sorted order.
+pub fn (self: TreeBidiMap[K, V]) keys() -> List[K] { self.forward.keys() }
+
+/// Returns values in key-sorted order.
+pub fn (self: TreeBidiMap[K, V]) values() -> List[V] { self.forward.values() }
+
+/// Returns a bidirectional iterator over pairs ordered by key.
+pub fn (self: TreeBidiMap[K, V]) iterator() -> RbtIterator[K, V] { self.forward.iterator() }
+
+/// Returns string representation matching `gods`.
+pub fn (self: TreeBidiMap[K, V]) display() -> Str {
+  var sb = StrBuilder.new()
+  sb.write("TreeBidiMap\nmap[")
+  var it = self.iterator()
+  var first = true
+  while it.next() {
+    if !first {
+      sb.write(" ")
+    }
+    first = false
+    sb.write(it.key().debug())
+    sb.write(":")
+    sb.write(it.value().debug())
+  }
+  sb.write("]")
+  sb.freeze()
+}

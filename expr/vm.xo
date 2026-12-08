@@ -1,0 +1,1318 @@
+// Stack-based bytecode VM, Opcode enum, Program container, and disassembler,
+// faithfully ported from vm/opcodes.go, vm/program.go, and vm/vm.go.
+
+use std/regexp
+use std/time
+use std/timego
+
+/// Default maximum allocation budget (in element units) permitted per VM run.
+pub const DEFAULT_MEMORY_BUDGET: Int = 1000000
+
+/// Bytecode instruction set executed by the expr virtual machine.
+pub enum Opcode {
+  OpInvalid
+  OpPush
+  OpInt
+  OpTrue
+  OpFalse
+  OpNil
+  OpPop
+  OpDup
+  OpStore
+  OpLoadVar
+  OpLoadEnv
+  OpLoadField
+  OpLoadIndex
+  OpFetch
+  OpFetchField
+  OpFetchMethod
+  OpLoadFunc
+  OpSlice
+  OpNegate
+  OpNot
+  OpAdd
+  OpSub
+  OpMul
+  OpDiv
+  OpMod
+  OpExp
+  OpEq
+  OpNe
+  OpLt
+  OpLe
+  OpGt
+  OpGe
+  OpAnd
+  OpOr
+  OpJump
+  OpJumpIfTrue
+  OpJumpIfFalse
+  OpJumpIfNil
+  OpJumpIfNotNil
+  OpJumpIfEnd
+  OpJumpBackward
+  OpBegin
+  OpEnd
+  OpIncrementIndex
+  OpDecrementIndex
+  OpIncrementCount
+  OpGetIndex
+  OpGetCount
+  OpGetLen
+  OpGetAcc
+  OpSetAcc
+  OpSetIndex
+  OpPointer
+  OpCall
+  OpCallSafe
+  OpBuiltin
+  OpClosure
+  OpArray
+  OpMap
+  OpIn
+  OpMatches
+  OpMatchesConst
+  OpContains
+  OpStartsWith
+  OpEndsWith
+  OpRange
+  OpCast
+  OpLen
+  OpCreate
+  OpGroupBy
+  OpSortBy
+  OpSort
+  OpThrow
+} derive Debug, Eq
+
+/// Returns the canonical name of this opcode.
+pub fn (op: Opcode) display() -> Str {
+  match op {
+    Opcode.OpInvalid => "OpInvalid"
+    Opcode.OpPush => "OpPush"
+    Opcode.OpInt => "OpInt"
+    Opcode.OpTrue => "OpTrue"
+    Opcode.OpFalse => "OpFalse"
+    Opcode.OpNil => "OpNil"
+    Opcode.OpPop => "OpPop"
+    Opcode.OpDup => "OpDup"
+    Opcode.OpStore => "OpStore"
+    Opcode.OpLoadVar => "OpLoadVar"
+    Opcode.OpLoadEnv => "OpLoadEnv"
+    Opcode.OpLoadField => "OpLoadField"
+    Opcode.OpLoadIndex => "OpLoadIndex"
+    Opcode.OpFetch => "OpFetch"
+    Opcode.OpFetchField => "OpFetchField"
+    Opcode.OpFetchMethod => "OpFetchMethod"
+    Opcode.OpLoadFunc => "OpLoadFunc"
+    Opcode.OpSlice => "OpSlice"
+    Opcode.OpNegate => "OpNegate"
+    Opcode.OpNot => "OpNot"
+    Opcode.OpAdd => "OpAdd"
+    Opcode.OpSub => "OpSub"
+    Opcode.OpMul => "OpMul"
+    Opcode.OpDiv => "OpDiv"
+    Opcode.OpMod => "OpMod"
+    Opcode.OpExp => "OpExp"
+    Opcode.OpEq => "OpEq"
+    Opcode.OpNe => "OpNe"
+    Opcode.OpLt => "OpLt"
+    Opcode.OpLe => "OpLe"
+    Opcode.OpGt => "OpGt"
+    Opcode.OpGe => "OpGe"
+    Opcode.OpAnd => "OpAnd"
+    Opcode.OpOr => "OpOr"
+    Opcode.OpJump => "OpJump"
+    Opcode.OpJumpIfTrue => "OpJumpIfTrue"
+    Opcode.OpJumpIfFalse => "OpJumpIfFalse"
+    Opcode.OpJumpIfNil => "OpJumpIfNil"
+    Opcode.OpJumpIfNotNil => "OpJumpIfNotNil"
+    Opcode.OpJumpIfEnd => "OpJumpIfEnd"
+    Opcode.OpJumpBackward => "OpJumpBackward"
+    Opcode.OpBegin => "OpBegin"
+    Opcode.OpEnd => "OpEnd"
+    Opcode.OpIncrementIndex => "OpIncrementIndex"
+    Opcode.OpDecrementIndex => "OpDecrementIndex"
+    Opcode.OpIncrementCount => "OpIncrementCount"
+    Opcode.OpGetIndex => "OpGetIndex"
+    Opcode.OpGetCount => "OpGetCount"
+    Opcode.OpGetLen => "OpGetLen"
+    Opcode.OpGetAcc => "OpGetAcc"
+    Opcode.OpSetAcc => "OpSetAcc"
+    Opcode.OpSetIndex => "OpSetIndex"
+    Opcode.OpPointer => "OpPointer"
+    Opcode.OpCall => "OpCall"
+    Opcode.OpCallSafe => "OpCallSafe"
+    Opcode.OpBuiltin => "OpBuiltin"
+    Opcode.OpClosure => "OpClosure"
+    Opcode.OpArray => "OpArray"
+    Opcode.OpMap => "OpMap"
+    Opcode.OpIn => "OpIn"
+    Opcode.OpMatches => "OpMatches"
+    Opcode.OpMatchesConst => "OpMatchesConst"
+    Opcode.OpContains => "OpContains"
+    Opcode.OpStartsWith => "OpStartsWith"
+    Opcode.OpEndsWith => "OpEndsWith"
+    Opcode.OpRange => "OpRange"
+    Opcode.OpCast => "OpCast"
+    Opcode.OpLen => "OpLen"
+    Opcode.OpCreate => "OpCreate"
+    Opcode.OpGroupBy => "OpGroupBy"
+    Opcode.OpSortBy => "OpSortBy"
+    Opcode.OpSort => "OpSort"
+    Opcode.OpThrow => "OpThrow"
+  }
+}
+
+/// Encodes a builtin table index and argument count into one opcode argument.
+pub fn encode_builtin_arg(builtin_idx: Int, argc: Int) -> Int {
+  (builtin_idx << 8) | (argc & 255)
+}
+
+/// Decodes `(builtin_idx, argc)` from an `OpBuiltin` argument.
+pub fn decode_builtin_arg(arg: Int) -> (Int, Int) {
+  (arg >> 8, arg & 255)
+}
+
+/// Sub-chunk compiled for a `ClosureNode` executed via `OpClosure`.
+pub struct ClosureDef {
+  pub bytecode: List[Opcode] = []
+  pub arguments: List[Int] = []
+  pub locations: List[Location] = []
+}
+
+/// Compiled expression bytecode program.
+pub struct Program {
+  pub bytecode: List[Opcode] = []
+  pub arguments: List[Int] = []
+  pub constants: List[Value] = []
+  pub source: Source = new_source("")
+  pub node: Node = Node{kind: NodeKind.NilNode}
+  pub locations: List[Location] = []
+  pub variables: Int = 0
+  pub builtin_names: List[Str] = []
+  pub function_names: List[Str] = []
+  pub custom_funcs: Map[Str, ExprFn] = {}
+  pub regexes: List[regexp.Regex] = []
+  pub closures: List[ClosureDef] = []
+  pub debug_info: Map[Str, Str] = {}
+  pub timezone: Str? = None
+}
+
+/// Formats `Program` instructions, arguments, and jump targets for inspection.
+pub fn (p: Program) disassemble() -> Str {
+  var out: List[Str] = []
+  var ip = 0
+  while ip < p.bytecode.len() {
+    let pp = ip
+    let op = p.bytecode[ip]
+    let arg = if ip < p.arguments.len() { p.arguments[ip] } else { 0 }
+    ip += 1
+    let label = op.display()
+    let line = match op {
+      Opcode.OpPush | Opcode.OpLoadField | Opcode.OpFetchField | Opcode.OpFetchMethod | Opcode.OpThrow => {
+        let c = if arg >= 0 && arg < p.constants.len() { p.constants[arg].display() } else { "out of range" }
+        "${pp}\t${label}\t<${arg}>\t${c}"
+      }
+      Opcode.OpLoadFunc => {
+        let fn_n = if arg >= 0 && arg < p.function_names.len() { p.function_names[arg] } else { "?" }
+        "${pp}\t${label}\t<${arg}>\t${fn_n}"
+      }
+      Opcode.OpBuiltin => {
+        let (bi, argc) = decode_builtin_arg(arg)
+        let bn = if bi >= 0 && bi < p.builtin_names.len() { p.builtin_names[bi] } else { "?" }
+        "${pp}\t${label}\t<${bi},${argc}>\t${bn}"
+      }
+      Opcode.OpMatchesConst => "${pp}\t${label}\t<${arg}>"
+      Opcode.OpJump | Opcode.OpJumpIfTrue | Opcode.OpJumpIfFalse | Opcode.OpJumpIfNil | Opcode.OpJumpIfNotNil | Opcode.OpJumpIfEnd => {
+        "${pp}\t${label}\t<${arg}>\t(${ip + arg})"
+      }
+      Opcode.OpJumpBackward => "${pp}\t${label}\t<${arg}>\t(${ip - arg})"
+      Opcode.OpInt | Opcode.OpStore | Opcode.OpLoadVar | Opcode.OpCall | Opcode.OpCallSafe | Opcode.OpCast | Opcode.OpCreate | Opcode.OpClosure => {
+        if let Some(info) = p.debug_info.get("var_${arg}") {
+          if op == Opcode.OpStore || op == Opcode.OpLoadVar {
+            "${pp}\t${label}\t<${arg}>\t${info}"
+          } else {
+            "${pp}\t${label}\t<${arg}>"
+          }
+        } else {
+          "${pp}\t${label}\t<${arg}>"
+        }
+      }
+      _ => "${pp}\t${label}"
+    }
+    out.push(line)
+  }
+  out.join("\n") + if out.is_empty() { "" } else { "\n" }
+}
+
+/// Iteration scope active during `OpBegin` .. `OpEnd` loops.
+pub struct Scope {
+  pub items: List[Value] = []
+  pub index: Int = 0
+  pub count: Int = 0
+  pub acc: Value = Value.Nil
+  pub groups: Map[Str, List[Value]] = {}
+  pub sort_desc: Bool = false
+  pub sort_items: List[Value] = []
+  pub sort_keys: List[Value] = []
+}
+
+fn (s: Scope) item() -> Value ! Str {
+  if s.index < 0 || s.index >= s.items.len() {
+    return Err("iterator index out of range")
+  }
+  s.items[s.index]
+}
+
+/// Bytecode virtual machine state.
+pub struct VM {
+  pub stack: List[Value] = []
+  pub scopes: List[Scope] = []
+  pub variables: List[Value] = []
+  pub memory_budget: Int = DEFAULT_MEMORY_BUDGET
+  ip: Int = 0
+  memory: Int = 0
+}
+
+/// Evaluates `program` purely against a root `Value`.
+pub fn run(program: Program, env: Value = Value.Nil) -> Value ! ExprError {
+  var vm = VM{}
+  vm.run_program(program, run_env(root: env))
+}
+
+/// Evaluates `program` purely against a `RunEnv` with custom functions, methods, and clock.
+pub fn run_with_env(program: Program, env: RunEnv) -> Value ! ExprError {
+  var vm = VM{}
+  vm.run_program(program, env)
+}
+
+/// Evaluates `program` with a `Clock` capability (`uses fx`) providing `now()`.
+pub fn run_clock[fx: Effects](program: Program, clk: Clock[fx], env: Value = Value.Nil) -> Value ! ExprError uses fx {
+  var vm = VM{}
+  vm.run_program(program, run_env(root: env, current_time: clk.now()))
+}
+
+/// Evaluates `program` against a `RunEnv` with a `Clock` capability (`uses fx`).
+pub fn run_env_clock[fx: Effects](program: Program, clk: Clock[fx], env: RunEnv) -> Value ! ExprError uses fx {
+  var vm = VM{}
+  let updated = env with {current_time: clk.now()}
+  vm.run_program(program, updated)
+}
+
+/// Executes `program` inside this `VM` instance and returns the top-of-stack `Value`.
+pub fn (var vm: VM) run_program(program: Program, env: RunEnv) -> Value ! ExprError {
+  vm.stack = []
+  vm.scopes = []
+  vm.variables = []
+  for _ in 0..program.variables {
+    vm.variables.push(Value.Nil)
+  }
+  if vm.memory_budget <= 0 {
+    vm.memory_budget = DEFAULT_MEMORY_BUDGET
+  }
+  vm.memory = 0
+  vm.ip = 0
+
+  while vm.ip < program.bytecode.len() {
+    let op_ip = vm.ip
+    let op = program.bytecode[op_ip]
+    let arg = if op_ip < program.arguments.len() { program.arguments[op_ip] } else { 0 }
+    vm.ip += 1
+
+    match vm.step_op(program, env, op, arg, op_ip) {
+      Ok(_) => {}
+      Err(msg) => return Err(vm.fail_at(program, op_ip, msg))
+    }
+  }
+
+  if vm.stack.len() > 0 {
+    return vm.pop().map_err(fn(m) { vm.fail_at(program, program.bytecode.len() - 1, m) })
+  }
+  Value.Nil
+}
+
+fn (vm: VM) fail_at(program: Program, op_ip: Int, msg: Str) -> ExprError {
+  let loc = if op_ip >= 0 && op_ip < program.locations.len() {
+    program.locations[op_ip]
+  } else {
+    Location{}
+  }
+  runtime_error(loc, msg, program.source)
+}
+
+fn (var vm: VM) push(v: Value) {
+  vm.stack.push(v)
+}
+
+fn (vm: VM) current() -> Value ! Str {
+  if vm.stack.is_empty() {
+    return Err("stack underflow")
+  }
+  vm.stack[vm.stack.len() - 1]
+}
+
+fn (var vm: VM) pop() -> Value ! Str {
+  if vm.stack.is_empty() {
+    return Err("stack underflow")
+  }
+  let v = vm.stack[vm.stack.len() - 1]
+  vm.stack = vm.stack[0..(vm.stack.len() - 1)]
+  v
+}
+
+fn (var vm: VM) mem_grow(size: Int) -> () ! Str {
+  if size <= 0 {
+    return ()
+  }
+  vm.memory += size
+  if vm.memory >= vm.memory_budget {
+    return Err("memory budget exceeded")
+  }
+  ()
+}
+
+fn (vm: VM) expect_bool(v: Value, ctx: Str) -> Bool ! Str {
+  match v {
+    Value.Bool(v: b) => b
+    _ => Err("expected bool in ${ctx}, got ${v.type_name()}")
+  }
+}
+
+fn (vm: VM) expect_str_val(v: Value, ctx: Str) -> Str ! Str {
+  match v {
+    Value.Str(v: s) => s
+    _ => Err("expected string in ${ctx}, got ${v.type_name()}")
+  }
+}
+
+fn (vm: VM) expect_str_or_bytes(v: Value, ctx: Str) -> Str ! Str {
+  match v {
+    Value.Str(v: s) => s
+    Value.Bytes(v: bs) => bs.to_str_lossy()
+    _ => Err("expected string or bytes in ${ctx}, got ${v.type_name()}")
+  }
+}
+
+fn (var vm: VM) step_op(
+  program: Program,
+  env: RunEnv,
+  op: Opcode,
+  arg: Int,
+  op_ip: Int,
+) -> () ! Str {
+  let _ = op_ip
+  match op {
+    Opcode.OpInvalid => return Err("invalid opcode")
+    Opcode.OpPush => {
+      if arg < 0 || arg >= program.constants.len() {
+        return Err("constant index ${arg} out of range")
+      }
+      vm.push(program.constants[arg])
+    }
+    Opcode.OpInt => vm.push(Value.Int(v: arg))
+    Opcode.OpTrue => vm.push(Value.Bool(v: true))
+    Opcode.OpFalse => vm.push(Value.Bool(v: false))
+    Opcode.OpNil => vm.push(Value.Nil)
+    Opcode.OpPop => {
+      let _ = vm.pop()?
+    }
+    Opcode.OpDup => vm.push(vm.current()?)
+    Opcode.OpStore => {
+      let v = vm.pop()?
+      while vm.variables.len() <= arg {
+        vm.variables.push(Value.Nil)
+      }
+      vm.variables[arg] = v
+    }
+    Opcode.OpLoadVar => {
+      if arg < 0 || arg >= vm.variables.len() {
+        return Err("variable slot ${arg} out of range")
+      }
+      vm.push(vm.variables[arg])
+    }
+    Opcode.OpLoadEnv => vm.push(env.root)
+    Opcode.OpLoadFunc => {
+      if arg < 0 || arg >= program.function_names.len() {
+        return Err("function index ${arg} out of range")
+      }
+      vm.push(Value.FuncRef(name: program.function_names[arg]))
+    }
+    Opcode.OpLoadField => {
+      let key = const_str_at(program.constants, arg)?
+      vm.push(fetch_root_field(env.root, key, program.custom_funcs, env)?)
+    }
+    Opcode.OpLoadIndex | Opcode.OpFetch => {
+      let idx = vm.pop()?
+      let base = vm.pop()?
+      vm.push(runtime_fetch(base, idx, env)?)
+    }
+    Opcode.OpFetchField => {
+      let key = const_str_at(program.constants, arg)?
+      let base = vm.pop()?
+      vm.push(runtime_fetch(base, Value.Str(v: key), env)?)
+    }
+    Opcode.OpFetchMethod => {
+      let mname = const_str_at(program.constants, arg)?
+      let base = vm.pop()?
+      vm.push(runtime_fetch_method(base, mname, env)?)
+    }
+    Opcode.OpSlice => {
+      let to_v = vm.pop()?
+      let from_v = vm.pop()?
+      let arr = vm.pop()?
+      vm.push(runtime_slice(arr, from_v, to_v)?)
+    }
+    Opcode.OpNegate => {
+      let v = vm.pop()?
+      vm.push(runtime_negate(v)?)
+    }
+    Opcode.OpNot => {
+      let b = vm.expect_bool(vm.pop()?, "!")?
+      vm.push(Value.Bool(v: !b))
+    }
+    Opcode.OpAdd => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      let res = runtime_add(a, b)?
+      if let Value.Str(v: s) = res {
+        vm.mem_grow(s.len())?
+      }
+      vm.push(res)
+    }
+    Opcode.OpSub => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(runtime_sub(a, b)?)
+    }
+    Opcode.OpMul => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(runtime_mul(a, b)?)
+    }
+    Opcode.OpDiv => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(runtime_div(a, b)?)
+    }
+    Opcode.OpMod => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(runtime_mod(a, b)?)
+    }
+    Opcode.OpExp => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      let x = val_to_float(a, "**")?
+      let y = val_to_float(b, "**")?
+      vm.push(Value.Float(v: x.pow(y)))
+    }
+    Opcode.OpEq => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(Value.Bool(v: runtime_equal(a, b)))
+    }
+    Opcode.OpNe => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(Value.Bool(v: !runtime_equal(a, b)))
+    }
+    Opcode.OpLt => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(Value.Bool(v: val_cmp(a, b)? == Ordering.Less))
+    }
+    Opcode.OpLe => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      let ord = val_cmp(a, b)?
+      vm.push(Value.Bool(v: ord == Ordering.Less || ord == Ordering.Equal))
+    }
+    Opcode.OpGt => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(Value.Bool(v: val_cmp(a, b)? == Ordering.Greater))
+    }
+    Opcode.OpGe => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      let ord = val_cmp(a, b)?
+      vm.push(Value.Bool(v: ord == Ordering.Greater || ord == Ordering.Equal))
+    }
+    Opcode.OpAnd => {
+      let b = vm.expect_bool(vm.pop()?, "&&")?
+      let a = vm.expect_bool(vm.pop()?, "&&")?
+      vm.push(Value.Bool(v: a && b))
+    }
+    Opcode.OpOr => {
+      let b = vm.expect_bool(vm.pop()?, "||")?
+      let a = vm.expect_bool(vm.pop()?, "||")?
+      vm.push(Value.Bool(v: a || b))
+    }
+    Opcode.OpJump => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      vm.ip += arg
+    }
+    Opcode.OpJumpIfTrue => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      if vm.expect_bool(vm.current()?, "jumpIfTrue")? {
+        vm.ip += arg
+      }
+    }
+    Opcode.OpJumpIfFalse => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      if !vm.expect_bool(vm.current()?, "jumpIfFalse")? {
+        vm.ip += arg
+      }
+    }
+    Opcode.OpJumpIfNil => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      if vm.current()? == Value.Nil {
+        vm.ip += arg
+      }
+    }
+    Opcode.OpJumpIfNotNil => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      if vm.current()? != Value.Nil {
+        vm.ip += arg
+      }
+    }
+    Opcode.OpJumpIfEnd => {
+      if arg < 0 {
+        return Err("negative jump offset is invalid")
+      }
+      if vm.scopes.is_empty() {
+        return Err("no active predicate scope")
+      }
+      let sc = vm.scopes[vm.scopes.len() - 1]
+      if sc.index >= sc.items.len() {
+        vm.ip += arg
+      }
+    }
+    Opcode.OpJumpBackward => vm.ip -= arg
+    Opcode.OpIn => {
+      let b = vm.pop()?
+      let a = vm.pop()?
+      vm.push(Value.Bool(v: runtime_in(a, b)?))
+    }
+    Opcode.OpMatches => {
+      let pat = vm.expect_str_val(vm.pop()?, "matches")?
+      let s = vm.expect_str_or_bytes(vm.pop()?, "matches")?
+      let re = regexp.compile(pat).map_err(fn(e) { e.display() })?
+      vm.push(Value.Bool(v: re.is_match(s)))
+    }
+    Opcode.OpMatchesConst => {
+      let s = vm.expect_str_or_bytes(vm.pop()?, "matches")?
+      if arg < 0 || arg >= program.regexes.len() {
+        return Err("regex index ${arg} out of range")
+      }
+      vm.push(Value.Bool(v: program.regexes[arg].is_match(s)))
+    }
+    Opcode.OpContains => {
+      let b = vm.expect_str_val(vm.pop()?, "contains")?
+      let a = vm.expect_str_val(vm.pop()?, "contains")?
+      vm.push(Value.Bool(v: a.contains(b)))
+    }
+    Opcode.OpStartsWith => {
+      let b = vm.expect_str_val(vm.pop()?, "startsWith")?
+      let a = vm.expect_str_val(vm.pop()?, "startsWith")?
+      vm.push(Value.Bool(v: a.starts_with(b)))
+    }
+    Opcode.OpEndsWith => {
+      let b = vm.expect_str_val(vm.pop()?, "endsWith")?
+      let a = vm.expect_str_val(vm.pop()?, "endsWith")?
+      vm.push(Value.Bool(v: a.ends_with(b)))
+    }
+    Opcode.OpRange => {
+      let hi = val_to_int(vm.pop()?, "..")?
+      let lo = val_to_int(vm.pop()?, "..")?
+      let size = hi - lo + 1
+      if size <= 0 {
+        vm.push(Value.List(items: []))
+      } else {
+        vm.mem_grow(size)?
+        var rng: List[Value] = []
+        for k in lo..(hi + 1) {
+          rng.push(Value.Int(v: k))
+        }
+        vm.push(Value.List(items: rng))
+      }
+    }
+    Opcode.OpArray => {
+      let sz = val_to_int(vm.pop()?, "array")?
+      vm.mem_grow(sz)?
+      var rev: List[Value] = []
+      for _ in 0..sz {
+        rev.push(vm.pop()?)
+      }
+      vm.push(Value.List(items: rev.reverse()))
+    }
+    Opcode.OpMap => {
+      let sz = val_to_int(vm.pop()?, "map")?
+      vm.mem_grow(sz)?
+      var entries: Map[Str, Value] = {}
+      var pairs: List[(Str, Value)] = []
+      for _ in 0..sz {
+        let v = vm.pop()?
+        let k = vm.expect_str_val(vm.pop()?, "map key")?
+        pairs.push((k, v))
+      }
+      for (k, v) in pairs.reverse() {
+        entries[k] = v
+      }
+      vm.push(Value.Map(entries: entries))
+    }
+    Opcode.OpLen => {
+      let top = vm.current()?
+      vm.push(eval_builtin("len", [top], env.current_time)?)
+    }
+    Opcode.OpCast => {
+      let v = vm.pop()?
+      vm.push(runtime_cast(v, arg)?)
+    }
+    Opcode.OpBegin => {
+      let col = vm.pop()?
+      let items = match col {
+        Value.List(items: xs) => xs
+        Value.Nil => return Err("cannot range over nil")
+        _ => return Err("cannot range over ${col.type_name()}")
+      }
+      vm.scopes.push(Scope{items: items})
+    }
+    Opcode.OpEnd => {
+      if vm.scopes.is_empty() {
+        return Err("no active scope to end")
+      }
+      vm.scopes = vm.scopes[0..(vm.scopes.len() - 1)]
+    }
+    Opcode.OpIncrementIndex => {
+      let si = vm.scopes.len() - 1
+      vm.scopes[si].index += 1
+    }
+    Opcode.OpDecrementIndex => {
+      let si = vm.scopes.len() - 1
+      vm.scopes[si].index -= 1
+    }
+    Opcode.OpIncrementCount => {
+      let si = vm.scopes.len() - 1
+      vm.scopes[si].count += 1
+    }
+    Opcode.OpGetIndex => {
+      let si = vm.scopes.len() - 1
+      vm.push(Value.Int(v: vm.scopes[si].index))
+    }
+    Opcode.OpGetCount => {
+      let si = vm.scopes.len() - 1
+      vm.push(Value.Int(v: vm.scopes[si].count))
+    }
+    Opcode.OpGetLen => {
+      let si = vm.scopes.len() - 1
+      vm.push(Value.Int(v: vm.scopes[si].items.len()))
+    }
+    Opcode.OpGetAcc => {
+      let si = vm.scopes.len() - 1
+      vm.push(vm.scopes[si].acc)
+    }
+    Opcode.OpSetAcc => {
+      let v = vm.pop()?
+      let si = vm.scopes.len() - 1
+      vm.scopes[si].acc = v
+    }
+    Opcode.OpSetIndex => {
+      let idx = val_to_int(vm.pop()?, "setIndex")?
+      let si = vm.scopes.len() - 1
+      vm.scopes[si].index = idx
+    }
+    Opcode.OpPointer => {
+      if vm.scopes.is_empty() {
+        return Err("cannot use pointer outside predicate")
+      }
+      let sc = vm.scopes[vm.scopes.len() - 1]
+      vm.push(sc.item()?)
+    }
+    Opcode.OpCall | Opcode.OpCallSafe => {
+      var args: List[Value] = []
+      for _ in 0..arg {
+        args.push(vm.pop()?)
+      }
+      args = args.reverse()
+      let callee = vm.pop()?
+      if op == Opcode.OpCallSafe && callee == Value.Nil {
+        vm.push(Value.Nil)
+      } else {
+        vm.push(invoke_callee(callee, args, program, env)?)
+      }
+    }
+    Opcode.OpBuiltin => {
+      let (bi, argc) = decode_builtin_arg(arg)
+      if bi < 0 || bi >= program.builtin_names.len() {
+        return Err("builtin index ${bi} out of range")
+      }
+      let bname = program.builtin_names[bi]
+      var args: List[Value] = []
+      for _ in 0..argc {
+        args.push(vm.pop()?)
+      }
+      args = args.reverse()
+      var eff_args = args
+      if let Some(tz) = program.timezone {
+        if (bname == "now" || bname == "date") && (args.is_empty() || !is_timezone_val(args[0])) {
+          eff_args = [Value.Timezone(name: tz)] + args
+        }
+      }
+      let res = eval_builtin(bname, eff_args, env.current_time)?
+      match res {
+        Value.Str(v: s) => vm.mem_grow(s.len())?
+        Value.List(items: xs) => vm.mem_grow(xs.len())?
+        _ => {}
+      }
+      vm.push(res)
+    }
+    Opcode.OpClosure => {
+      if arg < 0 || arg >= program.closures.len() {
+        return Err("closure index ${arg} out of range")
+      }
+      let sub = program.closures[arg]
+      let saved_ip = vm.ip
+      var sub_ip = 0
+      while sub_ip < sub.bytecode.len() {
+        let sop = sub.bytecode[sub_ip]
+        let sarg = if sub_ip < sub.arguments.len() { sub.arguments[sub_ip] } else { 0 }
+        sub_ip += 1
+        vm.ip = sub_ip
+        vm.step_op(program, env, sop, sarg, op_ip)?
+        sub_ip = vm.ip
+      }
+      vm.ip = saved_ip
+    }
+    Opcode.OpCreate => {
+      let si = vm.scopes.len() - 1
+      if arg == 1 {
+        vm.scopes[si].groups = {}
+        vm.scopes[si].acc = Value.Map(entries: {})
+      } else if arg == 2 {
+        let order = vm.expect_str_val(vm.pop()?, "sortBy order")?
+        let desc = match order {
+          "asc" => false
+          "desc" => true
+          _ => return Err("unknown order ${order}, use asc or desc")
+        }
+        vm.scopes[si].sort_desc = desc
+        vm.scopes[si].sort_items = []
+        vm.scopes[si].sort_keys = []
+      } else {
+        return Err("unknown OpCreate argument ${arg}")
+      }
+    }
+    Opcode.OpGroupBy => {
+      let key = vm.pop()?
+      let si = vm.scopes.len() - 1
+      let item = vm.scopes[si].item()?
+      let sk = group_key_str(key)?
+      var bucket = vm.scopes[si].groups.get(sk) ?? []
+      bucket.push(item)
+      vm.scopes[si].groups[sk] = bucket
+      var out_map: Map[Str, Value] = {}
+      for (gk, gvals) in vm.scopes[si].groups {
+        out_map[gk] = Value.List(items: gvals)
+      }
+      vm.scopes[si].acc = Value.Map(entries: out_map)
+    }
+    Opcode.OpSortBy => {
+      let key = vm.pop()?
+      let si = vm.scopes.len() - 1
+      let item = vm.scopes[si].item()?
+      vm.scopes[si].sort_items.push(item)
+      vm.scopes[si].sort_keys.push(key)
+    }
+    Opcode.OpSort => {
+      let si = vm.scopes.len() - 1
+      let desc = vm.scopes[si].sort_desc
+      let keys = vm.scopes[si].sort_keys
+      let items = vm.scopes[si].sort_items
+      var idxs: List[Int] = []
+      for idx in 0..items.len() {
+        idxs.push(idx)
+      }
+      let sorted_idxs = idxs.sort_with(fn(ia, ib) -> Ordering ! Str {
+        let ord = val_cmp(keys[ia], keys[ib])?
+        if desc { ord.reverse() } else { ord }
+      })?
+      vm.mem_grow(sorted_idxs.len())?
+      var sorted: List[Value] = []
+      for idx in sorted_idxs {
+        sorted.push(items[idx])
+      }
+      vm.push(Value.List(items: sorted))
+    }
+    Opcode.OpThrow => {
+      let msg = const_str_at(program.constants, arg)?
+      return Err(msg)
+    }
+  }
+  ()
+}
+
+fn is_timezone_val(v: Value) -> Bool {
+  match v {
+    Value.Timezone(..) => true
+    _ => false
+  }
+}
+
+fn const_str_at(constants: List[Value], idx: Int) -> Str ! Str {
+  if idx < 0 || idx >= constants.len() {
+    return Err("constant index ${idx} out of range")
+  }
+  match constants[idx] {
+    Value.Str(v: s) => s
+    _ => Err("expected string constant at index ${idx}")
+  }
+}
+
+fn group_key_str(key: Value) -> Str ! Str {
+  match key {
+    Value.List(..) | Value.Map(..) | Value.FuncRef(..) | Value.MethodRef(..) => {
+      Err("cannot use ${key.type_name()} as a key for groupBy: type is not comparable")
+    }
+    Value.Str(v: s) => s
+    _ => key.display()
+  }
+}
+
+fn fetch_root_field(
+  root: Value,
+  name: Str,
+  custom_funcs: Map[Str, ExprFn],
+  env: RunEnv,
+) -> Value ! Str {
+  if custom_funcs.contains(name) {
+    return Value.FuncRef(name: name)
+  }
+  match root {
+    Value.Map(entries: m) => {
+      if let Some(v) = m.get(name) {
+        return v
+      }
+      if env.funcs.contains(name) {
+        return Value.FuncRef(name: name)
+      }
+      Value.Nil
+    }
+    Value.Struct(type_name: tn, fields: fs) => {
+      if let Some(v) = fs.get(name) {
+        return v
+      }
+      if let Some(tmethods) = env.methods.get(tn) {
+        if tmethods.contains(name) {
+          return Value.MethodRef(receiver: root, name: name)
+        }
+      }
+      if env.funcs.contains(name) {
+        return Value.FuncRef(name: name)
+      }
+      Value.Nil
+    }
+    Value.Nil => {
+      if env.funcs.contains(name) {
+        return Value.FuncRef(name: name)
+      }
+      Value.Nil
+    }
+    _ => {
+      if env.funcs.contains(name) {
+        return Value.FuncRef(name: name)
+      }
+      Err("cannot fetch ${name} from ${root.type_name()}")
+    }
+  }
+}
+
+fn runtime_fetch(from: Value, key: Value, env: RunEnv) -> Value ! Str {
+  if let Value.Str(v: mname) = key {
+    match from {
+      Value.Time(..) | Value.Timezone(..) | Value.Duration(..) => {
+        return Value.MethodRef(receiver: from, name: mname)
+      }
+      Value.Struct(type_name: tn, fields: fs) => {
+        if let Some(v) = fs.get(mname) {
+          return v
+        }
+        if let Some(tmethods) = env.methods.get(tn) {
+          if tmethods.contains(mname) {
+            return Value.MethodRef(receiver: from, name: mname)
+          }
+        }
+        return Err("cannot fetch ${mname} from ${tn}")
+      }
+      Value.Map(entries: m) => return m.get(mname) ?? Value.Nil
+      _ => {}
+    }
+  }
+
+  match from {
+    Value.List(items: xs) => {
+      if let Value.Str(..) = key {
+        return Err("cannot fetch ${key.display()} from array")
+      }
+      var idx = val_to_int(key, "index")?
+      let n = xs.len()
+      if idx < 0 {
+        idx = n + idx
+      }
+      if idx < 0 || idx >= n {
+        return Err("index out of range: ${idx} (array length is ${n})")
+      }
+      xs[idx]
+    }
+    Value.Bytes(v: bs) => {
+      if let Value.Str(..) = key {
+        return Err("cannot fetch ${key.display()} from []byte")
+      }
+      var idx = val_to_int(key, "index")?
+      let n = bs.len()
+      if idx < 0 {
+        idx = n + idx
+      }
+      if idx < 0 || idx >= n {
+        return Err("index out of range: ${idx} (array length is ${n})")
+      }
+      Value.Int(v: Int(bs[idx]))
+    }
+    Value.Str(v: s) => {
+      if let Value.Str(..) = key {
+        return Err("cannot fetch ${key.display()} from string")
+      }
+      let bs = s.bytes()
+      var idx = val_to_int(key, "index")?
+      let n = bs.len()
+      if idx < 0 {
+        idx = n + idx
+      }
+      if idx < 0 || idx >= n {
+        return Err("index out of range: ${idx} (string length is ${n})")
+      }
+      Value.Int(v: Int(bs[idx]))
+    }
+    Value.Map(entries: m) => {
+      let sk = match key {
+        Value.Str(v: s) => s
+        _ => key.display()
+      }
+      m.get(sk) ?? Value.Nil
+    }
+    _ => Err("cannot fetch ${key.display()} from ${from.type_name()}")
+  }
+}
+
+fn runtime_fetch_method(from: Value, mname: Str, env: RunEnv) -> Value ! Str {
+  match from {
+    Value.Time(..) | Value.Timezone(..) | Value.Duration(..) => Value.MethodRef(receiver: from, name: mname)
+    Value.Struct(type_name: tn, fields: fs) => {
+      if let Some(tmethods) = env.methods.get(tn) {
+        if tmethods.contains(mname) {
+          return Value.MethodRef(receiver: from, name: mname)
+        }
+      }
+      if let Some(v) = fs.get(mname) {
+        return v
+      }
+      Err("cannot fetch method ${mname} from ${tn}")
+    }
+    Value.Map(entries: m) => m.get(mname).or_err("method ${mname} is nil")
+    _ => Err("cannot fetch ${mname} from ${from.type_name()}")
+  }
+}
+
+fn runtime_slice(arr: Value, from_v: Value, to_v: Value) -> Value ! Str {
+  let len_n = match arr {
+    Value.List(items: xs) => xs.len()
+    Value.Bytes(v: bs) => bs.len()
+    Value.Str(v: s) => s.bytes().len()
+    _ => return Err("cannot slice ${arr.type_name()}")
+  }
+  var a = if from_v == Value.Nil { 0 } else { val_to_int(from_v, "slice")? }
+  var b = if to_v == Value.Nil { len_n } else { val_to_int(to_v, "slice")? }
+  if a < 0 {
+    a = len_n + a
+  }
+  if a < 0 {
+    a = 0
+  }
+  if b < 0 {
+    b = len_n + b
+  }
+  if b < 0 {
+    b = 0
+  }
+  if b > len_n {
+    b = len_n
+  }
+  if a > b {
+    a = b
+  }
+  match arr {
+    Value.List(items: xs) => Value.List(items: xs[a..b])
+    Value.Bytes(v: bs) => Value.Bytes(v: bs[a..b])
+    Value.Str(v: s) => Value.Str(v: s.bytes()[a..b].to_str_lossy())
+    _ => Value.Nil
+  }
+}
+
+fn runtime_negate(v: Value) -> Value ! Str {
+  match v {
+    Value.Int(v: n) => Value.Int(v: -n)
+    Value.Float(v: f) => Value.Float(v: -f)
+    _ => Err("invalid operation: - ${v.type_name()}")
+  }
+}
+
+fn runtime_sub(a: Value, b: Value) -> Value ! Str {
+  match (a, b) {
+    (Value.Int(v: x), Value.Int(v: y)) => Value.Int(v: x - y)
+    (Value.Int(v: x), Value.Float(v: y)) => Value.Float(v: Float(x) - y)
+    (Value.Float(v: x), Value.Int(v: y)) => Value.Float(v: x - Float(y))
+    (Value.Float(v: x), Value.Float(v: y)) => Value.Float(v: x - y)
+    (Value.Time(t: t1, ..), Value.Time(t: t2, ..)) => Value.Duration(v: t1 - t2)
+    (Value.Time(t: tm, tz: z), Value.Duration(v: d)) => Value.Time(t: tm - d, tz: z)
+    (Value.Duration(v: d1), Value.Duration(v: d2)) => Value.Duration(v: d1 - d2)
+    _ => Err("invalid operation: ${a.type_name()} - ${b.type_name()}")
+  }
+}
+
+fn runtime_mul(a: Value, b: Value) -> Value ! Str {
+  match (a, b) {
+    (Value.Int(v: x), Value.Int(v: y)) => Value.Int(v: x * y)
+    (Value.Int(v: x), Value.Float(v: y)) => Value.Float(v: Float(x) * y)
+    (Value.Float(v: x), Value.Int(v: y)) => Value.Float(v: x * Float(y))
+    (Value.Float(v: x), Value.Float(v: y)) => Value.Float(v: x * y)
+    (Value.Duration(v: d), Value.Int(v: n)) => Value.Duration(v: Duration.from_nanos(d.nanos() * n))
+    (Value.Int(v: n), Value.Duration(v: d)) => Value.Duration(v: Duration.from_nanos(n * d.nanos()))
+    (Value.Duration(v: d), Value.Float(v: f)) => Value.Duration(v: Duration.from_nanos(Int(Float(d.nanos()) * f)))
+    (Value.Float(v: f), Value.Duration(v: d)) => Value.Duration(v: Duration.from_nanos(Int(f * Float(d.nanos()))))
+    _ => Err("invalid operation: ${a.type_name()} * ${b.type_name()}")
+  }
+}
+
+fn runtime_div(a: Value, b: Value) -> Value ! Str {
+  let x = val_to_float(a, "/")?
+  let y = val_to_float(b, "/")?
+  Value.Float(v: x / y)
+}
+
+fn runtime_mod(a: Value, b: Value) -> Value ! Str {
+  let x = val_to_int(a, "%")?
+  let y = val_to_int(b, "%")?
+  if y == 0 {
+    return Err("integer divide by zero")
+  }
+  Value.Int(v: x % y)
+}
+
+fn runtime_in(needle: Value, container: Value) -> Bool ! Str {
+  match container {
+    Value.Nil => false
+    Value.List(items: xs) => {
+      for x in xs {
+        if runtime_equal(x, needle) {
+          return true
+        }
+      }
+      false
+    }
+    Value.Map(entries: m) => {
+      let sk = match needle {
+        Value.Str(v: s) => s
+        Value.Nil => "nil"
+        _ => needle.display()
+      }
+      m.contains(sk)
+    }
+    Value.Struct(fields: fs, ..) => match needle {
+      Value.Str(v: s) => fs.contains(s)
+      _ => Err("cannot use ${needle.type_name()} as field name")
+    }
+    Value.Bytes(v: bs) => {
+      let b = val_to_int(needle, "in")?
+      if b < 0 || b > 255 {
+        return false
+      }
+      for ch in bs {
+        if Int(ch) == b {
+          return true
+        }
+      }
+      false
+    }
+    _ => Err("operator \"in\" not defined on ${container.type_name()}")
+  }
+}
+
+fn runtime_cast(v: Value, target: Int) -> Value ! Str {
+  match target {
+    0 => v
+    1 => match v {
+      Value.Bool(..) => v
+      Value.Nil => Value.Bool(v: false)
+      _ => Err("cannot convert ${v.type_name()} to bool")
+    }
+    2 => match v {
+      Value.Int(..) => v
+      _ => Value.Int(v: val_to_int(v, "cast")?)
+    }
+    3 => match v {
+      Value.Float(..) => v
+      _ => Value.Float(v: val_to_float(v, "cast")?)
+    }
+    4 => match v {
+      Value.Str(..) => v
+      _ => Value.Str(v: v.display())
+    }
+    5 => match v {
+      Value.List(..) => v
+      _ => Err("cannot convert ${v.type_name()} to array")
+    }
+    6 => match v {
+      Value.Map(..) => v
+      _ => Err("cannot convert ${v.type_name()} to map")
+    }
+    _ => v
+  }
+}
+
+fn invoke_callee(callee: Value, args: List[Value], program: Program, env: RunEnv) -> Value ! Str {
+  match callee {
+    Value.FuncRef(name: fname) => {
+      if let Some(f) = program.custom_funcs.get(fname) {
+        return f(args)
+      }
+      if let Some(f) = env.funcs.get(fname) {
+        return f(args)
+      }
+      Err("unknown function ${fname}")
+    }
+    Value.MethodRef(receiver: recv, name: mname) => invoke_method(recv, mname, args, env)
+    _ => Err("${callee.type_name()} is not callable")
+  }
+}
+
+fn invoke_method(recv: Value, mname: Str, args: List[Value], env: RunEnv) -> Value ! Str {
+  match recv {
+    Value.Time(t: tm, tz: zname) => {
+      let z = if zname == "UTC" || zname == "" {
+        time.utc()
+      } else {
+        time.zone(zname).map_err(fn(_) { "unknown time zone ${zname}" })?
+      }
+      let c = time.civil(tm, z)
+      match mname {
+        "Format" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.Format")
+          }
+          match args[0] {
+            Value.Str(v: layout) => Value.Str(v: timego.format(tm, z, layout))
+            _ => Err("Time.Format expects string layout")
+          }
+        }
+        "Unix" => Value.Int(v: c.unix())
+        "Year" => Value.Int(v: c.date.year)
+        "Month" => Value.Int(v: c.date.month)
+        "Day" => Value.Int(v: c.date.day)
+        "Hour" => Value.Int(v: c.time.hour)
+        "Minute" => Value.Int(v: c.time.minute)
+        "Second" => Value.Int(v: c.time.second)
+        "String" => Value.Str(v: tm.format_rfc3339())
+        "Sub" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.Sub")
+          }
+          match args[0] {
+            Value.Time(t: other, ..) => Value.Duration(v: tm - other)
+            _ => Err("Time.Sub expects Time argument")
+          }
+        }
+        "Add" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.Add")
+          }
+          match args[0] {
+            Value.Duration(v: d) => Value.Time(t: tm + d, tz: zname)
+            _ => Err("Time.Add expects Duration argument")
+          }
+        }
+        "Before" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.Before")
+          }
+          match args[0] {
+            Value.Time(t: other, ..) => Value.Bool(v: tm < other)
+            _ => Err("Time.Before expects Time argument")
+          }
+        }
+        "After" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.After")
+          }
+          match args[0] {
+            Value.Time(t: other, ..) => Value.Bool(v: tm > other)
+            _ => Err("Time.After expects Time argument")
+          }
+        }
+        "Equal" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.Equal")
+          }
+          match args[0] {
+            Value.Time(t: other, ..) => Value.Bool(v: tm == other)
+            _ => Err("Time.Equal expects Time argument")
+          }
+        }
+        "In" => {
+          if args.len() != 1 {
+            return Err("invalid number of arguments for Time.In")
+          }
+          match args[0] {
+            Value.Timezone(name: tz_arg) => Value.Time(t: tm, tz: tz_arg)
+            _ => Err("Time.In expects Timezone argument")
+          }
+        }
+        _ => Err("Time has no method ${mname}")
+      }
+    }
+    Value.Timezone(name: zn) => match mname {
+      "String" => Value.Str(v: zn)
+      _ => Err("Timezone has no method ${mname}")
+    }
+    Value.Duration(v: d) => {
+      let ns = d.nanos()
+      match mname {
+        "Seconds" => Value.Float(v: Float(ns) / 1000000000.0)
+        "Milliseconds" => Value.Int(v: ns / 1000000)
+        "Minutes" => Value.Float(v: Float(ns) / 60000000000.0)
+        "Hours" => Value.Float(v: Float(ns) / 3600000000000.0)
+        "String" => Value.Str(v: d.display())
+        _ => Err("Duration has no method ${mname}")
+      }
+    }
+    Value.Struct(type_name: tn, ..) => {
+      if let Some(tmethods) = env.methods.get(tn) {
+        if let Some(mfn) = tmethods.get(mname) {
+          return mfn(recv, args)
+        }
+      }
+      Err("type ${tn} has no method ${mname}")
+    }
+    _ => Err("type ${recv.type_name()} has no method ${mname}")
+  }
+}

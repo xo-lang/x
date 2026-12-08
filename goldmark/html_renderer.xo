@@ -1,0 +1,727 @@
+// HTML5 and XHTML renderer for CommonMark + GFM AST documents.
+
+/// Controls how GFM table cell alignments are rendered as HTML attributes.
+pub enum TableCellAlignMethod {
+  /// `align="..."` in XHTML mode, `style="text-align:..."` in HTML5 mode.
+  Default
+  /// Always render `align="left|center|right"`.
+  Attribute
+  /// Always render `style="text-align:left|center|right"`.
+  Style
+  /// Do not render any alignment attribute.
+  None
+}
+
+/// Callback signature for custom AST node renderers.
+pub type NodeRendererFn = fn(var BytesBuilder, Document, Int, Bool, HtmlConfig) -> WalkStatus
+
+/// Callback wrapper for decorating an existing AST node renderer.
+pub type NodeRendererDecorator = fn(var BytesBuilder, Document, Int, Bool, HtmlConfig, NodeRendererFn) -> WalkStatus
+
+/// Configuration options for the HTML renderer.
+pub struct HtmlConfig {
+  pub xhtml: Bool
+  pub unsafe_html: Bool
+  pub hard_wraps: Bool
+  pub table_cell_align_method: TableCellAlignMethod
+  pub custom_renderers: Map[Str, NodeRendererFn]
+  pub decorated_kinds: Map[Str, NodeRendererDecorator]
+}
+
+/// Returns the default safe HTML5 renderer configuration.
+pub fn default_html_config() -> HtmlConfig {
+  HtmlConfig{
+    xhtml: false,
+    unsafe_html: false,
+    hard_wraps: false,
+    table_cell_align_method: TableCellAlignMethod.Default,
+    custom_renderers: {},
+    decorated_kinds: {},
+  }
+}
+
+/// Returns a copy of `cfg` with XHTML self-closing tags enabled (`<br />`, `<hr />`, etc.).
+pub fn (c: HtmlConfig) with_xhtml(v: Bool = true) -> HtmlConfig {
+  var next = c
+  next.xhtml = v
+  next
+}
+
+/// Returns a copy of `cfg` allowing raw HTML blocks/inlines and unsafe URLs to render verbatim.
+pub fn (c: HtmlConfig) with_unsafe(v: Bool = true) -> HtmlConfig {
+  var next = c
+  next.unsafe_html = v
+  next
+}
+
+/// Returns a copy of `cfg` rendering soft line breaks as hard `<br>` breaks.
+pub fn (c: HtmlConfig) with_hard_wraps(v: Bool = true) -> HtmlConfig {
+  var next = c
+  next.hard_wraps = v
+  next
+}
+
+/// Returns a copy of `cfg` using the given `TableCellAlignMethod`.
+pub fn (c: HtmlConfig) with_table_cell_align_method(m: TableCellAlignMethod) -> HtmlConfig {
+  var next = c
+  next.table_cell_align_method = m
+  next
+}
+
+/// Registers a custom `NodeRendererFn` overriding built-in rendering for `kind`.
+pub fn (c: HtmlConfig) with_node_renderer(kind: NodeKind, f: NodeRendererFn) -> HtmlConfig {
+  var next = c
+  var m = next.custom_renderers.clone()
+  m.put(node_kind_key(kind), f)
+  next.custom_renderers = m
+  next
+}
+
+/// Registers multiple custom `NodeRendererFn`s overriding built-in rendering.
+pub fn (c: HtmlConfig) with_node_renderers(entries: List[(NodeKind, NodeRendererFn)]) -> HtmlConfig {
+  var next = c
+  var m = next.custom_renderers.clone()
+  for (k, f) in entries {
+    m.put(node_kind_key(k), f)
+  }
+  next.custom_renderers = m
+  next
+}
+
+/// Registers a decorator wrapping the active renderer for `kind`.
+pub fn (c: HtmlConfig) with_node_renderer_decorator(kind: NodeKind, d: NodeRendererDecorator) -> HtmlConfig {
+  var next = c
+  var m = next.decorated_kinds.clone()
+  m.put(node_kind_key(kind), d)
+  next.decorated_kinds = m
+  next
+}
+
+fn node_kind_key(k: NodeKind) -> Str {
+  match k {
+    NodeKind.Document => "Document"
+    NodeKind.Heading => "Heading"
+    NodeKind.Blockquote => "Blockquote"
+    NodeKind.CodeBlock => "CodeBlock"
+    NodeKind.FencedCodeBlock => "FencedCodeBlock"
+    NodeKind.HtmlBlock => "HtmlBlock"
+    NodeKind.List => "List"
+    NodeKind.ListItem => "ListItem"
+    NodeKind.Paragraph => "Paragraph"
+    NodeKind.TextBlock => "TextBlock"
+    NodeKind.ThematicBreak => "ThematicBreak"
+    NodeKind.Table => "Table"
+    NodeKind.TableHeader => "TableHeader"
+    NodeKind.TableBody => "TableBody"
+    NodeKind.TableRow => "TableRow"
+    NodeKind.TableCell => "TableCell"
+    NodeKind.Text => "Text"
+    NodeKind.String => "String"
+    NodeKind.CodeSpan => "CodeSpan"
+    NodeKind.Emphasis => "Emphasis"
+    NodeKind.Strong => "Strong"
+    NodeKind.Strikethrough => "Strikethrough"
+    NodeKind.Link => "Link"
+    NodeKind.Image => "Image"
+    NodeKind.AutoLink => "AutoLink"
+    NodeKind.RawHtml => "RawHtml"
+    NodeKind.LinkLabelState => "LinkLabelState"
+    NodeKind.Delimiter => "Delimiter"
+    NodeKind.TaskCheckBox => "TaskCheckBox"
+  }
+}
+
+/// Renders an entire `Document` AST to an HTML `Str` using `config`.
+pub fn render_html(doc: Document, config: HtmlConfig) -> Str {
+  var bb = BytesBuilder.with_capacity(doc.source.len() * 2 + 16)
+  render_node_subtree(bb, doc, 0, config)
+  bb.freeze().to_str_lossy()
+}
+
+fn render_node_subtree(var bb: BytesBuilder, doc: Document, id: Int, config: HtmlConfig) {
+  let status = dispatch_node_render(bb, doc, id, true, config)
+  if status == WalkStatus.Stop {
+    return
+  }
+  if status != WalkStatus.SkipChildren {
+    var c = doc.nodes[id].first_child
+    while c >= 0 {
+      render_node_subtree(bb, doc, c, config)
+      c = doc.nodes[c].next_sibling
+    }
+  }
+  let _ = dispatch_node_render(bb, doc, id, false, config)
+}
+
+fn dispatch_node_render(
+  var bb: BytesBuilder,
+  doc: Document,
+  id: Int,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  let key = node_kind_key(doc.nodes[id].kind)
+  let base_fn = config.custom_renderers.get(key) ?? render_builtin_node
+  match config.decorated_kinds.get(key) {
+    Some(dec) => dec(bb, doc, id, entering, config, base_fn)
+    None => base_fn(bb, doc, id, entering, config)
+  }
+}
+
+/// Built-in node renderer for all standard CommonMark & GFM AST nodes.
+pub fn render_builtin_node(
+  var bb: BytesBuilder,
+  doc: Document,
+  id: Int,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  let node = doc.nodes[id]
+  match node.kind {
+    NodeKind.Document => WalkStatus.Continue
+    NodeKind.Heading => render_heading(bb, doc, id, entering)
+    NodeKind.Blockquote => render_blockquote(bb, node, entering)
+    NodeKind.CodeBlock => render_code_block(bb, doc, node, entering)
+    NodeKind.FencedCodeBlock => render_fenced_code_block(bb, doc, id, entering)
+    NodeKind.HtmlBlock => render_html_block(bb, doc, node, entering, config)
+    NodeKind.List => render_list(bb, node, entering)
+    NodeKind.ListItem => render_list_item(bb, doc, id, entering)
+    NodeKind.Paragraph => render_paragraph(bb, doc, id, entering)
+    NodeKind.TextBlock => render_text_block(bb, doc, id, entering)
+    NodeKind.ThematicBreak => render_thematic_break(bb, node, entering, config)
+    NodeKind.Table => render_simple_block_tag(bb, node, "table", entering)
+    NodeKind.TableHeader => render_table_header(bb, node, entering)
+    NodeKind.TableBody => render_simple_block_tag(bb, node, "tbody", entering)
+    NodeKind.TableRow => render_simple_block_tag(bb, node, "tr", entering)
+    NodeKind.TableCell => render_table_cell(bb, doc, id, entering, config)
+    NodeKind.Text => render_text(bb, doc, node, entering, config)
+    NodeKind.String => render_string_node(bb, node, entering)
+    NodeKind.CodeSpan => render_inline_tag(bb, node, "code", entering)
+    NodeKind.Emphasis => render_inline_tag(bb, node, "em", entering)
+    NodeKind.Strong => render_inline_tag(bb, node, "strong", entering)
+    NodeKind.Strikethrough => render_inline_tag(bb, node, "del", entering)
+    NodeKind.Link => render_link(bb, node, entering, config)
+    NodeKind.Image => render_image(bb, doc, id, entering, config)
+    NodeKind.AutoLink => render_autolink(bb, node, entering, config)
+    NodeKind.RawHtml => render_raw_html(bb, doc, node, entering, config)
+    NodeKind.TaskCheckBox => render_task_checkbox(bb, node, entering, config)
+    NodeKind.LinkLabelState | NodeKind.Delimiter => WalkStatus.Continue
+  }
+}
+
+fn render_attrs(var bb: BytesBuilder, attrs: List[Attribute]) {
+  for a in attrs {
+    bb.write_byte(' ')
+    bb.write_str(a.name)
+    bb.write_str("=\"")
+    append_escape_html(bb, a.value.bytes())
+    bb.write_byte('"')
+  }
+}
+
+fn is_in_tight_list(doc: Document, list_item_id: Int) -> Bool {
+  let lp = doc.nodes[list_item_id].parent
+  if lp < 0 || doc.nodes[lp].kind != NodeKind.List {
+    return false
+  }
+  match doc.nodes[lp].detail {
+    NodeDetail.ListData(_, is_tight, _, _) => is_tight
+    _ => false
+  }
+}
+
+fn is_para_in_tight_list(doc: Document, para_id: Int) -> Bool {
+  let p = doc.nodes[para_id].parent
+  if p < 0 || doc.nodes[p].kind != NodeKind.ListItem {
+    return false
+  }
+  is_in_tight_list(doc, p)
+}
+
+fn render_heading(var bb: BytesBuilder, doc: Document, id: Int, entering: Bool) -> WalkStatus {
+  let lvl = match doc.nodes[id].detail {
+    NodeDetail.HeadingData(l, _) => l
+    _ => 1
+  }
+  if entering {
+    bb.write_str("<h${lvl}")
+    render_attrs(bb, doc.nodes[id].attrs)
+    bb.write_byte('>')
+  } else {
+    bb.write_str("</h${lvl}>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_blockquote(var bb: BytesBuilder, node: NodeData, entering: Bool) -> WalkStatus {
+  if entering {
+    bb.write_str("<blockquote")
+    render_attrs(bb, node.attrs)
+    bb.write_str(">\n")
+  } else {
+    bb.write_str("</blockquote>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_code_block(var bb: BytesBuilder, doc: Document, node: NodeData, entering: Bool) -> WalkStatus {
+  if entering {
+    bb.write_str("<pre><code>")
+    let raw = strip_cr_before_lf(segments_value(node.lines, doc.source))
+    append_escape_html(bb, raw)
+    if !raw.is_empty() && raw[raw.len() - 1] != '\n' {
+      bb.write_byte('\n')
+    }
+  } else {
+    bb.write_str("</code></pre>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_fenced_code_block(var bb: BytesBuilder, doc: Document, id: Int, entering: Bool) -> WalkStatus {
+  if entering {
+    bb.write_str("<pre><code")
+    let (lang, has_lang) = doc.fenced_code_language(id)
+    if has_lang {
+      bb.write_str(" class=\"language-")
+      append_escape_html(bb, lang.bytes())
+      bb.write_byte('"')
+    }
+    bb.write_byte('>')
+    let raw = strip_cr_before_lf(segments_value(doc.nodes[id].lines, doc.source))
+    append_escape_html(bb, raw)
+    if !raw.is_empty() && raw[raw.len() - 1] != '\n' {
+      bb.write_byte('\n')
+    }
+  } else {
+    bb.write_str("</code></pre>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_html_block(
+  var bb: BytesBuilder,
+  doc: Document,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if entering {
+    if !config.unsafe_html {
+      bb.write_str("<!-- raw HTML omitted -->\n")
+    } else {
+      let raw = segments_value(node.lines, doc.source)
+      bb.write(raw)
+      if !raw.is_empty() && raw[raw.len() - 1] != '\n' {
+        bb.write_byte('\n')
+      }
+    }
+  }
+  WalkStatus.SkipChildren
+}
+
+fn render_list(var bb: BytesBuilder, node: NodeData, entering: Bool) -> WalkStatus {
+  let (is_ordered, start) = match node.detail {
+    NodeDetail.ListData(_, _, st, ord) => (ord, st)
+    _ => (false, 1)
+  }
+  if entering {
+    if is_ordered {
+      bb.write_str("<ol")
+      if start != 1 {
+        bb.write_str(" start=\"${start}\"")
+      }
+      render_attrs(bb, node.attrs)
+      bb.write_str(">\n")
+    } else {
+      bb.write_str("<ul")
+      render_attrs(bb, node.attrs)
+      bb.write_str(">\n")
+    }
+  } else {
+    if is_ordered {
+      bb.write_str("</ol>\n")
+    } else {
+      bb.write_str("</ul>\n")
+    }
+  }
+  WalkStatus.Continue
+}
+
+fn render_list_item(var bb: BytesBuilder, doc: Document, id: Int, entering: Bool) -> WalkStatus {
+  let node = doc.nodes[id]
+  if entering {
+    bb.write_str("<li")
+    render_attrs(bb, node.attrs)
+    bb.write_byte('>')
+    let fc = node.first_child
+    if fc >= 0 {
+      let fc_kind = doc.nodes[fc].kind
+      let tight = is_in_tight_list(doc, id)
+      if !(tight && (fc_kind == NodeKind.Paragraph || fc_kind == NodeKind.TextBlock)) {
+        bb.write_byte('\n')
+      }
+    }
+  } else {
+    bb.write_str("</li>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_paragraph(var bb: BytesBuilder, doc: Document, id: Int, entering: Bool) -> WalkStatus {
+  if is_para_in_tight_list(doc, id) {
+    if !entering && doc.nodes[id].next_sibling >= 0 {
+      bb.write_byte('\n')
+    }
+    return WalkStatus.Continue
+  }
+  if entering {
+    bb.write_str("<p")
+    render_attrs(bb, doc.nodes[id].attrs)
+    bb.write_byte('>')
+  } else {
+    bb.write_str("</p>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_text_block(var bb: BytesBuilder, doc: Document, id: Int, entering: Bool) -> WalkStatus {
+  if !entering && doc.nodes[id].next_sibling >= 0 {
+    let nxt_kind = doc.nodes[doc.nodes[id].next_sibling].kind
+    if nxt_kind != NodeKind.Paragraph {
+      bb.write_byte('\n')
+    }
+  }
+  WalkStatus.Continue
+}
+
+fn render_thematic_break(
+  var bb: BytesBuilder,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if entering {
+    bb.write_str("<hr")
+    render_attrs(bb, node.attrs)
+    if config.xhtml {
+      bb.write_str(" />\n")
+    } else {
+      bb.write_str(">\n")
+    }
+  }
+  WalkStatus.SkipChildren
+}
+
+fn render_simple_block_tag(
+  var bb: BytesBuilder,
+  node: NodeData,
+  tag: Str,
+  entering: Bool,
+) -> WalkStatus {
+  if entering {
+    bb.write_byte('<')
+    bb.write_str(tag)
+    render_attrs(bb, node.attrs)
+    bb.write_str(">\n")
+  } else {
+    bb.write_str("</${tag}>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_table_header(var bb: BytesBuilder, node: NodeData, entering: Bool) -> WalkStatus {
+  if entering {
+    bb.write_str("<thead")
+    render_attrs(bb, node.attrs)
+    bb.write_str(">\n<tr>\n")
+  } else {
+    bb.write_str("</tr>\n</thead>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_table_cell(
+  var bb: BytesBuilder,
+  doc: Document,
+  id: Int,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  let node = doc.nodes[id]
+  let is_header = node.parent >= 0 && doc.nodes[node.parent].kind == NodeKind.TableHeader
+  let tag = if is_header { "th" } else { "td" }
+  if entering {
+    bb.write_byte('<')
+    bb.write_str(tag)
+    let align = match node.detail {
+      NodeDetail.TableCellData(a) => a
+      _ => Alignment.None
+    }
+    let align_mode = match config.table_cell_align_method {
+      TableCellAlignMethod.Default => if config.xhtml { TableCellAlignMethod.Attribute } else { TableCellAlignMethod.Style }
+      TableCellAlignMethod.Attribute => TableCellAlignMethod.Attribute
+      TableCellAlignMethod.Style => TableCellAlignMethod.Style
+      TableCellAlignMethod.None => TableCellAlignMethod.None
+    }
+    var rendered_attrs: List[Attribute] = []
+    var existing_style = ""
+    for a in node.attrs {
+      if a.name == "style" {
+        existing_style = a.value
+      } else {
+        rendered_attrs.push(a)
+      }
+    }
+    if align != Alignment.None {
+      match align_mode {
+        TableCellAlignMethod.Attribute => {
+          if !existing_style.is_empty() {
+            rendered_attrs.push(Attribute{name: "style", value: existing_style})
+          }
+          rendered_attrs.push(Attribute{name: "align", value: align.str()})
+        }
+        TableCellAlignMethod.Style => {
+          let new_style = if existing_style.is_empty() {
+            "text-align:${align.str()}"
+          } else if existing_style.ends_with(";") {
+            "${existing_style}text-align:${align.str()}"
+          } else {
+            "${existing_style};text-align:${align.str()}"
+          }
+          rendered_attrs.push(Attribute{name: "style", value: new_style})
+        }
+        TableCellAlignMethod.Default | TableCellAlignMethod.None => {
+          if !existing_style.is_empty() {
+            rendered_attrs.push(Attribute{name: "style", value: existing_style})
+          }
+        }
+      }
+    } else if !existing_style.is_empty() {
+      rendered_attrs.push(Attribute{name: "style", value: existing_style})
+    }
+    render_attrs(bb, rendered_attrs)
+    bb.write_byte('>')
+  } else {
+    bb.write_str("</${tag}>\n")
+  }
+  WalkStatus.Continue
+}
+
+fn render_inline_tag(
+  var bb: BytesBuilder,
+  node: NodeData,
+  tag: Str,
+  entering: Bool,
+) -> WalkStatus {
+  if entering {
+    bb.write_byte('<')
+    bb.write_str(tag)
+    render_attrs(bb, node.attrs)
+    bb.write_byte('>')
+  } else {
+    bb.write_str("</${tag}>")
+  }
+  WalkStatus.Continue
+}
+
+fn render_text(
+  var bb: BytesBuilder,
+  doc: Document,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if !entering {
+    return WalkStatus.Continue
+  }
+  match node.detail {
+    NodeDetail.TextData(td) => {
+      let raw = td.segment.value(doc.source)
+      if td.raw {
+        bb.write(raw)
+      } else if td.escaped {
+        append_escape_html(bb, raw)
+      } else {
+        append_escape_html(bb, decode_markdown(raw, true, true))
+      }
+      if td.hard_line_break {
+        if config.xhtml {
+          bb.write_str("<br />\n")
+        } else {
+          bb.write_str("<br>\n")
+        }
+      } else if td.soft_line_break {
+        if config.hard_wraps {
+          if config.xhtml {
+            bb.write_str("<br />\n")
+          } else {
+            bb.write_str("<br>\n")
+          }
+        } else {
+          bb.write_byte('\n')
+        }
+      }
+    }
+    _ => ()
+  }
+  WalkStatus.Continue
+}
+
+fn render_string_node(var bb: BytesBuilder, node: NodeData, entering: Bool) -> WalkStatus {
+  if !entering {
+    return WalkStatus.Continue
+  }
+  match node.detail {
+    NodeDetail.StringData(value, is_raw, _) => {
+      if is_raw {
+        bb.write_str(value)
+      } else {
+        append_escape_html(bb, value.bytes())
+      }
+    }
+    _ => ()
+  }
+  WalkStatus.Continue
+}
+
+fn append_safe_link_url(var bb: BytesBuilder, url: Str, resolve_ref: Bool, unsafe_html: Bool) {
+  if !unsafe_html && is_dangerous_url(url) {
+    return
+  }
+  let escaped_url = url_escape(url.bytes(), resolve_ref)
+  append_escape_html(bb, escaped_url)
+}
+
+fn render_link(
+  var bb: BytesBuilder,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if entering {
+    match node.detail {
+      NodeDetail.LinkData(dest, title, _) => {
+        bb.write_str("<a href=\"")
+        append_safe_link_url(bb, dest, true, config.unsafe_html)
+        bb.write_byte('"')
+        if !title.is_empty() {
+          bb.write_str(" title=\"")
+          append_escape_html(bb, title.bytes())
+          bb.write_byte('"')
+        }
+        render_attrs(bb, node.attrs)
+        bb.write_byte('>')
+      }
+      _ => ()
+    }
+  } else {
+    bb.write_str("</a>")
+  }
+  WalkStatus.Continue
+}
+
+fn render_image(
+  var bb: BytesBuilder,
+  doc: Document,
+  id: Int,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if !entering {
+    return WalkStatus.Continue
+  }
+  let node = doc.nodes[id]
+  match node.detail {
+    NodeDetail.LinkData(dest, title, _) => {
+      bb.write_str("<img src=\"")
+      append_safe_link_url(bb, dest, true, config.unsafe_html)
+      bb.write_str("\" alt=\"")
+      append_escape_html(bb, doc.text_content(id).bytes())
+      bb.write_byte('"')
+      if !title.is_empty() {
+        bb.write_str(" title=\"")
+        append_escape_html(bb, title.bytes())
+        bb.write_byte('"')
+      }
+      render_attrs(bb, node.attrs)
+      if config.xhtml {
+        bb.write_str(" />")
+      } else {
+        bb.write_byte('>')
+      }
+    }
+    _ => ()
+  }
+  WalkStatus.SkipChildren
+}
+
+fn render_autolink(
+  var bb: BytesBuilder,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if !entering {
+    return WalkStatus.Continue
+  }
+  match node.detail {
+    NodeDetail.AutoLinkData(_, _, _, url_str, label_str) => {
+      bb.write_str("<a href=\"")
+      append_safe_link_url(bb, url_str, false, config.unsafe_html)
+      bb.write_byte('"')
+      render_attrs(bb, node.attrs)
+      bb.write_byte('>')
+      append_escape_html(bb, label_str.bytes())
+      bb.write_str("</a>")
+    }
+    _ => ()
+  }
+  WalkStatus.SkipChildren
+}
+
+fn render_raw_html(
+  var bb: BytesBuilder,
+  doc: Document,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if entering {
+    if !config.unsafe_html {
+      bb.write_str("<!-- raw HTML omitted -->")
+    } else {
+      match node.detail {
+        NodeDetail.RawHtmlData(segs) => bb.write(segments_value(segs, doc.source))
+        _ => ()
+      }
+    }
+  }
+  WalkStatus.SkipChildren
+}
+
+fn render_task_checkbox(
+  var bb: BytesBuilder,
+  node: NodeData,
+  entering: Bool,
+  config: HtmlConfig,
+) -> WalkStatus {
+  if !entering {
+    return WalkStatus.Continue
+  }
+  let is_checked = match node.detail {
+    NodeDetail.TaskCheckBoxData(checked) => checked
+    _ => false
+  }
+  if is_checked {
+    bb.write_str("<input checked=\"\" disabled=\"\" type=\"checkbox\"")
+  } else {
+    bb.write_str("<input disabled=\"\" type=\"checkbox\"")
+  }
+  if config.xhtml {
+    bb.write_str(" />")
+  } else {
+    bb.write_byte('>')
+  }
+  WalkStatus.SkipChildren
+}

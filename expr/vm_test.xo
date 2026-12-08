@@ -1,0 +1,179 @@
+// Tests for VM execution, reuse, casting, memory budget, direct opcodes,
+// closures, grouping/sorting, and runtime errors, ported from vm/vm_test.go.
+
+test "vm reuse across expressions and variable slots" {
+  let p_map = compile("map(1..3, #)")?
+  var machine = VM{}
+  expect(machine.run_program(p_map, run_env())?) == Value.List(items: [Value.Int(v: 1), Value.Int(v: 2), Value.Int(v: 3)])
+  expect(machine.run_program(p_map, run_env())?) == Value.List(items: [Value.Int(v: 1), Value.Int(v: 2), Value.Int(v: 3)])
+
+  let p1 = compile("let a = 1; a + 1")?
+  expect(machine.run_program(p1, run_env())?) == Value.Int(v: 2)
+
+  let p2 = compile("let a = 2; a + 1")?
+  expect(machine.run_program(p2, run_env())?) == Value.Int(v: 3)
+
+  let p3 = compile("let a = 2; let b = 5; a + b")?
+  expect(machine.run_program(p3, run_env())?) == Value.Int(v: 7)
+}
+
+test "vm return value casts via OpCast" {
+  let cast_cases: List[(Str, ExpectType, Value)] = [
+    ("1", ExpectType.Float, Value.Float(v: 1.0)),
+    ("1", ExpectType.Int, Value.Int(v: 1)),
+    ("true", ExpectType.Bool, Value.Bool(v: true)),
+    ("false", ExpectType.Bool, Value.Bool(v: false)),
+    ("nil", ExpectType.Bool, Value.Bool(v: false)),
+  ]
+  for (code, exp_t, want) in cast_cases {
+    let t = parse(code)?
+    let prog = compile_tree(t, CompileConfig{expect: Some(exp_t)})?
+    expect(run(prog)?) == want
+  }
+}
+
+test "vm direct basic, closure, len, and error opcodes" {
+  // OpInvalid
+  let bad = Program{bytecode: [Opcode.OpInvalid], arguments: [0]}
+  match run(bad) {
+    Ok(_) => fault("expected invalid opcode error")
+    Err(e) => expect(e.message()) == "invalid opcode"
+  }
+
+  // OpInt, OpDup, OpAdd, OpLen, OpAdd -> 5 + 5 = 10, [10] len=1 -> OpLen leaves [10, 1]
+  let p_ops = Program{
+    bytecode: [Opcode.OpInt, Opcode.OpDup, Opcode.OpAdd, Opcode.OpInt, Opcode.OpArray, Opcode.OpLen],
+    arguments: [5, 0, 0, 1, 0, 0],
+  }
+  expect(run(p_ops)?) == Value.Int(v: 1)
+
+  // OpAnd / OpOr direct execution
+  let p_and = Program{bytecode: [Opcode.OpTrue, Opcode.OpFalse, Opcode.OpAnd], arguments: [0, 0, 0]}
+  expect(run(p_and)?) == Value.Bool(v: false)
+  let p_or = Program{bytecode: [Opcode.OpFalse, Opcode.OpTrue, Opcode.OpOr], arguments: [0, 0, 0]}
+  expect(run(p_or)?) == Value.Bool(v: true)
+
+  // OpClosure executed inside OpBegin..OpEnd
+  let sub = ClosureDef{
+    bytecode: [Opcode.OpPointer, Opcode.OpInt, Opcode.OpAdd],
+    arguments: [0, 10, 0],
+    locations: [Location{}, Location{}, Location{}],
+  }
+  let p_clos = Program{
+    constants: [Value.Int(v: 2)],
+    bytecode: [
+      Opcode.OpInt,
+      Opcode.OpPush,
+      Opcode.OpInt,
+      Opcode.OpArray,
+      Opcode.OpBegin,
+      Opcode.OpClosure,
+      Opcode.OpEnd,
+    ],
+    arguments: [3, 0, 2, 0, 0, 0, 0],
+    closures: [sub],
+  }
+  expect(run(p_clos)?) == Value.Int(v: 13)
+
+  // OpThrow & stack underflow & negative jump
+  let p_throw = Program{constants: [Value.Str(v: "boom")], bytecode: [Opcode.OpThrow], arguments: [0]}
+  match run(p_throw) {
+    Ok(_) => fault("expected OpThrow error")
+    Err(e) => expect(e.message()) == "boom"
+  }
+
+  let p_underflow = Program{bytecode: [Opcode.OpPop], arguments: [0]}
+  match run(p_underflow) {
+    Ok(_) => fault("expected stack underflow error")
+    Err(e) => expect(e.message()) == "stack underflow"
+  }
+
+  let p_neg_jump = Program{bytecode: [Opcode.OpJump], arguments: [-1]}
+  match run(p_neg_jump) {
+    Ok(_) => fault("expected negative jump offset error")
+    Err(e) => expect(e.message()) == "negative jump offset is invalid"
+  }
+}
+
+test "vm bytes regex, indexing, slicing, and bounds errors" {
+  let env = Value.Map(entries: {
+    "b": Value.Bytes(v: "hello123".bytes()),
+    "pattern": Value.Str(v: "^hello\\d+$"),
+    "arr": Value.List(items: [Value.Int(v: 10), Value.Int(v: 20), Value.Int(v: 30)]),
+  })
+  expect(eval("b matches \"^hello\\\\d+$\"", env)?) == Value.Bool(v: true)
+  expect(eval("b matches pattern", env)?) == Value.Bool(v: true)
+  expect(eval("arr[-1]", env)?) == Value.Int(v: 30)
+  expect(eval("arr[1:2]", env)?) == Value.List(items: [Value.Int(v: 20)])
+  expect(eval("b[0]", env)?) == Value.Int(v: Int('h'))
+
+  match eval("arr[10]", env) {
+    Ok(_) => fault("expected index out of range")
+    Err(e) => expect(e.message().contains("index out of range")) == true
+  }
+}
+
+test "vm memory budget enforcement" {
+  let p_ok = compile("map(1..10, #)")?
+  var vm_ok = VM{memory_budget: 100}
+  expect(vm_ok.run_program(p_ok, run_env()).is_ok()) == true
+
+  let p_over = compile("map(1..1000, #)")?
+  var vm_over = VM{memory_budget: 10}
+  match vm_over.run_program(p_over, run_env()) {
+    Ok(_) => fault("expected memory budget exceeded error")
+    Err(e) => expect(e.message().contains("memory budget exceeded")) == true
+  }
+
+  // Huge range alone respects budget too
+  let p_rng = compile("1..5000")?
+  var vm_rng = VM{memory_budget: 50}
+  match vm_rng.run_program(p_rng, run_env()) {
+    Ok(_) => fault("expected range memory budget exceeded error")
+    Err(e) => expect(e.message().contains("memory budget exceeded")) == true
+  }
+}
+
+test "vm groupBy, sortBy, and runtime error handling" {
+  let people = Value.List(items: [
+    Value.Map(entries: {"name": Value.Str(v: "alice"), "age": Value.Int(v: 30)}),
+    Value.Map(entries: {"name": Value.Str(v: "bob"), "age": Value.Int(v: 20)}),
+    Value.Map(entries: {"name": Value.Str(v: "carol"), "age": Value.Int(v: 30)}),
+  ])
+  let env = Value.Map(entries: {"people": people})
+
+  let grouped = eval("groupBy(people, .age)", env)?
+  match grouped {
+    Value.Map(entries: m) => {
+      expect(m.contains("30")) == true
+      expect(m.contains("20")) == true
+    }
+    _ => fault("expected map from groupBy")
+  }
+
+  let sorted_desc = eval("map(sortBy(people, .age, \"desc\"), .name)", env)?
+  expect(sorted_desc) == Value.List(items: [
+    Value.Str(v: "alice"),
+    Value.Str(v: "carol"),
+    Value.Str(v: "bob"),
+  ])
+
+  match eval("sortBy(people, .age, \"bad\")", env) {
+    Ok(_) => fault("expected sortBy order error")
+    Err(e) => expect(e.message().contains("unknown order")) == true
+  }
+
+  match eval("groupBy([1, 2], [1])", Value.Nil) {
+    Ok(_) => fault("expected uncomparable key error")
+    Err(e) => expect(e.message().contains("not comparable")) == true
+  }
+}
+
+test "vm runtime errors carry source location carets" {
+  match eval("map(1..3, {1 % (# - 3)})") {
+    Ok(_) => fault("expected runtime integer divide by zero")
+    Err(e) => {
+      expect(e.display()) == "integer divide by zero (1:14)\n | map(1..3, {1 % (# - 3)})\n | .............^"
+    }
+  }
+}

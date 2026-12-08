@@ -1,0 +1,290 @@
+// Tests for env_parser (ffenv) and JsonParser/json_parser (ffjson) ported from go_refs/ff.
+
+fn make_nested_set(delim: Str) -> FlagSet {
+  var fs = new_flag_set("test")
+  let _ = fs.add_std_flag(["foo", "bar", "s"].join(delim), FlagStorage.StrVal(v: str_value("")), "string var") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["nested", "i"].join(delim), FlagStorage.IntVal(v: int_value(0)), "int var") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["nested", "f"].join(delim), FlagStorage.FloatVal(v: float_value(0.0)), "float64 var") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["nested", "a"].join(delim), FlagStorage.BoolVal(v: bool_value(false)), "bool var a") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["nested", "b"].join(delim), FlagStorage.BoolVal(v: bool_value(false)), "bool var b") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["nested", "c"].join(delim), FlagStorage.BoolVal(v: bool_value(false)), "bool var c") ?? err => fault(err.display())
+  let _ = fs.add_std_flag(["x", "value"].join(delim), FlagStorage.StrListVal(v: str_list_value()), "x var") ?? err => fault(err.display())
+  fs.mark_std_adapter()
+}
+
+test "env_parser handles empty, basic, prefix, quotes, spaces, newlines, comments, short names, and case sensitivity" {
+  os.fs.create_dir_all("envdata")?
+  os.fs.write("envdata/empty.env", "".bytes())?
+  os.fs.write("envdata/basic.env", "STR=bar\nINT=99\nBFLAG=true\nDUR=1h\n".bytes())?
+  os.fs.write("envdata/prefix.env", "\nMYPROG_STR=bingo\n\nMYPROG_INT=123\n".bytes())?
+  os.fs.write("envdata/prefix-undef.env", "\n\nMYPROG_INT=9\nOTHERPREFIX_BFLAG=true\nMYPROG_STR=bango\nDUR=32m\n".bytes())?
+  os.fs.write("envdata/quotes.env", "STR=\"\"\nXXX=1\nXXX=2 2\nXXX=\"3 3 3\"\nINT=\"32\"\n".bytes())?
+  os.fs.write("envdata/no-value.env", "INT=32\nDUR=\nSTR=this is fine\n".bytes())?
+  os.fs.write("envdata/spaces.env", "XXX = 1\nXXX= 2\nXXX =3\nXXX=    4\n XXX   = 5\nXXX=\" 6\"\nXXX= \" 7 \"\nXXX = \" 8 \"\n\tXXX\t=\t9\n".bytes())?
+  os.fs.write("envdata/newlines.env", "STR=\"one\\ntwo\\nthree\\n\\n\"\nXXX=A\\nB\\n\\n\n".bytes())?
+  os.fs.write("envdata/comments.env", "# comment 1\n #comment 2\n\t# comment 3\n\n# comment\nSTR=abc # def\n".bytes())?
+  os.fs.write("envdata/short.env", "S=hello\nI=99\n\n# long names are still valid\nDUR=8ms\n".bytes())?
+  os.fs.write("envdata/case-sensitive.env", "MYPREFIX_str=hello\nMYPREFIX_int=12345\nMYPREFIX_dur=1m30s\n\nMYPREFIX_FLT=3.33\n".bytes())?
+
+  // Empty
+  var fs0 = make_core_set()
+  parse_with(fs0, [], os.env, os.fs, [with_config_file("envdata/empty.env"), with_config_file_parser(env_parser)])?
+  expect(fs0.get_str("str")?) == ""
+
+  // Basic
+  var fs1 = make_core_set()
+  parse_with(fs1, [], os.env, os.fs, [with_config_file("envdata/basic.env"), with_config_file_parser(env_parser)])?
+  expect(fs1.get_str("str")?) == "bar"
+  expect(fs1.get_int("int")?) == 99
+  expect(fs1.get_bool("bflag")?)
+  expect(fs1.get_duration("dur")?) == 3600s
+
+  // Prefix
+  var fs2 = make_core_set()
+  parse_with(
+    fs2,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("envdata/prefix.env"), with_config_file_parser(env_parser), with_env_var_prefix("MYPROG")],
+  )?
+  expect(fs2.get_str("str")?) == "bingo"
+  expect(fs2.get_int("int")?) == 123
+
+  // Prefix + ignore undefined
+  var fs3 = make_core_set()
+  parse_with(
+    fs3,
+    [],
+    os.env,
+    os.fs,
+    [
+      with_config_file("envdata/prefix-undef.env"),
+      with_config_file_parser(env_parser),
+      with_env_var_prefix("MYPROG"),
+      with_config_ignore_undefined_flags(),
+    ],
+  )?
+  expect(fs3.get_str("str")?) == "bango"
+  expect(fs3.get_int("int")?) == 9
+  expect(!fs3.get_bool("bflag")?)
+  expect(fs3.get_duration("dur")?) == 0s
+
+  // Quotes
+  var fs4 = make_core_set()
+  parse_with(fs4, [], os.env, os.fs, [with_config_file("envdata/quotes.env"), with_config_file_parser(env_parser)])?
+  expect(fs4.get_str("str")?) == ""
+  expect(fs4.get_int("int")?) == 32
+  expect(fs4.get_str_list("xxx")?) == ["1", "2 2", "3 3 3"]
+
+  // No value for DUR fails parse
+  var fs5 = make_core_set()
+  let bad_dur = parse_with(fs5, [], os.env, os.fs, [with_config_file("envdata/no-value.env"), with_config_file_parser(env_parser)])
+  match bad_dur {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.display().contains("DUR"))
+  }
+
+  // Spaces
+  var fs6 = make_core_set()
+  parse_with(fs6, [], os.env, os.fs, [with_config_file("envdata/spaces.env"), with_config_file_parser(env_parser)])?
+  expect(fs6.get_str_list("xxx")?) == ["1", "2", "3", "4", "5", " 6", " 7 ", " 8 ", "9"]
+
+  // Newlines (quoted expanded, unquoted literal)
+  var fs7 = make_core_set()
+  parse_with(fs7, [], os.env, os.fs, [with_config_file("envdata/newlines.env"), with_config_file_parser(env_parser)])?
+  expect(fs7.get_str("str")?) == "one\ntwo\nthree\n\n"
+  expect(fs7.get_str_list("xxx")?) == ["A\\nB\\n\\n"]
+
+  // Comments (# only skips full-line comments in .env)
+  var fs8 = make_core_set()
+  parse_with(fs8, [], os.env, os.fs, [with_config_file("envdata/comments.env"), with_config_file_parser(env_parser)])?
+  expect(fs8.get_str("str")?) == "abc # def"
+
+  // Short names in .env
+  var fs9 = make_core_set()
+  parse_with(
+    fs9,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("envdata/short.env"), with_config_file_parser(env_parser), with_env_var_short_names()],
+  )?
+  expect(fs9.get_str("str")?) == "hello"
+  expect(fs9.get_int("int")?) == 99
+  expect(fs9.get_duration("dur")?) == 8ms
+
+  // Case sensitive
+  var fs10 = make_core_set()
+  parse_with(
+    fs10,
+    [],
+    os.env,
+    os.fs,
+    [
+      with_config_file("envdata/case-sensitive.env"),
+      with_config_file_parser(env_parser),
+      with_env_var_prefix("MYPREFIX"),
+      with_env_var_case_sensitive(),
+      with_config_ignore_undefined_flags(),
+    ],
+  )?
+  expect(fs10.get_str("str")?) == "hello"
+  expect(fs10.get_int("int")?) == 12345
+  expect(fs10.get_duration("dur")?) == 90s
+}
+
+test "env_parser stops immediately on invalid lines or setter errors" {
+  var rec1 = new_config_recorder()
+  env_parser("FOO=bar", rec1)?
+  expect(rec1.entries()) == [("FOO", "bar")]
+
+  var rec2 = new_config_recorder()
+  match env_parser("NOEQUALS\nFOO=bar", rec2) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_invalid_line())
+  }
+  expect(rec2.entries()) == []
+
+  var rec3 = new_config_recorder(Some(fn(k: Str, _v: Str) -> () ! FfErr {
+    if k == "FAIL" {
+      return Err(FfErr.InvalidValue("boom"))
+    }
+    Ok(())
+  }))
+  expect(env_parser("OK=1\nFAIL=2\nAFTER=3", rec3) is Err(_))
+  expect(rec3.entries()) == [("OK", "1")]
+}
+
+test "env_parser ambiguity and IgnoreFlagNames / IgnoreEnvVars interactions" {
+  os.fs.create_dir_all("envdata")?
+  os.fs.write("envdata/amb1.env", "VERBOSE=true\nV=true\n".bytes())?
+  os.fs.write("envdata/amb2.env", "V=true\nv=true\n".bytes())?
+
+  // V matches short -V by default even without env short names
+  var fs1 = new_flag_set("amb1")
+  let _ = fs1.bool_flag(Some('v'), "verbose", "verbose output")
+  let _ = fs1.bool_flag(Some('V'), "version", "print version")
+  parse_with(fs1, [], os.env, os.fs, [with_config_file("envdata/amb1.env"), with_config_file_parser(env_parser)])?
+  expect(fs1.get_bool("verbose")?)
+  expect(fs1.get_bool("version")?)
+
+  // WithConfigIgnoreFlagNames drops -V match -> UnknownFlag
+  var fs2 = new_flag_set("amb2")
+  let _ = fs2.bool_flag(Some('v'), "verbose", "verbose output")
+  let _ = fs2.bool_flag(Some('V'), "version", "print version")
+  let err2 = parse_with(
+    fs2,
+    [],
+    os.env,
+    os.fs,
+    [with_config_file("envdata/amb1.env"), with_config_file_parser(env_parser), with_config_ignore_flag_names()],
+  )
+  match err2 {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_unknown_flag())
+  }
+
+  // WithConfigIgnoreFlagNames + WithConfigIgnoreUndefinedFlags skips V=true
+  var fs3 = new_flag_set("amb3")
+  let _ = fs3.bool_flag(Some('v'), "verbose", "verbose output")
+  let _ = fs3.bool_flag(Some('V'), "version", "print version")
+  parse_with(
+    fs3,
+    [],
+    os.env,
+    os.fs,
+    [
+      with_config_file("envdata/amb1.env"),
+      with_config_file_parser(env_parser),
+      with_config_ignore_flag_names(),
+      with_config_ignore_undefined_flags(),
+    ],
+  )?
+  expect(fs3.get_bool("verbose")?)
+  expect(!fs3.get_bool("version")?)
+
+  // Both -v and -V with WithEnvVarShortNames + WithConfigIgnoreFlagNames -> AmbiguousFlag on env key V
+  var fs4 = new_flag_set("amb4")
+  let _ = fs4.bool_flag(Some('v'), "verbose", "verbose output")
+  let _ = fs4.bool_flag(Some('V'), "version", "print version")
+  let err4 = parse_with(
+    fs4,
+    [],
+    os.env,
+    os.fs,
+    [
+      with_config_file("envdata/amb2.env"),
+      with_config_file_parser(env_parser),
+      with_env_var_short_names(),
+      with_config_ignore_flag_names(),
+    ],
+  )
+  match err4 {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.is_ambiguous_flag())
+  }
+}
+
+test "json_parser and JsonParser support scalars, value arrays, nested objects, custom delimiters, and invalid JSON" {
+  os.fs.create_dir_all("jsondata")?
+  os.fs.write("jsondata/empty.json", "{}".bytes())?
+  os.fs.write("jsondata/basic.json", "{\n  \"s\": \"s\",\n  \"i\": 10,\n  \"b\": true,\n  \"d\": \"5s\"\n}".bytes())?
+  os.fs.write("jsondata/value_arrays.json", "{\n  \"s\": [\"a\", \"bb\"],\n  \"i\": [\"10\", \"11\", \"12\"],\n  \"b\": [false, true],\n  \"d\": [\"10m\", \"5s\"],\n  \"x\": [\"a\", \"B\", \"👍\"]\n}".bytes())?
+  os.fs.write("jsondata/bad.json", "{".bytes())?
+  os.fs.write("jsondata/nested.json", "{\n  \"foo\": { \"bar\": { \"s\": \"foo bar\" } },\n  \"nested\": { \"i\": 34 },\n  \"x\": { \"value\": [\"alpha\", \"beta\", \"delta\"] }\n}".bytes())?
+
+  // Empty
+  var fs0 = make_core_set()
+  parse_with(fs0, [], os.env, os.fs, [with_config_file("jsondata/empty.json"), with_config_file_parser(json_parser)])?
+  expect(fs0.get_str("s")?) == ""
+
+  // Basic
+  var fs1 = make_core_set()
+  parse_with(fs1, [], os.env, os.fs, [with_config_file("jsondata/basic.json"), with_config_file_parser(json_parser)])?
+  expect(fs1.get_str("s")?) == "s"
+  expect(fs1.get_int("i")?) == 10
+  expect(fs1.get_bool("b")?)
+  expect(fs1.get_duration("d")?) == 5s
+
+  // Value arrays
+  var fs2 = make_core_set()
+  parse_with(fs2, [], os.env, os.fs, [with_config_file("jsondata/value_arrays.json"), with_config_file_parser(json_parser)])?
+  expect(fs2.get_str("s")?) == "bb"
+  expect(fs2.get_int("i")?) == 12
+  expect(fs2.get_bool("b")?)
+  expect(fs2.get_duration("d")?) == 5s
+  expect(fs2.get_str_list("x")?) == ["a", "B", "👍"]
+
+  // Bad JSON
+  var fs3 = make_core_set()
+  let bad = parse_with(fs3, [], os.env, os.fs, [with_config_file("jsondata/bad.json"), with_config_file_parser(json_parser)])
+  match bad {
+    Ok(_) => expect(false)
+    Err(e) => expect(e is FfErr.JsonErr(_))
+  }
+
+  // Nested with '.'
+  var fs4 = make_nested_set(".")
+  parse_with(fs4, [], os.env, os.fs, [with_config_file("jsondata/nested.json"), with_config_file_parser(json_parser)])?
+  expect(fs4.get_str("foo.bar.s")?) == "foo bar"
+  expect(fs4.get_int("nested.i")?) == 34
+  expect(fs4.get_str_list("x.value")?) == ["alpha", "beta", "delta"]
+
+  // Nested with '-'
+  var fs5 = make_nested_set("-")
+  let dash_parser = JsonParser{delimiter: "-"}
+  parse_with(
+    fs5,
+    [],
+    os.env,
+    os.fs,
+    [
+      with_config_file("jsondata/nested.json"),
+      with_config_file_parser(fn(c: Str, var t: ConfigTarget) -> () ! FfErr { dash_parser.parse(c, t) }),
+    ],
+  )?
+  expect(fs5.get_str("foo-bar-s")?) == "foo bar"
+  expect(fs5.get_int("nested-i")?) == 34
+  expect(fs5.get_str_list("x-value")?) == ["alpha", "beta", "delta"]
+}

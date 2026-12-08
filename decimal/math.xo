@@ -1,0 +1,566 @@
+// Transcendental functions, roots, and arbitrary-precision exponentiation for `Decimal`.
+
+/// Natural log of `2` computed to `work_prec` fractional decimal digits using
+/// `ln(2) = 2 * ln(4/3) + ln(9/8)` via fast-converging atanh series.
+fn ln2_scaled(work_prec: Int) -> BigInt ! DecimalErr {
+  let scale = big_pow10(work_prec)?
+  // atanh(1/7): 2 * (1/7 + 1/(3*7^3) + 1/(5*7^5) + ...)
+  let s1 = atanh_inv(7, scale)?
+  // atanh(1/17): 2 * (1/17 + 1/(3*17^3) + ...)
+  let s2 = atanh_inv(17, scale)?
+  // ln(2) = 2 * s1 + s2
+  s1.mul(big_two()).add(s2)
+}
+
+/// Computes `round(scale * 2 * sum_{k=0..} 1 / ((2k+1) * d^(2k+1)))` (`ln((d+1)/(d-1))`).
+fn atanh_inv(d: Int, scale: BigInt) -> BigInt ! DecimalErr {
+  let d_big = big_from_int(d)
+  let d2 = big_from_int(d * d)
+  var term_num = scale.mul(big_two()).quo(d_big)?
+  var total = big_zero()
+  var denom_k = 1
+  while !term_num.is_zero() {
+    let add_term = term_num.quo(big_from_int(denom_k))?
+    if add_term.is_zero() {
+      break
+    }
+    total = total.add(add_term)
+    term_num = term_num.quo(d2)?
+    denom_k += 2
+  }
+  total
+}
+
+/// Computes `ln(m) * scale` for `0.75 <= m <= 1.5` using `ln(m) = 2 * (y + y^3/3 + y^5/5 + ...)`
+/// where `y = (m - 1) / (m + 1)` (`|y| <= 1/5`).
+fn ln_reduced_scaled(m_num: BigInt, m_den: BigInt, work_prec: Int) -> BigInt ! DecimalErr {
+  let scale = big_pow10(work_prec)?
+  let y_num = m_num.sub(m_den)
+  let y_den = m_num.add(m_den)
+  if y_num.is_zero() {
+    return big_zero()
+  }
+  let y2_num = y_num.mul(y_num)
+  let y2_den = y_den.mul(y_den)
+
+  // cur = scale * 2 * y_num / y_den
+  var cur = scale.mul(big_two()).mul(y_num).quo(y_den)?
+  var total = big_zero()
+  var k = 1
+  while !cur.is_zero() {
+    let term = cur.quo(big_from_int(k))?
+    if term.is_zero() {
+      break
+    }
+    total = total.add(term)
+    cur = cur.mul(y2_num).quo(y2_den)?
+    k += 2
+  }
+  total
+}
+
+/// Computes `ln(self)` to `precision` decimal places for `self > 0`.
+pub fn (self: Decimal) ln(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if self.value.sign() <= 0 {
+    return Err(DecimalErr.DomainError(msg: "ln undefined for non-positive decimal"))
+  }
+  if self.equal(one()) {
+    return zero()
+  }
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+
+  let guard = 16
+  let work_prec = precision + guard
+
+  // Express self = num / den > 0, then scale by 2^k so 3/4 <= num/den <= 3/2.
+  var num = self.value
+  var den = big_one()
+  if self.exp > 0 {
+    num = num.mul(big_pow10(self.exp)?)
+  } else if self.exp < 0 {
+    den = big_pow10(-self.exp)?
+  }
+
+  // Rough bit normalization first: num * 4 vs den * 3 (`0.75`), num * 2 vs den * 3 (`1.5`).
+  var k2 = 0
+  let bit_diff = num.bit_len() - den.bit_len()
+  if bit_diff > 2 {
+    let s = bit_diff - 1
+    den = den.lsh(s)
+    k2 += s
+  } else if bit_diff < -2 {
+    let s = -bit_diff - 1
+    num = num.lsh(s)
+    k2 -= s
+  }
+
+  let three = big_from_int(3)
+  let four = big_from_int(4)
+  // Adjust until num/den in [3/4, 3/2] => num*4 >= den*3 and num*2 <= den*3.
+  while num.mul(four).lt(den.mul(three)) {
+    num = num.lsh(1)
+    k2 -= 1
+  }
+  while num.mul(big_two()).gt(den.mul(three)) {
+    den = den.lsh(1)
+    k2 += 1
+  }
+
+  let ln_m = ln_reduced_scaled(num, den, work_prec)?
+  let total_scaled = if k2 == 0 {
+    ln_m
+  } else {
+    let ln2 = ln2_scaled(work_prec)?
+    ln_m.add(big_from_int(k2).mul(ln2))
+  }
+
+  let raw = from_bigint(total_scaled, 0 - work_prec)?
+  raw.round(precision)
+}
+
+/// Computes `e^self` via Taylor series with binary argument reduction,
+/// rounded to `precision` decimal places.
+pub fn (self: Decimal) exp_taylor(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.is_zero() {
+    return one()
+  }
+
+  let work_prec = precision + 18
+  let x_abs = self.abs()
+
+  // Halve x_abs until x' <= 0.5 so Taylor series converges in <= ~25 terms.
+  let half = Decimal{value: big_from_int(5), exp: -1}
+  var halvings = 0
+  var xr = x_abs
+  while xr.gt(half) {
+    xr = xr.div_round(from_int(2), work_prec + 6)?
+    halvings += 1
+    if halvings > 4096 {
+      return Err(DecimalErr.Overflow(msg: "exponent too large for exp"))
+    }
+  }
+
+  let scale = big_pow10(work_prec + halvings)?
+  var x_num = xr.value
+  var x_den = big_one()
+  if xr.exp > 0 {
+    x_num = x_num.mul(big_pow10(xr.exp)?)
+  } else if xr.exp < 0 {
+    x_den = big_pow10(-xr.exp)?
+  }
+
+  var sum_scaled = scale
+  var term = scale
+  var k = 1
+  while !term.is_zero() {
+    term = term.mul(x_num).quo(x_den.mul(big_from_int(k)))?
+    if term.is_zero() {
+      break
+    }
+    sum_scaled = sum_scaled.add(term)
+    k += 1
+  }
+
+  var res = from_bigint(sum_scaled, 0 - (work_prec + halvings))?
+  var i = 0
+  while i < halvings {
+    res = res.mul(res)?.round(work_prec + halvings - i)?
+    i += 1
+  }
+
+  if self.value.sign() < 0 {
+    return one().div_round(res, precision)
+  }
+  res.round(precision)
+}
+
+/// Computes `e^self` accurate to `overall_precision` significant decimal digits
+/// (Hull & Abrham specification matching `shopspring/decimal`).
+pub fn (self: Decimal) exp_hull_abrham(overall_precision: Int) -> Decimal ! DecimalErr {
+  if overall_precision <= 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: overall_precision))
+  }
+  if self.value.is_zero() {
+    return one()
+  }
+  // Estimate leading decimal position via ln(e^x) = x / ln(10).
+  let f = self.inexact_float64()
+  if f.is_nan() || f.is_inf() {
+    return Err(DecimalErr.Overflow(msg: "exponent out of range for exp_hull_abrham"))
+  }
+  let approx_log10 = f / 2.302585092994046
+  if approx_log10 > 100000.0 || approx_log10 < -100000.0 {
+    return Err(DecimalErr.Overflow(msg: "exponent out of range for exp_hull_abrham"))
+  }
+  let int_digits = Int(approx_log10.floor()) + 1
+  let frac_places = if overall_precision - int_digits > 0 {
+    overall_precision - int_digits
+  } else {
+    0
+  }
+  let res = self.exp_taylor(frac_places + 6)?
+  round_sig_digits(res, overall_precision)
+}
+
+/// Rounds a non-zero decimal to `sig_digits` significant digits (half-away-from-zero).
+fn round_sig_digits(d: Decimal, sig_digits: Int) -> Decimal ! DecimalErr {
+  if d.value.is_zero() {
+    return d
+  }
+  let digits = d.num_digits()
+  let places = sig_digits - digits - d.exp
+  d.round(places)
+}
+
+/// Raises `self` to integer or fractional exponent `other` (`self^other`),
+/// using `precision` decimal digits for negative or fractional powers.
+pub fn (self: Decimal) pow_with_precision(other: Decimal, precision: Int = DEFAULT_POW_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+
+  let exp_norm = other.normalize()
+  if exp_norm.value.is_zero() {
+    return one()
+  }
+
+  // Exact integer exponent path.
+  if exp_norm.exp >= 0 {
+    let k_big = exp_norm.bigint_part()?
+    let k = k_big.to_int().map_err(fn(_e) {
+      DecimalErr.Overflow(msg: "power exponent exceeds Int range")
+    })?
+    if self.value.is_zero() {
+      if k < 0 {
+        return Err(DecimalErr.DivisionByZero)
+      }
+      return zero()
+    }
+    if k < 0 {
+      let abs_k = 0 - k
+      let new_exp = check_exp(self.exp * abs_k)?
+      let p = Decimal{value: self.value.pow_int(abs_k)?, exp: new_exp}
+      return one().div_round(p, precision)
+    }
+    let new_exp = check_exp(self.exp * k)?
+    return Decimal{value: self.value.pow_int(k)?, exp: new_exp}
+  }
+
+  // Fractional exponent path: x^y = exp(y * ln(x)).
+  if self.value.sign() < 0 {
+    return Err(DecimalErr.DomainError(msg: "fractional power of negative base"))
+  }
+  if self.value.is_zero() {
+    if other.value.sign() < 0 {
+      return Err(DecimalErr.DivisionByZero)
+    }
+    return zero()
+  }
+
+  let work = precision + 14
+  let lnx = self.ln(work)?
+  let prod = other.mul(lnx)?
+  prod.exp_taylor(precision)
+}
+
+/// Raises `self` to `other` (`self^other`), defaulting negative/fractional power precision
+/// to `DEFAULT_POW_PRECISION`.
+pub fn (self: Decimal) pow(other: Decimal) -> Decimal ! DecimalErr {
+  self.pow_with_precision(other, DEFAULT_POW_PRECISION)
+}
+
+/// Computes `floor(sqrt(self))` scaled or rounded to `precision` decimal places
+/// for `self >= 0` (`sqrt` rounds half-away-from-zero to `precision` decimal places).
+pub fn (self: Decimal) sqrt(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.sign() < 0 {
+    return Err(DecimalErr.DomainError(msg: "cannot take sqrt of negative decimal"))
+  }
+  if self.value.is_zero() {
+    return zero()
+  }
+  // Scale by 10^(2*(precision + 2)) -> 2 guard digits for exact rounding.
+  let work = precision + 2
+  let t = self.exp + 2 * work
+  let root_mag = if t >= 0 {
+    let scaled = self.value.mul(big_pow10(t)?)
+    scaled.sqrt()?
+  } else {
+    let div_pow = big_pow10(-t)?
+    let truncated = self.value.quo(div_pow)?
+    truncated.sqrt()?
+  }
+  let raw = from_bigint(root_mag, 0 - work)?
+  raw.round(precision)
+}
+
+/// Computes `self^(1/n)` rounded to `precision` decimal places for integer `n >= 1`.
+pub fn (self: Decimal) root(n: Int, precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if n <= 0 {
+    return Err(DecimalErr.DomainError(msg: "root degree must be positive"))
+  }
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if n == 1 {
+    return self.round(precision)
+  }
+  if n == 2 {
+    return self.sqrt(precision)
+  }
+  if self.value.is_zero() {
+    return zero()
+  }
+  let is_neg = self.value.sign() < 0
+  if is_neg && (n & 1) == 0 {
+    return Err(DecimalErr.DomainError(msg: "even root of negative decimal"))
+  }
+
+  let abs_val = self.value.abs()
+  let work = precision + 3
+  let t = self.exp + n * work
+  let scaled = if t >= 0 {
+    abs_val.mul(big_pow10(t)?)
+  } else {
+    abs_val.quo(big_pow10(-t)?)?
+  }
+  let r = big_nth_root(scaled, n)?
+  let signed_r = if is_neg { r.neg() } else { r }
+  let raw = from_bigint(signed_r, 0 - work)?
+  raw.round(precision)
+}
+
+/// Integer `n`-th root `floor(a^(1/n))` for `a >= 0, n >= 2` via Newton's method.
+fn big_nth_root(a: BigInt, n: Int) -> BigInt ! DecimalErr {
+  if a.is_zero() {
+    return big_zero()
+  }
+  if a == big_one() {
+    return big_one()
+  }
+  let bits = a.bit_len()
+  var x = big_one().lsh((bits + n - 1) / n)
+  let n_big = big_from_int(n)
+  let n1_big = big_from_int(n - 1)
+  while true {
+    let x_pow = x.pow_int(n - 1)?
+    let q = a.quo(x_pow)?
+    let next = x.mul(n1_big).add(q).quo(n_big)?
+    if next.ge(x) {
+      return x
+    }
+    x = next
+  }
+  x
+}
+
+/// Computes `atan(1/k) * scale` for integer `k >= 5` using Taylor series `sum (-1)^j / ((2j+1) * k^(2j+1))`.
+fn atan_inv_scaled(k: Int, scale: BigInt) -> BigInt ! DecimalErr {
+  let k_big = big_from_int(k)
+  let k2 = big_from_int(k * k)
+  var cur = scale.quo(k_big)?
+  var total = big_zero()
+  var denom = 1
+  var add = true
+  while !cur.is_zero() {
+    let term = cur.quo(big_from_int(denom))?
+    if term.is_zero() {
+      break
+    }
+    total = if add { total.add(term) } else { total.sub(term) }
+    cur = cur.quo(k2)?
+    denom += 2
+    add = !add
+  }
+  total
+}
+
+/// Computes `pi * scale` to `work_prec` digits via Machin's formula:
+/// `pi = 16 * atan(1/5) - 4 * atan(1/239)`.
+fn pi_scaled(work_prec: Int) -> BigInt ! DecimalErr {
+  let scale = big_pow10(work_prec)?
+  let a5 = atan_inv_scaled(5, scale)?
+  let a239 = atan_inv_scaled(239, scale)?
+  a5.mul(big_from_int(16)).sub(a239.mul(big_from_int(4)))
+}
+
+/// Reduces angle `self` modulo `2*pi` into `[-pi, pi]` at `work_prec` fixed digits.
+fn reduce_angle_scaled(d: Decimal, work_prec: Int) -> (BigInt, BigInt) ! DecimalErr {
+  let pi = pi_scaled(work_prec)?
+  let two_pi = pi.mul(big_two())
+  let scale = big_pow10(work_prec)?
+
+  var x_scaled = if d.exp + work_prec >= 0 {
+    d.value.mul(big_pow10(d.exp + work_prec)?)
+  } else {
+    d.value.quo(big_pow10(-(d.exp + work_prec))?)?
+  }
+
+  let (k_turns, rem) = x_scaled.quo_rem(two_pi)?
+  let _ = k_turns
+  var r = rem
+  if r.gt(pi) {
+    r = r.sub(two_pi)
+  } else if r.lt(pi.neg()) {
+    r = r.add(two_pi)
+  }
+  (r, scale)
+}
+
+/// Computes `sin(x_scaled / scale) * scale` via Taylor series for `|x| <= pi`.
+fn sin_from_scaled(x: BigInt, scale: BigInt) -> BigInt ! DecimalErr {
+  let x2 = x.mul(x).quo(scale)?
+  var term = x
+  var total = x
+  var k = 2
+  var neg = true
+  while !term.is_zero() {
+    let denom = big_from_int(k * (k + 1))
+    term = term.mul(x2).quo(scale.mul(denom))?
+    if term.is_zero() {
+      break
+    }
+    total = if neg { total.sub(term) } else { total.add(term) }
+    k += 2
+    neg = !neg
+  }
+  total
+}
+
+/// Computes `cos(x_scaled / scale) * scale` via Taylor series for `|x| <= pi`.
+fn cos_from_scaled(x: BigInt, scale: BigInt) -> BigInt ! DecimalErr {
+  let x2 = x.mul(x).quo(scale)?
+  var term = scale
+  var total = scale
+  var k = 1
+  var neg = true
+  while !term.is_zero() {
+    let denom = big_from_int(k * (k + 1))
+    term = term.mul(x2).quo(scale.mul(denom))?
+    if term.is_zero() {
+      break
+    }
+    total = if neg { total.sub(term) } else { total.add(term) }
+    k += 2
+    neg = !neg
+  }
+  total
+}
+
+/// Returns `sin(self)` in radians rounded to `precision` decimal places.
+pub fn (self: Decimal) sin(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.is_zero() {
+    return zero()
+  }
+  let work = precision + 14
+  let (x, scale) = reduce_angle_scaled(self, work)?
+  let res = sin_from_scaled(x, scale)?
+  from_bigint(res, 0 - work)?.round(precision)
+}
+
+/// Returns `cos(self)` in radians rounded to `precision` decimal places.
+pub fn (self: Decimal) cos(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.is_zero() {
+    return one()
+  }
+  let work = precision + 14
+  let (x, scale) = reduce_angle_scaled(self, work)?
+  let res = cos_from_scaled(x, scale)?
+  from_bigint(res, 0 - work)?.round(precision)
+}
+
+/// Returns `tan(self)` in radians rounded to `precision` decimal places.
+pub fn (self: Decimal) tan(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.is_zero() {
+    return zero()
+  }
+  let work = precision + 16
+  let (x, scale) = reduce_angle_scaled(self, work)?
+  let s = sin_from_scaled(x, scale)?
+  let c = cos_from_scaled(x, scale)?
+  if c.is_zero() {
+    return Err(DecimalErr.DivisionByZero)
+  }
+  let s_dec = from_bigint(s, 0 - work)?
+  let c_dec = from_bigint(c, 0 - work)?
+  s_dec.div_round(c_dec, precision)
+}
+
+/// Returns `atan(self)` in radians rounded to `precision` decimal places.
+pub fn (self: Decimal) atan(precision: Int = DEFAULT_DIVISION_PRECISION) -> Decimal ! DecimalErr {
+  if precision < 0 {
+    return Err(DecimalErr.PrecisionNegative(prec: precision))
+  }
+  if self.value.is_zero() {
+    return zero()
+  }
+
+  let work = precision + 16
+  let is_neg = self.value.sign() < 0
+  let ax = self.abs()
+
+  let flipped = ax.gt(one())
+  var u = if flipped { one().div_round(ax, work)? } else { ax }
+
+  // Apply half-angle reduction u = u / (1 + sqrt(1 + u^2)) 3 times so u <= 0.13.
+  var halvings = 0
+  while halvings < 3 {
+    let u2 = u.mul(u)?
+    let rt = one().add(u2)?.sqrt(work)?
+    u = u.div_round(one().add(rt)?, work)?
+    halvings += 1
+  }
+
+  // Evaluate atan(u) = u - u^3/3 + u^5/5 - ... on small u.
+  let scale = big_pow10(work)?
+  let u_scaled = if u.exp + work >= 0 {
+    u.value.mul(big_pow10(u.exp + work)?)
+  } else {
+    u.value.quo(big_pow10(-(u.exp + work))?)?
+  }
+  let u2_scaled = u_scaled.mul(u_scaled).quo(scale)?
+
+  var cur = u_scaled
+  var total = big_zero()
+  var denom = 1
+  var add = true
+  while !cur.is_zero() {
+    let term = cur.quo(big_from_int(denom))?
+    if term.is_zero() {
+      break
+    }
+    total = if add { total.add(term) } else { total.sub(term) }
+    cur = cur.mul(u2_scaled).quo(scale)?
+    denom += 2
+    add = !add
+  }
+
+  // Undo 3 halvings -> multiply by 8.
+  total = total.lsh(halvings)
+
+  if flipped {
+    let half_pi = pi_scaled(work)?.rsh(1)
+    total = half_pi.sub(total)
+  }
+
+  if is_neg {
+    total = total.neg()
+  }
+  from_bigint(total, 0 - work)?.round(precision)
+}

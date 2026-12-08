@@ -1,0 +1,514 @@
+// JSON formatting and minification ported from github.com/tidwall/pretty.
+
+/// Options for `pretty_options` and the `@pretty` modifier.
+pub struct PrettyOptions {
+  /// Maximum column width for single-line arrays (default `80`).
+  pub width: Int = 80
+  /// Prefix written at the start of every line (default `""`).
+  pub prefix: Str = ""
+  /// Indentation string per nesting level (default `"  "`).
+  pub indent: Str = "  "
+  /// When `true`, sorts object keys alphabetically (default `false`).
+  pub sort_keys: Bool = false
+} derive Debug, Eq
+
+/// Formats `json` into a human-readable layout with default options (`PrettyOptions{}`).
+pub fn pretty(json: Bytes) -> Bytes {
+  pretty_options(json, PrettyOptions{})
+}
+
+/// Formats `json` into a human-readable layout using `opts`.
+pub fn pretty_options(json: Bytes, opts: PrettyOptions) -> Bytes {
+  var buf: List[UInt8] = List[UInt8].with_capacity(json.len())
+  let pfx = opts.prefix.bytes()
+  if pfx.len() > 0 {
+    append_bytes(buf, pfx)
+  }
+  let (_, _, _) = append_pretty_any(
+    buf,
+    json,
+    0,
+    true,
+    opts.width,
+    pfx,
+    opts.indent.bytes(),
+    opts.sort_keys,
+    0,
+    0,
+    -1,
+  )
+  if !buf.is_empty() {
+    buf.push('\n')
+  }
+  Bytes.from_list(buf)
+}
+
+/// Removes insignificant whitespace from `json`.
+pub fn ugly(json: Bytes) -> Bytes {
+  let n = json.len()
+  var out = BytesBuilder.with_capacity(n)
+  var i = 0
+  while i < n {
+    let c = json[i]
+    if c > ' ' {
+      out.write_byte(c)
+      if c == '"' {
+        let s = i + 1
+        i += 1
+        while i < n {
+          let ch = json[i]
+          out.write_byte(ch)
+          if ch == '"' {
+            var j = i - 1
+            while j >= s && json[j] == '\\' {
+              j -= 1
+            }
+            if ((i - j) & 1) != 0 {
+              break
+            }
+          }
+          i += 1
+        }
+      }
+    }
+    i += 1
+  }
+  out.freeze()
+}
+
+fn append_bytes(var buf: List[UInt8], src: Bytes) {
+  for i in 0..src.len() {
+    buf.push(src[i])
+  }
+}
+
+fn append_slice(var buf: List[UInt8], src: Bytes, start: Int, end: Int) {
+  for i in start..end {
+    buf.push(src[i])
+  }
+}
+
+fn is_nan_or_inf(src: Bytes, i: Int) -> Bool {
+  if i >= src.len() {
+    return false
+  }
+  let c = src[i]
+  c == 'i' || c == 'I' || c == '+' || c == 'N' || (c == 'n' && i + 1 < src.len() && src[i + 1] != 'u')
+}
+
+struct PrettyPair {
+  kstart: Int
+  kend: Int
+  vstart: Int
+  vend: Int
+}
+
+fn pretty_jtype(v: Bytes, s: Int, e: Int) -> Type {
+  if s >= e {
+    return Type.Null
+  }
+  let c = v[s]
+  if c == '"' {
+    return Type.String
+  }
+  if c == 'f' {
+    return Type.False
+  }
+  if c == 't' {
+    return Type.True
+  }
+  if c == 'n' {
+    return Type.Null
+  }
+  if c == '[' || c == '{' {
+    return Type.Json
+  }
+  Type.Number
+}
+
+fn trim_bounds(buf: List[UInt8], s0: Int, e0: Int) -> (Int, Int) {
+  var s = s0
+  var e = e0
+  while s < e && (buf[s] == ' ' || buf[s] == '\t' || buf[s] == '\n' || buf[s] == '\r') {
+    s += 1
+  }
+  while e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t' || buf[e - 1] == '\n' || buf[e - 1] == '\r') {
+    e -= 1
+  }
+  (s, e)
+}
+
+fn extract_trimmed(buf: List[UInt8], s0: Int, e0: Int, skip: Int) -> Bytes {
+  let (s1, e1) = trim_bounds(buf, s0, e0)
+  var s = s1
+  if e1 - s >= skip {
+    s += skip
+    while s < e1 && (buf[s] == ' ' || buf[s] == '\t' || buf[s] == '\n' || buf[s] == '\r') {
+      s += 1
+    }
+  }
+  var out = BytesBuilder.with_capacity(e1 - s)
+  for k in s..e1 {
+    out.write_byte(buf[k])
+  }
+  out.freeze()
+}
+
+fn pretty_parsestr(s: Bytes) -> Str {
+  let n = s.len()
+  var i = 1
+  while i < n {
+    if s[i] == '\\' {
+      return unescape(s[1..(n - 1)])
+    }
+    if s[i] == '"' {
+      return s[1..i].to_str_lossy()
+    }
+    i += 1
+  }
+  ""
+}
+
+fn pretty_pair_side_cmp(json: Bytes, buf: List[UInt8], a: PrettyPair, b: PrettyPair, by_val: Bool) -> Ordering {
+  let k1 = json[a.kstart..a.kend]
+  let k2 = json[b.kstart..b.kend]
+  let v1 = if !by_val {
+    k1
+  } else {
+    extract_trimmed(buf, a.vstart, a.vend, k1.len() + 1)
+  }
+  let v2 = if !by_val {
+    k2
+  } else {
+    extract_trimmed(buf, b.vstart, b.vend, k2.len() + 1)
+  }
+  let t1 = pretty_jtype(v1, 0, v1.len())
+  let t2 = pretty_jtype(v2, 0, v2.len())
+  if t1 < t2 {
+    return Ordering.Less
+  }
+  if t1 > t2 {
+    return Ordering.Greater
+  }
+  if t1 == Type.String {
+    return pretty_parsestr(v1).cmp(pretty_parsestr(v2))
+  }
+  if t1 == Type.Number {
+    let n1 = Float.parse(v1.to_str_lossy()) ?? 0.0
+    let n2 = Float.parse(v2.to_str_lossy()) ?? 0.0
+    if n1 < n2 {
+      return Ordering.Less
+    }
+    if n1 > n2 {
+      return Ordering.Greater
+    }
+    return Ordering.Equal
+  }
+  v1.to_str_lossy().cmp(v2.to_str_lossy())
+}
+
+fn pretty_pair_cmp(json: Bytes, buf: List[UInt8], a: PrettyPair, b: PrettyPair) -> Ordering {
+  let kc = pretty_pair_side_cmp(json, buf, a, b, false)
+  if kc != Ordering.Equal {
+    return kc
+  }
+  pretty_pair_side_cmp(json, buf, a, b, true)
+}
+
+fn sort_pairs(json: Bytes, var buf: List[UInt8], pairs: List[PrettyPair], is_pretty: Bool) {
+  if pairs.len() <= 1 {
+    return ()
+  }
+  let vstart = pairs[0].vstart
+  let sorted_pairs = pairs.sort_with(fn(a, b) { pretty_pair_cmp(json, buf, a, b) })
+  var changed = false
+  for i in 0..pairs.len() {
+    if sorted_pairs[i].kstart != pairs[i].kstart || sorted_pairs[i].vstart != pairs[i].vstart {
+      changed = true
+      break
+    }
+  }
+  if !changed {
+    return ()
+  }
+  let total_end = pairs[pairs.len() - 1].vend
+  var nbuf: List[UInt8] = List[UInt8].with_capacity(total_end - vstart)
+  for i in 0..sorted_pairs.len() {
+    let p = sorted_pairs[i]
+    for k in p.vstart..p.vend {
+      nbuf.push(buf[k])
+    }
+    if i < sorted_pairs.len() - 1 {
+      nbuf.push(',')
+      if is_pretty {
+        nbuf.push('\n')
+      } else {
+        nbuf.push(' ')
+      }
+    }
+  }
+  buf = buf[0..vstart]
+  for k in 0..nbuf.len() {
+    buf.push(nbuf[k])
+  }
+}
+
+fn append_pretty_any(
+  var buf: List[UInt8],
+  json: Bytes,
+  start: Int,
+  is_pretty: Bool,
+  width: Int,
+  prefix: Bytes,
+  indent: Bytes,
+  sort_keys: Bool,
+  tabs: Int,
+  nl: Int,
+  max: Int,
+) -> (Int, Int, Bool) {
+  let n = json.len()
+  var i = start
+  while i < n {
+    let c = json[i]
+    if c <= ' ' {
+      i += 1
+      continue
+    }
+    if c == '"' {
+      return append_pretty_string(buf, json, i, nl)
+    }
+    if (c >= '0' && c <= '9') || c == '-' || is_nan_or_inf(json, i) {
+      return append_pretty_number(buf, json, i, nl)
+    }
+    if c == '{' {
+      return append_pretty_object(buf, json, i, '{', '}', is_pretty, width, prefix, indent, sort_keys, tabs, nl, max, false)
+    }
+    if c == '[' {
+      return append_pretty_object(buf, json, i, '[', ']', is_pretty, width, prefix, indent, sort_keys, tabs, nl, max, false)
+    }
+    if c == 't' {
+      append_bytes(buf, b"true")
+      return (i + 4, nl, true)
+    }
+    if c == 'f' {
+      append_bytes(buf, b"false")
+      return (i + 5, nl, true)
+    }
+    if c == 'n' {
+      append_bytes(buf, b"null")
+      return (i + 4, nl, true)
+    }
+    i += 1
+  }
+  (i, nl, true)
+}
+
+fn append_pretty_object(
+  var buf: List[UInt8],
+  json: Bytes,
+  start: Int,
+  open: UInt8,
+  close: UInt8,
+  is_pretty: Bool,
+  width: Int,
+  prefix: Bytes,
+  indent: Bytes,
+  sort_keys0: Bool,
+  tabs: Int,
+  nl0: Int,
+  max: Int,
+  in_single_obj: Bool,
+) -> (Int, Int, Bool) {
+  var nl = nl0
+  var i = start
+  var sort_keys = sort_keys0
+  if width > 0 {
+    if is_pretty && (open == '[' || open == '{') && max == -1 {
+      let avail = width - (buf.len() - nl)
+      if avail > 3 {
+        let s1 = buf.len()
+        let s2 = i
+        let (next_i, _, ok) = append_pretty_object(
+          buf,
+          json,
+          i,
+          open,
+          close,
+          false,
+          width,
+          prefix,
+          b"",
+          sort_keys,
+          0,
+          0,
+          avail,
+          open == '{',
+        )
+        if ok && buf.len() - s1 <= avail {
+          return (next_i, nl, true)
+        }
+        buf = buf[0..s1]
+        i = s2
+      }
+    } else if max != -1 && tabs > 0 && (open == '{' || in_single_obj) {
+      return (i, nl, false)
+    }
+  }
+  buf.push(open)
+  i += 1
+  var pairs: List[PrettyPair] = []
+  var n = 0
+  let jlen = json.len()
+  while i < jlen {
+    let c = json[i]
+    if c <= ' ' {
+      i += 1
+      continue
+    }
+    if c == close {
+      if open == '{' && sort_keys && (is_pretty || max != -1) {
+        sort_pairs(json, buf, pairs, is_pretty)
+      }
+      if is_pretty {
+        if n > 0 {
+          nl = buf.len()
+          if buf[nl - 1] == ' ' {
+            buf.set(nl - 1, '\n')
+          } else {
+            buf.push('\n')
+          }
+        }
+        if buf[buf.len() - 1] != open {
+          append_tabs(buf, prefix, indent, tabs)
+        }
+      }
+      buf.push(close)
+      return (i + 1, nl, true)
+    }
+    if open == '[' || c == '"' {
+      if n > 0 {
+        buf.push(',')
+        if width != -1 && (open == '[' || !is_pretty) {
+          buf.push(' ')
+        }
+      }
+      var p = PrettyPair{kstart: 0, kend: 0, vstart: 0, vend: 0}
+      if is_pretty {
+        nl = buf.len()
+        if buf[nl - 1] == ' ' {
+          buf.set(nl - 1, '\n')
+        } else {
+          buf.push('\n')
+        }
+        if open == '{' && sort_keys {
+          p.kstart = i
+          p.vstart = buf.len()
+        }
+        append_tabs(buf, prefix, indent, tabs + 1)
+      } else if open == '{' && sort_keys && max != -1 {
+        p.kstart = i
+        p.vstart = buf.len()
+      }
+      if open == '{' {
+        let (next_i, next_nl, _) = append_pretty_string(buf, json, i, nl)
+        i = next_i
+        nl = next_nl
+        if sort_keys {
+          p.kend = i
+        }
+        buf.push(':')
+        if is_pretty || max != -1 {
+          buf.push(' ')
+        }
+      }
+      let (next_i2, next_nl2, ok2) = if max != -1 && open == '{' && i < jlen {
+        var j = i
+        while j < jlen && json[j] <= ' ' {
+          j += 1
+        }
+        if j < jlen && (json[j] == '{' || json[j] == '[') {
+          (j, nl, false)
+        } else {
+          append_pretty_any(buf, json, i, is_pretty, width, prefix, indent, sort_keys, tabs + 1, nl, max)
+        }
+      } else {
+        append_pretty_any(buf, json, i, is_pretty, width, prefix, indent, sort_keys, tabs + 1, nl, max)
+      }
+      i = next_i2
+      nl = next_nl2
+      if max != -1 && !ok2 {
+        return (i, nl, false)
+      }
+      if open == '{' && sort_keys && (is_pretty || max != -1) {
+        p.vend = buf.len()
+        if p.kstart > p.kend || p.vstart > p.vend {
+          sort_keys = false
+        } else {
+          pairs.push(p)
+        }
+      }
+      i -= 1
+      n += 1
+    }
+    i += 1
+  }
+  (i, nl, true)
+}
+
+fn append_pretty_string(var buf: List[UInt8], json: Bytes, start: Int, nl: Int) -> (Int, Int, Bool) {
+  let n = json.len()
+  var i = start + 1
+  while i < n {
+    if json[i] == '"' {
+      var sc = 0
+      var j = i - 1
+      while j > start {
+        if json[j] == '\\' {
+          sc += 1
+        } else {
+          break
+        }
+        j -= 1
+      }
+      if (sc & 1) == 1 {
+        i += 1
+        continue
+      }
+      i += 1
+      break
+    }
+    i += 1
+  }
+  append_slice(buf, json, start, i)
+  (i, nl, true)
+}
+
+fn append_pretty_number(var buf: List[UInt8], json: Bytes, start: Int, nl: Int) -> (Int, Int, Bool) {
+  let n = json.len()
+  var i = start + 1
+  while i < n {
+    let c = json[i]
+    if c <= ' ' || c == ',' || c == ':' || c == ']' || c == '}' {
+      break
+    }
+    i += 1
+  }
+  append_slice(buf, json, start, i)
+  (i, nl, true)
+}
+
+fn append_tabs(var buf: List[UInt8], prefix: Bytes, indent: Bytes, tabs: Int) {
+  if prefix.len() > 0 {
+    append_bytes(buf, prefix)
+  }
+  if indent.len() == 2 && indent[0] == ' ' && indent[1] == ' ' {
+    for _ in 0..tabs {
+      buf.push(' ')
+      buf.push(' ')
+    }
+  } else {
+    for _ in 0..tabs {
+      append_bytes(buf, indent)
+    }
+  }
+}

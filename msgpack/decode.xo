@@ -1,0 +1,878 @@
+// MessagePack Decoder, path query engine, and ByteBuffer streaming helpers,
+// ported from vmihailenco/msgpack/v5.
+use std/binary
+
+/// Default pre-allocation cap for container lengths decoded from untrusted wire bytes.
+const DEFAULT_ALLOC_LIMIT: Int = 1048576
+
+/// Streaming MessagePack decoder over an immutable `Bytes` buffer.
+pub struct Decoder {
+  /// Input buffer.
+  data: Bytes
+  /// Current read byte offset.
+  offset: Int
+  /// Maximum nesting depth allowed for arrays and maps.
+  pub max_depth: Int
+  /// Whether decoded strings must be valid UTF-8.
+  pub strict_utf8: Bool
+  /// Maximum initial capacity hint for decoded collections.
+  pub alloc_limit: Int
+}
+
+/// Creates a new `Decoder` reading from `data`.
+pub fn new_decoder(data: Bytes, max_depth: Int = 128, strict_utf8: Bool = true) -> Decoder {
+  Decoder{data: data, offset: 0, max_depth: max_depth, strict_utf8: strict_utf8, alloc_limit: DEFAULT_ALLOC_LIMIT}
+}
+
+/// Creates a new `Decoder` draining all currently buffered bytes from `buf`.
+pub fn new_decoder_from_buffer(var buf: ByteBuffer, max_depth: Int = 128, strict_utf8: Bool = true) -> Decoder {
+  let n = buf.len()
+  let data = buf.next(n)
+  Decoder{data: data, offset: 0, max_depth: max_depth, strict_utf8: strict_utf8, alloc_limit: DEFAULT_ALLOC_LIMIT}
+}
+
+/// Sets the maximum container nesting depth.
+pub fn (var d: Decoder) set_max_depth(depth: Int) {
+  d.max_depth = depth
+}
+
+/// Sets whether string decoding enforces valid UTF-8.
+pub fn (var d: Decoder) set_strict_utf8(on: Bool) {
+  d.strict_utf8 = on
+}
+
+/// Sets the maximum initial capacity pre-allocated for decoded arrays and maps.
+pub fn (var d: Decoder) set_alloc_limit(limit: Int) {
+  d.alloc_limit = limit
+}
+
+/// Returns the current read offset in bytes.
+pub fn (d: Decoder) pos() -> Int {
+  d.offset
+}
+
+/// Returns the number of unread bytes remaining in the decoder.
+pub fn (d: Decoder) remaining() -> Int {
+  d.data.len() - d.offset
+}
+
+/// Appends `chunk` to the unread tail of the decoder for incremental decoding.
+pub fn (var d: Decoder) feed(chunk: Bytes) {
+  if chunk.is_empty() {
+    return
+  }
+  if d.offset >= d.data.len() {
+    d.data = chunk
+    d.offset = 0
+    return
+  }
+  let rem = d.data.len() - d.offset
+  var b = BytesBuilder.with_capacity(rem + chunk.len())
+  b.write(d.data[d.offset..d.data.len()])
+  b.write(chunk)
+  d.data = b.freeze()
+  d.offset = 0
+}
+
+/// Drains all unread bytes from `buf` and appends them to the decoder.
+pub fn (var d: Decoder) feed_buffer(var buf: ByteBuffer) {
+  let n = buf.len()
+  if n > 0 {
+    d.feed(buf.next(n))
+  }
+}
+
+/// Returns the next MessagePack tag byte without advancing `pos()`.
+pub fn (d: Decoder) peek_code() -> UInt8 ! DecodeError {
+  if d.offset >= d.data.len() {
+    return Err(DecodeError.UnexpectedEof)
+  }
+  Ok(d.data[d.offset])
+}
+
+/// Reads and consumes the next MessagePack tag byte.
+pub fn (var d: Decoder) read_code() -> UInt8 ! DecodeError {
+  if d.offset >= d.data.len() {
+    return Err(DecodeError.UnexpectedEof)
+  }
+  let c = d.data[d.offset]
+  d.offset += 1
+  Ok(c)
+}
+
+fn (d: Decoder) need(n: Int) -> () ! DecodeError {
+  if n < 0 || d.data.len() - d.offset < n {
+    return Err(DecodeError.UnexpectedEof)
+  }
+  Ok(())
+}
+
+fn (var d: Decoder) skip_n(n: Int) -> () ! DecodeError {
+  d.need(n)?
+  d.offset += n
+  Ok(())
+}
+
+fn (var d: Decoder) read_u8() -> UInt8 ! DecodeError {
+  d.need(1)?
+  let b = d.data[d.offset]
+  d.offset += 1
+  Ok(b)
+}
+
+fn (var d: Decoder) read_u16() -> Int ! DecodeError {
+  d.need(2)?
+  let v = binary.get_u16_be(d.data, d.offset)
+  d.offset += 2
+  Ok(v)
+}
+
+fn (var d: Decoder) read_i16() -> Int ! DecodeError {
+  d.need(2)?
+  let v = binary.get_i16_be(d.data, d.offset)
+  d.offset += 2
+  Ok(v)
+}
+
+fn (var d: Decoder) read_u32() -> Int ! DecodeError {
+  d.need(4)?
+  let v = binary.get_u32_be(d.data, d.offset)
+  d.offset += 4
+  Ok(v)
+}
+
+fn (var d: Decoder) read_i32() -> Int ! DecodeError {
+  d.need(4)?
+  let v = binary.get_i32_be(d.data, d.offset)
+  d.offset += 4
+  Ok(v)
+}
+
+fn (var d: Decoder) read_u64_bits() -> Int ! DecodeError {
+  d.need(8)?
+  let v = binary.get_u64_be(d.data, d.offset)
+  d.offset += 8
+  Ok(v)
+}
+
+/// Decodes a `nil` value.
+pub fn (var d: Decoder) decode_nil() -> () ! DecodeError {
+  let c = d.read_code()?
+  if c != NIL {
+    return Err(DecodeError.InvalidCode(code: c, ctx: "decoding nil"))
+  }
+  Ok(())
+}
+
+/// Decodes a boolean value (`false`, `true`, or `nil` -> `false`).
+pub fn (var d: Decoder) decode_bool() -> Bool ! DecodeError {
+  let c = d.read_code()?
+  if c == NIL || c == FALSE {
+    return Ok(false)
+  }
+  if c == TRUE {
+    return Ok(true)
+  }
+  Err(DecodeError.InvalidCode(code: c, ctx: "decoding bool"))
+}
+
+/// Reads an integer tag as `(is_unsigned, raw_64_bits)`.
+fn (var d: Decoder) read_int_bits(c: UInt8, ctx: Str) -> (Bool, Int) ! DecodeError {
+  if c == NIL {
+    return Ok((false, 0))
+  }
+  if is_fixed_num(c) {
+    return Ok((false, Int(decode_fix_num(c))))
+  }
+  match c {
+    c if c == UINT8 => {
+      let b = d.read_u8()?
+      Ok((true, Int(b)))
+    }
+    c if c == UINT16 => {
+      let v = d.read_u16()?
+      Ok((true, v))
+    }
+    c if c == UINT32 => {
+      let v = d.read_u32()?
+      Ok((true, v))
+    }
+    c if c == UINT64 => {
+      let v = d.read_u64_bits()?
+      Ok((true, v))
+    }
+    c if c == INT8 => {
+      let b = d.read_u8()?
+      Ok((false, Int(Int8.wrapping_from(Int(b)))))
+    }
+    c if c == INT16 => {
+      let v = d.read_i16()?
+      Ok((false, v))
+    }
+    c if c == INT32 => {
+      let v = d.read_i32()?
+      Ok((false, v))
+    }
+    c if c == INT64 => {
+      let v = d.read_u64_bits()?
+      Ok((false, v))
+    }
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: ctx))
+  }
+}
+
+/// Decodes any MessagePack integer into `Int64`, checking unsigned `>= 2^63` overflow.
+pub fn (var d: Decoder) decode_int64() -> Int64 ! DecodeError {
+  let c = d.read_code()?
+  let (is_unsigned, bits) = d.read_int_bits(c, "decoding int64")?
+  if is_unsigned && bits < 0 {
+    return Err(DecodeError.Overflow(ctx: "decoding int64"))
+  }
+  Ok(Int64(bits))
+}
+
+/// Decodes any MessagePack integer into `Int`, checking unsigned `>= 2^63` overflow.
+pub fn (var d: Decoder) decode_int() -> Int ! DecodeError {
+  let n = d.decode_int64()?
+  Ok(Int(n))
+}
+
+/// Decodes any MessagePack integer into `Int8`, returning `Overflow` if out of `-128..127`.
+pub fn (var d: Decoder) decode_int8() -> Int8 ! DecodeError {
+  let n = d.decode_int()?
+  Int8.try(n).or_err(DecodeError.Overflow(ctx: "decoding int8"))
+}
+
+/// Decodes any MessagePack integer into `Int16`, returning `Overflow` if out of `-32768..32767`.
+pub fn (var d: Decoder) decode_int16() -> Int16 ! DecodeError {
+  let n = d.decode_int()?
+  Int16.try(n).or_err(DecodeError.Overflow(ctx: "decoding int16"))
+}
+
+/// Decodes any MessagePack integer into `Int32`, returning `Overflow` if out of `-2147483648..2147483647`.
+pub fn (var d: Decoder) decode_int32() -> Int32 ! DecodeError {
+  let n = d.decode_int()?
+  Int32.try(n).or_err(DecodeError.Overflow(ctx: "decoding int32"))
+}
+
+/// Decodes any non-negative MessagePack integer into `UInt64`, returning `Overflow` on negative values.
+pub fn (var d: Decoder) decode_uint64() -> UInt64 ! DecodeError {
+  let c = d.read_code()?
+  let (is_unsigned, bits) = d.read_int_bits(c, "decoding uint64")?
+  if !is_unsigned && bits < 0 {
+    return Err(DecodeError.Overflow(ctx: "decoding uint64"))
+  }
+  Ok(UInt64.from_bits(bits))
+}
+
+/// Decodes any non-negative MessagePack integer into `UInt64`.
+pub fn (var d: Decoder) decode_uint() -> UInt64 ! DecodeError {
+  d.decode_uint64()
+}
+
+/// Decodes any non-negative MessagePack integer into `UInt8`, returning `Overflow` if `> 255`.
+pub fn (var d: Decoder) decode_uint8() -> UInt8 ! DecodeError {
+  let u = d.decode_uint64()?
+  let b = u.to_bits()
+  if b < 0 || b > 255 {
+    return Err(DecodeError.Overflow(ctx: "decoding uint8"))
+  }
+  Ok(UInt8(b))
+}
+
+/// Decodes any non-negative MessagePack integer into `UInt16`, returning `Overflow` if `> 65535`.
+pub fn (var d: Decoder) decode_uint16() -> UInt16 ! DecodeError {
+  let u = d.decode_uint64()?
+  let b = u.to_bits()
+  if b < 0 || b > 65535 {
+    return Err(DecodeError.Overflow(ctx: "decoding uint16"))
+  }
+  Ok(UInt16(b))
+}
+
+/// Decodes any non-negative MessagePack integer into `UInt32`, returning `Overflow` if `> 4294967295`.
+pub fn (var d: Decoder) decode_uint32() -> UInt32 ! DecodeError {
+  let u = d.decode_uint64()?
+  let b = u.to_bits()
+  if b < 0 || b > 4294967295 {
+    return Err(DecodeError.Overflow(ctx: "decoding uint32"))
+  }
+  Ok(UInt32(b))
+}
+
+/// Decodes a `FLOAT32` or integer value into `Float32`.
+pub fn (var d: Decoder) decode_float32() -> Float32 ! DecodeError {
+  let c = d.read_code()?
+  if c == FLOAT32 {
+    let w = d.read_u32()?
+    return Ok(Float32.from_bits(UInt32.wrapping_from(w)))
+  }
+  let (is_unsigned, bits) = d.read_int_bits(c, "decoding float32")?
+  if is_unsigned {
+    Ok(Float32(UInt64.from_bits(bits)))
+  } else {
+    Ok(Float32(bits))
+  }
+}
+
+/// Decodes a `FLOAT32`, `FLOAT64`, or integer value into `Float`.
+pub fn (var d: Decoder) decode_float64() -> Float ! DecodeError {
+  let c = d.read_code()?
+  if c == FLOAT32 {
+    let w = d.read_u32()?
+    return Ok(Float(Float32.from_bits(UInt32.wrapping_from(w))))
+  }
+  if c == FLOAT64 {
+    let w = d.read_u64_bits()?
+    return Ok(Float.from_bits(w))
+  }
+  let (is_unsigned, bits) = d.read_int_bits(c, "decoding float64")?
+  if is_unsigned {
+    Ok(Float(UInt64.from_bits(bits)))
+  } else {
+    Ok(Float(bits))
+  }
+}
+
+fn (var d: Decoder) bytes_len_with_code(c: UInt8, ctx: Str) -> Int ! DecodeError {
+  if c == NIL {
+    return Ok(-1)
+  }
+  if is_fixed_str(c) {
+    return Ok(Int(c & FIX_STR_MASK))
+  }
+  match c {
+    c if c == STR8 || c == BIN8 => {
+      let b = d.read_u8()?
+      Ok(Int(b))
+    }
+    c if c == STR16 || c == BIN16 => d.read_u16()
+    c if c == STR32 || c == BIN32 => d.read_u32()
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: ctx))
+  }
+}
+
+/// Decodes the length of a string or binary field (`-1` for `nil`).
+pub fn (var d: Decoder) decode_bytes_len() -> Int ! DecodeError {
+  let c = d.read_code()?
+  d.bytes_len_with_code(c, "decoding bytes length")
+}
+
+fn (var d: Decoder) read_str_with_code(c: UInt8) -> Str ! DecodeError {
+  let n = d.bytes_len_with_code(c, "decoding string")?
+  if n <= 0 {
+    return Ok("")
+  }
+  d.need(n)?
+  let chunk = d.data[d.offset..d.offset + n]
+  if d.strict_utf8 {
+    let s = chunk.to_str().or_err(DecodeError.InvalidUtf8)?
+    d.offset += n
+    return Ok(s.clone())
+  }
+  let s = chunk.to_str_lossy()
+  d.offset += n
+  Ok(s.clone())
+}
+
+/// Decodes a UTF-8 string (`fixstr`, `str8/16/32`, `bin8/16/32`, or `nil` -> `""`).
+pub fn (var d: Decoder) decode_str() -> Str ! DecodeError {
+  let c = d.read_code()?
+  d.read_str_with_code(c)
+}
+
+fn (var d: Decoder) read_bytes_with_code(c: UInt8) -> Bytes ! DecodeError {
+  let n = d.bytes_len_with_code(c, "decoding bytes")?
+  if n <= 0 {
+    return Ok(b"")
+  }
+  d.need(n)?
+  let out = d.data[d.offset..d.offset + n].clone()
+  d.offset += n
+  Ok(out)
+}
+
+/// Decodes a binary byte slice (`bin8/16/32`, `str*`, or `nil` -> `b""`).
+pub fn (var d: Decoder) decode_bytes() -> Bytes ! DecodeError {
+  let c = d.read_code()?
+  d.read_bytes_with_code(c)
+}
+
+fn (var d: Decoder) array_len_with_code(c: UInt8) -> Int ! DecodeError {
+  if c == NIL {
+    return Ok(-1)
+  }
+  if is_fixed_array(c) {
+    return Ok(Int(c & FIX_ARRAY_MASK))
+  }
+  match c {
+    c if c == ARRAY16 => d.read_u16()
+    c if c == ARRAY32 => d.read_u32()
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: "decoding array length"))
+  }
+}
+
+/// Decodes an array header and returns its element count (`-1` for `nil`).
+pub fn (var d: Decoder) decode_array_len() -> Int ! DecodeError {
+  let c = d.read_code()?
+  d.array_len_with_code(c)
+}
+
+fn (var d: Decoder) map_len_with_code(c: UInt8) -> Int ! DecodeError {
+  if c == NIL {
+    return Ok(-1)
+  }
+  if is_fixed_map(c) {
+    return Ok(Int(c & FIX_MAP_MASK))
+  }
+  match c {
+    c if c == MAP16 => d.read_u16()
+    c if c == MAP32 => d.read_u32()
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: "decoding map length"))
+  }
+}
+
+/// Decodes a map header and returns its pair count (`-1` for `nil`).
+pub fn (var d: Decoder) decode_map_len() -> Int ! DecodeError {
+  let c = d.read_code()?
+  d.map_len_with_code(c)
+}
+
+fn (var d: Decoder) parse_ext_len(c: UInt8) -> Int ! DecodeError {
+  match c {
+    c if c == FIX_EXT1 => Ok(1)
+    c if c == FIX_EXT2 => Ok(2)
+    c if c == FIX_EXT4 => Ok(4)
+    c if c == FIX_EXT8 => Ok(8)
+    c if c == FIX_EXT16 => Ok(16)
+    c if c == EXT8 => {
+      let b = d.read_u8()?
+      Ok(Int(b))
+    }
+    c if c == EXT16 => d.read_u16()
+    c if c == EXT32 => d.read_u32()
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: "decoding ext length"))
+  }
+}
+
+fn (var d: Decoder) ext_header_with_code(c: UInt8) -> (Int8, Int) ! DecodeError {
+  let ext_len = d.parse_ext_len(c)?
+  let tag_b = d.read_u8()?
+  Ok((Int8.wrapping_from(Int(tag_b)), ext_len))
+}
+
+/// Decodes a MessagePack extension header returning `(tag, payload_len)`.
+pub fn (var d: Decoder) decode_ext_header() -> (Int8, Int) ! DecodeError {
+  let c = d.read_code()?
+  d.ext_header_with_code(c)
+}
+
+/// Decodes a MessagePack extension value returning `(tag, payload_bytes)`.
+pub fn (var d: Decoder) decode_ext() -> (Int8, Bytes) ! DecodeError {
+  let (tag, ext_len) = d.decode_ext_header()?
+  d.need(ext_len)?
+  let data = d.data[d.offset..d.offset + ext_len].clone()
+  d.offset += ext_len
+  Ok((tag, data))
+}
+
+fn (var d: Decoder) decode_timestamp_body(ext_len: Int) -> (Int64, Int32) ! DecodeError {
+  if ext_len != 4 && ext_len != 8 && ext_len != 12 {
+    return Err(DecodeError.InvalidExtLen(len: ext_len))
+  }
+  d.need(ext_len)?
+  if ext_len == 4 {
+    let sec = binary.get_u32_be(d.data, d.offset)
+    d.offset += 4
+    return Ok((Int64(sec), Int32(0)))
+  }
+  if ext_len == 8 {
+    let raw_u64 = binary.get_u64_be(d.data, d.offset)
+    d.offset += 8
+    let nsec = raw_u64.shr_logical(34)
+    let sec = raw_u64 & 17179869183
+    if nsec > 999999999 {
+      return Err(DecodeError.InvalidTimestamp(msg: "nanoseconds ${nsec} out of range 0..999999999"))
+    }
+    return Ok((Int64(sec), Int32(nsec)))
+  }
+  let nsec = binary.get_u32_be(d.data, d.offset)
+  let sec = binary.get_u64_be(d.data, d.offset + 4)
+  d.offset += 12
+  if nsec > 999999999 {
+    return Err(DecodeError.InvalidTimestamp(msg: "nanoseconds ${nsec} out of range 0..999999999"))
+  }
+  Ok((Int64(sec), Int32(nsec)))
+}
+
+/// Decodes a MessagePack Timestamp extension (type -1) returning `(sec, nsec)`.
+pub fn (var d: Decoder) decode_timestamp() -> (Int64, Int32) ! DecodeError {
+  let (tag, ext_len) = d.decode_ext_header()?
+  if tag != TIME_EXT_ID && tag != Int8(13) {
+    return Err(DecodeError.InvalidTimestamp(msg: "invalid time ext id=${tag}"))
+  }
+  d.decode_timestamp_body(ext_len)
+}
+
+/// Decodes a MessagePack Timestamp extension, legacy `[sec, nsec]` array, or RFC3339 string into `Time`.
+pub fn (var d: Decoder) decode_time() -> Time ! DecodeError {
+  let c = d.read_code()?
+  if c == (FIX_ARRAY_LOW | UInt8(2)) {
+    let sec = d.decode_int64()?
+    let nsec = d.decode_int64()?
+    return secs_nanos_to_time(sec, nsec).or_err(DecodeError.InvalidTimestamp(msg: "timestamp out of Time range"))
+  }
+  if is_str(c) {
+    let s = d.read_str_with_code(c)?
+    return Time.parse_rfc3339(s).or_err(DecodeError.InvalidTimestamp(msg: "invalid RFC3339 time ${s.quote()}"))
+  }
+  let (tag, ext_len) = d.ext_header_with_code(c)?
+  if tag != TIME_EXT_ID && tag != Int8(13) {
+    return Err(DecodeError.InvalidTimestamp(msg: "invalid time ext id=${tag}"))
+  }
+  let (sec, nsec) = d.decode_timestamp_body(ext_len)?
+  secs_nanos_to_time(sec, Int64(nsec)).or_err(DecodeError.InvalidTimestamp(msg: "timestamp out of Time range"))
+}
+
+fn (var d: Decoder) skip_at(depth: Int) -> () ! DecodeError {
+  let c = d.read_code()?
+  if is_fixed_num(c) || c == NIL || c == FALSE || c == TRUE {
+    return Ok(())
+  }
+  if is_fixed_str(c) || is_str(c) || is_bin(c) {
+    let n = d.bytes_len_with_code(c, "skipping bytes")?
+    return d.skip_n(n)
+  }
+  if is_array(c) {
+    if depth + 1 > d.max_depth {
+      return Err(DecodeError.LimitExceeded(msg: "max decode depth ${d.max_depth} exceeded"))
+    }
+    let n = d.array_len_with_code(c)?
+    if n < 0 || d.remaining() < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    for _ in 0..n {
+      d.skip_at(depth + 1)?
+    }
+    return Ok(())
+  }
+  if is_map(c) {
+    if depth + 1 > d.max_depth {
+      return Err(DecodeError.LimitExceeded(msg: "max decode depth ${d.max_depth} exceeded"))
+    }
+    let n = d.map_len_with_code(c)?
+    if n < 0 || d.remaining() / 2 < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    for _ in 0..n {
+      d.skip_at(depth + 1)?
+      d.skip_at(depth + 1)?
+    }
+    return Ok(())
+  }
+  if is_ext(c) {
+    let (_, ext_len) = d.ext_header_with_code(c)?
+    return d.skip_n(ext_len)
+  }
+  match c {
+    c if c == UINT8 || c == INT8 => d.skip_n(1)
+    c if c == UINT16 || c == INT16 => d.skip_n(2)
+    c if c == UINT32 || c == INT32 || c == FLOAT32 => d.skip_n(4)
+    c if c == UINT64 || c == INT64 || c == FLOAT64 => d.skip_n(8)
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: "skipping value"))
+  }
+}
+
+/// Skips over the next complete MessagePack value without allocating a `MsgValue` tree.
+pub fn (var d: Decoder) skip() -> () ! DecodeError {
+  d.skip_at(0)
+}
+
+/// Skips the next complete MessagePack value and returns its exact wire bytes.
+pub fn (var d: Decoder) decode_raw() -> Bytes ! DecodeError {
+  let start = d.offset
+  d.skip_at(0)?
+  Ok(d.data[start..d.offset].clone())
+}
+
+fn (var d: Decoder) decode_value_at(depth: Int) -> MsgValue ! DecodeError {
+  let c = d.read_code()?
+  if is_fixed_num(c) {
+    return Ok(MsgValue.Int(n: Int64(decode_fix_num(c))))
+  }
+  if is_str(c) {
+    return Ok(MsgValue.Str(s: d.read_str_with_code(c)?))
+  }
+  if is_bin(c) {
+    return Ok(MsgValue.Bin(b: d.read_bytes_with_code(c)?))
+  }
+  if is_array(c) {
+    if depth + 1 > d.max_depth {
+      return Err(DecodeError.LimitExceeded(msg: "max decode depth ${d.max_depth} exceeded"))
+    }
+    let n = d.array_len_with_code(c)?
+    if n < 0 || d.remaining() < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    var items = List[MsgValue].with_capacity(n.min(d.alloc_limit))
+    for _ in 0..n {
+      items.push(d.decode_value_at(depth + 1)?)
+    }
+    return Ok(MsgValue.Array(items: items))
+  }
+  if is_map(c) {
+    if depth + 1 > d.max_depth {
+      return Err(DecodeError.LimitExceeded(msg: "max decode depth ${d.max_depth} exceeded"))
+    }
+    let n = d.map_len_with_code(c)?
+    if n < 0 || d.remaining() / 2 < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    var entries = List[(MsgValue, MsgValue)].with_capacity(n.min(d.alloc_limit))
+    for _ in 0..n {
+      let k = d.decode_value_at(depth + 1)?
+      let v = d.decode_value_at(depth + 1)?
+      entries.push((k, v))
+    }
+    return Ok(MsgValue.Map(entries: entries))
+  }
+  if is_ext(c) {
+    let (tag, ext_len) = d.ext_header_with_code(c)?
+    d.need(ext_len)?
+    if tag == TIME_EXT_ID {
+      let (sec, nsec) = d.decode_timestamp_body(ext_len)?
+      return Ok(MsgValue.Timestamp(sec: sec, nsec: nsec))
+    }
+    let payload = d.data[d.offset..d.offset + ext_len].clone()
+    d.offset += ext_len
+    return Ok(MsgValue.Ext(tag: tag, data: payload))
+  }
+  match c {
+    c if c == NIL => Ok(MsgValue.Nil)
+    c if c == FALSE => Ok(MsgValue.Bool(b: false))
+    c if c == TRUE => Ok(MsgValue.Bool(b: true))
+    c if c == FLOAT32 => {
+      let w = d.read_u32()?
+      Ok(MsgValue.Float32(f: Float32.from_bits(UInt32.wrapping_from(w))))
+    }
+    c if c == FLOAT64 => {
+      let w = d.read_u64_bits()?
+      Ok(MsgValue.Float64(f: Float.from_bits(w)))
+    }
+    c if c == UINT8 => {
+      let b = d.read_u8()?
+      Ok(MsgValue.UInt(n: UInt64(b)))
+    }
+    c if c == UINT16 => {
+      let v = d.read_u16()?
+      Ok(MsgValue.UInt(n: UInt64(v)))
+    }
+    c if c == UINT32 => {
+      let v = d.read_u32()?
+      Ok(MsgValue.UInt(n: UInt64(v)))
+    }
+    c if c == UINT64 => {
+      let v = d.read_u64_bits()?
+      Ok(MsgValue.UInt(n: UInt64.from_bits(v)))
+    }
+    c if c == INT8 => {
+      let b = d.read_u8()?
+      Ok(MsgValue.Int(n: Int64(Int8.wrapping_from(Int(b)))))
+    }
+    c if c == INT16 => {
+      let v = d.read_i16()?
+      Ok(MsgValue.Int(n: Int64(v)))
+    }
+    c if c == INT32 => {
+      let v = d.read_i32()?
+      Ok(MsgValue.Int(n: Int64(v)))
+    }
+    c if c == INT64 => {
+      let v = d.read_u64_bits()?
+      Ok(MsgValue.Int(n: Int64(v)))
+    }
+    _ => Err(DecodeError.InvalidCode(code: c, ctx: "decoding value"))
+  }
+}
+
+/// Decodes the next complete MessagePack value as a dynamic `MsgValue`.
+pub fn (var d: Decoder) decode_value() -> MsgValue ! DecodeError {
+  d.decode_value_at(0)
+}
+
+fn code_kind_name(c: UInt8) -> Str {
+  if is_fixed_num(c) || c == INT8 || c == INT16 || c == INT32 || c == INT64 {
+    return "int"
+  }
+  if c == UINT8 || c == UINT16 || c == UINT32 || c == UINT64 {
+    return "uint"
+  }
+  if is_str(c) {
+    return "str"
+  }
+  if is_bin(c) {
+    return "bin"
+  }
+  if is_array(c) {
+    return "array"
+  }
+  if is_map(c) {
+    return "map"
+  }
+  if is_ext(c) {
+    return "ext"
+  }
+  match c {
+    c if c == NIL => "nil"
+    c if c == FALSE || c == TRUE => "bool"
+    c if c == FLOAT32 => "float32"
+    c if c == FLOAT64 => "float64"
+    _ => "invalid(0x${Int(c):02x})"
+  }
+}
+
+fn (var d: Decoder) skip_next(count: Int, depth: Int) -> () ! DecodeError {
+  for _ in 0..count {
+    d.skip_at(depth)?
+  }
+  Ok(())
+}
+
+fn (var d: Decoder) query_step(segs: List[Str], idx: Int, depth: Int, skip_tail: Bool, var out: List[MsgValue]) -> () ! DecodeError {
+  if idx == segs.len() {
+    out.push(d.decode_value_at(depth)?)
+    return Ok(())
+  }
+  if depth + 1 > d.max_depth {
+    return Err(DecodeError.LimitExceeded(msg: "max decode depth ${d.max_depth} exceeded"))
+  }
+  let code = d.peek_code()?
+  let seg = segs[idx]
+  if is_map(code) {
+    let n = d.decode_map_len()?
+    if n < 0 || d.remaining() / 2 < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    for i in 0..n {
+      let kc = d.peek_code()?
+      var matched = false
+      if is_str(kc) {
+        let key = d.decode_str()?
+        if key == seg {
+          matched = true
+        }
+      } else {
+        d.skip_at(depth + 1)?
+      }
+      if matched {
+        d.query_step(segs, idx + 1, depth + 1, skip_tail, out)?
+        if skip_tail {
+          d.skip_next((n - i - 1) * 2, depth + 1)?
+        }
+        return Ok(())
+      }
+      d.skip_at(depth + 1)?
+    }
+    return Ok(())
+  }
+  if is_array(code) {
+    let n = d.decode_array_len()?
+    if n < 0 || d.remaining() < n {
+      return Err(DecodeError.UnexpectedEof)
+    }
+    if seg == "*" {
+      for _ in 0..n {
+        d.query_step(segs, idx + 1, depth + 1, true, out)?
+      }
+      return Ok(())
+    }
+    let target = Int.parse(seg).or_err(DecodeError.InvalidQuery(msg: "invalid array index ${seg.quote()}"))?
+    if target < 0 {
+      return Err(DecodeError.InvalidQuery(msg: "negative array index ${seg.quote()}"))
+    }
+    for i in 0..n {
+      if i == target {
+        d.query_step(segs, idx + 1, depth + 1, skip_tail, out)?
+        if skip_tail {
+          d.skip_next(n - i - 1, depth + 1)?
+        }
+        return Ok(())
+      }
+      d.skip_at(depth + 1)?
+    }
+    return Ok(())
+  }
+  Err(DecodeError.TypeMismatch(expected: "map or array", got: code_kind_name(code)))
+}
+
+/// Evaluates a dot-separated query `path` (supporting array indices and `*` wildcards)
+/// directly against the MessagePack stream without materializing skipped subtrees.
+pub fn (var d: Decoder) query(path: Str) -> List[MsgValue] ! DecodeError {
+  if path == "" {
+    return Err(DecodeError.InvalidQuery(msg: "empty query path"))
+  }
+  let segs = path.split(".")
+  for s in segs {
+    if s == "" {
+      return Err(DecodeError.InvalidQuery(msg: "empty segment in query path ${path.quote()}"))
+    }
+  }
+  var out: List[MsgValue] = []
+  d.query_step(segs, 0, 0, true, out)?
+  Ok(out)
+}
+
+/// Unmarshals a single complete MessagePack value from `data`, failing on trailing bytes.
+pub fn unmarshal(data: Bytes) -> MsgValue ! DecodeError {
+  var d = new_decoder(data)
+  let v = d.decode_value()?
+  if d.remaining() != 0 {
+    return Err(DecodeError.TrailingData(pos: d.pos()))
+  }
+  Ok(v)
+}
+
+/// Unmarshals the first MessagePack value from `data` and returns `(value, bytes_consumed)`.
+pub fn unmarshal_prefix(data: Bytes) -> (MsgValue, Int) ! DecodeError {
+  var d = new_decoder(data)
+  let v = d.decode_value()?
+  Ok((v, d.pos()))
+}
+
+/// Queries `data` with dot-separated `path`, ensuring the entire MessagePack message is valid.
+pub fn query(data: Bytes, path: Str) -> List[MsgValue] ! DecodeError {
+  var d = new_decoder(data)
+  let res = d.query(path)?
+  if d.remaining() != 0 {
+    return Err(DecodeError.TrailingData(pos: d.pos()))
+  }
+  Ok(res)
+}
+
+/// Decodes one complete MessagePack value from `buf`, consuming its bytes only on success.
+/// On `UnexpectedEof` (incomplete frame), `buf` is left untouched so more chunks can be written.
+pub fn decode_from_buffer(var buf: ByteBuffer, max_depth: Int = 128, strict_utf8: Bool = true) -> MsgValue ! DecodeError {
+  let avail = buf.peek(buf.len())
+  var d = new_decoder(avail, max_depth: max_depth, strict_utf8: strict_utf8)
+  let v = d.decode_value()?
+  buf.discard(d.pos())
+  Ok(v)
+}
+
+/// Attempts to decode one complete MessagePack value from `buf`.
+/// Returns `Ok(None)` when `buf` holds fewer bytes than a complete message without consuming bytes.
+pub fn try_decode_from_buffer(var buf: ByteBuffer, max_depth: Int = 128, strict_utf8: Bool = true) -> MsgValue? ! DecodeError {
+  if buf.len() == 0 {
+    return Ok(None)
+  }
+  let avail = buf.peek(buf.len())
+  var d = new_decoder(avail, max_depth: max_depth, strict_utf8: strict_utf8)
+  match d.decode_value() {
+    Ok(v) => {
+      buf.discard(d.pos())
+      Ok(Some(v))
+    }
+    Err(DecodeError.UnexpectedEof) => Ok(None)
+    Err(e) => Err(e)
+  }
+}

@@ -1,0 +1,99 @@
+// Error types for INI parsing, querying, and serialization.
+
+/// Specific syntax failure encountered while lexing/parsing INI input.
+pub enum ParseErrKind {
+  /// A non-empty, non-section, non-comment line lacked a key-value delimiter.
+  DelimiterNotFound(line: Str)
+  /// A line began with a key-value delimiter (empty key name).
+  EmptyKeyName(line: Str)
+  /// A `[section` header lacked its closing `]`.
+  UnclosedSection(line: Str)
+  /// A quoted key name was missing its closing quote.
+  MissingClosingKeyQuote(line: Str)
+  /// A multiline/quoted key value reached EOF without its closing quote.
+  MissingClosingValueQuote(from: Str, to: Str)
+} derive Eq, Hash
+
+/// Formats the underlying parse failure message.
+pub fn (k: ParseErrKind) display() -> Str {
+  match k {
+    DelimiterNotFound(line) => "key-value delimiter not found: ${line}"
+    EmptyKeyName(line) => "empty key name: ${line}"
+    UnclosedSection(line) => "unclosed section: ${line}"
+    MissingClosingKeyQuote(line) => "missing closing key quote: ${line}"
+    MissingClosingValueQuote(from, to) => "missing closing key quote from ${from.quote()} to ${to.quote()}"
+  }
+}
+
+/// Errors returned by INI loading, reading, mutation, and writing operations.
+pub enum IniErr {
+  /// Syntax error at 1-based `line` and rune `column`.
+  Parse(line: Int, column: Int, kind: ParseErrKind)
+  /// Attempted to create a section with an empty name.
+  EmptySectionName
+  /// Attempted to create a key with an empty name.
+  EmptyKeyNameCreate
+  /// Requested section does not exist.
+  SectionNotFound(name: Str)
+  /// Requested non-unique section index does not exist.
+  SectionIndexOutOfRange(name: Str, index: Int)
+  /// Requested key does not exist in section or parent sections.
+  KeyNotFound(section: Str, key: Str)
+  /// Negative index passed to `delete_section_with_index`.
+  NegativeDeleteIndex(index: Int)
+  /// Non-zero index passed to `delete_section_with_index` when non-unique sections are disabled.
+  NonZeroDeleteIndexRequiresNonUnique
+  /// Shadow value added when `allow_shadows` is false.
+  ShadowNotAllowed
+  /// Shadow value added to an auto-increment or boolean key.
+  ShadowOnAutoOrBool
+  /// Nested value added when `allow_nested_values` is false.
+  NestedNotAllowed
+  /// Nested value added to an auto-increment or boolean key.
+  NestedOnAutoOrBool
+  /// Value could not be parsed as `Bool`.
+  InvalidBool(raw: Str)
+  /// Value could not be parsed as signed integer.
+  InvalidInt(raw: Str)
+  /// Value could not be parsed as unsigned integer.
+  InvalidUint(raw: Str)
+  /// Value could not be parsed as `Float`.
+  InvalidFloat(raw: Str)
+  /// Value could not be parsed as `Duration`.
+  InvalidDuration(from DurationErr)
+  /// Value could not be parsed as `Time`.
+  InvalidTime(msg: Str)
+  /// Parsed integer overflowed target bit width.
+  Overflow(raw: Str, ty: Str)
+  /// Writing INI output failed round-trip or structural validation.
+  WriteErr(msg: Str)
+  /// Filesystem I/O failure.
+  Fs(from FsErr)
+} derive Eq, Hash
+
+/// Formats an `IniErr` into a human-readable error message.
+pub fn (e: IniErr) display() -> Str {
+  match e {
+    Parse(line, column, kind) => "line ${line}, column ${column}: ${kind}"
+    EmptySectionName => "empty section name"
+    EmptyKeyNameCreate => "error creating new key: empty key name"
+    SectionNotFound(name) => "section ${name.quote()} does not exist"
+    SectionIndexOutOfRange(name, index) => "section ${name.quote()} has no index ${index}"
+    KeyNotFound(section, key) => "error when getting key of section ${section.quote()}: key ${key.quote()} not exists"
+    NegativeDeleteIndex(index) => "delete section with negative index ${index}"
+    NonZeroDeleteIndexRequiresNonUnique => "delete section with non-zero index is only allowed when non-unique sections is enabled"
+    ShadowNotAllowed => "shadow key is not allowed"
+    ShadowOnAutoOrBool => "cannot add shadow to auto-increment or boolean key"
+    NestedNotAllowed => "nested value is not allowed"
+    NestedOnAutoOrBool => "cannot add nested value to auto-increment or boolean key"
+    InvalidBool(raw) => "parsing \"${raw}\": invalid syntax"
+    InvalidInt(raw) => "parsing integer ${raw.quote()}: invalid syntax"
+    InvalidUint(raw) => "parsing unsigned integer ${raw.quote()}: invalid syntax"
+    InvalidFloat(raw) => "parsing float ${raw.quote()}: invalid syntax"
+    InvalidDuration(d) => "${d}"
+    InvalidTime(msg) => msg
+    Overflow(raw, ty) => "value ${raw.quote()} overflows ${ty}"
+    WriteErr(msg) => msg
+    Fs(f) => "${f}"
+  }
+}

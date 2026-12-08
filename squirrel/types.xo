@@ -1,0 +1,209 @@
+// Core value types, error types, and Sqlizer interfaces for squirrel.
+use std/sql
+
+/// Errors returned while building or validating SQL queries.
+pub enum BuilderErr {
+  EmptyColumns
+  MissingTable(stmt: Str)
+  MissingValues
+  MissingSetClauses
+  MissingWhenClauses
+  InvalidOpValue(msg: Str)
+  InvalidPart(msg: Str)
+  RunnerErr(msg: Str)
+} derive Eq, Hash
+
+/// Human-readable description of a query builder error.
+pub fn (e: BuilderErr) display() -> Str {
+  match e {
+    EmptyColumns => "select statements must have at least one result column"
+    MissingTable(stmt) => {
+      if stmt == "delete" {
+        "delete statements must specify a From table"
+      } else {
+        "${stmt} statements must specify a table"
+      }
+    }
+    MissingValues => "insert statements must have at least one set of values or select clause"
+    MissingSetClauses => "update statements must have at least one Set clause"
+    MissingWhenClauses => "case expression must contain at least one WHEN clause"
+    InvalidOpValue(msg) => msg
+    InvalidPart(msg) => msg
+    RunnerErr(msg) => msg
+  }
+}
+
+/// Interface implemented by any type that can render itself into SQL and bind arguments.
+pub interface Sqlizer {
+  /// Returns the generated SQL string and its bound argument list.
+  fn to_sql(self) -> (Str, List[SqlVal]) ! BuilderErr
+}
+
+/// Interface for nested builders that can emit SQL with unfinalized `?` placeholders
+/// so the outermost query builder numbers all placeholders sequentially.
+pub interface RawSqlizer {
+  /// Returns the raw SQL string (retaining `?` placeholders) and bound arguments.
+  fn to_sql_raw(self) -> (Str, List[SqlVal]) ! BuilderErr
+}
+
+/// Type-safe representation of SQL parameter values, lists, NULLs, and embedded
+/// SQL expressions (`Sql` / `Subquery`), replacing Go's untyped `interface{}`.
+pub enum SqlVal {
+  Null
+  Bool(v: Bool)
+  Int(v: Int)
+  Float(v: Float)
+  Str(v: Str)
+  Bytes(v: Bytes)
+  Time(v: Time)
+  Duration(v: Duration)
+  List(items: List[SqlVal])
+  Sql(expr: Sqlizer)
+  Subquery(expr: Sqlizer)
+} derive Eq, Hash
+
+/// Formats a `SqlVal` for debugging output (matching Go's `%v` representation).
+pub fn (v: SqlVal) display() -> Str {
+  match v {
+    Null => "NULL"
+    Bool(b) => "${b}"
+    Int(n) => "${n}"
+    Float(f) => "${f}"
+    Str(s) => s
+    Bytes(b) => b.to_str_lossy()
+    Time(t) => t.format_rfc3339()
+    Duration(d) => "${d}"
+    List(items) => "[${items.map(fn(x) { x.display() }).join(", ")}]"
+    Sql(e) => {
+      match e.to_sql() {
+        Ok((s, _)) => s
+        Err(err) => err.display()
+      }
+    }
+    Subquery(e) => {
+      match e.to_sql() {
+        Ok((s, _)) => "(${s})"
+        Err(err) => err.display()
+      }
+    }
+  }
+}
+
+/// Converts a `SqlVal` into `std/sql`'s `SqlValue` for execution on a `sql.Db`.
+pub fn (v: SqlVal) to_sql_value() -> sql.SqlValue {
+  match v {
+    Null => sql.null()
+    Bool(b) => sql.bool(b)
+    Int(n) => sql.int(n)
+    Float(f) => sql.float(f)
+    Str(s) => sql.str(s)
+    Bytes(b) => sql.bytes(b)
+    Time(t) => sql.time(t)
+    Duration(d) => sql.int(d.nanos())
+    List(items) => sql.array(items.map(fn(x) { x.to_sql_value() }))
+    Sql(_) => sql.null()
+    Subquery(_) => sql.null()
+  }
+}
+
+/// Converts a list of `SqlVal` arguments to `List[sql.SqlValue]`.
+pub fn to_sql_values(args: List[SqlVal]) -> List[sql.SqlValue] {
+  args.map(fn(v) { v.to_sql_value() })
+}
+
+/// Creates a `SqlVal.Null`.
+pub fn sql_null() -> SqlVal {
+  SqlVal.Null
+}
+
+/// Creates a `SqlVal.Bool`.
+pub fn sql_bool(v: Bool) -> SqlVal {
+  SqlVal.Bool(v)
+}
+
+/// Creates a `SqlVal.Int`.
+pub fn sql_int(v: Int) -> SqlVal {
+  SqlVal.Int(v)
+}
+
+/// Creates a `SqlVal.Float`.
+pub fn sql_float(v: Float) -> SqlVal {
+  SqlVal.Float(v)
+}
+
+/// Creates a `SqlVal.Str`.
+pub fn sql_str(v: Str) -> SqlVal {
+  SqlVal.Str(v)
+}
+
+/// Creates a `SqlVal.Bytes`.
+pub fn sql_bytes(v: Bytes) -> SqlVal {
+  SqlVal.Bytes(v)
+}
+
+/// Creates a `SqlVal.Time`.
+pub fn sql_time(v: Time) -> SqlVal {
+  SqlVal.Time(v)
+}
+
+/// Creates a `SqlVal.Duration`.
+pub fn sql_duration(v: Duration) -> SqlVal {
+  SqlVal.Duration(v)
+}
+
+/// Creates a `SqlVal.List` from a list of `SqlVal`.
+pub fn sql_list(items: List[SqlVal]) -> SqlVal {
+  SqlVal.List(items)
+}
+
+/// Creates a `SqlVal.List` from a `List[Int]`.
+pub fn sql_ints(items: List[Int]) -> SqlVal {
+  SqlVal.List(items.map(fn(n) { SqlVal.Int(n) }))
+}
+
+/// Creates a `SqlVal.List` from a `List[Str]`.
+pub fn sql_strs(items: List[Str]) -> SqlVal {
+  SqlVal.List(items.map(fn(s) { SqlVal.Str(s) }))
+}
+
+/// Creates a `SqlVal` from an `Int?` (`Null` when `None`).
+pub fn sql_opt_int(v: Int?) -> SqlVal {
+  match v {
+    Some(n) => SqlVal.Int(n)
+    None => SqlVal.Null
+  }
+}
+
+/// Creates a `SqlVal` from a `Str?` (`Null` when `None`).
+pub fn sql_opt_str(v: Str?) -> SqlVal {
+  match v {
+    Some(s) => SqlVal.Str(s)
+    None => SqlVal.Null
+  }
+}
+
+/// Creates a `SqlVal` from a `Float?` (`Null` when `None`).
+pub fn sql_opt_float(v: Float?) -> SqlVal {
+  match v {
+    Some(f) => SqlVal.Float(f)
+    None => SqlVal.Null
+  }
+}
+
+/// Creates a `SqlVal` from a `Bool?` (`Null` when `None`).
+pub fn sql_opt_bool(v: Bool?) -> SqlVal {
+  match v {
+    Some(b) => SqlVal.Bool(b)
+    None => SqlVal.Null
+  }
+}
+
+/// Wraps a `Sqlizer` inside a `SqlVal.Sql` for use in `Expr`, `Values`, `Set`, or `SetMap`.
+pub fn sql_expr(e: Sqlizer) -> SqlVal {
+  SqlVal.Sql(e)
+}
+
+/// Wraps a `Sqlizer` subquery inside `SqlVal.Subquery` (parenthesized in `SET`).
+pub fn sql_subquery(e: Sqlizer) -> SqlVal {
+  SqlVal.Subquery(e)
+}

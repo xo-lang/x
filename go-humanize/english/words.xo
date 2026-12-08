@@ -1,0 +1,110 @@
+// English pluralization and word-series formatting utilities.
+
+const SPECIAL_PLURALS: Map[Str, Str] = {
+  "index": "indices",
+  "matrix": "matrices",
+  "vertex": "vertices",
+}
+
+const SIBILANT_ENDINGS: List[Str] = ["s", "sh", "tch", "x"]
+
+fn is_ascii_vowel(b: UInt8) -> Bool {
+  b == 'A' || b == 'E' || b == 'I' || b == 'O' || b == 'U' ||
+    b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u'
+}
+
+/// Formats an integer with base-10 thousand-separator commas for `plural`.
+fn comma_int(v_in: Int) -> Str {
+  if v_in >= 0 && v_in < 10 {
+    return "${v_in}"
+  }
+  if v_in == Int.min {
+    return "-9,223,372,036,854,775,808"
+  }
+  var count = 0
+  var n = v_in
+  while n != 0 {
+    n = n / 10
+    count += 1
+  }
+  count += (count - 1) / 3
+  var v = v_in
+  if v < 0 {
+    v = -v
+    count += 1
+  }
+  var out = List[UInt8].filled(count, 0)
+  var j = count - 1
+  var group = 0
+  while v > 9 {
+    out[j] = UInt8(v % 10 + 48)
+    v = v / 10
+    j -= 1
+    if group == 2 {
+      group = 0
+      out[j] = ','
+      j -= 1
+    } else {
+      group += 1
+    }
+  }
+  out[j] = UInt8(v + 48)
+  if j == 1 {
+    out[0] = '-'
+  }
+  Bytes.from_list(out).to_str_lossy()
+}
+
+/// Builds the plural form of an English word when `quantity != 1`.
+///
+/// Uses regular English pluralization rules if `plural` is empty.
+pub fn plural_word(quantity: Int, singular: Str, plural: Str = "") -> Str {
+  if quantity == 1 {
+    return singular
+  }
+  if !plural.is_empty() {
+    return plural
+  }
+  if let Some(sp) = SPECIAL_PLURALS.get(singular) {
+    return sp
+  }
+
+  for ending in SIBILANT_ENDINGS {
+    if singular.ends_with(ending) {
+      return "${singular}es"
+    }
+  }
+  let bs = singular.bytes()
+  let l = bs.len()
+  if l >= 2 && bs[l - 1] == 'o' && !is_ascii_vowel(bs[l - 2]) {
+    return "${singular}es"
+  }
+  if l >= 2 && bs[l - 1] == 'y' && !is_ascii_vowel(bs[l - 2]) {
+    return "${singular[0..l - 1]}ies"
+  }
+  "${singular}s"
+}
+
+/// Formats `quantity` (comma-separated) followed by the appropriately pluralized word.
+pub fn plural(quantity: Int, singular: Str, plural: Str = "") -> Str {
+  "${comma_int(quantity)} ${plural_word(quantity, singular, plural)}"
+}
+
+/// Formats a list of words into an English series without an Oxford comma.
+pub fn word_series(words: List[Str], conjunction: Str) -> Str {
+  match words.len() {
+    0 => ""
+    1 => words[0]
+    _ => "${words[0..words.len() - 1].join(", ")} ${conjunction} ${words[words.len() - 1]}"
+  }
+}
+
+/// Formats a list of words into an English series using an Oxford comma for 3+ items.
+pub fn oxford_word_series(words: List[Str], conjunction: Str) -> Str {
+  match words.len() {
+    0 => ""
+    1 => words[0]
+    2 => words.join(" ${conjunction} ")
+    _ => "${words[0..words.len() - 1].join(", ")}, ${conjunction} ${words[words.len() - 1]}"
+  }
+}

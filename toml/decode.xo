@@ -1,0 +1,191 @@
+// TOML 1.0 decoding APIs, file decoding, and typed std/json integration.
+
+use std/json
+
+/// Decodes a TOML 1.0 string into `(TomlValue.Table, MetaData)`.
+pub fn decode(data: Str, max_depth: Int = 128) -> (TomlValue, MetaData) ! TomlErr {
+  let (val, md) = parse_toml(data, max_depth: max_depth)?
+  (val, md)
+}
+
+/// Decodes raw TOML 1.0 bytes (handling UTF-8/UTF-16 BOMs and invalid UTF-8
+/// sequences) into `(TomlValue.Table, MetaData)`.
+pub fn decode_bytes(data: Bytes, max_depth: Int = 128) -> (TomlValue, MetaData) ! TomlErr {
+  let (val, md) = parse_toml_bytes(data, max_depth: max_depth)?
+  (val, md)
+}
+
+/// Reads a TOML file via `fs` and decodes it into `(TomlValue.Table, MetaData)`.
+pub fn decode_file(fs: Fs, path: Str, max_depth: Int = 128) -> (TomlValue, MetaData) ! TomlErr
+  uses fs.read
+{
+  let bytes = fs.read(path)?
+  decode_bytes(bytes, max_depth: max_depth)
+}
+
+/// Decodes a TOML 1.0 string directly into a typed Xo `Json` value `T`,
+/// returning `(T, MetaData)` with `decoded` keys marked.
+pub fn decode_as[T: Json](data: Str, max_depth: Int = 128) -> (T, MetaData) ! TomlErr {
+  var (val, md) = decode(data, max_depth: max_depth)?
+  let out = decode_value_as[T](md, val)?
+  (out, md)
+}
+
+/// Decodes raw TOML 1.0 bytes directly into a typed Xo `Json` value `T`.
+pub fn decode_bytes_as[T: Json](data: Bytes, max_depth: Int = 128) -> (T, MetaData) ! TomlErr {
+  var (val, md) = decode_bytes(data, max_depth: max_depth)?
+  let out = decode_value_as[T](md, val)?
+  (out, md)
+}
+
+/// Reads a TOML file via `fs` and decodes it into a typed Xo `Json` value `T`.
+pub fn decode_file_as[T: Json](fs: Fs, path: Str, max_depth: Int = 128) -> (T, MetaData) ! TomlErr
+  uses fs.read
+{
+  let bytes = fs.read(path)?
+  decode_bytes_as[T](bytes, max_depth: max_depth)
+}
+
+/// Converts a `TomlValue` tree into a `std/json` `json.Value`.
+pub fn to_json_value(v: TomlValue) -> json.Value {
+  match v {
+    Bool(b) => json.Value.Bool(b)
+    Int(n) => json.Value.Int(n)
+    Float(f) => json.Value.Num(f)
+    Str(s) => json.Value.Str(s)
+    DateTime(dt) => json.Value.Str(dt.display())
+    Array(items) => {
+      var out: List[json.Value] = List.with_capacity(items.len())
+      for item in items {
+        out.push(to_json_value(item))
+      }
+      json.Value.List(out)
+    }
+    Table(entries) => {
+      var fields: List[(Str, json.Value)] = List.with_capacity(entries.len())
+      for (k, child) in entries {
+        fields.push((k, to_json_value(child)))
+      }
+      json.Value.Object(fields)
+    }
+    ArrayOfTables(items) => {
+      var out: List[json.Value] = List.with_capacity(items.len())
+      for tbl in items {
+        var fields: List[(Str, json.Value)] = List.with_capacity(tbl.len())
+        for (k, child) in tbl {
+          fields.push((k, to_json_value(child)))
+        }
+        out.push(json.Value.Object(fields))
+      }
+      json.Value.List(out)
+    }
+  }
+}
+
+/// Decodes a `TomlValue` into a typed `Json` value `T`, recording all keys used
+/// by `T` in `md`.
+pub fn decode_value_as[T: Json](var md: MetaData, val: TomlValue) -> T ! TomlErr {
+  let jv = to_json_value(val)
+  let typed = json.from_value[T](jv) ?? de => {
+    return Err(json_decode_err_to_toml(md, de))
+  }
+  if let Ok(used) = json.parse_value(json.encode_str[T](typed)) {
+    mark_used_json(md, val, used, md.context)
+  }
+  typed
+}
+
+fn mark_used_json(var md: MetaData, tv: TomlValue, jv: json.Value, prefix: Key) {
+  if !prefix.is_empty() {
+    md.decoded.add(prefix.display())
+  }
+  match (tv, jv) {
+    (Table(entries), Object(fields)) => {
+      for (tk, tchild) in entries {
+        if let Some(jchild) = find_json_field(fields, tk) {
+          mark_used_json(md, tchild, jchild, prefix.add(tk))
+        }
+      }
+    }
+    (ArrayOfTables(titems), List(jitems)) => {
+      let count = titems.len().min(jitems.len())
+      for i in 0..count {
+        mark_used_json(md, TomlValue.Table(entries: titems[i]), jitems[i], prefix)
+      }
+    }
+    (Array(titems), List(jitems)) => {
+      let count = titems.len().min(jitems.len())
+      for i in 0..count {
+        let elem = titems[i]
+        if elem is TomlValue.Table(_) || elem is TomlValue.ArrayOfTables(_) || elem is TomlValue.Array(_) {
+          mark_used_json(md, elem, jitems[i], prefix)
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn find_json_field(fields: List[(Str, json.Value)], key: Str) -> json.Value? {
+  for (fk, fv) in fields {
+    if fk == key {
+      return Some(fv)
+    }
+  }
+  for (fk, fv) in fields {
+    if fk.equal_fold(key) {
+      return Some(fv)
+    }
+  }
+  None
+}
+
+fn json_decode_err_to_toml(md: MetaData, de: json.DecodeErr) -> TomlErr {
+  let key_parts = parse_json_path_keys(de.path)
+  let full_key = md.context.0 + key_parts
+  if !full_key.is_empty() {
+    let key_str = Key(full_key).display()
+    if let Some(ki) = md.key_info.get(key_str) {
+      let pe = finalize_parse_error(
+        ParseError{
+          message: de.msg,
+          position: ki.pos,
+          last_key: key_str,
+          kind: ParseErrorKind.TypeMismatch,
+        },
+        md.input,
+      )
+      return TomlErr.Parse(pe)
+    }
+    return TomlErr.Decode("toml: (last key ${key_str.quote()}): ${de.msg}")
+  }
+  TomlErr.Decode("toml: ${de.display()}")
+}
+
+fn parse_json_path_keys(path: Str) -> List[Str] {
+  var rest = path.trim_prefix("$")
+  var parts: List[Str] = []
+  while !rest.is_empty() {
+    if rest.starts_with(".") {
+      rest = rest[1..rest.len()]
+      var end = 0
+      let b = rest.bytes()
+      while end < b.len() && b[end] != 0x2e && b[end] != 0x5b {
+        end += 1
+      }
+      if end > 0 {
+        parts.push(rest[0..end])
+        rest = rest[end..rest.len()]
+      }
+    } else if rest.starts_with("[") {
+      if let Some((_, after)) = rest.cut("]") {
+        rest = after
+      } else {
+        break
+      }
+    } else {
+      break
+    }
+  }
+  parts
+}

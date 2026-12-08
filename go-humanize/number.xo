@@ -1,0 +1,125 @@
+// Pattern-based number formatting (`FormatFloat`, `FormatInteger`).
+
+const RENDER_PRECISION_MULTIPLIERS: List[Float] = [
+  1.0,
+  10.0,
+  100.0,
+  1000.0,
+  10000.0,
+  100000.0,
+  1000000.0,
+  10000000.0,
+  100000000.0,
+  1000000000.0,
+]
+
+const RENDER_PRECISION_ROUNDERS: List[Float] = [
+  0.5,
+  0.05,
+  0.005,
+  0.0005,
+  0.00005,
+  0.000005,
+  0.0000005,
+  0.00000005,
+  0.000000005,
+  0.0000000005,
+]
+
+/// Formats a floating-point number according to a format directive such as `"#,###.##"`.
+///
+/// An empty `format` defaults to `"#,###.##"`. Supports up to 9 fractional digits.
+pub fn format_float(format: Str, n_in: Float) -> Str ! HumanizeErr {
+  if n_in.is_nan() {
+    return "NaN"
+  }
+  if n_in > Float.max {
+    return "Infinity"
+  }
+  if n_in < Float.min {
+    return "-Infinity"
+  }
+
+  var precision = 2
+  var decimal_str = "."
+  var thousand_str = ","
+  var positive_str = ""
+  let negative_str = "-"
+
+  if !format.is_empty() {
+    let runes = format.runes()
+    precision = 9
+    thousand_str = ""
+
+    var format_indx: List[Int] = []
+    for (i, ch) in runes.indexed() {
+      if ch != '#' && ch != '0' {
+        format_indx.push(i)
+      }
+    }
+
+    if !format_indx.is_empty() {
+      if format_indx[0] == 0 {
+        if runes[format_indx[0]] != '+' {
+          return Err(HumanizeErr.InvalidFormat("format_float(): invalid positive sign directive"))
+        }
+        positive_str = "+"
+        format_indx = format_indx[1..]
+      }
+
+      if format_indx.len() == 2 {
+        if (format_indx[1] - format_indx[0]) != 4 {
+          return Err(HumanizeErr.InvalidFormat("format_float(): thousands separator directive must be followed by 3 digit-specifiers"))
+        }
+        thousand_str = runes[format_indx[0]].display()
+        format_indx = format_indx[1..]
+      }
+
+      if format_indx.len() == 1 {
+        decimal_str = runes[format_indx[0]].display()
+        precision = runes.len() - format_indx[0] - 1
+      }
+    }
+  }
+
+  var n = n_in
+  var sign_str = ""
+  if n >= 0.000000001 {
+    sign_str = positive_str
+  } else if n <= -0.000000001 {
+    sign_str = negative_str
+    n = -n
+  } else {
+    n = 0.0
+  }
+
+  if precision < 0 || precision >= RENDER_PRECISION_MULTIPLIERS.len() {
+    return Err(HumanizeErr.InvalidFormat("format_float(): precision ${precision} out of range 0..9"))
+  }
+
+  let (intf, fracf) = (n + RENDER_PRECISION_ROUNDERS[precision]).modf()
+  var int_str = intf.to_fixed(0)
+
+  if !thousand_str.is_empty() {
+    var i = int_str.len()
+    while i > 3 {
+      i -= 3
+      int_str = "${int_str[0..i]}${thousand_str}${int_str[i..]}"
+    }
+  }
+
+  if precision == 0 {
+    return "${sign_str}${int_str}"
+  }
+
+  var frac_str = "${Int(fracf * RENDER_PRECISION_MULTIPLIERS[precision])}"
+  if frac_str.len() < precision {
+    frac_str = "${"0".repeat(precision - frac_str.len())}${frac_str}"
+  }
+  "${sign_str}${int_str}${decimal_str}${frac_str}"
+}
+
+/// Formats an integer according to a format directive such as `"#,###"`.
+pub fn format_integer(format: Str, n: Int) -> Str ! HumanizeErr {
+  format_float(format, Float(n))
+}

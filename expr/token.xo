@@ -1,0 +1,274 @@
+// Source locations, source snippets, diagnostic errors, and lexer tokens
+// for the Xo port of expr-lang/expr.
+
+/// A half-open rune span `[from, to)` within an expression source string.
+pub struct Location {
+  pub from: Int = 0
+  pub to: Int = 0
+} derive Eq
+
+/// The source text of an expression.
+pub struct Source {
+  pub raw: Str = ""
+} derive Eq
+
+/// Creates a new `Source` wrapping `contents`.
+pub fn new_source(contents: Str) -> Source {
+  Source{raw: contents}
+}
+
+/// Returns the 1-based `line` from the source, or `None` if out of range.
+pub fn (s: Source) snippet(line: Int) -> Str? {
+  if s.raw.is_empty() || line < 1 {
+    return None
+  }
+  let b = s.raw.bytes()
+  var start = 0
+  var i = 1
+  while i < line {
+    let pos = find_byte_from(b, '\n', start) ?? return None
+    start = pos + 1
+    i += 1
+  }
+  let end = find_byte_from(b, '\n', start) ?? b.len()
+  Some(s.raw[start..end])
+}
+
+fn find_byte_from(b: Bytes, target: UInt8, start: Int) -> Int? {
+  var i = start
+  while i < b.len() {
+    if b[i] == target {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+/// Diagnostic error produced during lexing, parsing, type checking, compilation,
+/// or VM evaluation, carrying source location, 1-based line/column, and a caret snippet.
+pub enum ExprError {
+  Lex(loc: Location, line: Int, column: Int, message: Str, snippet: Str)
+  Parse(loc: Location, line: Int, column: Int, message: Str, snippet: Str)
+  Check(loc: Location, line: Int, column: Int, message: Str, snippet: Str)
+  Compile(loc: Location, line: Int, column: Int, message: Str, snippet: Str)
+  Runtime(loc: Location, line: Int, column: Int, message: Str, snippet: Str)
+  NilProgram
+  InvalidOption(message: Str)
+} derive Debug, Eq
+
+/// Formats the error with line, column, and caret snippet when bound to source.
+pub fn (e: ExprError) display() -> Str {
+  match e {
+    ExprError.Lex(line: l, column: c, message: m, snippet: s, ..) => format_err(m, l, c, s)
+    ExprError.Parse(line: l, column: c, message: m, snippet: s, ..) => format_err(m, l, c, s)
+    ExprError.Check(line: l, column: c, message: m, snippet: s, ..) => format_err(m, l, c, s)
+    ExprError.Compile(line: l, column: c, message: m, snippet: s, ..) => format_err(m, l, c, s)
+    ExprError.Runtime(line: l, column: c, message: m, snippet: s, ..) => format_err(m, l, c, s)
+    ExprError.NilProgram => "program is nil"
+    ExprError.InvalidOption(message: m) => m
+  }
+}
+
+/// Returns the underlying error message without line/column/snippet.
+pub fn (e: ExprError) message() -> Str {
+  match e {
+    ExprError.Lex(message: m, ..) => m
+    ExprError.Parse(message: m, ..) => m
+    ExprError.Check(message: m, ..) => m
+    ExprError.Compile(message: m, ..) => m
+    ExprError.Runtime(message: m, ..) => m
+    ExprError.NilProgram => "program is nil"
+    ExprError.InvalidOption(message: m) => m
+  }
+}
+
+/// Returns the 1-based source line (0 if unbound).
+pub fn (e: ExprError) line() -> Int {
+  match e {
+    ExprError.Lex(line: l, ..) => l
+    ExprError.Parse(line: l, ..) => l
+    ExprError.Check(line: l, ..) => l
+    ExprError.Compile(line: l, ..) => l
+    ExprError.Runtime(line: l, ..) => l
+    ExprError.NilProgram | ExprError.InvalidOption(..) => 0
+  }
+}
+
+/// Returns the 0-based source column (0 if unbound).
+pub fn (e: ExprError) column() -> Int {
+  match e {
+    ExprError.Lex(column: c, ..) => c
+    ExprError.Parse(column: c, ..) => c
+    ExprError.Check(column: c, ..) => c
+    ExprError.Compile(column: c, ..) => c
+    ExprError.Runtime(column: c, ..) => c
+    ExprError.NilProgram | ExprError.InvalidOption(..) => 0
+  }
+}
+
+/// Returns the caret snippet attached to this error, or `""`.
+pub fn (e: ExprError) snippet() -> Str {
+  match e {
+    ExprError.Lex(snippet: s, ..) => s
+    ExprError.Parse(snippet: s, ..) => s
+    ExprError.Check(snippet: s, ..) => s
+    ExprError.Compile(snippet: s, ..) => s
+    ExprError.Runtime(snippet: s, ..) => s
+    ExprError.NilProgram | ExprError.InvalidOption(..) => ""
+  }
+}
+
+/// Returns the rune location of this error.
+pub fn (e: ExprError) location() -> Location {
+  match e {
+    ExprError.Lex(loc: l, ..) => l
+    ExprError.Parse(loc: l, ..) => l
+    ExprError.Check(loc: l, ..) => l
+    ExprError.Compile(loc: l, ..) => l
+    ExprError.Runtime(loc: l, ..) => l
+    ExprError.NilProgram | ExprError.InvalidOption(..) => Location{}
+  }
+}
+
+fn format_err(msg: Str, line: Int, col: Int, snippet: Str) -> Str {
+  if snippet.is_empty() {
+    return msg
+  }
+  "${msg} (${line}:${col + 1})${snippet}"
+}
+
+/// Computes line, column, and formatted caret snippet for `loc` within `source`.
+pub fn bind_location(loc: Location, source: Source) -> (Int, Int, Str) {
+  let src = source.raw
+  let b = src.bytes()
+  var rune_count = 0
+  var line_start = 0
+  var line = 1
+  var col = 0
+  var i = 0
+  while i < b.len() {
+    if rune_count == loc.from {
+      break
+    }
+    let (r, sz) = b.decode_rune(i)
+    if sz == 0 {
+      break
+    }
+    if r == '\n' {
+      line_start = i + 1
+      line += 1
+      col = 0
+    } else {
+      col += 1
+    }
+    rune_count += 1
+    i += sz
+  }
+
+  let line_end = find_byte_from(b, '\n', line_start) ?? b.len()
+  if line_start == line_end {
+    return (line, col, "")
+  }
+  let line_text = src[line_start..line_end].replace("\t", " ")
+  var sb = StrBuilder.new()
+  sb.write("\n | ")
+  sb.write(line_text)
+  sb.write("\n | ")
+  var dots = 0
+  while dots < col {
+    sb.write(".")
+    dots += 1
+  }
+  sb.write("^")
+  (line, col, sb.freeze())
+}
+
+/// Constructs a bound lex error.
+pub fn lex_error(loc: Location, msg: Str, source: Source) -> ExprError {
+  let (line, col, snip) = bind_location(loc, source)
+  ExprError.Lex(loc: loc, line: line, column: col, message: msg, snippet: snip)
+}
+
+/// Constructs a bound parse error.
+pub fn parse_error(loc: Location, msg: Str, source: Source) -> ExprError {
+  let (line, col, snip) = bind_location(loc, source)
+  ExprError.Parse(loc: loc, line: line, column: col, message: msg, snippet: snip)
+}
+
+/// Constructs a bound type-check error.
+pub fn check_error(loc: Location, msg: Str, source: Source) -> ExprError {
+  let (line, col, snip) = bind_location(loc, source)
+  ExprError.Check(loc: loc, line: line, column: col, message: msg, snippet: snip)
+}
+
+/// Constructs a bound compile error.
+pub fn compile_error(loc: Location, msg: Str, source: Source) -> ExprError {
+  let (line, col, snip) = bind_location(loc, source)
+  ExprError.Compile(loc: loc, line: line, column: col, message: msg, snippet: snip)
+}
+
+/// Constructs a bound runtime error.
+pub fn runtime_error(loc: Location, msg: Str, source: Source) -> ExprError {
+  let (line, col, snip) = bind_location(loc, source)
+  ExprError.Runtime(loc: loc, line: line, column: col, message: msg, snippet: snip)
+}
+
+/// Token classification produced by the expr lexer.
+pub enum TokenKind {
+  Identifier
+  Number
+  String
+  Bytes
+  Operator
+  Bracket
+  Eof
+} derive Eq, Display
+
+/// Returns the Go-style kind string (`"Identifier"`, `"EOF"`, etc.).
+pub fn (k: TokenKind) name() -> Str {
+  match k {
+    TokenKind.Identifier => "Identifier"
+    TokenKind.Number => "Number"
+    TokenKind.String => "String"
+    TokenKind.Bytes => "Bytes"
+    TokenKind.Operator => "Operator"
+    TokenKind.Bracket => "Bracket"
+    TokenKind.Eof => "EOF"
+  }
+}
+
+/// A lexical token with its source rune span, kind, and decoded text/bytes.
+pub struct Token {
+  pub loc: Location = Location{}
+  pub kind: TokenKind = TokenKind.Eof
+  pub value: Str = ""
+  pub raw_bytes: Bytes = b""
+} derive Eq
+
+/// Formats the token as `Kind("value")` or `EOF`.
+pub fn (t: Token) display() -> Str {
+  if t.kind == TokenKind.Bytes {
+    return "Bytes(${t.raw_bytes.quote()})"
+  }
+  if t.value.is_empty() {
+    return t.kind.name()
+  }
+  "${t.kind.name()}(${t.value.quote()})"
+}
+
+/// Reports whether `t` has `kind` and, if `values` is non-empty, matches one of them.
+pub fn (t: Token) is_tok(kind: TokenKind, values: List[Str] = []) -> Bool {
+  if t.kind != kind {
+    return false
+  }
+  if values.is_empty() {
+    return true
+  }
+  for v in values {
+    if v == t.value {
+      return true
+    }
+  }
+  false
+}

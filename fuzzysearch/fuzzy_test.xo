@@ -1,0 +1,268 @@
+// Ported unit and concurrency tests from lithammer/fuzzysearch/fuzzy/fuzzy_test.go.
+
+const DE_BELLO_GALLICO: Str = """
+All Gaul is divided into three parts, one of which the Belgae inhabit,
+the Aquitani another, those who in their own language are called Celts, in our Gauls, the third.
+All these differ from each other in language, customs and laws. The river Garonne separates the
+Gauls from the Aquitani; the Marne and the Seine separate them from the Belgae. Of all these,
+the Belgae are the bravest, because they are furthest from the civilization and refinement of
+[our] Province, and merchants least frequently resort to them, and import those things which tend
+to effeminate the mind; and they are the nearest to the Germans, who dwell beyond the Rhine,
+with whom they are continually waging war; for which reason the Helvetii also surpass the rest
+of the Gauls in valor, as they contend with the Germans in almost daily battles, when they either
+repel them from their own territories, or themselves wage war on their frontiers. One part of
+these, which it has been said that the Gauls occupy, takes its beginning at the river Rhone;
+it is bounded by the river Garonne, the ocean, and the territories of the Belgae; it borders,
+too, on the side of the Sequani and the Helvetii, upon the river Rhine, and stretches toward the
+north. The Belgae rises from the extreme frontier of Gaul, extend to the lower part of the river
+Rhine; and look toward the north and the rising sun. Aquitania extends from the river Garonne to
+the Pyrenaean mountains and to that part of the ocean which is near Spain: it looks between the
+setting of the sun, and the north star.
+"""
+
+struct FuzzyCase {
+  source: Str
+  target: Str
+  wanted: Bool
+  rank: Int
+}
+
+fn fuzzy_cases() -> List[FuzzyCase] {
+  let dbg_text = DE_BELLO_GALLICO.trim_end()
+  [
+    FuzzyCase{source: "zazz", target: dbg_text + " zazz", wanted: true, rank: 1544},
+    FuzzyCase{source: "zazz", target: "zazz " + dbg_text, wanted: true, rank: 1544},
+    FuzzyCase{source: "twl", target: "cartwheel", wanted: true, rank: 6},
+    FuzzyCase{source: "cart", target: "cartwheel", wanted: true, rank: 5},
+    FuzzyCase{source: "cw", target: "cartwheel", wanted: true, rank: 7},
+    FuzzyCase{source: "ee", target: "cartwheel", wanted: true, rank: 7},
+    FuzzyCase{source: "art", target: "cartwheel", wanted: true, rank: 6},
+    FuzzyCase{source: "eeel", target: "cartwheel", wanted: false, rank: -1},
+    FuzzyCase{source: "dog", target: "cartwheel", wanted: false, rank: -1},
+    FuzzyCase{source: "ёлка", target: "ёлочка", wanted: true, rank: 2},
+    FuzzyCase{source: "ветер", target: "ёлочка", wanted: false, rank: -1},
+    FuzzyCase{source: "中国", target: "中华人民共和国", wanted: true, rank: 5},
+    FuzzyCase{source: "日本", target: "中华人民共和国", wanted: false, rank: -1},
+    FuzzyCase{source: "イ", target: "イカ", wanted: true, rank: 1},
+    FuzzyCase{source: "limón", target: "limon", wanted: false, rank: -1},
+    FuzzyCase{source: "kitten", target: "setting", wanted: false, rank: -1},
+    FuzzyCase{source: b"\xffinvalid UTF-8\xff".to_str_lossy(), target: "", wanted: false, rank: -1},
+    FuzzyCase{source: "Ⱦ", target: "", wanted: false, rank: -1},
+  ]
+}
+
+test "fuzzy is_match" {
+  for val in fuzzy_cases() {
+    expect(is_match(val.source, val.target)) == val.wanted
+  }
+}
+
+test "fuzzy match_fold" {
+  for val in fuzzy_cases() {
+    expect(match_fold(val.source, val.target.to_upper())) == val.wanted
+  }
+}
+
+test "fuzzy match_normalized" {
+  let cases: List[(Str, Str, Bool)] = [
+    ("limon", "limón", true),
+    ("limón", "limon tart", true),
+    ("limón", "LiMóN tArT", false),
+    ("limón", "LeMoN tArT", false),
+  ]
+  for (source, target, wanted) in cases {
+    expect(match_normalized(source, target)) == wanted
+  }
+}
+
+test "fuzzy match_normalized_fold" {
+  let cases: List[(Str, Str, Bool)] = [
+    ("limon", "limón", true),
+    ("limón", "limon tart", true),
+    ("limón", "LiMóN tArT", true),
+    ("limón", "LeMoN tArT", false),
+  ]
+  for (source, target, wanted) in cases {
+    expect(match_normalized_fold(source, target)) == wanted
+  }
+}
+
+test "fuzzy find" {
+  let target = ["cartwheel", "foobar", "wheel", "baz", "cartwhéél"]
+  let wanted = ["cartwheel", "wheel"]
+  expect(find("whel", target)) == wanted
+}
+
+test "fuzzy find_fold" {
+  let target = ["cartwheel", "foobar", "WHEEL", "baz"]
+  expect(find_fold("whl", target)) == ["cartwheel", "WHEEL"]
+}
+
+test "fuzzy find_normalized" {
+  let target = ["cartwheel", "foobar", "wheel", "baz", "cartwhéél", "WHEEL"]
+  let wanted = ["cartwheel", "wheel", "cartwhéél"]
+  expect(find_normalized("whél", target)) == wanted
+}
+
+test "fuzzy find_normalized_fold" {
+  let target = ["cartwheel", "foobar", "wheel", "baz", "cartwhéél", "WHEEL"]
+  let wanted = ["cartwheel", "wheel", "cartwhéél", "WHEEL"]
+  expect(find_normalized_fold("whél", target)) == wanted
+}
+
+test "fuzzy rank_match" {
+  for val in fuzzy_cases() {
+    expect(rank_match(val.source, val.target)) == val.rank
+  }
+}
+
+test "fuzzy rank_match_normalized" {
+  let cases: List[(Str, Str, Int)] = [
+    ("limó", "limon", 1),
+    ("limó", "limon", 1),
+    ("limó", "LIMON", -1),
+  ]
+  for (source, target, wanted) in cases {
+    expect(rank_match_normalized(source, target)) == wanted
+  }
+}
+
+test "fuzzy rank_match_normalized_fold" {
+  let cases: List[(Str, Str, Int)] = [
+    ("limó", "limon", 1),
+    ("limó", "limon", 1),
+    ("limó", "LIMON", 1),
+    ("limó", "LIMON TART", 6),
+  ]
+  for (source, target, wanted) in cases {
+    expect(rank_match_normalized_fold(source, target)) == wanted
+  }
+}
+
+test "fuzzy rank_find_normalized_fold concurrent" {
+  let target = "Lorem ipsum dolor sit amet, consectetur adipiscing elit".split(" ")
+  let source = "ips"
+  let procs = 10
+  let iter = 10
+  let done = Chan[Bool].new(cap: procs)
+  scope s {
+    for _ in 0..procs {
+      s.spawn(fn() {
+        for _ in 0..iter {
+          let r = rank_find_normalized_fold(source, target)
+          expect(r.len()) == 2
+        }
+        done.send(true)
+      })
+    }
+    for _ in 0..procs {
+      expect(done.recv()) == Some(true)
+    }
+  }
+}
+
+test "fuzzy rank_find" {
+  let target = ["cartwheel", "foobar", "wheel", "baz"]
+  let wanted = [
+    Rank{source: "whl", target: "cartwheel", distance: 6, original_index: 0},
+    Rank{source: "whl", target: "wheel", distance: 2, original_index: 2},
+  ]
+  expect(rank_find("whl", target)) == wanted
+}
+
+test "fuzzy rank_find_fold" {
+  let target = ["cartwheel", "foobar", "WHEEL", "baz"]
+  let wanted = [
+    Rank{source: "whl", target: "cartwheel", distance: 6, original_index: 0},
+    Rank{source: "whl", target: "WHEEL", distance: 5, original_index: 2},
+  ]
+  expect(rank_find_fold("whl", target)) == wanted
+}
+
+test "fuzzy rank_find_normalized" {
+  let target = ["limón", "limon", "lemon", "LIMON"]
+  let wanted = [
+    Rank{source: "limó", target: "limón", distance: 1, original_index: 0},
+    Rank{source: "limó", target: "limon", distance: 2, original_index: 1},
+  ]
+  expect(rank_find_normalized("limó", target)) == wanted
+}
+
+test "fuzzy rank_find_normalized_fold" {
+  let target = ["limón", "limon", "lemon", "LIMON"]
+  let wanted = [
+    Rank{source: "limó", target: "limón", distance: 1, original_index: 0},
+    Rank{source: "limó", target: "limon", distance: 2, original_index: 1},
+    Rank{source: "limó", target: "LIMON", distance: 5, original_index: 3},
+  ]
+  expect(rank_find_normalized_fold("limó", target)) == wanted
+}
+
+test "sorting ranks" {
+  let rs = [
+    Rank{source: "a", target: "b", distance: 1, original_index: 0},
+    Rank{source: "a", target: "cc", distance: 2, original_index: 1},
+    Rank{source: "a", target: "a", distance: 0, original_index: 2},
+  ]
+  let wanted = [rs[2], rs[0], rs[1]]
+  expect(sort_ranks(rs)) == wanted
+  // Derived Ord on Rank sorts by distance first even when targets sort differently
+  let non_alpha = [
+    Rank{source: "whl", target: "cartwheel", distance: 6, original_index: 0},
+    Rank{source: "whl", target: "wheel", distance: 2, original_index: 1},
+  ]
+  expect(non_alpha.sort()) == [non_alpha[1], non_alpha[0]]
+  expect(rs.sort()) == wanted
+  // Tie-breaking stability in sort_ranks keeps original order by distance
+  let tied = [
+    Rank{source: "q", target: "z", distance: 1, original_index: 0},
+    Rank{source: "q", target: "a", distance: 1, original_index: 1},
+    Rank{source: "q", target: "m", distance: 0, original_index: 2},
+  ]
+  expect(sort_ranks(tied)) == [tied[2], tied[0], tied[1]]
+}
+
+test "rank_match transformed length" {
+  expect(rank_match_normalized("é", "e")) == 0
+  expect(rank_match_normalized("éé", "eze")) == 1
+  expect(rank_match_normalized("e\u{301}", "e")) == 0
+  expect(rank_match_fold("K", "k")) == 0
+  expect(rank_match_fold("KK", "kzk")) == 1
+  expect(rank_match_normalized_fold("ÉÉ", "eze")) == 1
+  expect(rank_match_normalized("éé", "e")) == -1
+}
+
+test "match_fold transformer boundaries and invalid utf8" {
+  let chunk_size = 128
+  let unchanged_prefix = chunk_size - 1
+  let uppercase_prefix = 3 * chunk_size - "É".len() - 1
+  let cases: List[(Str, Str, Int)] = [
+    ("É", "a".repeat(unchanged_prefix) + "É", unchanged_prefix),
+    ("éé", "A".repeat(uppercase_prefix) + "ÉÉ", uppercase_prefix),
+    ("ⱥ".repeat(50), "Ⱥ".repeat(50), 0),
+    ("ab", "\u{fffd}AB", 1),
+    ("abab", "\u{fffd}AB", -1),
+    ("a", "A\u{fffd}", 1),
+    ("a", b"A\xc3".to_str_lossy(), 1),
+  ]
+  for (source, target, want_rank) in cases {
+    expect(match_fold(source, target)) == (want_rank >= 0)
+    expect(rank_match_fold(source, target)) == want_rank
+  }
+}
+
+test "match invalid UTF-8 replacement semantics" {
+  let cases: List[(Str, Str, Bool, Int)] = [
+    (b"\xff".to_str_lossy(), b"a\xff".to_str_lossy(), true, 1),
+    (b"\xffa".to_str_lossy(), b"\xffab".to_str_lossy(), true, 1),
+    (b"\xff\xff".to_str_lossy(), b"a\xffb\xff".to_str_lossy(), true, 2),
+    (b"\xffz".to_str_lossy(), b"\xffab".to_str_lossy(), false, -1),
+    ("\u{fffd}a", "\u{fffd}ab", true, 1),
+  ]
+  for (source, target, want, want_rank) in cases {
+    expect(is_match(source, target)) == want
+    expect(rank_match(source, target)) == want_rank
+    let matches = find(source, [target])
+    expect(matches.len() == 1) == want
+  }
+}

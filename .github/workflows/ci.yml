@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check and Test All Packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      XO_VERSION: ${{ vars.XO_VERSION || 'v0.58.0' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install xo toolchain
+        run: sh scripts/install-xo.sh "$XO_VERSION" "$RUNNER_TEMP/xo"
+
+      - name: Run check.sh across all 30 packages
+        run: ./scripts/check.sh "$RUNNER_TEMP/xo/bin/xo"

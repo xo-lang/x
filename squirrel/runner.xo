@@ -1,0 +1,205 @@
+// Query runners, std/sql integration helpers, and DebugSqlizer.
+use std/sql
+
+/// Interface for executing non-query SQL statements.
+pub interface Execer[fx: Effects] {
+  fn exec(self, query: Str, args: List[SqlVal]) -> Int ! BuilderErr uses fx
+}
+
+/// Interface for querying multiple rows.
+pub interface Queryer[fx: Effects] {
+  fn query(self, query: Str, args: List[SqlVal]) -> List[List[SqlVal]] ! BuilderErr uses fx
+}
+
+/// Interface for querying a single optional row.
+pub interface QueryRower[fx: Effects] {
+  fn query_row(self, query: Str, args: List[SqlVal]) -> List[SqlVal]? ! BuilderErr uses fx
+}
+
+/// Unified runner interface combining `Execer`, `Queryer`, and `QueryRower`.
+pub interface Runner[fx: Effects] {
+  fn exec(self, query: Str, args: List[SqlVal]) -> Int ! BuilderErr uses fx
+  fn query(self, query: Str, args: List[SqlVal]) -> List[List[SqlVal]] ! BuilderErr uses fx
+  fn query_row(self, query: Str, args: List[SqlVal]) -> List[SqlVal]? ! BuilderErr uses fx
+}
+
+/// Builds SQL from `s` and executes it on `db`.
+pub fn exec_with[fx: Effects](db: Execer[fx], s: Sqlizer) -> Int ! BuilderErr uses fx {
+  let (q, args) = s.to_sql()?
+  db.exec(q, args)
+}
+
+/// Builds SQL from `s` and queries rows on `db`.
+pub fn query_with[fx: Effects](db: Queryer[fx], s: Sqlizer) -> List[List[SqlVal]] ! BuilderErr uses fx {
+  let (q, args) = s.to_sql()?
+  db.query(q, args)
+}
+
+/// Builds SQL from `s` and queries a single row on `db`.
+pub fn query_row_with[fx: Effects](db: QueryRower[fx], s: Sqlizer) -> List[SqlVal]? ! BuilderErr uses fx {
+  let (q, args) = s.to_sql()?
+  db.query_row(q, args)
+}
+
+/// Error returned when building and running a query directly on `std/sql.Db`.
+pub enum DbRunErr {
+  Build(from BuilderErr)
+  Sql(from sql.SqlErr)
+} derive Display
+
+/// Builds SQL from `s` and executes it against a `std/sql.Db`.
+pub fn exec_db[fx: Effects](db: sql.Db[fx], s: Sqlizer) -> sql.ExecResult ! DbRunErr uses (net.dial, fx) {
+  let (q, args) = s.to_sql()?
+  let res = db.exec(q, to_sql_values(args))?
+  Ok(res)
+}
+
+/// Builds SQL from `s` and queries rows against a `std/sql.Db`.
+pub fn query_db[fx: Effects](db: sql.Db[fx], s: Sqlizer) -> List[sql.Row] ! DbRunErr uses (net.dial, fx) {
+  let (q, args) = s.to_sql()?
+  let rows = db.query(q, to_sql_values(args))?
+  Ok(rows)
+}
+
+/// Builds SQL from `s` and queries one row against a `std/sql.Db`.
+pub fn query_one_db[fx: Effects](db: sql.Db[fx], s: Sqlizer) -> sql.Row ! DbRunErr uses (net.dial, fx) {
+  let (q, args) = s.to_sql()?
+  let row = db.query_one(q, to_sql_values(args))?
+  Ok(row)
+}
+
+/// Renders an approximate human-readable SQL string with bound arguments inlined
+/// in single quotes for debugging only. Never execute the output against a database.
+pub fn debug_sqlizer(s: Sqlizer) -> Str {
+  let (sql_str, args) = s.to_sql() ?? err => return "[ToSql error: ${err}]"
+  interpolate_debug_sql(sql_str, args)
+}
+
+/// Renders debug SQL from a `RawSqlizer` (ignoring placeholder format).
+pub fn debug_raw_sqlizer(s: RawSqlizer) -> Str {
+  let (sql_str, args) = s.to_sql_raw() ?? err => return "[ToSql error: ${err}]"
+  interpolate_debug_sql(sql_str, args)
+}
+
+fn is_ascii_digit(b: UInt8) -> Bool {
+  b >= '0' && b <= '9'
+}
+
+fn read_pos_num(bytes: Bytes, start: Int) -> (Int, Int)? {
+  let n = bytes.len()
+  var i = start
+  if i >= n || !is_ascii_digit(bytes[i]) {
+    return None
+  }
+  var num = 0
+  while i < n && is_ascii_digit(bytes[i]) {
+    num = num * 10 + (Int(bytes[i]) - Int('0'))
+    i += 1
+  }
+  Some((num, i))
+}
+
+fn interpolate_debug_sql(sql_str: Str, args: List[SqlVal]) -> Str {
+  let bytes = sql_str.bytes()
+  let n = bytes.len()
+  var out = BytesBuilder.with_capacity(n + args.len() * 8)
+  var i = 0
+  var q_idx = 0
+  var used_positional = false
+  var max_pos = 0
+  var run_start = 0
+
+  while i < n {
+    if let Some(end) = skip_quoted_span(bytes, i) {
+      if bytes[i] == '\'' {
+        if i > run_start {
+          out.write(bytes[run_start..i])
+        }
+        // Preserve literal quote contents, unescaping `??` -> `?` inside single quotes
+        // for compatibility with DebugSqlizer(`z = '??'`).
+        var j = i
+        while j < end {
+          if bytes[j] == '?' && j + 1 < end && bytes[j + 1] == '?' {
+            out.write_byte('?')
+            j += 2
+          } else {
+            out.write_byte(bytes[j])
+            j += 1
+          }
+        }
+        i = end
+        run_start = i
+        continue
+      }
+      i = end
+      continue
+    }
+    if let Some(end) = skip_comment_span(bytes, i) {
+      i = end
+      continue
+    }
+    let b = bytes[i]
+    if b == '?' {
+      if i > run_start {
+        out.write(bytes[run_start..i])
+      }
+      if i + 1 < n && bytes[i + 1] == '?' {
+        out.write_byte('?')
+        i += 2
+      } else {
+        if q_idx + 1 > args.len() {
+          return "[DebugSqlizer error: too many placeholders in ${sql_str} for ${args.len()} args]"
+        }
+        out.write_str("'${args[q_idx]}'")
+        q_idx += 1
+        i += 1
+      }
+      run_start = i
+      continue
+    } else if (b == '$' || b == ':') && !args.is_empty() {
+      if let Some((pos, next_i)) = read_pos_num(bytes, i + 1) {
+        if pos < 1 || pos > args.len() {
+          return "[DebugSqlizer error: placeholder index ${pos} out of range for ${args.len()} args]"
+        }
+        if i > run_start {
+          out.write(bytes[run_start..i])
+        }
+        used_positional = true
+        if pos > max_pos {
+          max_pos = pos
+        }
+        out.write_str("'${args[pos - 1]}'")
+        i = next_i
+        run_start = i
+        continue
+      }
+    } else if b == '@' && i + 1 < n && bytes[i + 1] == 'p' && !args.is_empty() {
+      if let Some((pos, next_i)) = read_pos_num(bytes, i + 2) {
+        if pos < 1 || pos > args.len() {
+          return "[DebugSqlizer error: placeholder index ${pos} out of range for ${args.len()} args]"
+        }
+        if i > run_start {
+          out.write(bytes[run_start..i])
+        }
+        used_positional = true
+        if pos > max_pos {
+          max_pos = pos
+        }
+        out.write_str("'${args[pos - 1]}'")
+        i = next_i
+        run_start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if n > run_start {
+    out.write(bytes[run_start..n])
+  }
+
+  let consumed = if used_positional { max_pos } else { q_idx }
+  if consumed < args.len() {
+    return "[DebugSqlizer error: not enough placeholders in ${sql_str} for ${args.len()} args]"
+  }
+  out.freeze().to_str_lossy()
+}

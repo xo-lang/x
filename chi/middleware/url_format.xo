@@ -1,0 +1,73 @@
+// URL extension extraction middleware matching url_format.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Context key under which `url_format` stores the trimmed URL extension (e.g. `"json"`).
+pub fn url_format_key() -> http.Key[Str] {
+  http.key("chi/middleware.URLFormat")
+}
+
+/// Extracts a trailing file extension from the routing path, stores it under `url_format_key()`,
+/// and removes the extension from `rctx.route_path` so routes like `/articles/{id}` still match.
+pub fn url_format(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    var format = ""
+    let rctx_opt = routectx.route_context(req)
+    var path = req.url.path
+    if let Some(rctx) = rctx_opt {
+      let rp = rctx.route_path()
+      if !rp.is_empty() {
+        path = rp
+      }
+    }
+
+    if let Some(dot_any) = path.find(".") {
+      if dot_any > 0 {
+        let base = last_slash(path)
+        let tail_slice = if base >= 0 { path[base..] } else { path }
+        let base_offset = if base >= 0 { base } else { 0 }
+        let idx = last_dot(tail_slice)
+        if idx > 0 {
+          let full_idx = base_offset + idx
+          format = path[full_idx + 1..]
+          if let Some(rctx) = rctx_opt {
+            rctx.set_route_path(path[0..full_idx])
+          }
+        }
+      }
+    }
+
+    let req2 = req.with_value(url_format_key(), format)
+    next(req2)
+  }
+}
+
+/// Retrieves the URL extension stored by `url_format`, or `""` if none.
+pub fn get_url_format(req: http.Request) -> Str {
+  req.value(url_format_key()) ?? ""
+}
+
+fn last_slash(s: Str) -> Int {
+  let bs = s.bytes()
+  var i = bs.len() - 1
+  while i >= 0 {
+    if Int(bs[i]) == 47 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn last_dot(s: Str) -> Int {
+  let bs = s.bytes()
+  var i = bs.len() - 1
+  while i >= 0 {
+    if Int(bs[i]) == 46 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}

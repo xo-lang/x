@@ -1,0 +1,227 @@
+// Tests for AST construction, operator precedence/associativity, optional chaining,
+// pipe operator, variable declarators, node budget, and parse error diagnostics,
+// ported from parser/parser_test.go.
+
+fn strip_locs(n: Node) -> Node {
+  let k = match n.kind {
+    NodeKind.NilNode | NodeKind.BoolNode(..) | NodeKind.IntegerNode(..) | NodeKind.FloatNode(..) | NodeKind.StringNode(..) | NodeKind.BytesNode(..) | NodeKind.IdentifierNode(..) | NodeKind.PointerNode(..) => n.kind
+    NodeKind.UnaryNode(op: op, node: inner) => NodeKind.UnaryNode(op: op, node: strip_locs(inner))
+    NodeKind.BinaryNode(op: op, left: l, right: r) => NodeKind.BinaryNode(op: op, left: strip_locs(l), right: strip_locs(r))
+    NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2) => {
+      NodeKind.ConditionalNode(ternary: t, cond: strip_locs(c), exp1: strip_locs(e1), exp2: strip_locs(e2))
+    }
+    NodeKind.ArrayNode(nodes: xs) => NodeKind.ArrayNode(nodes: xs.map(strip_locs))
+    NodeKind.MapNode(pairs: ps) => {
+      NodeKind.MapNode(pairs: ps.map(fn(p) { PairNode{key: strip_locs(p.key), value: strip_locs(p.value)} }))
+    }
+    NodeKind.ChainNode(node: inner) => NodeKind.ChainNode(node: strip_locs(inner))
+    NodeKind.MemberNode(node: b, property: pr, optional: o, method: m) => {
+      NodeKind.MemberNode(node: strip_locs(b), property: strip_locs(pr), optional: o, method: m)
+    }
+    NodeKind.SliceNode(node: b, from: f, to: t, optional: o) => {
+      NodeKind.SliceNode(node: strip_locs(b), from: f.map(strip_locs), to: t.map(strip_locs), optional: o)
+    }
+    NodeKind.CallNode(callee: c, arguments: args) => {
+      NodeKind.CallNode(callee: strip_locs(c), arguments: args.map(strip_locs))
+    }
+    NodeKind.BuiltinNode(name: nm, arguments: args, throws: th, map_body: mb, threshold: tr) => {
+      NodeKind.BuiltinNode(name: nm, arguments: args.map(strip_locs), throws: th, map_body: mb.map(strip_locs), threshold: tr)
+    }
+    NodeKind.ClosureNode(body: b) => NodeKind.ClosureNode(body: strip_locs(b))
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, is_builtin: ib) => {
+      NodeKind.PipeNode(left: strip_locs(l), name: nm, arguments: args.map(strip_locs), is_builtin: ib)
+    }
+    NodeKind.SequenceNode(nodes: ns) => NodeKind.SequenceNode(nodes: ns.map(strip_locs))
+    NodeKind.VariableDeclaratorNode(name: nm, value: v, expr: e) => {
+      NodeKind.VariableDeclaratorNode(name: nm, value: strip_locs(v), expr: strip_locs(e))
+    }
+  }
+  Node{kind: k}
+}
+
+fn n_nil() -> Node { Node{kind: NodeKind.NilNode} }
+fn n_bool(v: Bool) -> Node { Node{kind: NodeKind.BoolNode(value: v)} }
+fn n_int(v: Int) -> Node { Node{kind: NodeKind.IntegerNode(value: v)} }
+fn n_float(v: Float) -> Node { Node{kind: NodeKind.FloatNode(value: v)} }
+fn n_str(v: Str) -> Node { Node{kind: NodeKind.StringNode(value: v)} }
+fn n_bytes(v: Bytes) -> Node { Node{kind: NodeKind.BytesNode(value: v)} }
+fn n_id(v: Str) -> Node { Node{kind: NodeKind.IdentifierNode(value: v)} }
+fn n_un(op: Str, node: Node) -> Node { Node{kind: NodeKind.UnaryNode(op: op, node: node)} }
+fn n_bin(op: Str, l: Node, r: Node) -> Node { Node{kind: NodeKind.BinaryNode(op: op, left: l, right: r)} }
+fn n_cond(t: Bool, c: Node, e1: Node, e2: Node) -> Node {
+  Node{kind: NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2)}
+}
+fn n_arr(xs: List[Node]) -> Node { Node{kind: NodeKind.ArrayNode(nodes: xs)} }
+fn n_map(ps: List[(Node, Node)]) -> Node {
+  Node{kind: NodeKind.MapNode(pairs: ps.map(fn(p) { PairNode{key: p.0, value: p.1} }))}
+}
+fn n_chain(inner: Node) -> Node { Node{kind: NodeKind.ChainNode(node: inner)} }
+fn n_mem(b: Node, prop: Node, opt: Bool = false, method: Bool = false) -> Node {
+  Node{kind: NodeKind.MemberNode(node: b, property: prop, optional: opt, method: method)}
+}
+fn n_slice(b: Node, from: Node? = None, to: Node? = None, opt: Bool = false) -> Node {
+  Node{kind: NodeKind.SliceNode(node: b, from: from, to: to, optional: opt)}
+}
+fn n_call(c: Node, args: List[Node]) -> Node { Node{kind: NodeKind.CallNode(callee: c, arguments: args)} }
+fn n_builtin(name: Str, args: List[Node]) -> Node {
+  Node{kind: NodeKind.BuiltinNode(name: name, arguments: args, throws: false, map_body: None, threshold: None)}
+}
+fn n_closure(body: Node) -> Node { Node{kind: NodeKind.ClosureNode(body: body)} }
+fn n_ptr(name: Str = "") -> Node { Node{kind: NodeKind.PointerNode(name: name)} }
+fn n_pipe(l: Node, name: Str, args: List[Node], is_b: Bool) -> Node {
+  Node{kind: NodeKind.PipeNode(left: l, name: name, arguments: args, is_builtin: is_b)}
+}
+fn n_seq(ns: List[Node]) -> Node { Node{kind: NodeKind.SequenceNode(nodes: ns)} }
+fn n_let(name: Str, val: Node, expr: Node) -> Node {
+  Node{kind: NodeKind.VariableDeclaratorNode(name: name, value: val, expr: expr)}
+}
+
+test "parse literals, identifiers, and numeric bases" {
+  let cases: List[(Str, Node)] = [
+    ("a", n_id("a")),
+    ("\"str\"", n_str("str")),
+    ("`hello\nworld`", n_str("hello\nworld")),
+    ("3", n_int(3)),
+    ("0xFF", n_int(255)),
+    ("0x6E", n_int(110)),
+    ("0X63", n_int(99)),
+    ("0o600", n_int(384)),
+    ("0O45", n_int(37)),
+    ("0b10", n_int(2)),
+    ("0B101011", n_int(43)),
+    ("10_000_000", n_int(10000000)),
+    ("2.5", n_float(2.5)),
+    ("1e9", n_float(1000000000.0)),
+    ("true", n_bool(true)),
+    ("false", n_bool(false)),
+    ("nil", n_nil()),
+    ("b\"hello\"", n_bytes(b"hello")),
+    ("b'\\xff\\x00'", n_bytes(b"\xff\x00")),
+  ]
+  for (input, want) in cases {
+    let t = parse(input)?
+    expect(strip_locs(t.node)) == want
+  }
+}
+
+test "parse operator precedence, associativity, and chained comparisons" {
+  let cases: List[(Str, Node)] = [
+    ("-3", n_un("-", n_int(3))),
+    ("-2^2", n_un("-", n_bin("^", n_int(2), n_int(2)))),
+    ("2**3**2", n_bin("**", n_int(2), n_bin("**", n_int(3), n_int(2)))),
+    ("2**4-1", n_bin("-", n_bin("**", n_int(2), n_int(4)), n_int(1))),
+    ("(1 - 2) * 3", n_bin("*", n_bin("-", n_int(1), n_int(2)), n_int(3))),
+    ("a or b or c", n_bin("or", n_bin("or", n_id("a"), n_id("b")), n_id("c"))),
+    ("a or b and c", n_bin("or", n_id("a"), n_bin("and", n_id("b"), n_id("c")))),
+    ("(a or b) and c", n_bin("and", n_bin("or", n_id("a"), n_id("b")), n_id("c"))),
+    ("not in_var", n_un("not", n_id("in_var"))),
+    ("-1 not in [1, 2]", n_un("not", n_bin("in", n_un("-", n_int(1)), n_arr([n_int(1), n_int(2)])))),
+    ("foo not matches \"x\"", n_un("not", n_bin("matches", n_id("foo"), n_str("x")))),
+    ("foo not contains \"x\"", n_un("not", n_bin("contains", n_id("foo"), n_str("x")))),
+    ("1 < 2 > 3", n_bin("&&", n_bin("<", n_int(1), n_int(2)), n_bin(">", n_int(2), n_int(3)))),
+    (
+      "1 < 2 < 3 < 4",
+      n_bin("&&", n_bin("&&", n_bin("<", n_int(1), n_int(2)), n_bin("<", n_int(2), n_int(3))), n_bin("<", n_int(3), n_int(4))),
+    ),
+    ("foo ?? bar ?? baz", n_bin("??", n_bin("??", n_id("foo"), n_id("bar")), n_id("baz"))),
+    ("foo ?? (bar || baz)", n_bin("??", n_id("foo"), n_bin("||", n_id("bar"), n_id("baz")))),
+    ("foo || bar ?? baz", n_bin("||", n_id("foo"), n_bin("??", n_id("bar"), n_id("baz")))),
+  ]
+  for (input, want) in cases {
+    let t = parse(input)?
+    expect(strip_locs(t.node)) == want
+  }
+}
+
+test "parse conditionals, arrays, maps, members, slices, calls, predicates, pipes, let" {
+  let cases: List[(Str, Node)] = [
+    ("true ? true : false", n_cond(true, n_bool(true), n_bool(true), n_bool(false))),
+    ("true ?: 1; 2", n_seq([n_cond(true, n_bool(true), n_bool(true), n_int(1)), n_int(2)])),
+    ("if a > b { true } else { x }", n_cond(false, n_bin(">", n_id("a"), n_id("b")), n_bool(true), n_id("x"))),
+    (
+      "if a { 1 } else if b { 2 } else { 3 }",
+      n_cond(false, n_id("a"), n_int(1), n_cond(false, n_id("b"), n_int(2), n_int(3))),
+    ),
+    ("[a, b, ]", n_arr([n_id("a"), n_id("b")])),
+    ("{foo: 1, \"bar\": 2, }", n_map([(n_str("foo"), n_int(1)), (n_str("bar"), n_int(2))])),
+    ("foo['all']", n_mem(n_id("foo"), n_str("all"))),
+    ("foo.bar(1)", n_call(n_mem(n_id("foo"), n_str("bar"), method: true), [n_int(1)])),
+    ("array[1:2]", n_slice(n_id("array"), from: Some(n_int(1)), to: Some(n_int(2)))),
+    ("array[:2]", n_slice(n_id("array"), to: Some(n_int(2)))),
+    ("array[1:]", n_slice(n_id("array"), from: Some(n_int(1)))),
+    ("array[:]", n_slice(n_id("array"))),
+    ("all(Tickets, {.Price > 0})", n_builtin("all", [n_id("Tickets"), n_closure(n_bin(">", n_mem(n_ptr(), n_str("Price")), n_int(0)))])),
+    ("map([], #index)", n_builtin("map", [n_arr([]), n_closure(n_ptr("index"))])),
+    ("::split(\"a,b\", \",\")", n_builtin("split", [n_str("a,b"), n_str(",")])),
+    ("let foo = a + b; foo + c", n_let("foo", n_bin("+", n_id("a"), n_id("b")), n_bin("+", n_id("foo"), n_id("c")))),
+    (
+      "arr | map(.foo) | len() | Foo()",
+      n_pipe(
+        n_pipe(
+          n_pipe(n_id("arr"), "map", [n_closure(n_mem(n_ptr(), n_str("foo")))], true),
+          "len",
+          [],
+          true,
+        ),
+        "Foo",
+        [],
+        false,
+      ),
+    ),
+  ]
+  for (input, want) in cases {
+    let t = parse(input)?
+    expect(strip_locs(t.node)) == want
+  }
+}
+
+test "parse optional chaining" {
+  let cases: List[(Str, Node)] = [
+    ("foo?.bar.baz", n_chain(n_mem(n_mem(n_id("foo"), n_str("bar"), opt: true), n_str("baz")))),
+    ("foo.bar?.baz", n_chain(n_mem(n_mem(n_id("foo"), n_str("bar")), n_str("baz"), opt: true))),
+    ("foo?.bar?.baz", n_chain(n_mem(n_mem(n_id("foo"), n_str("bar"), opt: true), n_str("baz"), opt: true))),
+    ("array?.[1:2]", n_chain(n_slice(n_id("array"), from: Some(n_int(1)), to: Some(n_int(2)), opt: true))),
+    ("array?.[:2]", n_chain(n_slice(n_id("array"), to: Some(n_int(2)), opt: true))),
+    ("foo.bar?.[0]", n_chain(n_mem(n_mem(n_id("foo"), n_str("bar")), n_int(0), opt: true))),
+  ]
+  for (input, want) in cases {
+    let t = parse(input)?
+    expect(strip_locs(t.node)) == want
+  }
+}
+
+test "parse errors with caret snippets" {
+  let cases: List[(Str, Str)] = [
+    ("foo.", "unexpected end of expression (1:4)\n | foo.\n | ...^"),
+    ("a+", "unexpected token EOF (1:2)\n | a+\n | .^"),
+    ("a ? (1+2) c", "unexpected token Identifier(\"c\") (1:11)\n | a ? (1+2) c\n | ..........^"),
+    ("[a b]", "unexpected token Identifier(\"b\") (1:4)\n | [a b]\n | ...^"),
+    ("foo ?? bar || baz", "Operator (||) and coalesce expressions (??) cannot be mixed. Wrap either by parentheses. (1:12)\n | foo ?? bar || baz\n | ...........^"),
+    ("0b15", "bad number syntax: \"0b15\" (1:4)\n | 0b15\n | ...^"),
+    ("0X10G", "bad number syntax: \"0X10G\" (1:5)\n | 0X10G\n | ....^"),
+    ("0o1E", "invalid float literal: 0o1E (1:1)\n | 0o1E\n | ^"),
+    ("1 not == [1, 2]", "unexpected token Operator(\"==\") (1:7)\n | 1 not == [1, 2]\n | ......^"),
+    ("map(ls, 1; 2; 3)", "wrap predicate with brackets { and } (1:10)\n | map(ls, 1; 2; 3)\n | .........^"),
+    ("if a { 1 } else b", "unexpected token Identifier(\"b\") (1:17)\n | if a { 1 } else b\n | ................^"),
+  ]
+  for (input, want) in cases {
+    match parse(input) {
+      Ok(_) => fault("expected parse error for ${input}")
+      Err(e) => expect(e.display()) == want
+    }
+  }
+}
+
+test "parse node budget and max nesting" {
+  expect(parse_with_config("a + b", ParseConfig{max_nodes: 3}).is_ok()) == true
+  match parse_with_config("1 + (2 + (3 + (4 + (5 + 6))))", ParseConfig{max_nodes: 5}) {
+    Ok(_) => fault("expected node limit error")
+    Err(e) => expect(e.message().contains("exceeds maximum allowed nodes")) == true
+  }
+
+  let deep = "(".repeat(MAX_NESTING + 1) + "1" + ")".repeat(MAX_NESTING + 1)
+  match parse_with_config(deep, ParseConfig{max_nodes: 0}) {
+    Ok(_) => fault("expected nesting limit error")
+    Err(e) => expect(e.message().contains("exceeds maximum allowed nesting depth")) == true
+  }
+}

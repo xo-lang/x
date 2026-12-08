@@ -1,0 +1,791 @@
+// Tuple zipping, unzipping, zip-by transformation, and Cartesian cross-join helpers.
+
+fn min2(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+fn max2(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+// ============================================================================
+// Zip2..Zip9 (truncating to shortest input so Tuple elements need no Option)
+// ============================================================================
+
+/// Zips 2 lists into a list of `Tuple2`, up to the shortest list's length.
+pub fn zip2[A, B](a: List[A], b: List[B]) -> List[Tuple2[A, B]] {
+  let n = min2(a.len(), b.len())
+  var out: List[Tuple2[A, B]] = []
+  for i in 0..n {
+    out.push(Tuple2{a: a[i], b: b[i]})
+  }
+  out
+}
+
+/// Zips 3 lists into a list of `Tuple3`, up to the shortest list's length.
+pub fn zip3[A, B, C](a: List[A], b: List[B], c: List[C]) -> List[Tuple3[A, B, C]] {
+  let n = min2(min2(a.len(), b.len()), c.len())
+  var out: List[Tuple3[A, B, C]] = []
+  for i in 0..n {
+    out.push(Tuple3{a: a[i], b: b[i], c: c[i]})
+  }
+  out
+}
+
+/// Zips 4 lists into a list of `Tuple4`, up to the shortest list's length.
+pub fn zip4[A, B, C, D](a: List[A], b: List[B], c: List[C], d: List[D]) -> List[Tuple4[A, B, C, D]] {
+  let n = min2(min2(a.len(), b.len()), min2(c.len(), d.len()))
+  var out: List[Tuple4[A, B, C, D]] = []
+  for i in 0..n {
+    out.push(Tuple4{a: a[i], b: b[i], c: c[i], d: d[i]})
+  }
+  out
+}
+
+/// Zips 5 lists into a list of `Tuple5`, up to the shortest list's length.
+pub fn zip5[A, B, C, D, E](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+) -> List[Tuple5[A, B, C, D, E]] {
+  let n = min2(min2(min2(a.len(), b.len()), min2(c.len(), d.len())), e.len())
+  var out: List[Tuple5[A, B, C, D, E]] = []
+  for i in 0..n {
+    out.push(Tuple5{a: a[i], b: b[i], c: c[i], d: d[i], e: e[i]})
+  }
+  out
+}
+
+/// Zips 6 lists into a list of `Tuple6`, up to the shortest list's length.
+pub fn zip6[A, B, C, D, E, F](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+) -> List[Tuple6[A, B, C, D, E, F]] {
+  let n = min2(min2(min2(a.len(), b.len()), min2(c.len(), d.len())), min2(e.len(), f.len()))
+  var out: List[Tuple6[A, B, C, D, E, F]] = []
+  for i in 0..n {
+    out.push(Tuple6{a: a[i], b: b[i], c: c[i], d: d[i], e: e[i], f: f[i]})
+  }
+  out
+}
+
+/// Zips 7 lists into a list of `Tuple7`, up to the shortest list's length.
+pub fn zip7[A, B, C, D, E, F, G](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+) -> List[Tuple7[A, B, C, D, E, F, G]] {
+  let n = min2(
+    min2(min2(a.len(), b.len()), min2(c.len(), d.len())),
+    min2(min2(e.len(), f.len()), g.len()),
+  )
+  var out: List[Tuple7[A, B, C, D, E, F, G]] = []
+  for i in 0..n {
+    out.push(Tuple7{a: a[i], b: b[i], c: c[i], d: d[i], e: e[i], f: f[i], g: g[i]})
+  }
+  out
+}
+
+/// Zips 8 lists into a list of `Tuple8`, up to the shortest list's length.
+pub fn zip8[A, B, C, D, E, F, G, H](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+) -> List[Tuple8[A, B, C, D, E, F, G, H]] {
+  let n = min2(
+    min2(min2(a.len(), b.len()), min2(c.len(), d.len())),
+    min2(min2(e.len(), f.len()), min2(g.len(), h.len())),
+  )
+  var out: List[Tuple8[A, B, C, D, E, F, G, H]] = []
+  for i in 0..n {
+    out.push(Tuple8{a: a[i], b: b[i], c: c[i], d: d[i], e: e[i], f: f[i], g: g[i], h: h[i]})
+  }
+  out
+}
+
+/// Zips 9 lists into a list of `Tuple9`, up to the shortest list's length.
+pub fn zip9[A, B, C, D, E, F, G, H, I](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+  ii: List[I],
+) -> List[Tuple9[A, B, C, D, E, F, G, H, I]] {
+  let n1 = min2(min2(a.len(), b.len()), min2(c.len(), d.len()))
+  let n2 = min2(min2(e.len(), f.len()), min2(g.len(), h.len()))
+  let n = min2(min2(n1, n2), ii.len())
+  var out: List[Tuple9[A, B, C, D, E, F, G, H, I]] = []
+  for idx in 0..n {
+    out.push(Tuple9{
+      a: a[idx],
+      b: b[idx],
+      c: c[idx],
+      d: d[idx],
+      e: e[idx],
+      f: f[idx],
+      g: g[idx],
+      h: h[idx],
+      i: ii[idx],
+    })
+  }
+  out
+}
+
+// ============================================================================
+// ZipLongest2..ZipLongest9 (pads shorter lists with `None` up to max length)
+// ============================================================================
+
+fn opt_at[T](xs: List[T], i: Int) -> T? {
+  if i < xs.len() { Some(xs[i]) } else { None }
+}
+
+/// Zips 2 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest2[A, B](a: List[A], b: List[B]) -> List[Tuple2[A?, B?]] {
+  let n = max2(a.len(), b.len())
+  var out: List[Tuple2[A?, B?]] = []
+  for i in 0..n {
+    out.push(Tuple2{a: opt_at(a, i), b: opt_at(b, i)})
+  }
+  out
+}
+
+/// Zips 3 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest3[A, B, C](a: List[A], b: List[B], c: List[C]) -> List[Tuple3[A?, B?, C?]] {
+  let n = max2(max2(a.len(), b.len()), c.len())
+  var out: List[Tuple3[A?, B?, C?]] = []
+  for i in 0..n {
+    out.push(Tuple3{a: opt_at(a, i), b: opt_at(b, i), c: opt_at(c, i)})
+  }
+  out
+}
+
+/// Zips 4 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest4[A, B, C, D](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+) -> List[Tuple4[A?, B?, C?, D?]] {
+  let n = max2(max2(a.len(), b.len()), max2(c.len(), d.len()))
+  var out: List[Tuple4[A?, B?, C?, D?]] = []
+  for i in 0..n {
+    out.push(Tuple4{a: opt_at(a, i), b: opt_at(b, i), c: opt_at(c, i), d: opt_at(d, i)})
+  }
+  out
+}
+
+/// Zips 5 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest5[A, B, C, D, E](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+) -> List[Tuple5[A?, B?, C?, D?, E?]] {
+  let n = max2(max2(max2(a.len(), b.len()), max2(c.len(), d.len())), e.len())
+  var out: List[Tuple5[A?, B?, C?, D?, E?]] = []
+  for i in 0..n {
+    out.push(Tuple5{
+      a: opt_at(a, i),
+      b: opt_at(b, i),
+      c: opt_at(c, i),
+      d: opt_at(d, i),
+      e: opt_at(e, i),
+    })
+  }
+  out
+}
+
+/// Zips 6 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest6[A, B, C, D, E, F](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+) -> List[Tuple6[A?, B?, C?, D?, E?, F?]] {
+  let n = max2(max2(max2(a.len(), b.len()), max2(c.len(), d.len())), max2(e.len(), f.len()))
+  var out: List[Tuple6[A?, B?, C?, D?, E?, F?]] = []
+  for i in 0..n {
+    out.push(Tuple6{
+      a: opt_at(a, i),
+      b: opt_at(b, i),
+      c: opt_at(c, i),
+      d: opt_at(d, i),
+      e: opt_at(e, i),
+      f: opt_at(f, i),
+    })
+  }
+  out
+}
+
+/// Zips 7 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest7[A, B, C, D, E, F, G](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+) -> List[Tuple7[A?, B?, C?, D?, E?, F?, G?]] {
+  let n = max2(
+    max2(max2(a.len(), b.len()), max2(c.len(), d.len())),
+    max2(max2(e.len(), f.len()), g.len()),
+  )
+  var out: List[Tuple7[A?, B?, C?, D?, E?, F?, G?]] = []
+  for i in 0..n {
+    out.push(Tuple7{
+      a: opt_at(a, i),
+      b: opt_at(b, i),
+      c: opt_at(c, i),
+      d: opt_at(d, i),
+      e: opt_at(e, i),
+      f: opt_at(f, i),
+      g: opt_at(g, i),
+    })
+  }
+  out
+}
+
+/// Zips 8 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest8[A, B, C, D, E, F, G, H](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+) -> List[Tuple8[A?, B?, C?, D?, E?, F?, G?, H?]] {
+  let n = max2(
+    max2(max2(a.len(), b.len()), max2(c.len(), d.len())),
+    max2(max2(e.len(), f.len()), max2(g.len(), h.len())),
+  )
+  var out: List[Tuple8[A?, B?, C?, D?, E?, F?, G?, H?]] = []
+  for i in 0..n {
+    out.push(Tuple8{
+      a: opt_at(a, i),
+      b: opt_at(b, i),
+      c: opt_at(c, i),
+      d: opt_at(d, i),
+      e: opt_at(e, i),
+      f: opt_at(f, i),
+      g: opt_at(g, i),
+      h: opt_at(h, i),
+    })
+  }
+  out
+}
+
+/// Zips 9 lists up to the longest list length, filling missing positions with `None`.
+pub fn zip_longest9[A, B, C, D, E, F, G, H, I](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+  ii: List[I],
+) -> List[Tuple9[A?, B?, C?, D?, E?, F?, G?, H?, I?]] {
+  let n1 = max2(max2(a.len(), b.len()), max2(c.len(), d.len()))
+  let n2 = max2(max2(e.len(), f.len()), max2(g.len(), h.len()))
+  let n = max2(max2(n1, n2), ii.len())
+  var out: List[Tuple9[A?, B?, C?, D?, E?, F?, G?, H?, I?]] = []
+  for idx in 0..n {
+    out.push(Tuple9{
+      a: opt_at(a, idx),
+      b: opt_at(b, idx),
+      c: opt_at(c, idx),
+      d: opt_at(d, idx),
+      e: opt_at(e, idx),
+      f: opt_at(f, idx),
+      g: opt_at(g, idx),
+      h: opt_at(h, idx),
+      i: opt_at(ii, idx),
+    })
+  }
+  out
+}
+
+// ============================================================================
+// ZipWithDefault & ZipBy2..ZipBy9
+// ============================================================================
+
+/// Zips 2 lists up to max length using explicit default values for shorter lists.
+pub fn zip_with_default2[A, B](
+  a: List[A],
+  b: List[B],
+  default_a: A,
+  default_b: B,
+) -> List[Tuple2[A, B]] {
+  let n = max2(a.len(), b.len())
+  var out: List[Tuple2[A, B]] = []
+  for i in 0..n {
+    out.push(Tuple2{a: opt_at(a, i) ?? default_a, b: opt_at(b, i) ?? default_b})
+  }
+  out
+}
+
+/// Transforms pairs of elements from 2 lists up to the shortest length.
+pub fn zip_by2[A, B, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  iteratee: fn(A, B) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(a.len(), b.len())
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i]))
+  }
+  out
+}
+
+/// Transforms elements from 3 lists up to the shortest length.
+pub fn zip_by3[A, B, C, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  iteratee: fn(A, B, C) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(min2(a.len(), b.len()), c.len())
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i]))
+  }
+  out
+}
+
+/// Transforms elements from 4 lists up to the shortest length.
+pub fn zip_by4[A, B, C, D, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  iteratee: fn(A, B, C, D) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(min2(a.len(), b.len()), min2(c.len(), d.len()))
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i], d[i]))
+  }
+  out
+}
+
+/// Transforms elements from 5 lists up to the shortest length.
+pub fn zip_by5[A, B, C, D, E, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  iteratee: fn(A, B, C, D, E) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(min2(min2(a.len(), b.len()), min2(c.len(), d.len())), e.len())
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i], d[i], e[i]))
+  }
+  out
+}
+
+/// Transforms elements from 6 lists up to the shortest length.
+pub fn zip_by6[A, B, C, D, E, F, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  iteratee: fn(A, B, C, D, E, F) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(min2(min2(a.len(), b.len()), min2(c.len(), d.len())), min2(e.len(), f.len()))
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i], d[i], e[i], f[i]))
+  }
+  out
+}
+
+/// Transforms elements from 7 lists up to the shortest length.
+pub fn zip_by7[A, B, C, D, E, F, G, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  iteratee: fn(A, B, C, D, E, F, G) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(
+    min2(min2(a.len(), b.len()), min2(c.len(), d.len())),
+    min2(min2(e.len(), f.len()), g.len()),
+  )
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i], d[i], e[i], f[i], g[i]))
+  }
+  out
+}
+
+/// Transforms elements from 8 lists up to the shortest length.
+pub fn zip_by8[A, B, C, D, E, F, G, H, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+  iteratee: fn(A, B, C, D, E, F, G, H) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n = min2(
+    min2(min2(a.len(), b.len()), min2(c.len(), d.len())),
+    min2(min2(e.len(), f.len()), min2(g.len(), h.len())),
+  )
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i], d[i], e[i], f[i], g[i], h[i]))
+  }
+  out
+}
+
+/// Transforms elements from 9 lists up to the shortest length.
+pub fn zip_by9[A, B, C, D, E, F, G, H, I, Out, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  d: List[D],
+  e: List[E],
+  f: List[F],
+  g: List[G],
+  h: List[H],
+  ii: List[I],
+  iteratee: fn(A, B, C, D, E, F, G, H, I) -> Out uses fx,
+) -> List[Out] uses fx {
+  let n1 = min2(min2(a.len(), b.len()), min2(c.len(), d.len()))
+  let n2 = min2(min2(e.len(), f.len()), min2(g.len(), h.len()))
+  let n = min2(min2(n1, n2), ii.len())
+  var out: List[Out] = []
+  for idx in 0..n {
+    out.push(iteratee(a[idx], b[idx], c[idx], d[idx], e[idx], f[idx], g[idx], h[idx], ii[idx]))
+  }
+  out
+}
+
+/// Fallible counterpart to `zip_by2`.
+pub fn zip_by_err2[A, B, Out, ErrT, fx: Effects](
+  a: List[A],
+  b: List[B],
+  iteratee: fn(A, B) -> Out ! ErrT uses fx,
+) -> List[Out] ! ErrT uses fx {
+  let n = min2(a.len(), b.len())
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i])?)
+  }
+  Ok(out)
+}
+
+/// Fallible counterpart to `zip_by3`.
+pub fn zip_by_err3[A, B, C, Out, ErrT, fx: Effects](
+  a: List[A],
+  b: List[B],
+  c: List[C],
+  iteratee: fn(A, B, C) -> Out ! ErrT uses fx,
+) -> List[Out] ! ErrT uses fx {
+  let n = min2(min2(a.len(), b.len()), c.len())
+  var out: List[Out] = []
+  for i in 0..n {
+    out.push(iteratee(a[i], b[i], c[i])?)
+  }
+  Ok(out)
+}
+
+// ============================================================================
+// Unzip2..Unzip9 and UnzipBy2..UnzipBy4
+// ============================================================================
+
+/// Separates a list of `Tuple2` back into two lists.
+pub fn unzip2[A, B](tuples: List[Tuple2[A, B]]) -> (List[A], List[B]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+  }
+  (r1, r2)
+}
+
+/// Separates a list of `Tuple3` back into three lists.
+pub fn unzip3[A, B, C](tuples: List[Tuple3[A, B, C]]) -> (List[A], List[B], List[C]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+  }
+  (r1, r2, r3)
+}
+
+/// Separates a list of `Tuple4` back into four lists.
+pub fn unzip4[A, B, C, D](
+  tuples: List[Tuple4[A, B, C, D]],
+) -> (List[A], List[B], List[C], List[D]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+  }
+  (r1, r2, r3, r4)
+}
+
+/// Separates a list of `Tuple5` back into five lists.
+pub fn unzip5[A, B, C, D, E](
+  tuples: List[Tuple5[A, B, C, D, E]],
+) -> (List[A], List[B], List[C], List[D], List[E]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  var r5: List[E] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+    r5.push(t.e)
+  }
+  (r1, r2, r3, r4, r5)
+}
+
+/// Separates a list of `Tuple6` back into six lists.
+pub fn unzip6[A, B, C, D, E, F](
+  tuples: List[Tuple6[A, B, C, D, E, F]],
+) -> (List[A], List[B], List[C], List[D], List[E], List[F]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  var r5: List[E] = []
+  var r6: List[F] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+    r5.push(t.e)
+    r6.push(t.f)
+  }
+  (r1, r2, r3, r4, r5, r6)
+}
+
+/// Separates a list of `Tuple7` back into seven lists.
+pub fn unzip7[A, B, C, D, E, F, G](
+  tuples: List[Tuple7[A, B, C, D, E, F, G]],
+) -> (List[A], List[B], List[C], List[D], List[E], List[F], List[G]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  var r5: List[E] = []
+  var r6: List[F] = []
+  var r7: List[G] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+    r5.push(t.e)
+    r6.push(t.f)
+    r7.push(t.g)
+  }
+  (r1, r2, r3, r4, r5, r6, r7)
+}
+
+/// Separates a list of `Tuple8` back into eight lists.
+pub fn unzip8[A, B, C, D, E, F, G, H](
+  tuples: List[Tuple8[A, B, C, D, E, F, G, H]],
+) -> (List[A], List[B], List[C], List[D], List[E], List[F], List[G], List[H]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  var r5: List[E] = []
+  var r6: List[F] = []
+  var r7: List[G] = []
+  var r8: List[H] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+    r5.push(t.e)
+    r6.push(t.f)
+    r7.push(t.g)
+    r8.push(t.h)
+  }
+  (r1, r2, r3, r4, r5, r6, r7, r8)
+}
+
+/// Separates a list of `Tuple9` back into nine lists.
+pub fn unzip9[A, B, C, D, E, F, G, H, I](
+  tuples: List[Tuple9[A, B, C, D, E, F, G, H, I]],
+) -> (List[A], List[B], List[C], List[D], List[E], List[F], List[G], List[H], List[I]) {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  var r4: List[D] = []
+  var r5: List[E] = []
+  var r6: List[F] = []
+  var r7: List[G] = []
+  var r8: List[H] = []
+  var r9: List[I] = []
+  for t in tuples {
+    r1.push(t.a)
+    r2.push(t.b)
+    r3.push(t.c)
+    r4.push(t.d)
+    r5.push(t.e)
+    r6.push(t.f)
+    r7.push(t.g)
+    r8.push(t.h)
+    r9.push(t.i)
+  }
+  (r1, r2, r3, r4, r5, r6, r7, r8, r9)
+}
+
+/// Maps each item to a 2-tuple via `iteratee` and unzips into two lists.
+pub fn unzip_by2[In, A, B, fx: Effects](
+  items: List[In],
+  iteratee: fn(In) -> (A, B) uses fx,
+) -> (List[A], List[B]) uses fx {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  for item in items {
+    let (a, b) = iteratee(item)
+    r1.push(a)
+    r2.push(b)
+  }
+  (r1, r2)
+}
+
+/// Maps each item to a 3-tuple via `iteratee` and unzips into three lists.
+pub fn unzip_by3[In, A, B, C, fx: Effects](
+  items: List[In],
+  iteratee: fn(In) -> (A, B, C) uses fx,
+) -> (List[A], List[B], List[C]) uses fx {
+  var r1: List[A] = []
+  var r2: List[B] = []
+  var r3: List[C] = []
+  for item in items {
+    let (a, b, c) = iteratee(item)
+    r1.push(a)
+    r2.push(b)
+    r3.push(c)
+  }
+  (r1, r2, r3)
+}
+
+// ============================================================================
+// CrossJoin2..CrossJoin4 and CrossJoinBy2..CrossJoinBy4
+// ============================================================================
+
+/// Cartesian product of 2 lists as `List[Tuple2[A, B]]`.
+pub fn cross_join2[A, B](list_a: List[A], list_b: List[B]) -> List[Tuple2[A, B]] {
+  cross_join_by2(list_a, list_b, fn(a, b) { t2(a, b) })
+}
+
+/// Cartesian product of 3 lists as `List[Tuple3[A, B, C]]`.
+pub fn cross_join3[A, B, C](
+  list_a: List[A],
+  list_b: List[B],
+  list_c: List[C],
+) -> List[Tuple3[A, B, C]] {
+  cross_join_by3(list_a, list_b, list_c, fn(a, b, c) { t3(a, b, c) })
+}
+
+/// Cartesian product of 4 lists as `List[Tuple4[A, B, C, D]]`.
+pub fn cross_join4[A, B, C, D](
+  list_a: List[A],
+  list_b: List[B],
+  list_c: List[C],
+  list_d: List[D],
+) -> List[Tuple4[A, B, C, D]] {
+  var out: List[Tuple4[A, B, C, D]] = []
+  for a in list_a {
+    for b in list_b {
+      for c in list_c {
+        for d in list_d {
+          out.push(t4(a, b, c, d))
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Cartesian product of 2 lists transformed via `transform`.
+pub fn cross_join_by2[A, B, Out, fx: Effects](
+  list_a: List[A],
+  list_b: List[B],
+  transform: fn(A, B) -> Out uses fx,
+) -> List[Out] uses fx {
+  var out: List[Out] = []
+  for a in list_a {
+    for b in list_b {
+      out.push(transform(a, b))
+    }
+  }
+  out
+}
+
+/// Cartesian product of 3 lists transformed via `transform`.
+pub fn cross_join_by3[A, B, C, Out, fx: Effects](
+  list_a: List[A],
+  list_b: List[B],
+  list_c: List[C],
+  transform: fn(A, B, C) -> Out uses fx,
+) -> List[Out] uses fx {
+  var out: List[Out] = []
+  for a in list_a {
+    for b in list_b {
+      for c in list_c {
+        out.push(transform(a, b, c))
+      }
+    }
+  }
+  out
+}

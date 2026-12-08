@@ -1,0 +1,366 @@
+// Package gobreaker implements the Circuit Breaker pattern.
+// See https://msdn.microsoft.com/en-us/library/dn589784.aspx.
+
+use std/task
+
+/// State represents the current state of a CircuitBreaker.
+pub enum State {
+  Closed
+  HalfOpen
+  Open
+} derive Ord
+
+/// Returns the canonical lowercase name of the state ("closed", "half-open", "open").
+pub fn (s: State) display() -> Str {
+  match s {
+    State.Closed => "closed"
+    State.HalfOpen => "half-open"
+    State.Open => "open"
+  }
+}
+
+/// Error returned when the circuit breaker rejects an attempt in `TwoStepCircuitBreaker.allow`.
+pub open enum AllowErr {
+  /// Returned when the circuit breaker is in the `Open` state.
+  OpenStateErr
+  /// Returned when the circuit breaker is in the `HalfOpen` state and `max_requests` are in flight.
+  TooManyRequestsErr
+}
+
+/// Returns the human-readable error message ("circuit breaker is open" or "too many requests").
+pub fn (e: AllowErr) display() -> Str {
+  match e {
+    AllowErr.OpenStateErr => "circuit breaker is open"
+    AllowErr.TooManyRequestsErr => "too many requests"
+  }
+}
+
+/// Converts an `AllowErr` into a `BreakerErr[E]`.
+pub fn (e: AllowErr) to_breaker_err[E: Display]() -> BreakerErr[E] {
+  match e {
+    AllowErr.OpenStateErr => BreakerErr.OpenStateErr
+    AllowErr.TooManyRequestsErr => BreakerErr.TooManyRequestsErr
+  }
+}
+
+/// Error returned by `CircuitBreaker.execute`, representing either a breaker rejection
+/// (`OpenStateErr`, `TooManyRequestsErr`) or a wrapped inner error (`Inner`).
+pub open enum BreakerErr[E: Display] {
+  /// Returned when the circuit breaker is in the `Open` state.
+  OpenStateErr
+  /// Returned when the circuit breaker is in the `HalfOpen` state and `max_requests` are in flight.
+  TooManyRequestsErr
+  /// Wraps an error returned by the executed operation.
+  Inner(from E)
+}
+
+/// Returns the human-readable error message.
+pub fn (e: BreakerErr[E]) display() -> Str {
+  match e {
+    BreakerErr.OpenStateErr => "circuit breaker is open"
+    BreakerErr.TooManyRequestsErr => "too many requests"
+    BreakerErr.Inner(inner) => inner.display()
+  }
+}
+
+/// Returns the wrapped inner error if this is `BreakerErr.Inner`, or `None` for breaker rejections.
+pub fn (e: BreakerErr[E]) inner() -> E? {
+  match e {
+    BreakerErr.Inner(inner) => Some(inner)
+    BreakerErr.OpenStateErr => None
+    BreakerErr.TooManyRequestsErr => None
+  }
+}
+
+/// Settings configures a `CircuitBreaker` or `TwoStepCircuitBreaker`.
+pub struct Settings {
+  /// Optional name of the circuit breaker, passed to `on_state_change`.
+  pub name: Str = ""
+  /// Maximum requests allowed to pass through in `HalfOpen` state (0 defaults to 1).
+  pub max_requests: Int = 0
+  /// Cyclic period in `Closed` state to clear internal counts (<= 0s disables cyclic clearing).
+  pub interval: Duration = 0s
+  /// Bucket duration for sliding rolling-window counts in `Closed` state (<= 0s uses fixed window).
+  pub bucket_period: Duration = 0s
+  /// Period of `Open` state before transitioning to `HalfOpen` (<= 0s defaults to 60s).
+  pub timeout: Duration = 0s
+  /// Predicate evaluated on failure in `Closed` state to trip to `Open` (default: `consecutive_failures > 5`).
+  pub ready_to_trip: (fn(Counts) -> Bool)? = None
+  /// Callback invoked whenever the circuit breaker changes state.
+  pub on_state_change: (fn(Str, State, State) -> () uses sync)? = None
+  /// Predicate deciding whether a request result (`None` for Ok, `Some(err)` for Err) counts as success.
+  pub is_successful: (fn(Error?) -> Bool)? = None
+  /// Predicate deciding whether a request result should be excluded from success/failure counts.
+  pub is_excluded: (fn(Error?) -> Bool)? = None
+}
+
+const DEFAULT_INTERVAL: Duration = 0s
+const DEFAULT_TIMEOUT: Duration = 60s
+
+fn default_ready_to_trip(counts: Counts) -> Bool {
+  counts.consecutive_failures > 5
+}
+
+fn default_is_successful(err: Error?) -> Bool {
+  err is None
+}
+
+fn default_is_excluded(_err: Error?) -> Bool {
+  false
+}
+
+struct FaultErr {
+  msg: Str
+}
+
+fn (e: FaultErr) display() -> Str { e.msg }
+
+struct BreakerState {
+  state: State = State.Closed
+  generation: Int = 0
+  counts: RollingCounts
+  start: Time
+  expiry: Time? = None
+}
+
+struct BreakerConfig {
+  name: Str
+  max_requests: Int
+  interval: Duration
+  bucket_period: Duration
+  timeout: Duration
+  ready_to_trip: fn(Counts) -> Bool
+  is_successful: fn(Error?) -> Bool
+  is_excluded: fn(Error?) -> Bool
+  on_state_change: (fn(Str, State, State) -> () uses sync)?
+}
+
+/// CircuitBreaker is a state machine to prevent sending requests that are likely to fail.
+/// Copies share the same synchronized state via `Mutex`.
+pub struct CircuitBreaker[T] {
+  cfg: BreakerConfig
+  clock: Clock[clock]
+  mu: Mutex[BreakerState]
+}
+
+/// Creates a new `CircuitBreaker[T]` configured with `st` and reading time from `clock`.
+pub fn new_circuit_breaker[T](st: Settings, clock: Clock[clock]) -> CircuitBreaker[T] uses clock {
+  let max_requests = if st.max_requests <= 0 { 1 } else { st.max_requests }
+  var interval = DEFAULT_INTERVAL
+  var bucket_period = DEFAULT_INTERVAL
+  var num_buckets = 1
+  if st.interval > 0s {
+    if st.bucket_period <= 0s {
+      interval = st.interval
+      bucket_period = st.interval
+      num_buckets = 1
+    } else {
+      let bp_ns = st.bucket_period.nanos()
+      let iv_ns = ((st.interval.nanos() + bp_ns - 1) / bp_ns) * bp_ns
+      interval = Duration.from_nanos(iv_ns)
+      bucket_period = st.bucket_period
+      num_buckets = iv_ns / bp_ns
+    }
+  }
+  let timeout = if st.timeout <= 0s { DEFAULT_TIMEOUT } else { st.timeout }
+  let ready_to_trip = st.ready_to_trip ?? default_ready_to_trip
+  let is_successful = st.is_successful ?? default_is_successful
+  let is_excluded = st.is_excluded ?? default_is_excluded
+  let cfg = BreakerConfig{
+    name: st.name,
+    max_requests: max_requests,
+    interval: interval,
+    bucket_period: bucket_period,
+    timeout: timeout,
+    ready_to_trip: ready_to_trip,
+    is_successful: is_successful,
+    is_excluded: is_excluded,
+    on_state_change: st.on_state_change,
+  }
+  let now = clock.now()
+  var init_state = BreakerState{
+    state: State.Closed,
+    generation: 0,
+    counts: new_rolling_counts(num_buckets),
+    start: now,
+    expiry: None,
+  }
+  to_new_generation(init_state, cfg, now)
+  CircuitBreaker{
+    cfg: cfg,
+    clock: clock,
+    mu: Mutex[BreakerState].new(init_state),
+  }
+}
+
+/// Returns the name of the `CircuitBreaker`.
+pub fn (cb: CircuitBreaker[T]) name() -> Str { cb.cfg.name }
+
+/// Returns the current `State` of the `CircuitBreaker` (updating expired intervals/timeouts).
+pub fn (cb: CircuitBreaker[T]) state() -> State uses clock {
+  let now = cb.clock.now()
+  cb.mu.with(fn(var st: BreakerState) -> State uses sync {
+    let (s, _, _) = current_state(st, cb.cfg, now)
+    s
+  })
+}
+
+/// Returns a snapshot of the internal `Counts`.
+pub fn (cb: CircuitBreaker[T]) counts() -> Counts {
+  cb.mu.with_read(fn(st: BreakerState) -> Counts { st.counts.counts })
+}
+
+/// Runs `req` if the `CircuitBreaker` accepts it, otherwise returns `OpenStateErr` or `TooManyRequestsErr`.
+/// Errors returned by `req` are wrapped in `BreakerErr.Inner`. Faults in `req` are recorded as failures
+/// and re-raised.
+pub fn (cb: CircuitBreaker[T]) execute[E: Display, fx: Effects](req: fn() -> T ! E uses fx) -> T ! BreakerErr[E] uses (clock, fx) {
+  let (generation, age) = cb.before_request() ?? e => return Err(e.to_breaker_err())
+  let res = task.isolate(req)
+  match res {
+    Ok(v) => {
+      cb.after_request(generation, age, None)
+      Ok(v)
+    }
+    Err(task.Isolated.Failed(e)) => {
+      cb.after_request(generation, age, Some(e))
+      Err(BreakerErr.Inner(e))
+    }
+    Err(task.Isolated.Faulted(info)) => {
+      cb.after_request(generation, age, Some(FaultErr{msg: info.msg}))
+      fault(info.msg)
+    }
+  }
+}
+
+enum BeforeOutcome {
+  Accepted(generation: Int, age: Int)
+  Rejected(err: AllowErr)
+}
+
+fn (cb: CircuitBreaker[T]) before_request() -> (Int, Int) ! AllowErr uses clock {
+  let now = cb.clock.now()
+  let outcome = cb.mu.with(fn(var st: BreakerState) -> BeforeOutcome uses sync {
+    let (state, generation, age) = current_state(st, cb.cfg, now)
+    match state {
+      State.Open => return BeforeOutcome.Rejected(err: AllowErr.OpenStateErr)
+      State.HalfOpen => {
+        if st.counts.counts.valid_requests() >= cb.cfg.max_requests {
+          return BeforeOutcome.Rejected(err: AllowErr.TooManyRequestsErr)
+        }
+      }
+      State.Closed => ()
+    }
+    st.counts.on_request()
+    BeforeOutcome.Accepted(generation: generation, age: age)
+  })
+  match outcome {
+    BeforeOutcome.Accepted(generation, age) => (generation, age)
+    BeforeOutcome.Rejected(err) => Err(err)
+  }
+}
+
+fn (cb: CircuitBreaker[T]) after_request(previous: Int, age: Int, err: Error?) uses clock {
+  let now = cb.clock.now()
+  cb.mu.with(fn(var st: BreakerState) uses sync {
+    let (state, generation, _) = current_state(st, cb.cfg, now)
+    if generation != previous {
+      return
+    }
+    if (cb.cfg.is_excluded)(err) {
+      st.counts.on_exclusion(age)
+      return
+    }
+    if (cb.cfg.is_successful)(err) {
+      on_success(st, cb.cfg, state, age, now)
+    } else {
+      on_failure(st, cb.cfg, state, age, now)
+    }
+  })
+}
+
+fn on_success(var st: BreakerState, cfg: BreakerConfig, state: State, age: Int, now: Time) {
+  match state {
+    State.Closed => st.counts.on_success(age)
+    State.HalfOpen => {
+      st.counts.on_success(age)
+      if st.counts.counts.consecutive_successes >= cfg.max_requests {
+        set_state(st, cfg, State.Closed, now)
+      }
+    }
+    State.Open => ()
+  }
+}
+
+fn on_failure(var st: BreakerState, cfg: BreakerConfig, state: State, age: Int, now: Time) {
+  match state {
+    State.Closed => {
+      st.counts.on_failure(age)
+      if (cfg.ready_to_trip)(st.counts.counts) {
+        set_state(st, cfg, State.Open, now)
+      }
+    }
+    State.HalfOpen => set_state(st, cfg, State.Open, now)
+    State.Open => ()
+  }
+}
+
+fn current_state(var st: BreakerState, cfg: BreakerConfig, now: Time) -> (State, Int, Int) {
+  match st.state {
+    State.Closed => {
+      if let Some(exp) = st.expiry {
+        if exp < now {
+          to_new_generation(st, cfg, now)
+        }
+      } else if st.counts.buckets.len() >= 2 {
+        st.counts.grow(calc_age(st.start, cfg.bucket_period, now))
+      }
+    }
+    State.Open => {
+      if let Some(exp) = st.expiry {
+        if exp < now {
+          set_state(st, cfg, State.HalfOpen, now)
+        }
+      }
+    }
+    State.HalfOpen => ()
+  }
+  (st.state, st.generation, st.counts.age)
+}
+
+fn calc_age(start: Time, bucket_period: Duration, now: Time) -> Int {
+  if bucket_period <= 0s {
+    return 0
+  }
+  let elapsed = now - start
+  let a = elapsed.nanos() / bucket_period.nanos()
+  if a < 0 { 0 } else { a }
+}
+
+fn set_state(var st: BreakerState, cfg: BreakerConfig, next: State, now: Time) {
+  if st.state == next {
+    return
+  }
+  let prev = st.state
+  st.state = next
+  to_new_generation(st, cfg, now)
+  if let Some(cb) = cfg.on_state_change {
+    cb(cfg.name, prev, next)
+  }
+}
+
+fn to_new_generation(var st: BreakerState, cfg: BreakerConfig, now: Time) {
+  st.generation += 1
+  st.start = now
+  st.counts.clear()
+  match st.state {
+    State.Closed => {
+      if cfg.interval <= 0s || st.counts.buckets.len() >= 2 {
+        st.expiry = None
+      } else {
+        st.expiry = Some(now + cfg.interval)
+      }
+    }
+    State.Open => st.expiry = Some(now + cfg.timeout)
+    State.HalfOpen => st.expiry = None
+  }
+}

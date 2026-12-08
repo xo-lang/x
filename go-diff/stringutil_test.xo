@@ -1,0 +1,110 @@
+// Tests for stringutil ported from sergi/go-diff/diffmatchpatch/stringutil_test.go.
+
+use std/task
+
+test "runes_index_of matches Go behavior" {
+  let target = "abcde".runes()
+  let cases: List[(Str, Int, Int)] = [
+    ("abc", 0, 0),
+    ("cde", 0, 2),
+    ("e", 0, 4),
+    ("cdef", 0, -1),
+    ("abcdef", 0, -1),
+    ("abc", 2, -1),
+    ("cde", 2, 2),
+    ("e", 2, 4),
+    ("cdef", 2, -1),
+    ("abcdef", 2, -1),
+    ("e", 6, -1),
+  ]
+  for (pat, start, expected) in cases {
+    expect(runes_index_of(target, pat.runes(), start)) == expected
+  }
+}
+
+test "index_of matches Go behavior including multi-byte UTF-8" {
+  let cases: List[(Str, Str, Int, Int)] = [
+    ("hi world", "world", -1, 3),
+    ("hi world", "world", 0, 3),
+    ("hi world", "world", 1, 3),
+    ("hi world", "world", 2, 3),
+    ("hi world", "world", 3, 3),
+    ("hi world", "world", 4, -1),
+    ("abbc", "b", -1, 1),
+    ("abbc", "b", 0, 1),
+    ("abbc", "b", 1, 1),
+    ("abbc", "b", 2, 2),
+    ("abbc", "b", 3, -1),
+    ("abbc", "b", 4, -1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", -1, 1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 0, 1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 1, 1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 3, 3),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 5, -1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 6, -1),
+  ]
+  for (s, pat, pos, expected) in cases {
+    expect(index_of(s, pat, pos)) == expected
+  }
+}
+
+test "last_index_of matches Go behavior including multi-byte UTF-8" {
+  let cases: List[(Str, Str, Int, Int)] = [
+    ("hi world", "world", -1, -1),
+    ("hi world", "world", 0, -1),
+    ("hi world", "world", 1, -1),
+    ("hi world", "world", 2, -1),
+    ("hi world", "world", 3, -1),
+    ("hi world", "world", 4, -1),
+    ("hi world", "world", 5, -1),
+    ("hi world", "world", 6, -1),
+    ("hi world", "world", 7, 3),
+    ("hi world", "world", 8, 3),
+    ("abbc", "b", -1, -1),
+    ("abbc", "b", 0, -1),
+    ("abbc", "b", 1, 1),
+    ("abbc", "b", 2, 2),
+    ("abbc", "b", 3, 2),
+    ("abbc", "b", 4, 2),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", -1, -1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 0, -1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 1, 1),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 3, 3),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 5, 3),
+    ("a\u{03b2}\u{03b2}c", "\u{03b2}", 6, 3),
+  ]
+  for (s, pat, pos, expected) in cases {
+    expect(last_index_of(s, pat, pos)) == expected
+  }
+}
+
+test "int_to_rune and rune_to_int roundtrip across all encoding bands and enforce limit" {
+  let max_valid = UNICODE_RANGE_MAX - UNICODE_INVALID_RANGE_DELTA - 3
+  expect(max_valid) == 1112060
+
+  // Check boundaries of 1-byte, 2-byte, 3-byte, surrogate skip, 0xFFFD skip, and 4-byte ranges
+  let bands = [
+    (0, 140),
+    (2040, 2060),
+    (55280, 55310),
+    (63470, 63500),
+    (1112040, max_valid + 1),
+  ]
+  for (lo, hi) in bands {
+    for i in lo..hi {
+      let r = int_to_rune(i)
+      expect(rune_to_int(r)) == i
+    }
+  }
+  var stride = 0
+  while stride <= max_valid {
+    expect(rune_to_int(int_to_rune(stride))) == stride
+    stride += 97
+  }
+
+  let do_over: fn() -> Rune ! Never = fn() -> Rune ! Never { int_to_rune(1112061) }
+  match task.isolate(do_over) {
+    Err(task.Isolated.Faulted(_)) => ()
+    _ => expect("did not fault") == "faulted"
+  }
+}

@@ -1,0 +1,16 @@
+// BigFloat formatting with comma separators.
+use std/big
+
+/// Formats a BigFloat in base 10 with commas after every three orders of magnitude.
+pub fn big_commaf(v_in: big.BigFloat) -> Str {
+  if v_in.is_inf() {
+    return if v_in.sign() < 0 { "-Inf" } else { "+Inf" }
+  }
+  let neg = v_in.sign() < 0
+  let v = if neg { v_in.abs() } else { v_in }
+  let raw = v.text('f', -1)
+  match raw.cut(".") {
+    Some((whole, frac)) => format_parts_with_commas(neg, whole, Some(frac))
+    None => format_parts_with_commas(neg, raw, None)
+  }
+}

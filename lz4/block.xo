@@ -1,0 +1,772 @@
+// LZ4 block format types, block encoder (`Compressor`), and block decoder (`uncompress_block`),
+// ported faithfully from pierrec/lz4/v4/internal/lz4block.
+
+const MIN_MATCH: Int = 4
+const WIN_SIZE_LOG: Int = 16
+const WIN_SIZE: Int = 65536
+const WIN_MASK: Int = 65535
+const HASH_LOG: Int = 16
+const HT_SIZE: Int = 65536
+const MF_LIMIT: Int = 14
+const ADAPT_SKIP_LOG: Int = 7
+const BLOCK_HASH_PRIME6: Int = 227718039650203
+const MASK32: Int = 0xffffffff
+
+const BLOCK_SIZE_64KB: Int = 65536
+const BLOCK_SIZE_256KB: Int = 262144
+const BLOCK_SIZE_1MB: Int = 1048576
+const BLOCK_SIZE_4MB: Int = 4194304
+const BLOCK_SIZE_8MB: Int = 8388608
+
+/// Maximum block uncompressed sizes supported by LZ4 frames (`64 KiB` to `4 MiB`,
+/// plus `8 MiB` for legacy frames).
+pub enum BlockSize {
+  /// 64 KiB (65,536 bytes), BD index 4.
+  Block64Kb
+  /// 256 KiB (262,144 bytes), BD index 5.
+  Block256Kb
+  /// 1 MiB (1,048,576 bytes), BD index 6.
+  Block1Mb
+  /// 4 MiB (4,194,304 bytes), BD index 7.
+  Block4Mb
+  /// 8 MiB (8,388,608 bytes), BD index 3 (valid only for legacy frames).
+  Block8Mb
+} derive Debug, Eq, Ord, Hash
+
+/// Returns the block size in bytes.
+pub fn (b: BlockSize) bytes() -> Int {
+  match b {
+    Block64Kb => BLOCK_SIZE_64KB
+    Block256Kb => BLOCK_SIZE_256KB
+    Block1Mb => BLOCK_SIZE_1MB
+    Block4Mb => BLOCK_SIZE_4MB
+    Block8Mb => BLOCK_SIZE_8MB
+  }
+}
+
+/// Returns the `BlockSizeIndex` corresponding to `b`.
+pub fn (b: BlockSize) index() -> BlockSizeIndex {
+  match b {
+    Block64Kb => BlockSizeIndex{raw: 4}
+    Block256Kb => BlockSizeIndex{raw: 5}
+    Block1Mb => BlockSizeIndex{raw: 6}
+    Block4Mb => BlockSizeIndex{raw: 7}
+    Block8Mb => BlockSizeIndex{raw: 3}
+  }
+}
+
+/// Returns the human-readable name of `b` matching `pierrec/lz4/v4`.
+pub fn (b: BlockSize) display() -> Str {
+  match b {
+    Block64Kb => "Block64Kb"
+    Block256Kb => "Block256Kb"
+    Block1Mb => "Block1Mb"
+    Block4Mb => "Block4Mb"
+    Block8Mb => "Block8Mb"
+  }
+}
+
+/// Converts a byte size into a `BlockSize`, or returns `InvalidBlockSize`.
+pub fn block_size_from_bytes(n: Int) -> BlockSize ! Lz4Err {
+  match n {
+    65536 => Ok(BlockSize.Block64Kb)
+    262144 => Ok(BlockSize.Block256Kb)
+    1048576 => Ok(BlockSize.Block1Mb)
+    4194304 => Ok(BlockSize.Block4Mb)
+    8388608 => Ok(BlockSize.Block8Mb)
+    _ => Err(Lz4Err.OptionInvalidBlockSize)
+  }
+}
+
+/// 3-bit block maximum size index encoded in an LZ4 frame BD byte.
+pub struct BlockSizeIndex {
+  /// Raw 3-bit BD index (`4..=7` for standard frames, `3` for legacy 8 MiB).
+  pub raw: Int
+} derive Debug, Eq, Ord, Hash
+
+/// Constructs a `BlockSizeIndex` from a raw BD index value.
+pub fn block_size_index(raw: Int) -> BlockSizeIndex {
+  BlockSizeIndex{raw: raw}
+}
+
+/// Reports whether `idx` is a valid standard LZ4 frame block size index (`4..=7`).
+pub fn (idx: BlockSizeIndex) is_valid() -> Bool {
+  idx.raw >= 4 && idx.raw <= 7
+}
+
+/// Returns the `BlockSize` corresponding to `idx`, or `None` if invalid.
+pub fn (idx: BlockSizeIndex) block_size() -> BlockSize? {
+  match idx.raw {
+    4 => Some(BlockSize.Block64Kb)
+    5 => Some(BlockSize.Block256Kb)
+    6 => Some(BlockSize.Block1Mb)
+    7 => Some(BlockSize.Block4Mb)
+    3 => Some(BlockSize.Block8Mb)
+    _ => None
+  }
+}
+
+/// Returns the block size in bytes for `idx`, or `0` if invalid.
+pub fn (idx: BlockSizeIndex) bytes() -> Int {
+  match idx.block_size() {
+    Some(b) => b.bytes()
+    None => 0
+  }
+}
+
+/// Compression level selection for LZ4 block and frame compressors.
+pub enum CompressionLevel {
+  /// Default fast hash-table compression (`0`).
+  Fast
+  /// High-compression depth 512 (`1 << 9`).
+  Level1
+  /// High-compression depth 1024 (`1 << 10`).
+  Level2
+  /// High-compression depth 2048 (`1 << 11`).
+  Level3
+  /// High-compression depth 4096 (`1 << 12`).
+  Level4
+  /// High-compression depth 8192 (`1 << 13`).
+  Level5
+  /// High-compression depth 16384 (`1 << 14`).
+  Level6
+  /// High-compression depth 32768 (`1 << 15`).
+  Level7
+  /// High-compression depth 65536 (`1 << 16`).
+  Level8
+  /// High-compression depth 131072 (`1 << 17`).
+  Level9
+  /// C-compatible fast algorithm (`LZ4_compress_fast`, code `1`).
+  CCompatFast
+  /// C-compatible HC level 2 (`lz4mid`, code `2`).
+  CCompatLevel2
+  /// C-compatible HC level 3 (code `3`).
+  CCompatLevel3
+  /// C-compatible HC level 4 (code `4`).
+  CCompatLevel4
+  /// C-compatible HC level 5 (code `5`).
+  CCompatLevel5
+  /// C-compatible HC level 6 (code `6`).
+  CCompatLevel6
+  /// C-compatible HC level 7 (code `7`).
+  CCompatLevel7
+  /// C-compatible HC level 8 (code `8`).
+  CCompatLevel8
+  /// C-compatible HC level 9 (default C HC level, code `9`).
+  CCompatLevel9
+  /// C-compatible HC level 10 (optimal parser, code `10`).
+  CCompatLevel10
+  /// C-compatible HC level 11 (optimal parser, code `11`).
+  CCompatLevel11
+  /// C-compatible HC level 12 (full optimal parser, code `12`).
+  CCompatLevel12
+  /// Explicit numeric level or search depth.
+  Of(n: Int)
+} derive Debug, Eq
+
+/// Returns the underlying integer code / search depth for `level`.
+pub fn (level: CompressionLevel) code() -> Int {
+  match level {
+    Fast => 0
+    CCompatFast => 1
+    CCompatLevel2 => 2
+    CCompatLevel3 => 3
+    CCompatLevel4 => 4
+    CCompatLevel5 => 5
+    CCompatLevel6 => 6
+    CCompatLevel7 => 7
+    CCompatLevel8 => 8
+    CCompatLevel9 => 9
+    CCompatLevel10 => 10
+    CCompatLevel11 => 11
+    CCompatLevel12 => 12
+    Level1 => 512
+    Level2 => 1024
+    Level3 => 2048
+    Level4 => 4096
+    Level5 => 8192
+    Level6 => 16384
+    Level7 => 32768
+    Level8 => 65536
+    Level9 => 131072
+    Of(n) => n
+  }
+}
+
+/// Reports whether `level` is a C-compatible HC level (`2..=12`).
+pub fn (level: CompressionLevel) is_ccompat_hc() -> Bool {
+  let c = level.code()
+  c >= 2 && c <= 12
+}
+
+/// Reports whether `level` is valid for frame compression (`Writer` / `CompressingReader`).
+pub fn (level: CompressionLevel) is_valid_stream_level() -> Bool {
+  let c = level.code()
+  if c >= 0 && c <= 12 {
+    return true
+  }
+  c == 512 || c == 1024 || c == 2048 || c == 4096 || c == 8192 || c == 16384 || c == 32768 || c == 65536 || c == 131072
+}
+
+/// Reports whether `level` supports dictionary compression.
+pub fn (level: CompressionLevel) dict_ok() -> Bool {
+  let c = level.code()
+  c == 0 || c == 512 || c == 1024 || c == 2048 || c == 4096 || c == 8192 || c == 16384 || c == 32768 || c == 65536 || c == 131072
+}
+
+/// Returns the human-readable level name matching `pierrec/lz4/v4`.
+pub fn (level: CompressionLevel) display() -> Str {
+  let c = level.code()
+  match c {
+    0 => "Fast"
+    1 => "CCompatFast"
+    2 => "CCompatLevel2"
+    3 => "CCompatLevel3"
+    4 => "CCompatLevel4"
+    5 => "CCompatLevel5"
+    6 => "CCompatLevel6"
+    7 => "CCompatLevel7"
+    8 => "CCompatLevel8"
+    9 => "CCompatLevel9"
+    10 => "CCompatLevel10"
+    11 => "CCompatLevel11"
+    12 => "CCompatLevel12"
+    512 => "Level1"
+    1024 => "Level2"
+    2048 => "Level3"
+    4096 => "Level4"
+    8192 => "Level5"
+    16384 => "Level6"
+    32768 => "Level7"
+    65536 => "Level8"
+    131072 => "Level9"
+    _ => "CompressionLevel(${c})"
+  }
+}
+
+/// Returns the maximum compressed size in bytes for an uncompressed input of length `n`.
+pub fn compress_block_bound(n: Int) -> Int {
+  if n < 0 {
+    return 0
+  }
+  n + n / 255 + 16
+}
+
+/// Decompresses an LZ4 block `src` into at most `max_dst_len` bytes, optionally using `dict`
+/// (only its last 64 KiB are reachable, matching `pierrec/lz4/v4`).
+///
+/// Returns `Err(Lz4Err.InvalidSourceShortBuffer)` on malformed input or if the output would exceed `max_dst_len`.
+pub fn uncompress_block(src: Bytes, max_dst_len: Int, dict: Bytes = b"") -> Bytes ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  if src.is_empty() {
+    return Ok(b"")
+  }
+  decode_block(src, max_dst_len, dict)
+}
+
+/// Decompresses an LZ4 block `src` (requiring `src` to be non-empty, matching internal `decodeBlock`).
+pub fn decode_block(src: Bytes, max_dst_len: Int, dict: Bytes = b"") -> Bytes ! Lz4Err {
+  let src_len = src.len()
+  if src_len == 0 || max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let dict_len = dict.len()
+  let cap_hint = if max_dst_len < src_len * 4 { max_dst_len } else { src_len * 4 }
+  var dst: List[UInt8] = List[UInt8].with_capacity(if cap_hint > 0 { cap_hint } else { 0 })
+  var si = 0
+
+  while si < src_len {
+    let token = Int(src[si])
+    si += 1
+
+    // Literal length and literal copy.
+    var l_len = token >> 4
+    if l_len > 0 {
+      if l_len == 15 {
+        while true {
+          if si >= src_len {
+            return Err(Lz4Err.InvalidSourceShortBuffer)
+          }
+          let ext = Int(src[si])
+          si += 1
+          l_len = l_len.wrapping_add(ext)
+          if l_len < 0 || l_len > src_len - si || l_len > max_dst_len - dst.len() {
+            return Err(Lz4Err.InvalidSourceShortBuffer)
+          }
+          if ext != 255 {
+            break
+          }
+        }
+      }
+      if l_len > src_len - si || l_len > max_dst_len - dst.len() {
+        return Err(Lz4Err.InvalidSourceShortBuffer)
+      }
+      for k in 0..l_len {
+        dst.push(src[si + k])
+      }
+      si += l_len
+    }
+
+    // Match section.
+    var m_len = token & 15
+    if si == src_len && m_len == 0 {
+      break
+    }
+    if si >= src_len {
+      return Err(Lz4Err.InvalidSourceShortBuffer)
+    }
+    m_len += MIN_MATCH
+
+    if si + 2 > src_len {
+      return Err(Lz4Err.InvalidSourceShortBuffer)
+    }
+    let offset = Int(src[si]) | Int(src[si + 1]).wrapping_shl(8)
+    si += 2
+    if offset == 0 {
+      return Err(Lz4Err.InvalidSourceShortBuffer)
+    }
+
+    if m_len == 15 + MIN_MATCH {
+      while true {
+        if si >= src_len {
+          return Err(Lz4Err.InvalidSourceShortBuffer)
+        }
+        let ext = Int(src[si])
+        si += 1
+        m_len = m_len.wrapping_add(ext)
+        if m_len < 0 || m_len > max_dst_len - dst.len() {
+          return Err(Lz4Err.InvalidSourceShortBuffer)
+        }
+        if ext != 255 {
+          break
+        }
+      }
+    }
+
+    let di = dst.len()
+    if m_len > max_dst_len - di {
+      return Err(Lz4Err.InvalidSourceShortBuffer)
+    }
+    if offset > di + dict_len {
+      return Err(Lz4Err.InvalidSourceShortBuffer)
+    }
+
+    // Copy match prefix from dictionary if the offset reaches before dst[0].
+    if di < offset {
+      let dict_start = dict_len + di - offset
+      let avail_dict = dict_len - dict_start
+      let from_dict = if m_len < avail_dict { m_len } else { avail_dict }
+      for k in 0..from_dict {
+        dst.push(dict[dict_start + k])
+      }
+      m_len -= from_dict
+      if m_len == 0 {
+        continue
+      }
+    }
+
+    // Copy remaining match bytes from dst, supporting overlapping / RLE copies.
+    var src_pos = dst.len() - offset
+    for _ in 0..m_len {
+      dst.push(dst[src_pos])
+      src_pos += 1
+    }
+  }
+
+  Ok(Bytes.from_list(dst))
+}
+
+/// Stateful fast LZ4 block compressor with reusable 64K-entry hash table and optional dictionary index.
+pub struct Compressor {
+  table: List[Int]
+  gen: Int
+  dict: Bytes
+  dict_table: List[Int]
+  dict_gen: Int
+}
+
+/// Creates a new stateful fast LZ4 block `Compressor`.
+pub fn new_compressor() -> Compressor {
+  Compressor{
+    table: List[Int].filled(HT_SIZE, 0),
+    gen: 1,
+    dict: b"",
+    dict_table: [],
+    dict_gen: 0,
+  }
+}
+
+fn (var c: Compressor) ensure_table() {
+  if c.table.len() != HT_SIZE {
+    c.table = List[Int].filled(HT_SIZE, 0)
+    c.gen = 1
+  }
+}
+
+fn (var c: Compressor) reset_table() {
+  c.ensure_table()
+  c.gen += 1
+  if c.gen > 1 << 40 {
+    for i in 0..HT_SIZE {
+      c.table.set(i, 0)
+    }
+    c.gen = 1
+  }
+}
+
+fn (c: Compressor) get_pos(h: Int, si: Int) -> Int {
+  let entry = c.table[h & (HT_SIZE - 1)]
+  var i = if (entry >> 16) == c.gen { entry & WIN_MASK } else { 0 }
+  i += si & (0 - WIN_SIZE)
+  if i >= si {
+    i -= WIN_SIZE
+  }
+  i
+}
+
+fn (var c: Compressor) put_pos(h: Int, si: Int) {
+  c.table.set(h & (HT_SIZE - 1), (c.gen << 16) | (si & WIN_MASK))
+}
+
+fn (var c: Compressor) init_dict(dict0: Bytes) {
+  var d = dict0
+  if d.len() > WIN_SIZE {
+    d = d[d.len() - WIN_SIZE..]
+  }
+  if d.is_empty() {
+    c.dict = b""
+    return
+  }
+  if c.dict_gen > 0 && c.dict == d {
+    return
+  }
+  c.dict = d
+  if c.dict_table.len() != HT_SIZE {
+    c.dict_table = List[Int].filled(HT_SIZE, 0)
+    c.dict_gen = 1
+  } else {
+    c.dict_gen += 1
+    if c.dict_gen > 1 << 40 {
+      for i in 0..HT_SIZE {
+        c.dict_table.set(i, 0)
+      }
+      c.dict_gen = 1
+    }
+  }
+  var j = 0
+  while j + 8 <= d.len() {
+    let h = block_hash(load64_le(d, j)) & (HT_SIZE - 1)
+    c.dict_table.set(h, (c.dict_gen << 16) | (j & WIN_MASK))
+    j += 3
+  }
+}
+
+fn (c: Compressor) dict_pos(h: Int, si: Int, x: Int) -> Int? {
+  let entry = c.dict_table[h & (HT_SIZE - 1)]
+  if (entry >> 16) != c.dict_gen {
+    return None
+  }
+  let p = entry & WIN_MASK
+  if p + 4 > c.dict.len() {
+    return None
+  }
+  let off = si + c.dict.len() - p
+  if off >= WIN_SIZE || load32_le(c.dict, p) != x {
+    return None
+  }
+  Some(p)
+}
+
+/// Compresses `src` into an LZ4 block using the fast algorithm (always succeeds).
+pub fn compress_block(src: Bytes) -> Bytes {
+  var c = new_compressor()
+  c.compress_block(src)
+}
+
+/// Compresses `src` using `dict` into an LZ4 block with the fast algorithm (always succeeds).
+pub fn compress_block_with_dict(src: Bytes, dict: Bytes) -> Bytes {
+  var c = new_compressor()
+  c.compress_block_with_dict(src, dict)
+}
+
+/// Compresses `src` into an LZ4 block bounded by `max_dst_len`.
+///
+/// Returns `Ok(Some(out))` on success, `Ok(None)` if `src` is incompressible within `max_dst_len`,
+/// or `Err(Lz4Err.InvalidSourceShortBuffer)` if `max_dst_len` is too small mid-compression.
+pub fn compress_block_into(src: Bytes, max_dst_len: Int) -> Bytes? ! Lz4Err {
+  var c = new_compressor()
+  c.compress_block_into(src, max_dst_len)
+}
+
+/// Compresses `src` using `dict` into an LZ4 block bounded by `max_dst_len`.
+pub fn compress_block_with_dict_into(src: Bytes, max_dst_len: Int, dict: Bytes) -> Bytes? ! Lz4Err {
+  var c = new_compressor()
+  c.compress_block_with_dict_into(src, max_dst_len, dict)
+}
+
+/// Compresses `src` using `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: Compressor) compress_block(src: Bytes) -> Bytes {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_into(src, bound) {
+    Ok(Some(out)) => out
+    _ => b""
+  }
+}
+
+/// Compresses `src` using `dict` and `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: Compressor) compress_block_with_dict(src: Bytes, dict: Bytes) -> Bytes {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_with_dict_into(src, bound, dict) {
+    Ok(Some(out)) => out
+    _ => b""
+  }
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using `c`.
+///
+/// Returns `Ok(None)` when the input is incompressible and `max_dst_len < compress_block_bound(src.len())`,
+/// or `Err(Lz4Err.InvalidSourceShortBuffer)` when `max_dst_len` is too short mid-stream.
+pub fn (var c: Compressor) compress_block_into(src: Bytes, max_dst_len: Int) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  c.reset_table()
+  let is_not_compressible = max_dst_len < compress_block_bound(src.len())
+  let cap_hint = if max_dst_len < src.len() { max_dst_len } else { src.len() + 16 }
+  var dst = BytesBuilder.with_capacity(if cap_hint > 0 { cap_hint } else { 0 })
+  var si = 0
+  var anchor = 0
+  let sn = src.len() - MF_LIMIT
+
+  if sn > 0 {
+    while si < sn {
+      let match_val = load64_le(src, si)
+      var h = block_hash(match_val)
+      let h2 = block_hash(match_val.shr_logical(8))
+
+      let ref1 = c.get_pos(h, si)
+      let ref2 = c.get_pos(h2, si + 1)
+      c.put_pos(h, si)
+      c.put_pos(h2, si + 1)
+
+      var offset = si - ref1
+      if ref1 < 0 || offset <= 0 || offset >= WIN_SIZE || (match_val & MASK32) != load32_le(src, ref1) {
+        h = block_hash(match_val.shr_logical(16))
+        let ref3 = c.get_pos(h, si + 2)
+
+        si += 1
+        offset = si - ref2
+        if ref2 < 0 || offset <= 0 || offset >= WIN_SIZE || (match_val.shr_logical(8) & MASK32) != load32_le(src, ref2) {
+          si += 1
+          offset = si - ref3
+          c.put_pos(h, si)
+          if ref3 < 0 || offset <= 0 || offset >= WIN_SIZE || (match_val.shr_logical(16) & MASK32) != load32_le(src, ref3) {
+            si += 2 + ((si - anchor) >> ADAPT_SKIP_LOG)
+            continue
+          }
+        }
+      }
+
+      var l_len = si - anchor
+      var m_len = MIN_MATCH
+      var t_off = si - offset - 1
+      while l_len > 0 && t_off >= 0 && src[si - 1] == src[t_off] {
+        si -= 1
+        t_off -= 1
+        l_len -= 1
+        m_len += 1
+      }
+
+      let m_base = si + MIN_MATCH
+      si += m_len
+
+      while si + 8 <= sn {
+        let diff = load64_le(src, si) ^ load64_le(src, si - offset)
+        if diff == 0 {
+          si += 8
+        } else {
+          si += diff.trailing_zeros() >> 3
+          break
+        }
+      }
+
+      m_len = si - m_base
+      write_fast_sequence(dst, max_dst_len, src, anchor, l_len, offset, m_len)?
+      anchor = si
+
+      if si >= sn {
+        break
+      }
+      c.put_pos(block_hash(load64_le(src, si - 2)), si - 2)
+    }
+  }
+
+  write_fast_last_literals(dst, max_dst_len, src, anchor, 0, is_not_compressible)
+}
+
+/// Compresses `src` using `dict` into at most `max_dst_len` bytes using `c`.
+pub fn (var c: Compressor) compress_block_with_dict_into(src: Bytes, max_dst_len: Int, dict: Bytes) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  c.init_dict(dict)
+  if c.dict.is_empty() {
+    return c.compress_block_into(src, max_dst_len)
+  }
+  c.reset_table()
+  let is_not_compressible = max_dst_len < compress_block_bound(src.len())
+  let cap_hint = if max_dst_len < src.len() { max_dst_len } else { src.len() + 16 }
+  var dst = BytesBuilder.with_capacity(if cap_hint > 0 { cap_hint } else { 0 })
+  let d = c.dict
+  let d_len = d.len()
+  var si = 0
+  var anchor = 0
+  let sn = src.len() - MF_LIMIT
+
+  while si < sn {
+    let match_val = load64_le(src, si)
+    let h = block_hash(match_val)
+    var ref_pos = c.get_pos(h, si)
+    c.put_pos(h, si)
+
+    var l_len = si - anchor
+    var offset = 0
+    var match_len = 0
+    let off = si - ref_pos
+
+    if ref_pos >= 0 && off > 0 && off < WIN_SIZE && (match_val & MASK32) == load32_le(src, ref_pos) {
+      offset = off
+      while l_len > 0 && ref_pos > 0 && src[si - 1] == src[ref_pos - 1] {
+        si -= 1
+        ref_pos -= 1
+        l_len -= 1
+      }
+      match_len = MIN_MATCH + match_length_bytes(src, ref_pos + MIN_MATCH, si + MIN_MATCH, sn)
+    } else if let Some(dp0) = c.dict_pos(h, si, match_val & MASK32) {
+      var dp = dp0
+      offset = si + d_len - dp
+      while l_len > 0 && dp > 0 && src[si - 1] == d[dp - 1] {
+        si -= 1
+        dp -= 1
+        l_len -= 1
+      }
+      match_len = MIN_MATCH
+      while dp + match_len < d_len && si + match_len < sn && src[si + match_len] == d[dp + match_len] {
+        match_len += 1
+      }
+      if dp + match_len == d_len {
+        match_len += match_length_bytes(src, 0, si + match_len, sn)
+      }
+    } else {
+      si += 1 + (l_len >> ADAPT_SKIP_LOG)
+      continue
+    }
+
+    write_fast_sequence(dst, max_dst_len, src, anchor, l_len, offset, match_len - MIN_MATCH)?
+    si += match_len
+    anchor = si
+    if si < sn {
+      c.put_pos(block_hash(load64_le(src, si - 2)), si - 2)
+    }
+  }
+
+  write_fast_last_literals(dst, max_dst_len, src, anchor, 0, is_not_compressible)
+}
+
+fn write_fast_sequence(var dst: BytesBuilder, max_dst_len: Int, src: Bytes, anchor: Int, l_len: Int, offset: Int, m_len0: Int) -> () ! Lz4Err {
+  if dst.len() >= max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let tok_m = if m_len0 < 15 { m_len0 } else { 15 }
+  if l_len < 15 {
+    dst.write_byte(UInt8(tok_m | (l_len << 4)))
+  } else {
+    dst.write_byte(UInt8(tok_m | 0xf0))
+    write_len_ext_bounded(dst, max_dst_len, l_len - 15)?
+  }
+  if dst.len() + l_len > max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  if l_len > 0 {
+    dst.write(src[anchor..anchor + l_len])
+  }
+  if dst.len() + 2 > max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  dst.write_byte(UInt8(offset & 0xff))
+  dst.write_byte(UInt8((offset >> 8) & 0xff))
+  if m_len0 >= 15 {
+    write_len_ext_bounded(dst, max_dst_len, m_len0 - 15)?
+  }
+  Ok(())
+}
+
+fn write_fast_last_literals(var dst: BytesBuilder, max_dst_len: Int, src: Bytes, anchor: Int, start: Int, is_not_compressible: Bool) -> Bytes? ! Lz4Err {
+  if is_not_compressible && anchor == start {
+    return Ok(None)
+  }
+  if dst.len() >= max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let l_len = src.len() - anchor
+  if l_len < 15 {
+    dst.write_byte(UInt8(l_len << 4))
+  } else {
+    dst.write_byte(UInt8(0xf0))
+    write_len_ext_bounded(dst, max_dst_len, l_len - 15)?
+  }
+  if is_not_compressible && dst.len() >= anchor - start {
+    return Ok(None)
+  }
+  if dst.len() + l_len > max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  if l_len > 0 {
+    dst.write(src[anchor..anchor + l_len])
+  }
+  Ok(Some(dst.freeze()))
+}
+
+fn write_len_ext_bounded(var dst: BytesBuilder, max_dst_len: Int, rem0: Int) -> () ! Lz4Err {
+  var rem = rem0
+  while rem >= 255 && dst.len() < max_dst_len {
+    dst.write_byte(UInt8(255))
+    rem -= 255
+  }
+  if dst.len() >= max_dst_len {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  dst.write_byte(UInt8(rem))
+  Ok(())
+}
+
+fn match_length_bytes(src: Bytes, cand0: Int, si0: Int, sn: Int) -> Int {
+  var ml = 0
+  let limit = sn - si0
+  while ml < limit {
+    let diff = load64_le(src, cand0 + ml) ^ load64_le(src, si0 + ml)
+    if diff != 0 {
+      return ml + (diff.trailing_zeros() >> 3)
+    }
+    ml += 8
+  }
+  ml
+}
+
+fn block_hash(x: Int) -> Int {
+  x.wrapping_shl(16).wrapping_mul(BLOCK_HASH_PRIME6).shr_logical(48)
+}
+
+fn load16_le(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]).wrapping_shl(8)
+}
+
+fn load32_le(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]).wrapping_shl(8) | Int(b[at + 2]).wrapping_shl(16) | Int(b[at + 3]).wrapping_shl(24)
+}
+
+fn load64_le(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]).wrapping_shl(8) | Int(b[at + 2]).wrapping_shl(16) | Int(b[at + 3]).wrapping_shl(24) | Int(b[at + 4]).wrapping_shl(32) | Int(b[at + 5]).wrapping_shl(40) | Int(b[at + 6]).wrapping_shl(48) | Int(b[at + 7]).wrapping_shl(56)
+}

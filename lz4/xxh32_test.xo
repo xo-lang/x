@@ -1,0 +1,147 @@
+use std/binary
+
+struct XxhVector {
+  sum: Int
+  data: Str
+}
+
+const XXH_VECTORS: List[XxhVector] = [
+  XxhVector{sum: 0x02cc5d05, data: ""},
+  XxhVector{sum: 0x550d7456, data: "a"},
+  XxhVector{sum: 0x4999fc53, data: "ab"},
+  XxhVector{sum: 0x32d153ff, data: "abc"},
+  XxhVector{sum: 0xa3643705, data: "abcd"},
+  XxhVector{sum: 0x9738f19b, data: "abcde"},
+  XxhVector{sum: 0x8b7cd587, data: "abcdef"},
+  XxhVector{sum: 0x9dd093b3, data: "abcdefg"},
+  XxhVector{sum: 0x0bb3c6bb, data: "abcdefgh"},
+  XxhVector{sum: 0xd03c13fd, data: "abcdefghi"},
+  XxhVector{sum: 0x8b988cfe, data: "abcdefghij"},
+  XxhVector{sum: 0x9d2d8b62, data: "abcdefghijklmnop"},
+  XxhVector{sum: 0x42ae804d, data: "abcdefghijklmnopqrstuvwxyz0123456789"},
+  XxhVector{
+    sum: 0x62b4ed00,
+    data: "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.",
+  },
+]
+
+test "xxh32 size and block_size" {
+  let xxh = new_xxh_zero()
+  expect(xxh.block_size() > 0) == true
+  expect(xxh.size()) == 4
+}
+
+test "xxh32 official test vectors one-shot and streaming" {
+  for td in XXH_VECTORS {
+    let data = td.data.bytes()
+    expect(checksum_zero(data)) == td.sum
+    expect(xxh32(data, 0)) == td.sum
+
+    var xxh = new_xxh_zero()
+    let written = xxh.write(data)
+    expect(written) == data.len()
+    expect(xxh.sum32()) == td.sum
+  }
+}
+
+test "xxh32 split writes across chunk sizes" {
+  for td in XXH_VECTORS {
+    let data = td.data.bytes()
+    let half = data.len() / 2
+    var xxh = new_xxh_zero()
+    let _ = xxh.write(data[0..half])
+    let _ = xxh.write(data[half..])
+    expect(xxh.sum32()) == td.sum
+  }
+
+  let long_data = "0123456789abcdefABCDEFGHIJKLMNOPQRSTUVWXYZ-_".repeat(25).bytes()
+  let expected = checksum_zero(long_data)
+  for step in [1, 3, 7, 15, 16, 17, 31, 64, 127] {
+    var xxh = new_xxh_zero()
+    var i = 0
+    while i < long_data.len() {
+      var end = i + step
+      if end > long_data.len() {
+        end = long_data.len()
+      }
+      let w = xxh.write(long_data[i..end])
+      expect(w) == end - i
+      i = end
+    }
+    expect(xxh.sum32()) == expected
+  }
+}
+
+test "xxh32 sum_bytes little-endian and non-mutating" {
+  for td in XXH_VECTORS {
+    let data = td.data.bytes()
+    var xxh = new_xxh_zero()
+    xxh.update(data)
+    let out = xxh.sum_bytes(data)
+    expect(out.len()) == data.len() + 4
+    expect(binary.get_u32_le(out, data.len())) == td.sum
+    expect(xxh.sum_bytes()) == binary.u32_le(td.sum)
+    // Calling sum_bytes must not mutate xxh.
+    expect(xxh.sum32()) == td.sum
+  }
+}
+
+test "xxh32 reset and unaligned inputs" {
+  var xxh = new_xxh_zero()
+  for td in XXH_VECTORS {
+    let _ = xxh.write(td.data.bytes())
+    expect(xxh.sum32()) == td.sum
+    xxh.reset()
+  }
+
+  let zeros = Bytes.zeroed(100)
+  let ha = checksum_zero(zeros[0..zeros.len() - 1])
+  let hu = checksum_zero(zeros[1..])
+  expect(ha) == hu
+
+  xxh.reset()
+  let _ = xxh.write(zeros[0..zeros.len() - 1])
+  expect(xxh.sum32()) == ha
+  xxh.reset()
+  let _ = xxh.write(zeros[1..])
+  expect(xxh.sum32()) == hu
+}
+
+test "xxh32 seeded vectors match official reference" {
+  // Known XXH32 vectors with prime seed 0x9E3779B1 (2654435761) from xxHash test suite.
+  let prime_seed = 0x9e3779b1
+  expect(xxh32(b"", prime_seed)) == 0x36b78ae7
+  // Use deterministic sequence to verify streaming vs one-shot across lengths 0..300.
+  var seed_buf = List[UInt8].with_capacity(300)
+  for i in 0..300 {
+    seed_buf.push(UInt8.wrapping_from((i * 37 + 11) & 0xff))
+  }
+  let buf = Bytes.from_list(seed_buf)
+  for n in [0, 1, 3, 4, 14, 15, 16, 17, 32, 64, 128, 256, 300] {
+    let slice = buf[0..n]
+    let one_shot = xxh32(slice, prime_seed)
+    var st = new_xxh_with_seed(prime_seed)
+    let _ = st.write(slice[0..n / 2])
+    let _ = st.write(slice[n / 2..])
+    expect(st.sum32()) == one_shot
+  }
+}
+
+test "error display texts match pierrec/lz4/v4" {
+  expect(Lz4Err.InvalidSourceShortBuffer.display()) == "lz4: invalid source or destination buffer too short"
+  expect(Lz4Err.InvalidFrame.display()) == "lz4: bad magic number"
+  expect(Lz4Err.InternalUnhandledState.display()) == "lz4: unhandled state"
+  expect(Lz4Err.InvalidHeaderChecksum.display()) == "lz4: invalid header checksum"
+  expect(Lz4Err.InvalidBlockChecksum.display()) == "lz4: invalid block checksum"
+  expect(Lz4Err.InvalidFrameChecksum.display()) == "lz4: invalid frame checksum"
+  expect(Lz4Err.OptionInvalidCompressionLevel.display()) == "lz4: invalid compression level"
+  expect(Lz4Err.OptionClosedOrError.display()) == "lz4: cannot apply options on closed or in error object"
+  expect(Lz4Err.OptionInvalidBlockSize.display()) == "lz4: invalid block size"
+  expect(Lz4Err.OptionNotApplicable.display()) == "lz4: option not applicable"
+  expect(Lz4Err.WriterNotClosed.display()) == "lz4: writer not closed"
+  expect(Lz4Err.WriterClosed.display()) == "lz4: writer closed"
+  expect(Lz4Err.InvalidFrameDescriptor.display()) == "lz4: invalid or unsupported frame descriptor"
+  expect(Lz4Err.InvalidContentSize.display()) == "lz4: content size mismatch"
+  expect(Lz4Err.UnexpectedEof.display()) == "unexpected EOF"
+  expect(Lz4Err.Io("custom err").display()) == "custom err"
+}

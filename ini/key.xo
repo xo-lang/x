@@ -1,0 +1,742 @@
+// INI Key handle, %(var)s recursive variable expansion, typed getters, and list parsers.
+
+use std/time
+use std/timego
+
+/// A key within an INI `Section`.
+///
+/// Missing keys returned by `Section.key` read as empty without mutating the `Section` or `File`
+/// until a mutation (`set_value`, `set_comment`, `add_shadow`, `add_nested_value`) is performed.
+pub struct Key {
+  state: Mutex[FileData]
+  sec_name: Str
+  sec_index: Int
+  sec_id: Int
+  key_name: Str
+  id: Int
+}
+
+/// Returns the key's normalized name.
+pub fn (k: Key) name() -> Str {
+  k.key_name
+}
+
+/// Returns the comment lines preceding the key (with comment symbols).
+pub fn (k: Key) comment() -> Str {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      Some((s_idx, k_idx)) => st.sections[s_idx].keys[k_idx].comment
+      None => ""
+    }
+  })
+}
+
+/// Sets the comment lines written before the key, attaching the key/section if missing.
+pub fn (k: Key) set_comment(comment: Str) {
+  if k.key_name == "" {
+    return
+  }
+  k.state.with(fn(var st) {
+    if let Ok((s_idx, k_idx)) = attach_key(st, k) {
+      st.sections[s_idx].keys[k_idx].comment = comment
+    }
+  })
+}
+
+/// Returns the raw (unexpanded) value of the key.
+pub fn (k: Key) value() -> Str {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      Some((s_idx, k_idx)) => st.sections[s_idx].keys[k_idx].value
+      None => ""
+    }
+  })
+}
+
+/// Sets the key's value, attaching the key and its section if missing.
+pub fn (k: Key) set_value(val: Str) {
+  if k.key_name == "" {
+    return
+  }
+  k.state.with(fn(var st) {
+    if let Ok((s_idx, k_idx)) = attach_key(st, k) {
+      st.sections[s_idx].keys[k_idx].value = val
+    }
+  })
+}
+
+/// Returns all raw values of the key and its shadows (omitting empty values unless `preserve_empty_shadow_values` is set).
+pub fn (k: Key) values() -> List[Str] {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      None => []
+      Some((s_idx, k_idx)) => collect_key_values(st.options, st.sections[s_idx].keys[k_idx])
+    }
+  })
+}
+
+/// Reports whether the key was loaded or created as a boolean key (without `= value`).
+pub fn (k: Key) is_boolean() -> Bool {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      Some((s_idx, k_idx)) => st.sections[s_idx].keys[k_idx].is_boolean_type
+      None => false
+    }
+  })
+}
+
+/// Returns the nested values indented under this key.
+pub fn (k: Key) nested_values() -> List[Str] {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      Some((s_idx, k_idx)) => st.sections[s_idx].keys[k_idx].nested_values.clone()
+      None => []
+    }
+  })
+}
+
+/// Appends a shadow value to this key when `allow_shadows` is enabled.
+pub fn (k: Key) add_shadow(val: Str) -> () ! IniErr {
+  if k.key_name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  let res: Result[(), IniErr] = k.state.with(fn(var st) {
+    if !st.options.allow_shadows {
+      return Err(IniErr.ShadowNotAllowed)
+    }
+    if let Some((es, ek)) = resolve_key_pos(st, k) {
+      let kd = st.sections[es].keys[ek]
+      if kd.is_auto_increment || kd.is_boolean_type {
+        return Err(IniErr.ShadowOnAutoOrBool)
+      }
+    }
+    let existing = validate_key_attach(st, k) ?? e => return Err(e)
+    let (s_idx, k_idx) = ensure_key_attached_unvalidated(st, k, existing)
+    push_shadow_unvalidated(st.options, st.sections[s_idx].keys[k_idx], val)
+    Ok(())
+  })
+  res
+}
+
+/// Appends a nested value line to this key when `allow_nested_values` is enabled.
+pub fn (k: Key) add_nested_value(val: Str) -> () ! IniErr {
+  if k.key_name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  let res: Result[(), IniErr] = k.state.with(fn(var st) {
+    if !st.options.allow_nested_values {
+      return Err(IniErr.NestedNotAllowed)
+    }
+    if let Some((es, ek)) = resolve_key_pos(st, k) {
+      let kd = st.sections[es].keys[ek]
+      if kd.is_auto_increment || kd.is_boolean_type {
+        return Err(IniErr.NestedOnAutoOrBool)
+      }
+    }
+    let existing = validate_key_attach(st, k) ?? e => return Err(e)
+    let (s_idx, k_idx) = ensure_key_attached_unvalidated(st, k, existing)
+    st.sections[s_idx].keys[k_idx].nested_values.push(val)
+    Ok(())
+  })
+  res
+}
+
+/// Returns the expanded string value (`value_mapper` + recursive `%(var)s` expansion).
+pub fn (k: Key) string() -> Str {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      Some((s_idx, k_idx)) => {
+        var exp = ExpansionState{}
+        expand_key(st, s_idx, k_idx, st.sections[s_idx].keys[k_idx].value, 0, exp)
+      }
+      None => {
+        if let Some(mapper) = st.options.value_mapper {
+          mapper("")
+        } else {
+          ""
+        }
+      }
+    }
+  })
+}
+
+/// Applies `validate_fn` to `k.string()` and returns the result.
+pub fn (k: Key) validate[fx: Effects](validate_fn: fn(Str) -> Str uses fx) -> Str uses fx {
+  validate_fn(k.string())
+}
+
+/// Parses the expanded value as a `Bool`.
+pub fn (k: Key) bool() -> Bool ! IniErr {
+  parse_ini_bool(k.string())
+}
+
+/// Parses the expanded value as a `Float`.
+pub fn (k: Key) float64() -> Float ! IniErr {
+  parse_ini_float(k.string())
+}
+
+/// Parses the expanded value as an `Int` (supports base prefixes `0x`, `0o`, `0b`, `0`).
+pub fn (k: Key) int() -> Int ! IniErr {
+  parse_ini_int(k.string())
+}
+
+/// Parses the expanded value as an `Int64`.
+pub fn (k: Key) int64() -> Int64 ! IniErr {
+  let v = parse_ini_int(k.string())?
+  Ok(Int64(v))
+}
+
+/// Parses the expanded value as an unsigned `UInt64` (supports base prefixes).
+pub fn (k: Key) uint() -> UInt64 ! IniErr {
+  parse_ini_uint64(k.string())
+}
+
+/// Parses the expanded value as a `UInt64`.
+pub fn (k: Key) uint64() -> UInt64 ! IniErr {
+  parse_ini_uint64(k.string())
+}
+
+/// Parses the expanded value as a `Duration`.
+pub fn (k: Key) duration() -> Duration ! IniErr {
+  let d = Duration.parse(k.string())?
+  Ok(d)
+}
+
+/// Parses the expanded value using Go time layout `format` in UTC.
+pub fn (k: Key) time_format(format: Str) -> Time ! IniErr {
+  parse_ini_time_format(format, k.string())
+}
+
+/// Parses the expanded value as an RFC 3339 `Time`.
+pub fn (k: Key) time() -> Time ! IniErr {
+  k.time_format(timego.RFC3339)
+}
+
+/// Returns `k.string()` or `default_val` if empty.
+pub fn (k: Key) must_string(default_val: Str) -> Str {
+  let v = k.string()
+  if v.is_empty() { default_val } else { v }
+}
+
+/// Returns `k.bool()` or `default_val` on parse error.
+pub fn (k: Key) must_bool(default_val: Bool = false) -> Bool {
+  k.bool().ok() ?? default_val
+}
+
+/// Returns `k.float64()` or `default_val` on parse error.
+pub fn (k: Key) must_float64(default_val: Float = 0.0) -> Float {
+  k.float64().ok() ?? default_val
+}
+
+/// Returns `k.int()` or `default_val` on parse error.
+pub fn (k: Key) must_int(default_val: Int = 0) -> Int {
+  k.int().ok() ?? default_val
+}
+
+/// Returns `k.int64()` or `default_val` on parse error.
+pub fn (k: Key) must_int64(default_val: Int64 = Int64(0)) -> Int64 {
+  k.int64().ok() ?? default_val
+}
+
+/// Returns `k.uint()` or `default_val` on parse error.
+pub fn (k: Key) must_uint(default_val: UInt64 = UInt64(0)) -> UInt64 {
+  k.uint().ok() ?? default_val
+}
+
+/// Returns `k.uint64()` or `default_val` on parse error.
+pub fn (k: Key) must_uint64(default_val: UInt64 = UInt64(0)) -> UInt64 {
+  k.uint64().ok() ?? default_val
+}
+
+/// Returns `k.duration()` or `default_val` on parse error.
+pub fn (k: Key) must_duration(default_val: Duration = 0s) -> Duration {
+  k.duration().ok() ?? default_val
+}
+
+/// Returns `k.time_format(format)` or `default_val` on parse error.
+pub fn (k: Key) must_time_format(format: Str, default_val: Time = Time.UNIX_EPOCH) -> Time {
+  k.time_format(format).ok() ?? default_val
+}
+
+/// Returns `k.time()` or `default_val` on parse error.
+pub fn (k: Key) must_time(default_val: Time = Time.UNIX_EPOCH) -> Time {
+  k.must_time_format(timego.RFC3339, default_val)
+}
+
+/// Splits `k.string()` at `delim` into trimmed parts, honoring backslash escapes of `delim` and `\`.
+pub fn (k: Key) strings(delim: Str) -> List[Str] {
+  split_list(k.string(), delim)
+}
+
+/// Splits all shadow values of `k` at `delim`, trimming and expanding `%(var)s` on each element.
+pub fn (k: Key) strings_with_shadows(delim: Str) -> List[Str] {
+  k.state.with_read(fn(st) {
+    match resolve_key_pos(st, k) {
+      None => []
+      Some((s_idx, k_idx)) => {
+        let vals = collect_key_values(st.options, st.sections[s_idx].keys[k_idx])
+        var results: List[Str] = []
+        for v in vals {
+          for part in v.split(delim) {
+            var exp = ExpansionState{}
+            results.push(expand_key(st, s_idx, k_idx, part.trim(), 0, exp))
+          }
+        }
+        results
+      }
+    }
+  })
+}
+
+/// Parses elements split by `delim` with `parse_fn`, substituting `zero` for invalid elements.
+pub fn (k: Key) list[T](delim: Str, zero: T, parse_fn: fn(Str) -> T ! IniErr) -> List[T] {
+  let (vals, _) = parse_list_items(k.strings(delim), zero, parse_fn, true, false).or_fault("non-strict parse_list_items never fails")
+  vals
+}
+
+/// Parses elements split by `delim` with `parse_fn`, omitting invalid elements.
+pub fn (k: Key) valid_list[T](delim: Str, zero: T, parse_fn: fn(Str) -> T ! IniErr) -> List[T] {
+  let (vals, _) = parse_list_items(k.strings(delim), zero, parse_fn, false, false).or_fault("non-strict parse_list_items never fails")
+  vals
+}
+
+/// Parses elements split by `delim` with `parse_fn`, failing on the first invalid element.
+pub fn (k: Key) strict_list[T](delim: Str, zero: T, parse_fn: fn(Str) -> T ! IniErr) -> List[T] ! IniErr {
+  let (vals, _) = parse_list_items(k.strings(delim), zero, parse_fn, false, true)?
+  Ok(vals)
+}
+
+/// Parses `Int` list split by `delim`, using `0` for invalid elements.
+pub fn (k: Key) ints(delim: Str) -> List[Int] {
+  k.list(delim, 0, parse_ini_int)
+}
+
+/// Parses valid `Int` elements split by `delim`, dropping invalid ones.
+pub fn (k: Key) valid_ints(delim: Str) -> List[Int] {
+  k.valid_list(delim, 0, parse_ini_int)
+}
+
+/// Parses `Int` elements split by `delim`, returning an error on any invalid element.
+pub fn (k: Key) strict_ints(delim: Str) -> List[Int] ! IniErr {
+  k.strict_list(delim, 0, parse_ini_int)
+}
+
+/// Parses `Int64` list split by `delim`, using `0` for invalid elements.
+pub fn (k: Key) int64s(delim: Str) -> List[Int64] {
+  k.list(delim, Int64(0), fn(s) { Ok(Int64(parse_ini_int(s)?)) })
+}
+
+/// Parses `UInt64` list split by `delim`, using `0` for invalid elements.
+pub fn (k: Key) uint64s(delim: Str) -> List[UInt64] {
+  k.list(delim, UInt64(0), parse_ini_uint64)
+}
+
+/// Parses `Float` list split by `delim`, using `0.0` for invalid elements.
+pub fn (k: Key) float64s(delim: Str) -> List[Float] {
+  k.list(delim, 0.0, parse_ini_float)
+}
+
+/// Parses `Bool` list split by `delim`, using `false` for invalid elements.
+pub fn (k: Key) bools(delim: Str) -> List[Bool] {
+  k.list(delim, false, parse_ini_bool)
+}
+
+/// Parses `Duration` list split by `delim`, using `0s` for invalid elements.
+pub fn (k: Key) durations(delim: Str) -> List[Duration] {
+  k.list(delim, 0s, fn(s) { Ok(Duration.parse(s)?) })
+}
+
+/// Parses RFC 3339 `Time` list split by `delim`, using `Time.UNIX_EPOCH` for invalid elements.
+pub fn (k: Key) times(delim: Str) -> List[Time] {
+  k.times_format(timego.RFC3339, delim)
+}
+
+/// Parses `Time` elements with Go layout `format` split by `delim`, using `Time.UNIX_EPOCH` for invalid elements.
+pub fn (k: Key) times_format(format: Str, delim: Str) -> List[Time] {
+  k.list(delim, Time.UNIX_EPOCH, fn(s) { parse_ini_time_format(format, s) })
+}
+
+/// Parses valid `Time` elements with Go layout `format` split by `delim`, omitting invalid ones.
+pub fn (k: Key) valid_times_format(format: Str, delim: Str) -> List[Time] {
+  k.valid_list(delim, Time.UNIX_EPOCH, fn(s) { parse_ini_time_format(format, s) })
+}
+
+/// Parses `Time` elements with Go layout `format` split by `delim`, failing on the first invalid element.
+pub fn (k: Key) strict_times_format(format: Str, delim: Str) -> List[Time] ! IniErr {
+  k.strict_list(delim, Time.UNIX_EPOCH, fn(s) { parse_ini_time_format(format, s) })
+}
+
+/// Returns the parsed `Str` if it is in `candidates`, else `default_val`.
+pub fn (k: Key) in_str(default_val: Str, candidates: List[Str]) -> Str {
+  let v = k.string()
+  if candidates.contains(v) { v } else { default_val }
+}
+
+/// Returns the parsed `Int` if it is in `candidates`, else `default_val`.
+pub fn (k: Key) in_int(default_val: Int, candidates: List[Int]) -> Int {
+  match k.int() {
+    Ok(v) => if candidates.contains(v) { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Float` if it is in `candidates`, else `default_val`.
+pub fn (k: Key) in_float64(default_val: Float, candidates: List[Float]) -> Float {
+  match k.float64() {
+    Ok(v) => if candidates.contains(v) { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Duration` if it is in `candidates`, else `default_val`.
+pub fn (k: Key) in_duration(default_val: Duration, candidates: List[Duration]) -> Duration {
+  match k.duration() {
+    Ok(v) => if candidates.contains(v) { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed RFC 3339 `Time` if equal as an instant to one of `candidates`, else `default_val`.
+pub fn (k: Key) in_time(default_val: Time, candidates: List[Time]) -> Time {
+  k.in_time_format(timego.RFC3339, default_val, candidates)
+}
+
+/// Returns the parsed `Time` with Go layout `format` if equal as an instant to one of `candidates`, else `default_val`.
+pub fn (k: Key) in_time_format(format: Str, default_val: Time, candidates: List[Time]) -> Time {
+  match k.time_format(format) {
+    Ok(v) => if candidates.contains(v) { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Int` if in `lo..=hi`, else `default_val`.
+pub fn (k: Key) range_int(default_val: Int, lo: Int, hi: Int) -> Int {
+  match k.int() {
+    Ok(v) => if v >= lo && v <= hi { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Float` if in `lo..=hi`, else `default_val`.
+pub fn (k: Key) range_float64(default_val: Float, lo: Float, hi: Float) -> Float {
+  match k.float64() {
+    Ok(v) => if v >= lo && v <= hi { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Duration` if in `lo..=hi`, else `default_val`.
+pub fn (k: Key) range_duration(default_val: Duration, lo: Duration, hi: Duration) -> Duration {
+  match k.duration() {
+    Ok(v) => if v >= lo && v <= hi { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed `Time` with Go layout `format` if in `min_t..=max_t`, else `default_val`.
+pub fn (k: Key) range_time_format(format: Str, default_val: Time, min_t: Time, max_t: Time) -> Time {
+  match k.time_format(format) {
+    Ok(v) => if v >= min_t && v <= max_t { v } else { default_val }
+    Err(_) => default_val
+  }
+}
+
+/// Returns the parsed RFC 3339 `Time` if in `min_t..=max_t`, else `default_val`.
+pub fn (k: Key) range_time(default_val: Time, min_t: Time, max_t: Time) -> Time {
+  k.range_time_format(timego.RFC3339, default_val, min_t, max_t)
+}
+
+// ---- internal key helpers ----
+
+fn resolve_key_pos(st: FileData, k: Key) -> (Int, Int)? {
+  let s_idx = find_section_idx(st, k.sec_name, k.sec_index, k.sec_id)
+  if s_idx < 0 {
+    return None
+  }
+  if k.id >= 0 {
+    for (i, kd) in st.sections[s_idx].keys.indexed() {
+      if kd.id == k.id {
+        return Some((s_idx, i))
+      }
+    }
+    return None
+  }
+  match st.sections[s_idx].by_name.get(k.key_name) {
+    Some(k_idx) => Some((s_idx, k_idx))
+    None => None
+  }
+}
+
+fn validate_key_attach(st: FileData, k: Key) -> (Int, Int) ! IniErr {
+  if k.key_name == "" {
+    return Err(IniErr.EmptyKeyNameCreate)
+  }
+  if k.id >= 0 {
+    if let Some((s_idx, k_idx)) = resolve_key_pos(st, k) {
+      return Ok((s_idx, k_idx))
+    }
+    return Err(IniErr.KeyNotFound(section: k.sec_name, key: k.key_name))
+  }
+  let existing_s = validate_section_attach(st, k.sec_name, k.sec_index, k.sec_id)?
+  if existing_s >= 0 {
+    if let Some(existing_k) = st.sections[existing_s].by_name.get(k.key_name) {
+      return Ok((existing_s, existing_k))
+    }
+  }
+  Ok((existing_s, -1))
+}
+
+fn ensure_key_attached_unvalidated(var st: FileData, k: Key, existing: (Int, Int)) -> (Int, Int) {
+  let (existing_s, existing_k) = existing
+  if existing_s >= 0 && existing_k >= 0 {
+    return (existing_s, existing_k)
+  }
+  let s_idx = ensure_section_attached_unvalidated(st, k.sec_name, k.sec_index, existing_s)
+  if let Some(found_k) = st.sections[s_idx].by_name.get(k.key_name) {
+    return (s_idx, found_k)
+  }
+  let new_id = alloc_id(st)
+  let k_pos = st.sections[s_idx].keys.len()
+  st.sections[s_idx].keys.push(KeyData{id: new_id, name: k.key_name})
+  st.sections[s_idx].by_name.put(k.key_name, k_pos)
+  (s_idx, k_pos)
+}
+
+fn attach_key(var st: FileData, k: Key) -> (Int, Int) ! IniErr {
+  let existing = validate_key_attach(st, k)?
+  Ok(ensure_key_attached_unvalidated(st, k, existing))
+}
+
+fn push_shadow_unvalidated(opts: LoadOptions, var kd: KeyData, val: Str) {
+  let kept_empty = val == "" && opts.preserve_empty_shadow_values
+  if !opts.allow_duplicate_shadow_values && !kept_empty {
+    if kd.value == val || kd.shadows.contains(val) {
+      return
+    }
+  }
+  kd.shadows.push(val)
+}
+
+fn add_shadow_to_key(opts: LoadOptions, var kd: KeyData, val: Str) -> () ! IniErr {
+  if kd.is_auto_increment || kd.is_boolean_type {
+    return Err(IniErr.ShadowOnAutoOrBool)
+  }
+  push_shadow_unvalidated(opts, kd, val)
+  Ok(())
+}
+
+fn add_nested_to_key(var kd: KeyData, val: Str) -> () ! IniErr {
+  if kd.is_auto_increment || kd.is_boolean_type {
+    return Err(IniErr.NestedOnAutoOrBool)
+  }
+  kd.nested_values.push(val)
+  Ok(())
+}
+
+fn collect_key_values(opts: LoadOptions, kd: KeyData) -> List[Str] {
+  let keep_empty = opts.preserve_empty_shadow_values
+  var vals = List[Str].with_capacity(kd.shadows.len() + 1)
+  if keep_empty || kd.value != "" {
+    vals.push(kd.value)
+  }
+  for sv in kd.shadows {
+    if keep_empty || sv != "" {
+      vals.push(sv)
+    }
+  }
+  vals
+}
+
+struct ExpansionState {
+  substitutions: Int = 0
+  bytes: Int = 0
+}
+
+fn find_var_ref(val: Str) -> (Str, Str)? {
+  let b = val.bytes()
+  var search_from = 0
+  while search_from < b.len() {
+    let rel_open = val[search_from..].find("%(") ?? return None
+    let open = search_from + rel_open
+    let after_open = open + 2
+    match val[after_open..].find(")") {
+      None => return None
+      Some(rel_close) => {
+        let close = after_open + rel_close
+        if close > after_open && close + 1 < b.len() && b[close + 1] == 's' {
+          return Some((val[open..close + 2], val[after_open..close]))
+        }
+        search_from = after_open
+      }
+    }
+  }
+  None
+}
+
+fn expand_key(st: FileData, s_idx: Int, k_idx: Int, val_in: Str, depth: Int, var e: ExpansionState) -> Str {
+  var val = val_in
+  if let Some(mapper) = st.options.value_mapper {
+    val = mapper(val)
+  }
+  if !val.contains("%") {
+    return val
+  }
+  let cur_id = st.sections[s_idx].keys[k_idx].id
+  let def_name = default_section_name_of(st.options)
+  for _ in 0..MAX_EXPANSION_DEPTH {
+    if depth >= MAX_EXPANSION_DEPTH || e.substitutions >= MAX_SUBSTITUTIONS {
+      break
+    }
+    let (vr, noption_raw) = find_var_ref(val) ?? break
+    let norm_opt = normalize_key_name(st.options, noption_raw)
+
+    var target = find_key_with_parents(st, s_idx, norm_opt)
+    var use_default = false
+    match target {
+      None => use_default = true
+      Some((ts, tk)) => if st.sections[ts].keys[tk].id == cur_id {
+        use_default = true
+      }
+    }
+    if use_default {
+      target = None
+      if let Some(def_idxs) = st.by_name.get(def_name) {
+        if !def_idxs.is_empty() {
+          target = find_key_with_parents(st, def_idxs[0], norm_opt)
+        }
+      }
+    }
+    let (ns_idx, nk_idx) = target ?? break
+    let nk = st.sections[ns_idx].keys[nk_idx]
+    if nk.id == cur_id {
+      break
+    }
+
+    e.substitutions += 1
+    let sub = expand_key(st, ns_idx, nk_idx, nk.value, depth + 1, e)
+    let added_len = val.len() + val.count(vr) * (sub.len() - vr.len())
+    if e.bytes + added_len > MAX_EXPANDED_LEN {
+      break
+    }
+    e.bytes += added_len
+    val = val.replace(vr, sub)
+  }
+  val
+}
+
+fn parse_ini_bool(s: Str) -> Bool ! IniErr {
+  match s {
+    "1" | "t" | "T" | "true" | "TRUE" | "True" | "YES" | "yes" | "Yes" | "y" | "ON" | "on" | "On" => Ok(true)
+    "0" | "f" | "F" | "false" | "FALSE" | "False" | "NO" | "no" | "No" | "n" | "OFF" | "off" | "Off" => Ok(false)
+    _ => Err(IniErr.InvalidBool(raw: s))
+  }
+}
+
+fn parse_ini_int(s: Str) -> Int ! IniErr {
+  Int.parse_base(s, 0).or_err(IniErr.InvalidInt(raw: s))
+}
+
+fn parse_ini_uint64(s: Str) -> UInt64 ! IniErr {
+  if s == "" || s.starts_with("-") || s.starts_with("+") {
+    return Err(IniErr.InvalidUint(raw: s))
+  }
+  if let Some(v) = Int.parse_base(s, 0) {
+    if v >= 0 {
+      return Ok(UInt64.from_bits(v))
+    }
+  }
+  // Handle large base-10 unsigned 64-bit numbers up to UInt64.max (18446744073709551615).
+  let b = s.bytes()
+  var acc = UInt64(0)
+  for c in b {
+    if c == '_' {
+      continue
+    }
+    if c < '0' || c > '9' {
+      return Err(IniErr.InvalidUint(raw: s))
+    }
+    let digit = UInt64(Int(c) - Int('0'))
+    let max_div10 = UInt64(1844674407370955161)
+    if acc > max_div10 || (acc == max_div10 && digit > UInt64(5)) {
+      return Err(IniErr.Overflow(raw: s, ty: "UInt64"))
+    }
+    acc = acc * UInt64(10) + digit
+  }
+  Ok(acc)
+}
+
+fn parse_ini_float(s: Str) -> Float ! IniErr {
+  Float.parse(s).or_err(IniErr.InvalidFloat(raw: s))
+}
+
+fn parse_ini_time_format(format: Str, s: Str) -> Time ! IniErr {
+  let layout = timego.layout(format)
+  match layout.parse(s, time.utc()) {
+    Ok(t) => Ok(t)
+    Err(e) => Err(IniErr.InvalidTime(msg: "${e}"))
+  }
+}
+
+fn parse_list_items[T](
+  strs: List[Str],
+  zero: T,
+  parse_fn: fn(Str) -> T ! IniErr,
+  keep_invalid: Bool,
+  strict: Bool,
+) -> (List[T], Bool) ! IniErr {
+  var vals = List[T].with_capacity(strs.len())
+  for s in strs {
+    match parse_fn(s) {
+      Ok(v) => vals.push(v)
+      Err(e) => {
+        if strict {
+          return Err(e)
+        }
+        if keep_invalid {
+          vals.push(zero)
+        }
+      }
+    }
+  }
+  Ok((vals, true))
+}
+
+fn split_list(str: Str, delim: Str) -> List[Str] {
+  if str == "" {
+    return []
+  }
+  if delim == "" {
+    return [str.trim()]
+  }
+  var vals: List[Str] = []
+  var buf = BytesBuilder.with_capacity(str.len())
+  let sb = str.bytes()
+  let db = delim.bytes()
+  var i = 0
+  while i < sb.len() {
+    if sb[i] == '\\' {
+      i += 1
+      if i >= sb.len() {
+        break
+      }
+      if sb[i] != '\\' && !sb[i..].starts_with(db) {
+        buf.write_byte('\\')
+      }
+      let (r, sz) = sb.decode_rune(i)
+      i += sz
+      buf.write_rune(r)
+    } else if sb[i..].starts_with(db) {
+      i += db.len()
+      vals.push(buf.freeze().to_str_lossy().trim())
+      buf = BytesBuilder.with_capacity(sb.len() - i)
+    } else {
+      let (r, sz) = sb.decode_rune(i)
+      i += sz
+      buf.write_rune(r)
+    }
+  }
+  if buf.len() > 0 {
+    vals.push(buf.freeze().to_str_lossy().trim())
+  }
+  vals
+}

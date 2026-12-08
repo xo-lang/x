@@ -1,0 +1,116 @@
+// SQL CASE ... WHEN ... THEN ... ELSE ... END builder.
+
+struct WhenPart {
+  when: Part
+  then: Part
+}
+
+/// Builds SQL `CASE [what] WHEN ... THEN ... [ELSE ...] END` expressions.
+pub struct CaseBuilder {
+  what_part: Part = Part.Empty
+  when_parts: List[WhenPart] = []
+  else_part: Part = Part.Empty
+}
+
+/// Creates an empty `CaseBuilder` (`CASE WHEN ...`).
+pub fn case_builder() -> CaseBuilder {
+  CaseBuilder{}
+}
+
+/// Creates a `CaseBuilder` with a target expression (`CASE <what> ...`).
+pub fn case_val(what: Str, args: List[SqlVal] = []) -> CaseBuilder {
+  if what.is_empty() && args.is_empty() {
+    return CaseBuilder{}
+  }
+  CaseBuilder{what_part: raw_part(what, args)}
+}
+
+/// Creates a `CaseBuilder` with a `Sqlizer` target expression (`CASE <expr> ...`).
+pub fn case_expr(what: Sqlizer) -> CaseBuilder {
+  CaseBuilder{what_part: Part.Sql(what)}
+}
+
+/// Adds a `WHEN <when_sql> THEN <then_sql>` clause.
+pub fn (b: CaseBuilder) when(when_sql: Str, then_sql: Str) -> CaseBuilder {
+  var next = b.when_parts
+  next.push(WhenPart{when: raw_part(when_sql), then: raw_part(then_sql)})
+  b with {when_parts: next}
+}
+
+/// Adds a `WHEN <when_expr> THEN <then_expr>` clause where both operands are `Sqlizer`s.
+pub fn (b: CaseBuilder) when_expr(when_expr: Sqlizer, then_expr: Sqlizer) -> CaseBuilder {
+  var next = b.when_parts
+  next.push(WhenPart{when: Part.Sql(when_expr), then: Part.Sql(then_expr)})
+  b with {when_parts: next}
+}
+
+/// Adds a `WHEN <when_expr> THEN <then_sql>` clause (`when` is a `Sqlizer`, `then` is SQL text).
+pub fn (b: CaseBuilder) when_val(when_expr: Sqlizer, then_sql: Str, args: List[SqlVal] = []) -> CaseBuilder {
+  var next = b.when_parts
+  next.push(WhenPart{when: Part.Sql(when_expr), then: raw_part(then_sql, args)})
+  b with {when_parts: next}
+}
+
+/// Adds a `WHEN <when_sql> THEN <then_expr>` clause (`when` is SQL text, `then` is a `Sqlizer`).
+pub fn (b: CaseBuilder) when_then(when_sql: Str, then_expr: Sqlizer, args: List[SqlVal] = []) -> CaseBuilder {
+  var next = b.when_parts
+  next.push(WhenPart{when: raw_part(when_sql, args), then: Part.Sql(then_expr)})
+  b with {when_parts: next}
+}
+
+/// Sets the optional `ELSE <sql>` clause.
+pub fn (b: CaseBuilder) else_val(sql: Str, args: List[SqlVal] = []) -> CaseBuilder {
+  b with {else_part: raw_part(sql, args)}
+}
+
+/// Sets the optional `ELSE <expr>` clause using a `Sqlizer`.
+pub fn (b: CaseBuilder) else_expr(expr: Sqlizer) -> CaseBuilder {
+  b with {else_part: Part.Sql(expr)}
+}
+
+fn write_case_part(p: Part, var buf: StrBuilder, var args: List[SqlVal]) -> () ! BuilderErr {
+  let (psql, pargs) = part_to_sql(p)?
+  buf.write(psql)
+  buf.write(" ")
+  for a in pargs {
+    args.push(a)
+  }
+  Ok(())
+}
+
+/// Builds the SQL `CASE` expression and bound arguments.
+pub fn (b: CaseBuilder) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  if b.when_parts.is_empty() {
+    return Err(BuilderErr.MissingWhenClauses)
+  }
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+  buf.write("CASE ")
+  match b.what_part {
+    Empty => ()
+    Raw(_, _) | Sql(_) | RawSql(_) => write_case_part(b.what_part, buf, args)?
+  }
+  for wp in b.when_parts {
+    buf.write("WHEN ")
+    write_case_part(wp.when, buf, args)?
+    buf.write("THEN ")
+    write_case_part(wp.then, buf, args)?
+  }
+  match b.else_part {
+    Empty => ()
+    Raw(_, _) | Sql(_) | RawSql(_) => {
+      buf.write("ELSE ")
+      write_case_part(b.else_part, buf, args)?
+    }
+  }
+  buf.write("END")
+  Ok((buf.freeze(), args))
+}
+
+/// Builds the SQL `CASE` expression or faults on error.
+pub fn (b: CaseBuilder) must_sql() -> (Str, List[SqlVal]) {
+  match b.to_sql() {
+    Ok(res) => res
+    Err(e) => fault(e.display())
+  }
+}

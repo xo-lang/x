@@ -1,0 +1,198 @@
+// Byte size formatting and parsing (SI and IEC units).
+
+// IEC binary byte sizes.
+/// One byte (1 B).
+pub const BYTE: UInt64 = 1
+/// One kibibyte (1,024 bytes).
+pub const KI_BYTE: UInt64 = 1024
+/// One mebibyte (1,024 KiB).
+pub const MI_BYTE: UInt64 = 1048576
+/// One gibibyte (1,024 MiB).
+pub const GI_BYTE: UInt64 = 1073741824
+/// One tebibyte (1,024 GiB).
+pub const TI_BYTE: UInt64 = 1099511627776
+/// One pebibyte (1,024 TiB).
+pub const PI_BYTE: UInt64 = 1125899906842624
+/// One exbibyte (1,024 PiB).
+pub const EI_BYTE: UInt64 = 1152921504606846976
+
+// SI decimal byte sizes.
+/// One SI byte (1 B).
+pub const I_BYTE: UInt64 = 1
+/// One kilobyte (1,000 bytes).
+pub const K_BYTE: UInt64 = 1000
+/// One megabyte (1,000 kB).
+pub const M_BYTE: UInt64 = 1000000
+/// One gigabyte (1,000 MB).
+pub const G_BYTE: UInt64 = 1000000000
+/// One terabyte (1,000 GB).
+pub const T_BYTE: UInt64 = 1000000000000
+/// One petabyte (1,000 TB).
+pub const P_BYTE: UInt64 = 1000000000000000
+/// One exabyte (1,000 PB).
+pub const E_BYTE: UInt64 = 1000000000000000000
+
+const SI_SIZES: List[Str] = ["B", "kB", "MB", "GB", "TB", "PB", "EB"]
+const IEC_SIZES: List[Str] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+
+const BYTES_SIZE_TABLE: Map[Str, UInt64] = {
+  "b": BYTE,
+  "kib": KI_BYTE,
+  "kb": K_BYTE,
+  "mib": MI_BYTE,
+  "mb": M_BYTE,
+  "gib": GI_BYTE,
+  "gb": G_BYTE,
+  "tib": TI_BYTE,
+  "tb": T_BYTE,
+  "pib": PI_BYTE,
+  "pb": P_BYTE,
+  "eib": EI_BYTE,
+  "eb": E_BYTE,
+  "": BYTE,
+  "ki": KI_BYTE,
+  "k": K_BYTE,
+  "mi": MI_BYTE,
+  "m": M_BYTE,
+  "gi": GI_BYTE,
+  "g": G_BYTE,
+  "ti": TI_BYTE,
+  "t": T_BYTE,
+  "pi": PI_BYTE,
+  "p": P_BYTE,
+  "ei": EI_BYTE,
+  "e": E_BYTE,
+}
+
+fn logn(n: Float, b: Float) -> Float {
+  n.log() / b.log()
+}
+
+fn count_digits(n_in: Int) -> Int {
+  var n = n_in
+  var digits = 0
+  while n != 0 {
+    n = n / 10
+    digits += 1
+  }
+  digits
+}
+
+fn humanate_bytes(s: UInt64, base: Float, min_digits: Int, sizes: List[Str]) -> Str {
+  if s < 10 {
+    return "${s} B"
+  }
+  var e = logn(Float(s), base).floor()
+  var val = Float(s) / base.pow(e)
+
+  let int_digits = count_digits(Int(val))
+  var digits = (min_digits - int_digits).max(0)
+  let rounding = (10.0).pow(Float(digits))
+  val = (val * rounding + 0.5).floor() / rounding
+
+  let new_int_digits = count_digits(Int(val))
+  if new_int_digits > int_digits {
+    digits = (digits - (new_int_digits - int_digits)).max(0)
+  }
+
+  if val >= base && Int(e) + 1 < sizes.len() {
+    e += 1.0
+    val /= base
+    digits = (min_digits - count_digits(Int(val))).max(0)
+  }
+
+  let suffix = sizes[Int(e)]
+  "${val.to_fixed(digits)} ${suffix}"
+}
+
+/// Produces a human-readable representation of an SI size.
+///
+/// For example, `bytes(82854982)` returns `"83 MB"`.
+pub fn bytes(s: UInt64) -> Str {
+  humanate_bytes(s, 1000.0, 2, SI_SIZES)
+}
+
+/// Produces a human-readable representation of an SI size with `n` total significant digits.
+pub fn bytes_n(s: UInt64, n: Int) -> Str {
+  humanate_bytes(s, 1000.0, n, SI_SIZES)
+}
+
+/// Produces a human-readable representation of an IEC binary size.
+///
+/// For example, `ibytes(82854982)` returns `"79 MiB"`.
+pub fn ibytes(s: UInt64) -> Str {
+  humanate_bytes(s, 1024.0, 2, IEC_SIZES)
+}
+
+/// Produces a human-readable representation of an IEC binary size with `n` total significant digits.
+pub fn ibytes_n(s: UInt64, n: Int) -> Str {
+  humanate_bytes(s, 1024.0, n, IEC_SIZES)
+}
+
+/// Parses an unsigned base-10 integer into a UInt64 without overflowing.
+fn parse_uint64_decimal(s: Str) -> UInt64? {
+  if s.is_empty() {
+    return None
+  }
+  let bs = s.bytes()
+  var acc: UInt64 = 0
+  let max_div10 = UInt64.max / 10
+  let max_rem10 = UInt64.max % 10
+  for b in bs {
+    if b < '0' || b > '9' {
+      return None
+    }
+    let d = UInt64(b - '0')
+    if acc > max_div10 || (acc == max_div10 && d > max_rem10) {
+      return None
+    }
+    acc = acc * 10 + d
+  }
+  Some(acc)
+}
+
+/// Splits leading numeric prefix (digits, `.`, `,`) from trailing unit suffix.
+fn split_byte_number_and_unit(s: Str) -> (Str, Str) {
+  let bs = s.bytes()
+  var last_digit = 0
+  var has_comma = false
+  for b in bs {
+    if !((b >= '0' && b <= '9') || b == '.' || b == ',') {
+      break
+    }
+    if b == ',' {
+      has_comma = true
+    }
+    last_digit += 1
+  }
+  let raw_num = s[0..last_digit]
+  let num = if has_comma { raw_num.replace(",", "") } else { raw_num }
+  let extra = s[last_digit..].trim().to_lower()
+  (num, extra)
+}
+
+/// Parses a string representation of bytes into the number of bytes it represents.
+///
+/// Supports SI suffixes (`B`, `kB`, `MB`, ..., `EB`, or single-letter forms)
+/// and IEC binary suffixes (`KiB`, `MiB`, ..., `EiB`, or `Ki`, `Mi`, ...).
+pub fn parse_bytes(s: Str) -> UInt64 ! HumanizeErr {
+  let (num, extra) = split_byte_number_and_unit(s)
+  let f = Float.parse(num).or_err(HumanizeErr.InvalidNumber(s))?
+  let m = BYTES_SIZE_TABLE.get(extra).or_err(HumanizeErr.UnhandledSize(extra))?
+
+  if !num.contains(".") {
+    if let Some(v) = parse_uint64_decimal(num) {
+      let hi = v.to_bits().mul_hi_unsigned(m.to_bits())
+      if hi == 0 {
+        return UInt64.from_bits(v.to_bits().wrapping_mul(m.to_bits()))
+      }
+      return Err(HumanizeErr.Overflow(s))
+    }
+  }
+
+  let scaled = f * Float(m)
+  if scaled >= Float(UInt64.max) || scaled.is_nan() || scaled.is_inf() {
+    return Err(HumanizeErr.Overflow(s))
+  }
+  UInt64(scaled)
+}

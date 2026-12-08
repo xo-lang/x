@@ -1,0 +1,284 @@
+use std/random
+
+test "RedBlackTree put, get, remove, floor/ceiling, iterators, display, json" {
+  var tree = red_black_tree[Int, Str]()
+  expect(tree.empty()) == true
+  expect(tree.left()) == None
+  expect(tree.right()) == None
+
+  tree.put(5, "e")
+  tree.put(6, "f")
+  tree.put(7, "g")
+  tree.put(3, "c")
+  tree.put(4, "d")
+  tree.put(1, "x")
+  tree.put(2, "b")
+  tree.put(1, "a") // overwrite
+
+  expect(tree.verify_invariants()) == true
+  expect(tree.size()) == 7
+  expect(tree.keys()) == [1, 2, 3, 4, 5, 6, 7]
+  expect(tree.values()) == ["a", "b", "c", "d", "e", "f", "g"]
+  expect(tree.get(4)) == Some("d")
+  expect(tree.get(8)) == None
+  expect(tree.left()) == Some((1, "a"))
+  expect(tree.right()) == Some((7, "g"))
+  expect(tree.floor(0)) == None
+  expect(tree.floor(4)) == Some((4, "d"))
+  expect(tree.floor(9)) == Some((7, "g"))
+  expect(tree.ceiling(0)) == Some((1, "a"))
+  expect(tree.ceiling(8)) == None
+
+  // Deletions including internal nodes & root
+  tree.remove(5)
+  tree.remove(6)
+  tree.remove(7)
+  tree.remove(8)
+  tree.remove(5)
+  expect(tree.verify_invariants()) == true
+  expect(tree.keys()) == [1, 2, 3, 4]
+  expect(tree.values()) == ["a", "b", "c", "d"]
+
+  // Bidirectional & iterator_at
+  var it_mid = tree.iterator_at(2)
+  expect(it_mid.key()) == 2
+  expect(it_mid.next()) == true
+  expect(it_mid.key()) == 3
+  expect(it_mid.prev()) == true
+  expect(it_mid.key()) == 2
+  expect(it_mid.next_to(fn(k, _v) { k == 4 })) == true
+  expect(it_mid.value()) == "d"
+  expect(it_mid.prev_to(fn(k, _v) { k == 1 })) == true
+  expect(it_mid.value()) == "a"
+
+  expect(tree.any(fn(_k, v) { v == "c" })) == true
+  expect(tree.all(fn(k, _v) { k >= 1 })) == true
+  expect(tree.find(fn(k, _v) { k > 2 })) == Some((3, "c"))
+  expect(tree.display().starts_with("RedBlackTree\n")) == true
+
+  // Remove remaining elements
+  for k in [1, 4, 2, 3] {
+    tree.remove(k)
+    expect(tree.verify_invariants()) == true
+  }
+  expect(tree.empty()) == true
+
+  // JSON roundtrip on Str keys
+  var stree = red_black_tree[Str, Int]()
+  stree.put("b", 2)
+  stree.put("a", 1)
+  stree.put("c", 3)
+  let j = red_black_tree_to_json(stree)
+  expect(j.to_str() ?? "") == "{\"a\":1,\"b\":2,\"c\":3}"
+  let rt = red_black_tree_from_json[Int](j)?
+  expect(rt.keys()) == ["a", "b", "c"]
+}
+
+test "AVLTree put, get, remove, floor/ceiling, iterators, json" {
+  var tree = avl_tree[Int, Str]()
+  expect(tree.empty()) == true
+  tree.put(5, "e")
+  tree.put(6, "f")
+  tree.put(7, "g")
+  tree.put(3, "c")
+  tree.put(4, "d")
+  tree.put(1, "x")
+  tree.put(2, "b")
+  tree.put(1, "a")
+
+  expect(tree.verify_invariants()) == true
+  expect(tree.size()) == 7
+  expect(tree.keys()) == [1, 2, 3, 4, 5, 6, 7]
+  expect(tree.values()) == ["a", "b", "c", "d", "e", "f", "g"]
+  expect(tree.left()) == Some((1, "a"))
+  expect(tree.right()) == Some((7, "g"))
+  expect(tree.floor(5)) == Some((5, "e"))
+  expect(tree.ceiling(5)) == Some((5, "e"))
+
+  var it = tree.iterator()
+  expect(it.last()) == true
+  var desc: List[Int] = [it.key()]
+  while it.prev() {
+    desc.push(it.key())
+  }
+  expect(desc) == [7, 6, 5, 4, 3, 2, 1]
+  expect(it.first()) == true
+  expect(it.key()) == 1
+
+  for k in [4, 2, 6, 1, 7, 3, 5] {
+    tree.remove(k)
+    expect(tree.verify_invariants()) == true
+  }
+  expect(tree.empty()) == true
+
+  var stree = avl_tree[Str, Int]()
+  stree.put("b", 2)
+  stree.put("a", 1)
+  let rt = avl_tree_from_json[Int](avl_tree_to_json(stree))?
+  expect(rt.keys()) == ["a", "b"]
+}
+
+test "BTree orders 3, 4, 5: splits, merges, borrows, height, iterators, json" {
+  expect(b_tree[Int, Str](2).is_err()) == true
+  expect(b_tree[Int, Str](0).is_err()) == true
+
+  for order in [3, 4, 5] {
+    var tree = b_tree[Int, Int](order)?
+    // Sequential ascending + descending inserts to force deep splits
+    var i = 1
+    while i <= 60 {
+      tree.put(i, i * 10)
+      expect(tree.verify_invariants()) == true
+      i += 1
+    }
+    expect(tree.size()) == 60
+    expect(tree.height() >= 2) == true
+    expect(tree.left_key()) == Some(1)
+    expect(tree.left_value()) == Some(10)
+    expect(tree.right_key()) == Some(60)
+    expect(tree.right_value()) == Some(600)
+
+    // Verify forward and backward iteration
+    var it = tree.iterator()
+    var fwd: List[Int] = []
+    while it.next() {
+      fwd.push(it.key())
+    }
+    expect(fwd.len()) == 60
+    expect(fwd[0]) == 1
+    expect(fwd[59]) == 60
+
+    var rev: List[Int] = []
+    while it.prev() {
+      rev.push(it.key())
+    }
+    expect(rev.len()) == 60
+    expect(rev[0]) == 60
+    expect(rev[59]) == 1
+
+    // Delete alternating keys to trigger borrow-left, borrow-right, merge, root collapse
+    for k in [30, 1, 60, 15, 45, 29, 31, 2, 59, 10, 20, 40, 50] {
+      tree.remove(k)
+      expect(tree.verify_invariants()) == true
+      expect(tree.get(k)) == None
+    }
+    var rem = 1
+    while rem <= 60 {
+      tree.remove(rem)
+      expect(tree.verify_invariants()) == true
+      rem += 1
+    }
+    expect(tree.empty()) == true
+    expect(tree.height()) == 0
+  }
+
+  var stree = b_tree[Str, Int](3)?
+  stree.put("c", 3)
+  stree.put("a", 1)
+  stree.put("b", 2)
+  let j = b_tree_to_json(stree)
+  expect(j.to_str() ?? "") == "{\"a\":1,\"b\":2,\"c\":3}"
+  let rt = b_tree_from_json[Int](j, 3)?
+  expect(rt.keys()) == ["a", "b", "c"]
+}
+
+test "Trees property: RedBlackTree, AVLTree, and BTree match reference Map under random ops" {
+  let rng = random.seeded(b"gods-trees-fuzz-seed-00000000001")
+  var rbt = red_black_tree[Int, Int]()
+  var avl = avl_tree[Int, Int]()
+  var bt3 = b_tree[Int, Int](3)?
+  var bt4 = b_tree[Int, Int](4)?
+  var ref_map: Map[Int, Int] = {}
+
+  var step = 0
+  while step < 300 {
+    let k = rng.int(0, 80)
+    let op = rng.int(0, 3)
+    if op < 2 {
+      let v = rng.int(1, 10000)
+      rbt.put(k, v)
+      avl.put(k, v)
+      bt3.put(k, v)
+      bt4.put(k, v)
+      ref_map.put(k, v)
+    } else {
+      rbt.remove(k)
+      avl.remove(k)
+      bt3.remove(k)
+      bt4.remove(k)
+      let _ = ref_map.remove(k)
+    }
+    expect(rbt.verify_invariants()) == true
+    expect(avl.verify_invariants()) == true
+    expect(bt3.verify_invariants()) == true
+    expect(bt4.verify_invariants()) == true
+    expect(rbt.size()) == ref_map.len()
+    expect(avl.size()) == ref_map.len()
+    expect(bt3.size()) == ref_map.len()
+    expect(bt4.size()) == ref_map.len()
+    step += 1
+  }
+
+  for (k, v) in ref_map.entries() {
+    expect(rbt.get(k)) == Some(v)
+    expect(avl.get(k)) == Some(v)
+    expect(bt3.get(k)) == Some(v)
+    expect(bt4.get(k)) == Some(v)
+  }
+  expect(rbt.keys()) == avl.keys()
+  expect(avl.keys()) == bt3.keys()
+  expect(bt3.keys()) == bt4.keys()
+  expect(rbt.values()) == avl.values()
+  expect(avl.values()) == bt3.values()
+  expect(bt3.values()) == bt4.values()
+}
+
+test "gods interface conformance across containers and iterators" {
+  var lc: ListContainer[Int] = doubly_linked_list_from([3, 1, 2])
+  lc.add([4])
+  lc.sort(int_cmp)
+  expect(lc.values()) == [1, 2, 3, 4]
+
+  var q1: Queue[Int] = circular_buffer[Int](4)?
+  q1.enqueue(7)
+  q1.enqueue(8)
+  expect(q1.dequeue()) == Some(7)
+
+  var q2: Queue[Int] = priority_queue[Int]()
+  q2.enqueue(5)
+  q2.enqueue(2)
+  expect(q2.dequeue()) == Some(2)
+
+  var sc: SetContainer[Int] = tree_set_from([2, 1])
+  sc.add([3])
+  expect(sc.contains([1, 2, 3])) == true
+
+  var mc: MapContainer[Str, Int] = linked_hash_map[Str, Int]()
+  mc.put("k", 9)
+  expect(mc.get("k")) == Some(9)
+
+  var bm: BidiMap[Str, Int] = hash_bidi_map[Str, Int]()
+  bm.put("x", 10)
+  expect(bm.get_key(10)) == Some("x")
+
+  var tc: TreeContainer[Int] = avl_tree[Str, Int]()
+  expect(tc.empty()) == true
+
+  let bt = b_tree[Int, Str](3)?
+  var tc2: TreeContainer[Str] = bt
+  expect(tc2.size()) == 0
+
+  var rbt = red_black_tree[Int, Str]()
+  rbt.put(1, "a")
+  rbt.put(2, "b")
+  var rbt_it: ReverseIteratorWithKey[Int, Str] = rbt.iterator()
+  expect(rbt_it.last()) == true
+  expect(rbt_it.key()) == 2
+  expect(rbt_it.prev()) == true
+  expect(rbt_it.key()) == 1
+
+  let dll = doubly_linked_list_from(["x", "y"])
+  var dll_it: ReverseIteratorWithIndex[Str] = dll.iterator()
+  expect(dll_it.first()) == true
+  expect(dll_it.value()) == "x"
+}

@@ -1,0 +1,2664 @@
+// Faithfully ported B-tree data structure with copy-on-write value semantics,
+// subtree counts for O(log n) indexed operations, path hints, cursors, and
+// range draining (based on tidwall/btree).
+
+/// Errors returned by checked B-tree operations.
+pub enum BTreeErr {
+  /// The requested degree or maximum item count is below 2.
+  InvalidOrder(order: Int)
+  /// An index is outside the valid bounds for a tree of length `len`.
+  OutOfBounds(index: Int, len: Int)
+  /// Inserting or replacing at the given position would violate sorted order.
+  OutOfOrder
+} derive Debug, Eq
+
+/// Formats `BTreeErr` as a human-readable error message.
+pub fn (e: BTreeErr) display() -> Str {
+  match e {
+    InvalidOrder(order) => "btree: invalid order ${order} (must be >= 2)"
+    OutOfBounds(index, len) => "btree: index ${index} out of bounds for length ${len}"
+    OutOfOrder => "btree: item out of order"
+  }
+}
+
+/// Default B-tree minimum degree (`max_items = 2 * 32 - 1 = 63`).
+pub const DEFAULT_DEGREE: Int = 32
+
+/// Cached root-to-leaf item/child indices for O(1) amortized sequential operations.
+pub struct PathHint {
+  /// Whether a cached index is recorded at each depth.
+  used: List[Bool] = []
+  /// Cached item or child index at each depth.
+  path: List[Int] = []
+}
+
+/// Creates an empty `PathHint` for use with `set_hint`, `get_hint`, and `delete_hint`.
+pub fn new_path_hint() -> PathHint {
+  PathHint{used: [], path: []}
+}
+
+/// Resets `h` so subsequent hint lookups re-populate from the root.
+pub fn (var h: PathHint) clear() {
+  h.used = []
+  h.path = []
+}
+
+fn (var h: PathHint) set_at(depth: Int, idx: Int) {
+  while h.used.len() <= depth {
+    h.used.push(false)
+    h.path.push(0)
+  }
+  h.used[depth] = true
+  h.path[depth] = idx
+}
+
+struct Node[T] {
+  items: List[T]
+  children: List[Node[T]]
+  count: Int
+}
+
+fn empty_node[T]() -> Node[T] {
+  Node[T]{items: [], children: [], count: 0}
+}
+
+fn (n: Node[T]) is_leaf() -> Bool {
+  n.children.is_empty()
+}
+
+fn (var n: Node[T]) recompute_count() {
+  var total = n.items.len()
+  for c in n.children {
+    total += c.count
+  }
+  n.count = total
+}
+
+fn (n: Node[T]) find(key: T, less: fn(T, T) -> Bool) -> (Int, Bool) {
+  var lo = 0
+  var hi = n.items.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    let cur = n.items[mid]
+    if less(cur, key) {
+      lo = mid + 1
+    } else if less(key, cur) {
+      hi = mid
+    } else {
+      return (mid, true)
+    }
+  }
+  (lo, false)
+}
+
+fn (n: Node[T]) find_by(cmp: fn(T) -> Ordering) -> (Int, Bool) {
+  var lo = 0
+  var hi = n.items.len()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    match cmp(n.items[mid]) {
+      Less => lo = mid + 1
+      Greater => hi = mid
+      Equal => return (mid, true)
+    }
+  }
+  (lo, false)
+}
+
+fn (n: Node[T]) find_with_hint(key: T, less: fn(T, T) -> Bool, var hint: PathHint, depth: Int) -> (Int, Bool) {
+  let len = n.items.len()
+  if len == 0 {
+    return (0, false)
+  }
+  var idx = 0
+  var found = false
+  var resolved = false
+  if depth < hint.used.len() && hint.used[depth] {
+    let h = hint.path[depth]
+    if h >= 0 && h < len {
+      let cur = n.items[h]
+      if less(cur, key) {
+        if h + 1 == len {
+          idx = len
+          found = false
+          resolved = true
+        } else {
+          let nxt = n.items[h + 1]
+          if less(key, nxt) {
+            idx = h + 1
+            found = false
+            resolved = true
+          } else if !less(nxt, key) {
+            idx = h + 1
+            found = true
+            resolved = true
+          }
+        }
+      } else if less(key, cur) {
+        if h == 0 {
+          idx = 0
+          found = false
+          resolved = true
+        } else {
+          let prv = n.items[h - 1]
+          if less(prv, key) {
+            idx = h
+            found = false
+            resolved = true
+          } else if !less(key, prv) {
+            idx = h - 1
+            found = true
+            resolved = true
+          }
+        }
+      } else {
+        idx = h
+        found = true
+        resolved = true
+      }
+    } else if h == len {
+      let lst = n.items[h - 1]
+      if less(lst, key) {
+        idx = h
+        found = false
+        resolved = true
+      } else if !less(key, lst) {
+        idx = h - 1
+        found = true
+        resolved = true
+      }
+    }
+  }
+  if !resolved {
+    (idx, found) = n.find(key, less)
+  }
+  hint.set_at(depth, idx)
+  (idx, found)
+}
+
+fn (n: Node[T]) find_with_hint_by(cmp: fn(T) -> Ordering, var hint: PathHint, depth: Int) -> (Int, Bool) {
+  let len = n.items.len()
+  if len == 0 {
+    return (0, false)
+  }
+  var idx = 0
+  var found = false
+  var resolved = false
+  if depth < hint.used.len() && hint.used[depth] {
+    let h = hint.path[depth]
+    if h >= 0 && h < len {
+      match cmp(n.items[h]) {
+        Equal => {
+          idx = h
+          found = true
+          resolved = true
+        }
+        Less => {
+          if h + 1 == len {
+            idx = len
+            found = false
+            resolved = true
+          } else {
+            match cmp(n.items[h + 1]) {
+              Greater => {
+                idx = h + 1
+                found = false
+                resolved = true
+              }
+              Equal => {
+                idx = h + 1
+                found = true
+                resolved = true
+              }
+              Less => ()
+            }
+          }
+        }
+        Greater => {
+          if h == 0 {
+            idx = 0
+            found = false
+            resolved = true
+          } else {
+            match cmp(n.items[h - 1]) {
+              Less => {
+                idx = h
+                found = false
+                resolved = true
+              }
+              Equal => {
+                idx = h - 1
+                found = true
+                resolved = true
+              }
+              Greater => ()
+            }
+          }
+        }
+      }
+    } else if h == len {
+      match cmp(n.items[h - 1]) {
+        Less => {
+          idx = h
+          found = false
+          resolved = true
+        }
+        Equal => {
+          idx = h - 1
+          found = true
+          resolved = true
+        }
+        Greater => ()
+      }
+    }
+  }
+  if !resolved {
+    (idx, found) = n.find_by(cmp)
+  }
+  hint.set_at(depth, idx)
+  (idx, found)
+}
+
+fn (var n: Node[T]) split(max_items: Int, min_items: Int) -> (T, Node[T]) {
+  let mid = max_items - min_items
+  let median = n.items[mid]
+  var right_items = List[T].with_capacity(n.items.len() - mid - 1)
+  for i in (mid + 1)..n.items.len() {
+    right_items.push(n.items[i])
+  }
+  var left_items = List[T].with_capacity(mid)
+  for i in 0..mid {
+    left_items.push(n.items[i])
+  }
+  n.items = left_items
+  var right_children: List[Node[T]] = []
+  if !n.children.is_empty() {
+    right_children = List[Node[T]].with_capacity(n.children.len() - mid - 1)
+    for i in (mid + 1)..n.children.len() {
+      right_children.push(n.children[i])
+    }
+    var left_children = List[Node[T]].with_capacity(mid + 1)
+    for i in 0..(mid + 1) {
+      left_children.push(n.children[i])
+    }
+    n.children = left_children
+  }
+  var right = Node[T]{items: right_items, children: right_children, count: 0}
+  right.recompute_count()
+  n.recompute_count()
+  (median, right)
+}
+
+fn (var n: Node[T]) upsert(
+  item: T,
+  less: fn(T, T) -> Bool,
+  overwrite: Bool,
+  max_items: Int,
+  min_items: Int,
+) -> (T?, Bool, (T, Node[T])?) {
+  let (i, found) = n.find(item, less)
+  if found {
+    let existing = n.items[i]
+    if overwrite {
+      n.items[i] = item
+    }
+    return (Some(existing), false, None)
+  }
+  if n.is_leaf() {
+    n.items.insert(i, item)
+    n.count += 1
+    if n.items.len() > max_items {
+      let sp = n.split(max_items, min_items)
+      return (None, true, Some(sp))
+    }
+    return (None, true, None)
+  }
+  let (prev, inserted, split_res) = n.children[i].upsert(item, less, overwrite, max_items, min_items)
+  if inserted {
+    n.count += 1
+  }
+  if let Some((med, right)) = split_res {
+    n.items.insert(i, med)
+    n.children.insert(i + 1, right)
+    if n.items.len() > max_items {
+      let sp = n.split(max_items, min_items)
+      return (prev, inserted, Some(sp))
+    }
+  }
+  (prev, inserted, None)
+}
+
+fn (var n: Node[T]) upsert_hint(
+  item: T,
+  less: fn(T, T) -> Bool,
+  overwrite: Bool,
+  max_items: Int,
+  min_items: Int,
+  var hint: PathHint,
+  depth: Int,
+) -> (T?, Bool, (T, Node[T])?) {
+  let (i, found) = n.find_with_hint(item, less, hint, depth)
+  if found {
+    let existing = n.items[i]
+    if overwrite {
+      n.items[i] = item
+    }
+    return (Some(existing), false, None)
+  }
+  if n.is_leaf() {
+    n.items.insert(i, item)
+    n.count += 1
+    if n.items.len() > max_items {
+      let sp = n.split(max_items, min_items)
+      return (None, true, Some(sp))
+    }
+    return (None, true, None)
+  }
+  let (prev, inserted, split_res) = n.children[i].upsert_hint(
+    item,
+    less,
+    overwrite,
+    max_items,
+    min_items,
+    hint,
+    depth + 1,
+  )
+  if inserted {
+    n.count += 1
+  }
+  if let Some((med, right)) = split_res {
+    n.items.insert(i, med)
+    n.children.insert(i + 1, right)
+    if depth + 1 < hint.used.len() && hint.used[depth + 1] {
+      let mid = max_items - min_items
+      if hint.path[depth + 1] > mid {
+        hint.set_at(depth, i + 1)
+        hint.set_at(depth + 1, hint.path[depth + 1] - mid - 1)
+      }
+    }
+    if n.items.len() > max_items {
+      let sp = n.split(max_items, min_items)
+      return (prev, inserted, Some(sp))
+    }
+  }
+  (prev, inserted, None)
+}
+
+fn (var n: Node[T]) push_front_raw(item: T, max_items: Int, min_items: Int) -> (T, Node[T])? {
+  if n.is_leaf() {
+    n.items.insert(0, item)
+    n.count += 1
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+    return None
+  }
+  let split_res = n.children[0].push_front_raw(item, max_items, min_items)
+  n.count += 1
+  if let Some((med, right)) = split_res {
+    n.items.insert(0, med)
+    n.children.insert(1, right)
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+  }
+  None
+}
+
+fn (var n: Node[T]) push_back_raw(item: T, max_items: Int, min_items: Int) -> (T, Node[T])? {
+  if n.is_leaf() {
+    n.items.push(item)
+    n.count += 1
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+    return None
+  }
+  let last = n.children.len() - 1
+  let split_res = n.children[last].push_back_raw(item, max_items, min_items)
+  n.count += 1
+  if let Some((med, right)) = split_res {
+    n.items.push(med)
+    n.children.push(right)
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+  }
+  None
+}
+
+fn (var n: Node[T]) insert_at_raw(index: Int, item: T, max_items: Int, min_items: Int) -> (T, Node[T])? {
+  if n.is_leaf() {
+    n.items.insert(index, item)
+    n.count += 1
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+    return None
+  }
+  var rem = index
+  var i = 0
+  while i < n.items.len() {
+    let c = n.children[i].count
+    if rem <= c {
+      break
+    }
+    rem -= c + 1
+    i += 1
+  }
+  let split_res = n.children[i].insert_at_raw(rem, item, max_items, min_items)
+  n.count += 1
+  if let Some((med, right)) = split_res {
+    n.items.insert(i, med)
+    n.children.insert(i + 1, right)
+    if n.items.len() > max_items {
+      return Some(n.split(max_items, min_items))
+    }
+  }
+  None
+}
+
+fn (var n: Node[T]) replace_at_raw(index: Int, item: T) -> T {
+  if n.is_leaf() {
+    let old = n.items[index]
+    n.items[index] = item
+    return old
+  }
+  var rem = index
+  var i = 0
+  while i < n.items.len() {
+    let c = n.children[i].count
+    if rem < c {
+      break
+    }
+    if rem == c {
+      let old = n.items[i]
+      n.items[i] = item
+      return old
+    }
+    rem -= c + 1
+    i += 1
+  }
+  n.children[i].replace_at_raw(rem, item)
+}
+
+fn (var n: Node[T]) rebalance(idx: Int, min_items: Int, max_items: Int) {
+  let i = if idx == n.items.len() { idx - 1 } else { idx }
+  let left_len = n.children[i].items.len()
+  let right_len = n.children[i + 1].items.len()
+  if left_len + right_len < max_items {
+    let sep = n.items.remove_at(i)
+    let right = n.children.remove_at(i + 1)
+    n.children[i].items.push(sep)
+    for it in right.items {
+      n.children[i].items.push(it)
+    }
+    for ch in right.children {
+      n.children[i].children.push(ch)
+    }
+    n.children[i].count += 1 + right.count
+  } else if left_len > right_len {
+    let moved_item = n.children[i].items.pop() ?? fault("btree: empty left child during rebalance")
+    let sep = n.items[i]
+    n.items[i] = moved_item
+    n.children[i + 1].items.insert(0, sep)
+    if !n.children[i].children.is_empty() {
+      let moved_child = n.children[i].children.pop() ?? fault("btree: missing left subtree during rebalance")
+      let mc_count = moved_child.count
+      n.children[i + 1].children.insert(0, moved_child)
+      n.children[i].count -= 1 + mc_count
+      n.children[i + 1].count += 1 + mc_count
+    } else {
+      n.children[i].count -= 1
+      n.children[i + 1].count += 1
+    }
+  } else {
+    let moved_item = n.children[i + 1].items.remove_at(0)
+    let sep = n.items[i]
+    n.items[i] = moved_item
+    n.children[i].items.push(sep)
+    if !n.children[i + 1].children.is_empty() {
+      let moved_child = n.children[i + 1].children.remove_at(0)
+      let mc_count = moved_child.count
+      n.children[i].children.push(moved_child)
+      n.children[i + 1].count -= 1 + mc_count
+      n.children[i].count += 1 + mc_count
+    } else {
+      n.children[i + 1].count -= 1
+      n.children[i].count += 1
+    }
+  }
+}
+
+fn (var n: Node[T]) delete_max(min_items: Int, max_items: Int) -> T {
+  if n.is_leaf() {
+    n.count -= 1
+    return n.items.pop() ?? fault("btree: delete_max on empty leaf")
+  }
+  let last = n.children.len() - 1
+  let res = n.children[last].delete_max(min_items, max_items)
+  n.count -= 1
+  if n.children[last].items.len() < min_items {
+    n.rebalance(last, min_items, max_items)
+  }
+  res
+}
+
+fn (var n: Node[T]) delete_min(min_items: Int, max_items: Int) -> T {
+  if n.is_leaf() {
+    n.count -= 1
+    return n.items.remove_at(0)
+  }
+  let res = n.children[0].delete_min(min_items, max_items)
+  n.count -= 1
+  if n.children[0].items.len() < min_items {
+    n.rebalance(0, min_items, max_items)
+  }
+  res
+}
+
+fn (var n: Node[T]) delete_key(key: T, less: fn(T, T) -> Bool, min_items: Int, max_items: Int) -> (T?, Bool) {
+  let (i, found) = n.find(key, less)
+  if n.is_leaf() {
+    if found {
+      n.count -= 1
+      return (Some(n.items.remove_at(i)), true)
+    }
+    return (None, false)
+  }
+  if found {
+    let old = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    return (Some(old), true)
+  }
+  let (old, deleted) = n.children[i].delete_key(key, less, min_items, max_items)
+  if !deleted {
+    return (None, false)
+  }
+  n.count -= 1
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  (old, true)
+}
+
+fn (var n: Node[T]) delete_key_hint(
+  key: T,
+  less: fn(T, T) -> Bool,
+  min_items: Int,
+  max_items: Int,
+  var hint: PathHint,
+  depth: Int,
+) -> (T?, Bool) {
+  let (i, found) = n.find_with_hint(key, less, hint, depth)
+  if n.is_leaf() {
+    if found {
+      n.count -= 1
+      if i > 0 {
+        hint.set_at(depth, i - 1)
+      }
+      return (Some(n.items.remove_at(i)), true)
+    }
+    return (None, false)
+  }
+  if found {
+    let old = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    return (Some(old), true)
+  }
+  let (old, deleted) = n.children[i].delete_key_hint(key, less, min_items, max_items, hint, depth + 1)
+  if !deleted {
+    return (None, false)
+  }
+  n.count -= 1
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  (old, true)
+}
+
+fn (var n: Node[T]) delete_by(cmp: fn(T) -> Ordering, min_items: Int, max_items: Int) -> (T?, Bool) {
+  let (i, found) = n.find_by(cmp)
+  if n.is_leaf() {
+    if found {
+      n.count -= 1
+      return (Some(n.items.remove_at(i)), true)
+    }
+    return (None, false)
+  }
+  if found {
+    let old = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    return (Some(old), true)
+  }
+  let (old, deleted) = n.children[i].delete_by(cmp, min_items, max_items)
+  if !deleted {
+    return (None, false)
+  }
+  n.count -= 1
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  (old, true)
+}
+
+fn (var n: Node[T]) delete_hint_by(
+  cmp: fn(T) -> Ordering,
+  min_items: Int,
+  max_items: Int,
+  var hint: PathHint,
+  depth: Int,
+) -> (T?, Bool) {
+  let (i, found) = n.find_with_hint_by(cmp, hint, depth)
+  if n.is_leaf() {
+    if found {
+      n.count -= 1
+      if i > 0 {
+        hint.set_at(depth, i - 1)
+      }
+      return (Some(n.items.remove_at(i)), true)
+    }
+    return (None, false)
+  }
+  if found {
+    let old = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    return (Some(old), true)
+  }
+  let (old, deleted) = n.children[i].delete_hint_by(cmp, min_items, max_items, hint, depth + 1)
+  if !deleted {
+    return (None, false)
+  }
+  n.count -= 1
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  (old, true)
+}
+
+fn (var n: Node[T]) delete_at_idx(index: Int, min_items: Int, max_items: Int) -> T {
+  if n.is_leaf() {
+    n.count -= 1
+    return n.items.remove_at(index)
+  }
+  var rem = index
+  var i = 0
+  var found = false
+  while i < n.items.len() {
+    let c = n.children[i].count
+    if rem <= c {
+      found = rem == c
+      break
+    }
+    rem -= c + 1
+    i += 1
+  }
+  if found {
+    let old = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    return old
+  }
+  let old = n.children[i].delete_at_idx(rem, min_items, max_items)
+  n.count -= 1
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  old
+}
+
+fn (n: Node[T]) get_at_unchecked(index: Int) -> T {
+  var cur = n
+  var rem = index
+  while true {
+    if cur.is_leaf() {
+      return cur.items[rem]
+    }
+    var i = 0
+    while i < cur.items.len() {
+      let c = cur.children[i].count
+      if rem < c {
+        break
+      }
+      if rem == c {
+        return cur.items[i]
+      }
+      rem -= c + 1
+      i += 1
+    }
+    cur = cur.children[i]
+  }
+  fault("btree: unreachable")
+}
+
+fn (n: Node[T]) all[fx: Effects](visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  if n.is_leaf() {
+    for it in n.items {
+      if !visit(it) {
+        return false
+      }
+    }
+    return true
+  }
+  for (i, it) in n.items.indexed() {
+    if !n.children[i].all(visit) {
+      return false
+    }
+    if !visit(it) {
+      return false
+    }
+  }
+  n.children[n.items.len()].all(visit)
+}
+
+fn (n: Node[T]) backward[fx: Effects](visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  if n.is_leaf() {
+    var i = n.items.len() - 1
+    while i >= 0 {
+      if !visit(n.items[i]) {
+        return false
+      }
+      i -= 1
+    }
+    return true
+  }
+  if !n.children[n.items.len()].backward(visit) {
+    return false
+  }
+  var i = n.items.len() - 1
+  while i >= 0 {
+    if !visit(n.items[i]) {
+      return false
+    }
+    if !n.children[i].backward(visit) {
+      return false
+    }
+    i -= 1
+  }
+  true
+}
+
+fn (n: Node[T]) ascend_key[fx: Effects](pivot: T, less: fn(T, T) -> Bool, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  let (i, found) = n.find(pivot, less)
+  if !found && !n.is_leaf() {
+    if !n.children[i].ascend_key(pivot, less, visit) {
+      return false
+    }
+  }
+  var j = i
+  while j < n.items.len() {
+    if !visit(n.items[j]) {
+      return false
+    }
+    if !n.is_leaf() {
+      if !n.children[j + 1].all(visit) {
+        return false
+      }
+    }
+    j += 1
+  }
+  true
+}
+
+fn (n: Node[T]) ascend_by[fx: Effects](cmp: fn(T) -> Ordering, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  let (i, found) = n.find_by(cmp)
+  if !found && !n.is_leaf() {
+    if !n.children[i].ascend_by(cmp, visit) {
+      return false
+    }
+  }
+  var j = i
+  while j < n.items.len() {
+    if !visit(n.items[j]) {
+      return false
+    }
+    if !n.is_leaf() {
+      if !n.children[j + 1].all(visit) {
+        return false
+      }
+    }
+    j += 1
+  }
+  true
+}
+
+fn (n: Node[T]) descend_key[fx: Effects](pivot: T, less: fn(T, T) -> Bool, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  var (i, found) = n.find(pivot, less)
+  if !found {
+    if !n.is_leaf() {
+      if !n.children[i].descend_key(pivot, less, visit) {
+        return false
+      }
+    }
+    i -= 1
+  }
+  while i >= 0 {
+    if !visit(n.items[i]) {
+      return false
+    }
+    if !n.is_leaf() {
+      if !n.children[i].backward(visit) {
+        return false
+      }
+    }
+    i -= 1
+  }
+  true
+}
+
+fn (n: Node[T]) descend_by[fx: Effects](cmp: fn(T) -> Ordering, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  var (i, found) = n.find_by(cmp)
+  if !found {
+    if !n.is_leaf() {
+      if !n.children[i].descend_by(cmp, visit) {
+        return false
+      }
+    }
+    i -= 1
+  }
+  while i >= 0 {
+    if !visit(n.items[i]) {
+      return false
+    }
+    if !n.is_leaf() {
+      if !n.children[i].backward(visit) {
+        return false
+      }
+    }
+    i -= 1
+  }
+  true
+}
+
+fn (n: Node[T]) ascend_at[fx: Effects](index: Int, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  if n.is_leaf() {
+    var i = index
+    while i < n.items.len() {
+      if !visit(n.items[i]) {
+        return false
+      }
+      i += 1
+    }
+    return true
+  }
+  var rem = index
+  var keep_searching = true
+  var i = 0
+  while i < n.items.len() {
+    let c = n.children[i].count
+    if rem < c {
+      break
+    }
+    if rem == c {
+      keep_searching = false
+      break
+    }
+    rem -= c + 1
+    i += 1
+  }
+  if keep_searching {
+    if !n.children[i].ascend_at(rem, visit) {
+      return false
+    }
+  }
+  while i < n.items.len() {
+    if !visit(n.items[i]) {
+      return false
+    }
+    if !n.children[i + 1].all(visit) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn (n: Node[T]) descend_at[fx: Effects](rev_index: Int, visit: fn(T) -> Bool uses fx) -> Bool uses fx {
+  if n.is_leaf() {
+    var i = n.items.len() - rev_index - 1
+    while i >= 0 {
+      if !visit(n.items[i]) {
+        return false
+      }
+      i -= 1
+    }
+    return true
+  }
+  var rem = rev_index
+  var keep_searching = true
+  var i = n.items.len()
+  while i > 0 {
+    let c = n.children[i].count
+    if rem < c {
+      break
+    }
+    if rem == c {
+      keep_searching = false
+      break
+    }
+    rem -= c + 1
+    i -= 1
+  }
+  if keep_searching {
+    if !n.children[i].descend_at(rem, visit) {
+      return false
+    }
+  }
+  i -= 1
+  while i >= 0 {
+    if !visit(n.items[i]) {
+      return false
+    }
+    if !n.children[i].backward(visit) {
+      return false
+    }
+    i -= 1
+  }
+  true
+}
+
+fn (n: Node[T]) append_all(var out: List[T]) {
+  if n.is_leaf() {
+    for it in n.items {
+      out.push(it)
+    }
+    return
+  }
+  for (i, it) in n.items.indexed() {
+    n.children[i].append_all(out)
+    out.push(it)
+  }
+  n.children[n.items.len()].append_all(out)
+}
+
+enum DrainPart[T] {
+  One(item: T)
+  Subtree(node: Node[T])
+}
+
+fn append_parts[T](parts: List[DrainPart[T]], var out: List[T]) {
+  for p in parts {
+    match p {
+      One(item) => out.push(item)
+      Subtree(node) => node.append_all(out)
+    }
+  }
+}
+
+fn (var n: Node[T]) drain_at(
+  offset: Int,
+  index: Int,
+  count: Int,
+  depth: Int,
+  min_items: Int,
+  max_items: Int,
+  collect: Bool,
+) -> (Int, Int, List[DrainPart[T]]) {
+  var parts: List[DrainPart[T]] = []
+  if n.is_leaf() {
+    let avail = n.items.len() - index
+    let take = if count > avail { avail } else { count }
+    let limit = if depth == 0 { -1 } else { min_items - 1 }
+    var actual = 0
+    while actual < take && n.items.len() - actual > limit {
+      if collect {
+        parts.push(DrainPart.One(n.items[index + actual]))
+      }
+      actual += 1
+    }
+    var kept = List[T].with_capacity(n.items.len() - actual)
+    for j in 0..index {
+      kept.push(n.items[j])
+    }
+    for j in (index + actual)..n.items.len() {
+      kept.push(n.items[j])
+    }
+    n.items = kept
+    n.count -= actual
+    return (offset + index, actual, parts)
+  }
+  var rem = index
+  var off = offset
+  var i = 0
+  var found = false
+  while i < n.items.len() {
+    let c = n.children[i].count
+    if rem <= c {
+      if rem == c {
+        off += c
+        found = true
+      }
+      break
+    }
+    rem -= 1 + c
+    off += 1 + c
+    i += 1
+  }
+  if found && n.items.len() > min_items && count > n.children[i + 1].count {
+    let sep = n.items.remove_at(i)
+    let right_ch = n.children.remove_at(i + 1)
+    let del_cnt = right_ch.count + 1
+    n.count -= del_cnt
+    if collect {
+      parts.push(DrainPart.One(sep))
+      parts.push(DrainPart.Subtree(right_ch))
+    }
+    return (off, del_cnt, parts)
+  }
+  if found {
+    let sep = n.items[i]
+    n.items[i] = n.children[i].delete_max(min_items, max_items)
+    n.count -= 1
+    if n.children[i].items.len() < min_items {
+      n.rebalance(i, min_items, max_items)
+    }
+    if collect {
+      parts.push(DrainPart.One(sep))
+    }
+    return (off, 1, parts)
+  }
+  var rem_count = count
+  var del_cnt = 0
+  if rem == 0 {
+    while i < n.items.len() && n.items.len() > min_items && rem_count > n.children[i].count {
+      let ch = n.children.remove_at(i)
+      let sep = n.items.remove_at(i)
+      let step = ch.count + 1
+      del_cnt += step
+      rem_count -= step
+      n.count -= step
+      if collect {
+        parts.push(DrainPart.Subtree(ch))
+        parts.push(DrainPart.One(sep))
+      }
+    }
+    if del_cnt > 0 {
+      return (off, del_cnt, parts)
+    }
+  } else {
+    let start_off = off + n.children[i].count
+    while i < n.items.len() && n.items.len() > min_items &&
+      rem_count > (n.children[i].count - rem) + n.children[i + 1].count + 1 {
+      let sep = n.items.remove_at(i)
+      let right_ch = n.children.remove_at(i + 1)
+      let step = right_ch.count + 1
+      del_cnt += step
+      rem_count -= step
+      n.count -= step
+      if collect {
+        parts.push(DrainPart.One(sep))
+        parts.push(DrainPart.Subtree(right_ch))
+      }
+    }
+    if del_cnt > 0 {
+      return (start_off, del_cnt, parts)
+    }
+  }
+  let (sub_start, sub_cnt, sub_parts) = n.children[i].drain_at(
+    off,
+    rem,
+    count,
+    depth + 1,
+    min_items,
+    max_items,
+    collect,
+  )
+  n.count -= sub_cnt
+  if n.children[i].items.len() < min_items {
+    n.rebalance(i, min_items, max_items)
+  }
+  (sub_start, sub_cnt, sub_parts)
+}
+
+/// An ordered, copy-on-write B-tree storing items of type `T`.
+///
+/// Copying or calling `clone()` is O(1) due to Xo's structural sharing and
+/// copy-on-write semantics. Subtree counts are maintained on each node so
+/// positional operations (`get_at`, `delete_at`, `insert_at`, `index_of`) run in
+/// O(log n) time.
+pub struct BTree[T] {
+  root: Node[T]
+  total: Int
+  max_items_cap: Int
+  min_items_cap: Int
+  less_fn: fn(T, T) -> Bool
+  ordered_mode: Bool
+}
+
+/// Creates a `BTree[T]` ordered by `less` with minimum `degree >= 2`
+/// (`max_items = 2 * degree - 1`, `min_items = degree - 1`), returning
+/// `BTreeErr.InvalidOrder` if `degree < 2`.
+pub fn try_new[T](less: fn(T, T) -> Bool, degree: Int = DEFAULT_DEGREE) -> BTree[T] ! BTreeErr {
+  if degree < 2 {
+    return Err(BTreeErr.InvalidOrder(order: degree))
+  }
+  let max_items = 2 * degree - 1
+  let min_items = degree - 1
+  BTree[T]{
+    root: empty_node(),
+    total: 0,
+    max_items_cap: max_items,
+    min_items_cap: min_items,
+    less_fn: less,
+    ordered_mode: true,
+  }
+}
+
+/// Creates a `BTree[T]` ordered by `less` with minimum `degree >= 2`.
+/// Faults if `degree < 2`; use `try_new` for checked construction.
+pub fn new[T](less: fn(T, T) -> Bool, degree: Int = DEFAULT_DEGREE) -> BTree[T] {
+  try_new(less, degree).or_fault("btree: invalid degree")
+}
+
+/// Creates a `BTree[T]` configured with explicit `max_items >= 2`
+/// (`min_items = max_items / 2`), returning `BTreeErr.InvalidOrder` if `max_items < 2`.
+/// Supports small orders down to `max_items = 2, min_items = 1` (2-3 tree).
+pub fn try_with_max_items[T](max_items: Int, less: fn(T, T) -> Bool) -> BTree[T] ! BTreeErr {
+  if max_items < 2 {
+    return Err(BTreeErr.InvalidOrder(order: max_items))
+  }
+  let min_items = max_items / 2
+  BTree[T]{
+    root: empty_node(),
+    total: 0,
+    max_items_cap: max_items,
+    min_items_cap: min_items,
+    less_fn: less,
+    ordered_mode: true,
+  }
+}
+
+/// Creates a `BTree[T]` configured with explicit `max_items >= 2`.
+/// Faults if `max_items < 2`; use `try_with_max_items` for checked construction.
+pub fn with_max_items[T](max_items: Int, less: fn(T, T) -> Bool) -> BTree[T] {
+  try_with_max_items(max_items, less).or_fault("btree: invalid max_items")
+}
+
+/// Creates a `BTree[T]` for any `Ord` type using natural `<` order, returning
+/// `BTreeErr.InvalidOrder` if `degree < 2`.
+pub fn try_ordered[T: Ord](degree: Int = DEFAULT_DEGREE) -> BTree[T] ! BTreeErr {
+  try_new(fn(a: T, b: T) -> Bool { a < b }, degree)
+}
+
+/// Creates a `BTree[T]` for any `Ord` type using natural `<` order.
+/// Faults if `degree < 2`; use `try_ordered` for checked construction.
+pub fn ordered[T: Ord](degree: Int = DEFAULT_DEGREE) -> BTree[T] {
+  try_ordered(degree).or_fault("btree: invalid degree")
+}
+
+/// Internal constructor for positional-only B-tree collections (`Queue`, `Stack`, `Deque`).
+fn new_positional[T](degree: Int = DEFAULT_DEGREE) -> BTree[T] {
+  if degree < 2 {
+    fault("btree: invalid degree ${degree}")
+  }
+  BTree[T]{
+    root: empty_node(),
+    total: 0,
+    max_items_cap: 2 * degree - 1,
+    min_items_cap: degree - 1,
+    less_fn: fn(_a: T, _b: T) -> Bool { false },
+    ordered_mode: false,
+  }
+}
+
+/// Returns the configured maximum number of items per node.
+pub fn (bt: BTree[T]) max_items() -> Int {
+  bt.max_items_cap
+}
+
+/// Returns the configured minimum number of items per non-root node.
+pub fn (bt: BTree[T]) min_items() -> Int {
+  bt.min_items_cap
+}
+
+/// Returns the number of items stored in the tree.
+pub fn (bt: BTree[T]) len() -> Int {
+  bt.total
+}
+
+/// Returns `true` if the tree holds no items.
+pub fn (bt: BTree[T]) is_empty() -> Bool {
+  bt.total == 0
+}
+
+/// Returns the edge height of the tree (`0` for empty or single-leaf root).
+pub fn (bt: BTree[T]) height() -> Int {
+  if bt.total == 0 {
+    return 0
+  }
+  var h = 0
+  var cur = bt.root
+  while !cur.is_leaf() {
+    cur = cur.children[0]
+    h += 1
+  }
+  h
+}
+
+/// Removes all items from the tree.
+pub fn (var bt: BTree[T]) clear() {
+  bt.root = empty_node()
+  bt.total = 0
+}
+
+/// Returns an O(1) copy-on-write clone of the tree.
+pub fn (bt: BTree[T]) clone() -> BTree[T] {
+  bt
+}
+
+fn (var bt: BTree[T]) finish_root_split(split_res: (T, Node[T])?) {
+  if let Some((med, right)) = split_res {
+    let old_root = bt.root
+    bt.root = Node[T]{
+      items: [med],
+      children: [old_root, right],
+      count: old_root.count + 1 + right.count,
+    }
+  }
+}
+
+fn (var bt: BTree[T]) collapse_root_if_needed() {
+  if bt.total == 0 {
+    bt.root = empty_node()
+  } else if bt.root.items.is_empty() && !bt.root.is_leaf() {
+    bt.root = bt.root.children[0]
+  }
+}
+
+/// Inserts `item` or replaces an equal item already in the tree.
+/// Returns `Some(previous)` if an existing item was replaced, or `None` if inserted.
+pub fn (var bt: BTree[T]) set(item: T) -> T? {
+  let (prev, inserted, split_res) = bt.root.upsert(
+    item,
+    bt.less_fn,
+    true,
+    bt.max_items_cap,
+    bt.min_items_cap,
+  )
+  if inserted {
+    bt.total += 1
+  }
+  bt.finish_root_split(split_res)
+  prev
+}
+
+/// Inserts `item` only if no equal item already exists.
+/// Returns `(None, true)` if inserted, or `(Some(existing), false)` if already present.
+pub fn (var bt: BTree[T]) insert(item: T) -> (T?, Bool) {
+  let (prev, inserted, split_res) = bt.root.upsert(
+    item,
+    bt.less_fn,
+    false,
+    bt.max_items_cap,
+    bt.min_items_cap,
+  )
+  if inserted {
+    bt.total += 1
+  }
+  bt.finish_root_split(split_res)
+  (prev, inserted)
+}
+
+/// Replaces an existing item equal to `item` without inserting if absent.
+/// Returns `Some(previous)` if replaced, or `None` if not found.
+pub fn (var bt: BTree[T]) replace(item: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.replace_key(item, bt.less_fn)
+}
+
+fn (var n: Node[T]) replace_key(item: T, less: fn(T, T) -> Bool) -> T? {
+  let (i, found) = n.find(item, less)
+  if found {
+    let old = n.items[i]
+    n.items[i] = item
+    return Some(old)
+  }
+  if n.is_leaf() {
+    return None
+  }
+  n.children[i].replace_key(item, less)
+}
+
+/// Inserts or replaces `item` using `hint` for O(1) amortized sequential performance.
+/// Falls back cleanly when `hint` is stale or out of range.
+pub fn (var bt: BTree[T]) set_hint(item: T, var hint: PathHint) -> T? {
+  let (prev, inserted, split_res) = bt.root.upsert_hint(
+    item,
+    bt.less_fn,
+    true,
+    bt.max_items_cap,
+    bt.min_items_cap,
+    hint,
+    0,
+  )
+  if inserted {
+    bt.total += 1
+  }
+  if let Some((med, right)) = split_res {
+    let old_root = bt.root
+    bt.root = Node[T]{
+      items: [med],
+      children: [old_root, right],
+      count: old_root.count + 1 + right.count,
+    }
+    if !hint.used.is_empty() && hint.used[0] {
+      let mid = bt.max_items_cap - bt.min_items_cap
+      if hint.path[0] > mid {
+        hint.used.insert(0, true)
+        hint.path[0] = hint.path[0] - mid - 1
+        hint.path.insert(0, 1)
+      } else {
+        hint.used.insert(0, true)
+        hint.path.insert(0, 0)
+      }
+    }
+  }
+  prev
+}
+
+/// Looks up the item equal to `key`, returning `None` if absent.
+pub fn (bt: BTree[T]) get(key: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  while true {
+    let (i, found) = cur.find(key, bt.less_fn)
+    if found {
+      return Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return None
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+/// Looks up an item using a custom 3-way comparator `cmp(stored) -> Ordering`.
+fn (bt: BTree[T]) get_by(cmp: fn(T) -> Ordering) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    if found {
+      return Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return None
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+/// Looks up the item equal to `key` using `hint` for O(1) amortized sequential access.
+pub fn (bt: BTree[T]) get_hint(key: T, var hint: PathHint) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  var depth = 0
+  while true {
+    let (i, found) = cur.find_with_hint(key, bt.less_fn, hint, depth)
+    if found {
+      return Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return None
+    }
+    cur = cur.children[i]
+    depth += 1
+  }
+  None
+}
+
+/// Looks up an item matching `cmp` using `hint`.
+fn (bt: BTree[T]) get_hint_by(cmp: fn(T) -> Ordering, var hint: PathHint) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  var depth = 0
+  while true {
+    let (i, found) = cur.find_with_hint_by(cmp, hint, depth)
+    if found {
+      return Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return None
+    }
+    cur = cur.children[i]
+    depth += 1
+  }
+  None
+}
+
+/// Returns `true` if an item equal to `key` exists in the tree.
+pub fn (bt: BTree[T]) contains(key: T) -> Bool {
+  bt.get(key).is_some()
+}
+
+/// Returns `true` if an item matching `cmp` exists in the tree.
+fn (bt: BTree[T]) contains_by(cmp: fn(T) -> Ordering) -> Bool {
+  bt.get_by(cmp).is_some()
+}
+
+/// Deletes the item equal to `key`, returning `Some(deleted)` or `None` if absent.
+pub fn (var bt: BTree[T]) delete(key: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let (old, deleted) = bt.root.delete_key(key, bt.less_fn, bt.min_items_cap, bt.max_items_cap)
+  if deleted {
+    bt.total -= 1
+    bt.collapse_root_if_needed()
+  }
+  old
+}
+
+/// Deletes the item equal to `key` using `hint`.
+pub fn (var bt: BTree[T]) delete_hint(key: T, var hint: PathHint) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let (old, deleted) = bt.root.delete_key_hint(
+    key,
+    bt.less_fn,
+    bt.min_items_cap,
+    bt.max_items_cap,
+    hint,
+    0,
+  )
+  if deleted {
+    bt.total -= 1
+    bt.collapse_root_if_needed()
+  }
+  old
+}
+
+/// Deletes the item matching `cmp`.
+fn (var bt: BTree[T]) delete_by(cmp: fn(T) -> Ordering) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let (old, deleted) = bt.root.delete_by(cmp, bt.min_items_cap, bt.max_items_cap)
+  if deleted {
+    bt.total -= 1
+    bt.collapse_root_if_needed()
+  }
+  old
+}
+
+/// Deletes the item matching `cmp` using `hint`.
+fn (var bt: BTree[T]) delete_hint_by(cmp: fn(T) -> Ordering, var hint: PathHint) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let (old, deleted) = bt.root.delete_hint_by(
+    cmp,
+    bt.min_items_cap,
+    bt.max_items_cap,
+    hint,
+    0,
+  )
+  if deleted {
+    bt.total -= 1
+    bt.collapse_root_if_needed()
+  }
+  old
+}
+
+/// Returns the item at 0-based `index`, or `None` if out of bounds.
+pub fn (bt: BTree[T]) get_at(index: Int) -> T? {
+  if index < 0 || index >= bt.total {
+    return None
+  }
+  Some(bt.root.get_at_unchecked(index))
+}
+
+/// Returns the item at 0-based `index`, or `BTreeErr.OutOfBounds` if out of bounds.
+pub fn (bt: BTree[T]) try_get_at(index: Int) -> T ! BTreeErr {
+  if index < 0 || index >= bt.total {
+    return Err(BTreeErr.OutOfBounds(index: index, len: bt.total))
+  }
+  bt.root.get_at_unchecked(index)
+}
+
+/// Deletes and returns the item at 0-based `index`, or `None` if out of bounds.
+pub fn (var bt: BTree[T]) delete_at(index: Int) -> T? {
+  if index < 0 || index >= bt.total {
+    return None
+  }
+  let old = bt.root.delete_at_idx(index, bt.min_items_cap, bt.max_items_cap)
+  bt.total -= 1
+  bt.collapse_root_if_needed()
+  Some(old)
+}
+
+/// Deletes and returns the item at 0-based `index`, or `BTreeErr.OutOfBounds`.
+pub fn (var bt: BTree[T]) try_delete_at(index: Int) -> T ! BTreeErr {
+  if index < 0 || index >= bt.total {
+    return Err(BTreeErr.OutOfBounds(index: index, len: bt.total))
+  }
+  let old = bt.root.delete_at_idx(index, bt.min_items_cap, bt.max_items_cap)
+  bt.total -= 1
+  bt.collapse_root_if_needed()
+  old
+}
+
+/// Replaces the item at 0-based `index` if in bounds and sorted order is preserved.
+/// Returns `Some(previous)` if replaced, or `None` if out of bounds or out of order.
+pub fn (var bt: BTree[T]) replace_at(index: Int, item: T) -> T? {
+  if index < 0 || index >= bt.total {
+    return None
+  }
+  if bt.ordered_mode {
+    if index > 0 {
+      let prev = bt.root.get_at_unchecked(index - 1)
+      if !(bt.less_fn)(prev, item) {
+        return None
+      }
+    }
+    if index + 1 < bt.total {
+      let nxt = bt.root.get_at_unchecked(index + 1)
+      if !(bt.less_fn)(item, nxt) {
+        return None
+      }
+    }
+  }
+  Some(bt.root.replace_at_raw(index, item))
+}
+
+/// Checked variant of `replace_at` returning `BTreeErr.OutOfBounds` or `BTreeErr.OutOfOrder`.
+pub fn (var bt: BTree[T]) try_replace_at(index: Int, item: T) -> T ! BTreeErr {
+  if index < 0 || index >= bt.total {
+    return Err(BTreeErr.OutOfBounds(index: index, len: bt.total))
+  }
+  if bt.ordered_mode {
+    if index > 0 {
+      let prev = bt.root.get_at_unchecked(index - 1)
+      if !(bt.less_fn)(prev, item) {
+        return Err(BTreeErr.OutOfOrder)
+      }
+    }
+    if index + 1 < bt.total {
+      let nxt = bt.root.get_at_unchecked(index + 1)
+      if !(bt.less_fn)(item, nxt) {
+        return Err(BTreeErr.OutOfOrder)
+      }
+    }
+  }
+  bt.root.replace_at_raw(index, item)
+}
+
+/// Unconditionally inserts `item` at `index` (for positional collections).
+fn (var bt: BTree[T]) insert_at_raw(index: Int, item: T) {
+  let split_res = bt.root.insert_at_raw(index, item, bt.max_items_cap, bt.min_items_cap)
+  bt.total += 1
+  bt.finish_root_split(split_res)
+}
+
+/// Inserts `item` at 0-based `index` if in `[0, len()]` and sorted order is preserved.
+/// Returns `true` if inserted, or `false` if out of bounds or out of order.
+pub fn (var bt: BTree[T]) insert_at(index: Int, item: T) -> Bool {
+  if index < 0 || index > bt.total {
+    return false
+  }
+  if index == 0 {
+    return bt.push_front(item)
+  }
+  if index == bt.total {
+    return bt.push_back(item)
+  }
+  if bt.ordered_mode {
+    let prev = bt.root.get_at_unchecked(index - 1)
+    if !(bt.less_fn)(prev, item) {
+      return false
+    }
+    let nxt = bt.root.get_at_unchecked(index)
+    if !(bt.less_fn)(item, nxt) {
+      return false
+    }
+  }
+  bt.insert_at_raw(index, item)
+  true
+}
+
+/// Checked variant of `insert_at` returning `BTreeErr.OutOfBounds` or `BTreeErr.OutOfOrder`.
+pub fn (var bt: BTree[T]) try_insert_at(index: Int, item: T) -> () ! BTreeErr {
+  if index < 0 || index > bt.total {
+    return Err(BTreeErr.OutOfBounds(index: index, len: bt.total))
+  }
+  if bt.ordered_mode {
+    if index > 0 {
+      let prev = bt.root.get_at_unchecked(index - 1)
+      if !(bt.less_fn)(prev, item) {
+        return Err(BTreeErr.OutOfOrder)
+      }
+    }
+    if index < bt.total {
+      let nxt = bt.root.get_at_unchecked(index)
+      if !(bt.less_fn)(item, nxt) {
+        return Err(BTreeErr.OutOfOrder)
+      }
+    }
+  }
+  bt.insert_at_raw(index, item)
+  ()
+}
+
+/// Returns `(index, true)` if `key` is present, or `(insertion_index, false)` otherwise.
+pub fn (bt: BTree[T]) index_of(key: T) -> (Int, Bool) {
+  if bt.total == 0 {
+    return (0, false)
+  }
+  var cur = bt.root
+  var index = 0
+  while true {
+    let (i, found) = cur.find(key, bt.less_fn)
+    index += i
+    if cur.is_leaf() {
+      return (index, found)
+    }
+    for j in 0..i {
+      index += cur.children[j].count
+    }
+    if found {
+      index += cur.children[i].count
+      return (index, true)
+    }
+    cur = cur.children[i]
+  }
+  (0, false)
+}
+
+/// Returns `(index, true)` if an item matching `cmp` is present, else `(insertion_index, false)`.
+fn (bt: BTree[T]) index_of_by(cmp: fn(T) -> Ordering) -> (Int, Bool) {
+  if bt.total == 0 {
+    return (0, false)
+  }
+  var cur = bt.root
+  var index = 0
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    index += i
+    if cur.is_leaf() {
+      return (index, found)
+    }
+    for j in 0..i {
+      index += cur.children[j].count
+    }
+    if found {
+      index += cur.children[i].count
+      return (index, true)
+    }
+    cur = cur.children[i]
+  }
+  (0, false)
+}
+
+/// Returns the minimum item in the tree, or `None` if empty.
+pub fn (bt: BTree[T]) min() -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  while !cur.is_leaf() {
+    cur = cur.children[0]
+  }
+  Some(cur.items[0])
+}
+
+/// Returns the maximum item in the tree, or `None` if empty.
+pub fn (bt: BTree[T]) max() -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  var cur = bt.root
+  while !cur.is_leaf() {
+    cur = cur.children[cur.children.len() - 1]
+  }
+  Some(cur.items[cur.items.len() - 1])
+}
+
+/// Alias for `min()`: returns the first item in the tree, or `None` if empty.
+pub fn (bt: BTree[T]) front() -> T? {
+  bt.min()
+}
+
+/// Alias for `max()`: returns the last item in the tree, or `None` if empty.
+pub fn (bt: BTree[T]) back() -> T? {
+  bt.max()
+}
+
+/// Removes and returns the minimum item, or `None` if empty.
+pub fn (var bt: BTree[T]) pop_min() -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let item = bt.root.delete_min(bt.min_items_cap, bt.max_items_cap)
+  bt.total -= 1
+  bt.collapse_root_if_needed()
+  Some(item)
+}
+
+/// Removes and returns the maximum item, or `None` if empty.
+pub fn (var bt: BTree[T]) pop_max() -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  let item = bt.root.delete_max(bt.min_items_cap, bt.max_items_cap)
+  bt.total -= 1
+  bt.collapse_root_if_needed()
+  Some(item)
+}
+
+/// Alias for `pop_min()`.
+pub fn (var bt: BTree[T]) pop_front() -> T? {
+  bt.pop_min()
+}
+
+/// Alias for `pop_max()`.
+pub fn (var bt: BTree[T]) pop_back() -> T? {
+  bt.pop_max()
+}
+
+/// Unconditionally inserts `item` at index 0 (used by `Queue`/`Stack`/`Deque`).
+fn (var bt: BTree[T]) push_front_raw(item: T) {
+  let split_res = bt.root.push_front_raw(item, bt.max_items_cap, bt.min_items_cap)
+  bt.total += 1
+  bt.finish_root_split(split_res)
+}
+
+/// Unconditionally appends `item` at the end (used by `Queue`/`Stack`/`Deque`).
+fn (var bt: BTree[T]) push_back_raw(item: T) {
+  let split_res = bt.root.push_back_raw(item, bt.max_items_cap, bt.min_items_cap)
+  bt.total += 1
+  bt.finish_root_split(split_res)
+}
+
+/// Pushes `item` to the front in O(log n) if empty or strictly less than `min()`.
+/// Returns `false` if `item` would break sorted order.
+pub fn (var bt: BTree[T]) push_front(item: T) -> Bool {
+  if bt.ordered_mode && bt.total > 0 {
+    if let Some(first) = bt.min() {
+      if !(bt.less_fn)(item, first) {
+        return false
+      }
+    }
+  }
+  bt.push_front_raw(item)
+  true
+}
+
+/// Pushes `item` to the back in O(log n) if empty or strictly greater than `max()`.
+/// Returns `false` if `item` would break sorted order.
+pub fn (var bt: BTree[T]) push_back(item: T) -> Bool {
+  if bt.ordered_mode && bt.total > 0 {
+    if let Some(last) = bt.max() {
+      if !(bt.less_fn)(last, item) {
+        return false
+      }
+    }
+  }
+  bt.push_back_raw(item)
+  true
+}
+
+/// Visits items in ascending order starting at `pivot` (or from `min()` when `pivot` is `None`).
+/// Stops early if `visit` returns `false`.
+pub fn (bt: BTree[T]) ascend[fx: Effects](pivot: T?, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  match pivot {
+    Some(p) => {
+      let _ = bt.root.ascend_key(p, bt.less_fn, visit)
+    }
+    None => {
+      let _ = bt.root.all(visit)
+    }
+  }
+}
+
+/// Visits items in ascending order starting at `cmp` (`None` starts from `min()`).
+fn (bt: BTree[T]) ascend_by[fx: Effects](cmp: (fn(T) -> Ordering)?, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  match cmp {
+    Some(c) => {
+      let _ = bt.root.ascend_by(c, visit)
+    }
+    None => {
+      let _ = bt.root.all(visit)
+    }
+  }
+}
+
+/// Visits items in descending order starting at `pivot` (or from `max()` when `pivot` is `None`).
+/// Stops early if `visit` returns `false`.
+pub fn (bt: BTree[T]) descend[fx: Effects](pivot: T?, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  match pivot {
+    Some(p) => {
+      let _ = bt.root.descend_key(p, bt.less_fn, visit)
+    }
+    None => {
+      let _ = bt.root.backward(visit)
+    }
+  }
+}
+
+/// Visits items in descending order starting at `cmp` (`None` starts from `max()`).
+fn (bt: BTree[T]) descend_by[fx: Effects](cmp: (fn(T) -> Ordering)?, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  match cmp {
+    Some(c) => {
+      let _ = bt.root.descend_by(c, visit)
+    }
+    None => {
+      let _ = bt.root.backward(visit)
+    }
+  }
+}
+
+/// Visits items `x` in `[greater_or_equal, less_than)` in ascending order.
+/// Stops early if `visit` returns `false`.
+pub fn (bt: BTree[T]) ascend_range[fx: Effects](
+  greater_or_equal: T,
+  less_than: T,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  if bt.total == 0 || !(bt.less_fn)(greater_or_equal, less_than) {
+    return
+  }
+  let less = bt.less_fn
+  let _ = bt.root.ascend_key(greater_or_equal, less, fn(it: T) -> Bool uses fx {
+    if !less(it, less_than) {
+      return false
+    }
+    visit(it)
+  })
+}
+
+/// Visits items in `[ge_cmp, lt_cmp)` in ascending order.
+fn (bt: BTree[T]) ascend_range_by[fx: Effects](
+  ge_cmp: fn(T) -> Ordering,
+  lt_cmp: fn(T) -> Ordering,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  let _ = bt.root.ascend_by(ge_cmp, fn(it: T) -> Bool uses fx {
+    if lt_cmp(it) != Ordering.Less {
+      return false
+    }
+    visit(it)
+  })
+}
+
+/// Visits items `x` in `(greater_than, less_or_equal]` in descending order.
+/// Stops early if `visit` returns `false`.
+pub fn (bt: BTree[T]) descend_range[fx: Effects](
+  less_or_equal: T,
+  greater_than: T,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  if bt.total == 0 || !(bt.less_fn)(greater_than, less_or_equal) {
+    return
+  }
+  let less = bt.less_fn
+  let _ = bt.root.descend_key(less_or_equal, less, fn(it: T) -> Bool uses fx {
+    if !less(greater_than, it) {
+      return false
+    }
+    visit(it)
+  })
+}
+
+/// Visits items in `(gt_cmp, le_cmp]` in descending order.
+fn (bt: BTree[T]) descend_range_by[fx: Effects](
+  le_cmp: fn(T) -> Ordering,
+  gt_cmp: fn(T) -> Ordering,
+  visit: fn(T) -> Bool uses fx,
+) uses fx {
+  if bt.total == 0 {
+    return
+  }
+  let _ = bt.root.descend_by(le_cmp, fn(it: T) -> Bool uses fx {
+    if gt_cmp(it) != Ordering.Greater {
+      return false
+    }
+    visit(it)
+  })
+}
+
+/// Visits items in ascending order starting at `index`.
+pub fn (bt: BTree[T]) ascend_at[fx: Effects](index: Int, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 || index >= bt.total {
+    return
+  }
+  if index <= 0 {
+    let _ = bt.root.all(visit)
+    return
+  }
+  let _ = bt.root.ascend_at(index, visit)
+}
+
+/// Visits items in descending order starting at `index`.
+pub fn (bt: BTree[T]) descend_at[fx: Effects](index: Int, visit: fn(T) -> Bool uses fx) uses fx {
+  if bt.total == 0 || index < 0 {
+    return
+  }
+  if index >= bt.total - 1 {
+    let _ = bt.root.backward(visit)
+    return
+  }
+  let rev_idx = bt.total - index - 1
+  let _ = bt.root.descend_at(rev_idx, visit)
+}
+
+fn (n: Node[T]) seek_key(pivot: T, less: fn(T, T) -> Bool) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find(pivot, less)
+    if found {
+      return Some(cur.items[i])
+    }
+    if i < cur.items.len() {
+      cand = Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+fn (n: Node[T]) seek_next_key(pivot: T, less: fn(T, T) -> Bool) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find(pivot, less)
+    if found {
+      if i + 1 < cur.items.len() {
+        cand = Some(cur.items[i + 1])
+      }
+      if cur.is_leaf() {
+        return cand
+      }
+      cur = cur.children[i + 1]
+      while !cur.is_leaf() {
+        cur = cur.children[0]
+      }
+      return Some(cur.items[0])
+    }
+    if i < cur.items.len() {
+      cand = Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+fn (n: Node[T]) seek_prev_key(pivot: T, less: fn(T, T) -> Bool) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find(pivot, less)
+    if found {
+      if i > 0 {
+        cand = Some(cur.items[i - 1])
+      }
+      if cur.is_leaf() {
+        return cand
+      }
+      cur = cur.children[i]
+      while !cur.is_leaf() {
+        cur = cur.children[cur.children.len() - 1]
+      }
+      return Some(cur.items[cur.items.len() - 1])
+    }
+    if i > 0 {
+      cand = Some(cur.items[i - 1])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+fn (n: Node[T]) seek_by_node(cmp: fn(T) -> Ordering) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    if found {
+      return Some(cur.items[i])
+    }
+    if i < cur.items.len() {
+      cand = Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+fn (n: Node[T]) seek_next_by_node(cmp: fn(T) -> Ordering) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    if found {
+      if i + 1 < cur.items.len() {
+        cand = Some(cur.items[i + 1])
+      }
+      if cur.is_leaf() {
+        return cand
+      }
+      cur = cur.children[i + 1]
+      while !cur.is_leaf() {
+        cur = cur.children[0]
+      }
+      return Some(cur.items[0])
+    }
+    if i < cur.items.len() {
+      cand = Some(cur.items[i])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+fn (n: Node[T]) seek_prev_by_node(cmp: fn(T) -> Ordering) -> T? {
+  var cur = n
+  var cand: T? = None
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    if found {
+      if i > 0 {
+        cand = Some(cur.items[i - 1])
+      }
+      if cur.is_leaf() {
+        return cand
+      }
+      cur = cur.children[i]
+      while !cur.is_leaf() {
+        cur = cur.children[cur.children.len() - 1]
+      }
+      return Some(cur.items[cur.items.len() - 1])
+    }
+    if i > 0 {
+      cand = Some(cur.items[i - 1])
+    }
+    if cur.is_leaf() {
+      return cand
+    }
+    cur = cur.children[i]
+  }
+  None
+}
+
+/// Returns the first item `>= pivot`, or `None` if all items are smaller.
+pub fn (bt: BTree[T]) seek(pivot: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_key(pivot, bt.less_fn)
+}
+
+/// Returns the first item `> pivot`, or `None` if none exists.
+pub fn (bt: BTree[T]) seek_next(pivot: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_next_key(pivot, bt.less_fn)
+}
+
+/// Returns the last item `< pivot`, or `None` if none exists.
+pub fn (bt: BTree[T]) seek_prev(pivot: T) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_prev_key(pivot, bt.less_fn)
+}
+
+fn (bt: BTree[T]) seek_by(cmp: fn(T) -> Ordering) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_by_node(cmp)
+}
+
+fn (bt: BTree[T]) seek_next_by(cmp: fn(T) -> Ordering) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_next_by_node(cmp)
+}
+
+fn (bt: BTree[T]) seek_prev_by(cmp: fn(T) -> Ordering) -> T? {
+  if bt.total == 0 {
+    return None
+  }
+  bt.root.seek_prev_by_node(cmp)
+}
+
+fn (var bt: BTree[T]) drain_at_step(index: Int, count: Int) -> (List[DrainPart[T]], Int, Int) {
+  let (start, deleted, parts) = bt.root.drain_at(
+    0,
+    index,
+    count,
+    0,
+    bt.min_items_cap,
+    bt.max_items_cap,
+    true,
+  )
+  bt.total -= deleted
+  bt.collapse_root_if_needed()
+  (parts, start, deleted)
+}
+
+fn (var bt: BTree[T]) drain_at_into(index: Int, count: Int, var out: List[T]) {
+  if count <= 0 || bt.total == 0 {
+    return
+  }
+  let end = index + count
+  let (mid_parts, dr_start, dr_count) = bt.drain_at_step(index, count)
+  let dr_end = dr_start + dr_count
+  if dr_start > index {
+    bt.drain_at_into(index, dr_start - index, out)
+  }
+  append_parts(mid_parts, out)
+  if dr_end < end {
+    bt.drain_at_into(index, end - dr_end, out)
+  }
+}
+
+/// Removes and returns up to `count` items starting at `index` in ascending order.
+pub fn (var bt: BTree[T]) drain_at(index: Int, count: Int) -> List[T] {
+  if count <= 0 || bt.total == 0 {
+    return []
+  }
+  var start = index
+  if start < 0 {
+    start = 0
+  }
+  if start >= bt.total {
+    return []
+  }
+  var n = count
+  if n > bt.total - start {
+    n = bt.total - start
+  }
+  if n <= 0 {
+    return []
+  }
+  if start == 0 && n == bt.total {
+    let old_root = bt.root
+    bt.clear()
+    var out = List[T].with_capacity(old_root.count)
+    old_root.append_all(out)
+    return out
+  }
+  var out = List[T].with_capacity(n)
+  bt.drain_at_into(start, n, out)
+  out
+}
+
+/// Removes and returns items in the key range `[min_key, max_key)` (or adjusted by
+/// `min_exclusive` and `max_inclusive`) in ascending order.
+pub fn (var bt: BTree[T]) drain(
+  min_key: T,
+  max_key: T,
+  min_exclusive: Bool = false,
+  max_inclusive: Bool = false,
+) -> List[T] {
+  if bt.total == 0 {
+    return []
+  }
+  var (start, start_found) = bt.index_of(min_key)
+  if start_found && min_exclusive {
+    start += 1
+  }
+  var (end, end_found) = bt.index_of(max_key)
+  if end_found && max_inclusive {
+    end += 1
+  }
+  bt.drain_at(start, end - start)
+}
+
+fn (var bt: BTree[T]) drain_by(
+  min_cmp: fn(T) -> Ordering,
+  max_cmp: fn(T) -> Ordering,
+  min_exclusive: Bool = false,
+  max_inclusive: Bool = false,
+) -> List[T] {
+  if bt.total == 0 {
+    return []
+  }
+  var (start, start_found) = bt.index_of_by(min_cmp)
+  if start_found && min_exclusive {
+    start += 1
+  }
+  var (end, end_found) = bt.index_of_by(max_cmp)
+  if end_found && max_inclusive {
+    end += 1
+  }
+  bt.drain_at(start, end - start)
+}
+
+/// Returns all items in ascending order as a `List[T]`.
+pub fn (bt: BTree[T]) items() -> List[T] {
+  var out = List[T].with_capacity(bt.total)
+  if bt.total > 0 {
+    bt.root.append_all(out)
+  }
+  out
+}
+
+/// Alias for `items()`.
+pub fn (bt: BTree[T]) values() -> List[T] {
+  bt.items()
+}
+
+/// Creates a bidirectional cursor over an O(1) copy-on-write snapshot of the tree.
+pub fn (bt: BTree[T]) iter() -> Iter[T] {
+  Iter[T]{tree: bt, stack: [], is_valid: false, pos: -1}
+}
+
+struct IterFrame[T] {
+  node: Node[T]
+  idx: Int
+}
+
+/// Bidirectional B-tree cursor operating on an O(1) snapshot of the tree.
+pub struct Iter[T] {
+  tree: BTree[T]
+  stack: List[IterFrame[T]]
+  is_valid: Bool
+  pos: Int
+}
+
+/// Moves the cursor to the first (minimum) item. Returns `false` if the tree is empty.
+pub fn (var it: Iter[T]) first() -> Bool {
+  if it.tree.total == 0 {
+    it.stack = []
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  it.stack = []
+  var cur = it.tree.root
+  while true {
+    it.stack.push(IterFrame[T]{node: cur, idx: 0})
+    if cur.is_leaf() {
+      break
+    }
+    cur = cur.children[0]
+  }
+  it.is_valid = true
+  it.pos = 0
+  true
+}
+
+/// Moves the cursor to the last (maximum) item. Returns `false` if the tree is empty.
+pub fn (var it: Iter[T]) last() -> Bool {
+  if it.tree.total == 0 {
+    it.stack = []
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  it.stack = []
+  var cur = it.tree.root
+  while true {
+    if cur.is_leaf() {
+      it.stack.push(IterFrame[T]{node: cur, idx: cur.items.len() - 1})
+      break
+    }
+    let last_child = cur.children.len() - 1
+    it.stack.push(IterFrame[T]{node: cur, idx: last_child})
+    cur = cur.children[last_child]
+  }
+  it.is_valid = true
+  it.pos = it.tree.total - 1
+  true
+}
+
+/// Advances the cursor to the next item in ascending order.
+/// Returns `false` when moving past the end (or if not currently valid).
+pub fn (var it: Iter[T]) next() -> Bool {
+  if !it.is_valid || it.stack.is_empty() {
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  let top_i = it.stack.len() - 1
+  let top = it.stack[top_i]
+  if !top.node.is_leaf() {
+    let next_child_idx = top.idx + 1
+    it.stack[top_i].idx = next_child_idx
+    var cur = top.node.children[next_child_idx]
+    while true {
+      it.stack.push(IterFrame[T]{node: cur, idx: 0})
+      if cur.is_leaf() {
+        break
+      }
+      cur = cur.children[0]
+    }
+    it.pos += 1
+    return true
+  }
+  if top.idx + 1 < top.node.items.len() {
+    it.stack[top_i].idx = top.idx + 1
+    it.pos += 1
+    return true
+  }
+  let _ = it.stack.pop()
+  while !it.stack.is_empty() {
+    let p = it.stack[it.stack.len() - 1]
+    if p.idx < p.node.items.len() {
+      it.pos += 1
+      return true
+    }
+    let _ = it.stack.pop()
+  }
+  it.is_valid = false
+  it.pos = -1
+  false
+}
+
+/// Moves the cursor backward to the previous item in descending order.
+/// Returns `false` when moving before the start (or if not currently valid).
+pub fn (var it: Iter[T]) prev() -> Bool {
+  if !it.is_valid || it.stack.is_empty() {
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  let top_i = it.stack.len() - 1
+  let top = it.stack[top_i]
+  if !top.node.is_leaf() {
+    var cur = top.node.children[top.idx]
+    while true {
+      if cur.is_leaf() {
+        it.stack.push(IterFrame[T]{node: cur, idx: cur.items.len() - 1})
+        break
+      }
+      let last_child = cur.children.len() - 1
+      it.stack.push(IterFrame[T]{node: cur, idx: last_child})
+      cur = cur.children[last_child]
+    }
+    it.pos -= 1
+    return true
+  }
+  if top.idx > 0 {
+    it.stack[top_i].idx = top.idx - 1
+    it.pos -= 1
+    return true
+  }
+  let _ = it.stack.pop()
+  while !it.stack.is_empty() {
+    let p_idx = it.stack.len() - 1
+    let p = it.stack[p_idx]
+    if p.idx > 0 {
+      it.stack[p_idx].idx = p.idx - 1
+      it.pos -= 1
+      return true
+    }
+    let _ = it.stack.pop()
+  }
+  it.is_valid = false
+  it.pos = -1
+  false
+}
+
+fn (var it: Iter[T]) seek_resolve(cur: Node[T], i: Int, found: Bool, offset0: Int) -> (Bool, Bool, Int) {
+  var offset = offset0
+  if !cur.is_leaf() {
+    for j in 0..i {
+      offset += cur.children[j].count + 1
+    }
+  } else {
+    offset += i
+  }
+  if found {
+    if !cur.is_leaf() {
+      offset += cur.children[i].count
+    }
+    it.stack.push(IterFrame[T]{node: cur, idx: i})
+    it.is_valid = true
+    it.pos = offset
+    return (true, true, offset)
+  }
+  if cur.is_leaf() {
+    if i < cur.items.len() {
+      it.stack.push(IterFrame[T]{node: cur, idx: i})
+      it.is_valid = true
+      it.pos = offset
+      return (true, true, offset)
+    }
+    while !it.stack.is_empty() {
+      let p = it.stack[it.stack.len() - 1]
+      if p.idx < p.node.items.len() {
+        it.is_valid = true
+        it.pos = offset
+        return (true, true, offset)
+      }
+      let _ = it.stack.pop()
+    }
+    it.is_valid = false
+    it.pos = -1
+    return (true, false, offset)
+  }
+  it.stack.push(IterFrame[T]{node: cur, idx: i})
+  (false, false, offset)
+}
+
+/// Positions the cursor at the first item `>= pivot`. Returns `false` if none exists.
+pub fn (var it: Iter[T]) seek(pivot: T) -> Bool {
+  if it.tree.total == 0 {
+    it.stack = []
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  it.stack = []
+  var cur = it.tree.root
+  var offset = 0
+  while true {
+    let (i, found) = cur.find(pivot, it.tree.less_fn)
+    let (done, ok_res, next_off) = it.seek_resolve(cur, i, found, offset)
+    if done {
+      return ok_res
+    }
+    offset = next_off
+    cur = cur.children[i]
+  }
+  false
+}
+
+/// Positions the cursor at the first item matching `cmp >= Equal`.
+fn (var it: Iter[T]) seek_by(cmp: fn(T) -> Ordering) -> Bool {
+  if it.tree.total == 0 {
+    it.stack = []
+    it.is_valid = false
+    it.pos = -1
+    return false
+  }
+  it.stack = []
+  var cur = it.tree.root
+  var offset = 0
+  while true {
+    let (i, found) = cur.find_by(cmp)
+    let (done, ok_res, next_off) = it.seek_resolve(cur, i, found, offset)
+    if done {
+      return ok_res
+    }
+    offset = next_off
+    cur = cur.children[i]
+  }
+  false
+}
+
+/// Returns the item under the cursor, or `None` if not positioned on a valid item.
+pub fn (it: Iter[T]) item() -> T? {
+  if !it.is_valid || it.stack.is_empty() {
+    return None
+  }
+  let top = it.stack[it.stack.len() - 1]
+  Some(top.node.items[top.idx])
+}
+
+/// Returns `true` when the cursor points to a valid item.
+pub fn (it: Iter[T]) valid() -> Bool {
+  it.is_valid
+}
+
+/// Returns the 0-based index of the current item, or `-1` when invalid.
+pub fn (it: Iter[T]) index() -> Int {
+  if !it.is_valid {
+    return -1
+  }
+  it.pos
+}
+
+fn (n: Node[T]) sane_node(
+  depth: Int,
+  expected_height: Int,
+  min_items: Int,
+  max_items: Int,
+  less: fn(T, T) -> Bool,
+  ordered_mode: Bool,
+) -> (Int, Bool) {
+  let n_items = n.items.len()
+  if depth > 0 && n_items < min_items {
+    return (0, false)
+  }
+  if depth == 0 && n_items < 1 {
+    return (0, false)
+  }
+  if n_items > max_items {
+    return (0, false)
+  }
+  if ordered_mode {
+    for i in 1..n_items {
+      if !less(n.items[i - 1], n.items[i]) {
+        return (0, false)
+      }
+    }
+  }
+  if n.is_leaf() {
+    if depth != expected_height || n.count != n_items {
+      return (0, false)
+    }
+    return (n_items, true)
+  }
+  if n.children.len() != n_items + 1 {
+    return (0, false)
+  }
+  var total = n_items
+  for i in 0..(n_items + 1) {
+    let (sub_cnt, sub_ok) = n.children[i].sane_node(
+      depth + 1,
+      expected_height,
+      min_items,
+      max_items,
+      less,
+      ordered_mode,
+    )
+    if !sub_ok || n.children[i].count != sub_cnt {
+      return (0, false)
+    }
+    total += sub_cnt
+  }
+  if ordered_mode {
+    for i in 0..n_items {
+      let left = n.children[i]
+      let right = n.children[i + 1]
+      var lmax = left
+      while !lmax.is_leaf() {
+        lmax = lmax.children[lmax.children.len() - 1]
+      }
+      var rmin = right
+      while !rmin.is_leaf() {
+        rmin = rmin.children[0]
+      }
+      if !less(lmax.items[lmax.items.len() - 1], n.items[i]) {
+        return (0, false)
+      }
+      if !less(n.items[i], rmin.items[0]) {
+        return (0, false)
+      }
+    }
+  }
+  if n.count != total {
+    return (0, false)
+  }
+  (total, true)
+}
+
+/// Verifies all B-tree structural invariants: uniform leaf depth, node fill
+/// bounds, subtree counts, and strict sorted order.
+pub fn (bt: BTree[T]) sane() -> Bool {
+  if bt.max_items_cap < 2 || bt.min_items_cap < 1 || bt.min_items_cap > bt.max_items_cap / 2 {
+    return false
+  }
+  if bt.total == 0 {
+    return bt.root.items.is_empty() && bt.root.children.is_empty() && bt.root.count == 0
+  }
+  let h = bt.height()
+  let (counted, is_ok) = bt.root.sane_node(
+    0,
+    h,
+    bt.min_items_cap,
+    bt.max_items_cap,
+    bt.less_fn,
+    bt.ordered_mode,
+  )
+  is_ok && counted == bt.total
+}

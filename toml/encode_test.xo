@@ -1,0 +1,170 @@
+// Ported from BurntSushi/toml encode_test.go covering canonical formatting,
+// indentation, ordering, escapes, floats, local datetimes, and JSON encoding.
+use std/json
+
+struct EncodeRoundtripStruct {
+  age: Int
+  cats: List[Str]
+  pi: Float
+  perfection: List[Int]
+  dob: Str
+  ip: Str
+  large_float: Float
+} derive Json, Eq, Debug
+
+test "encode and decode roundtrip" {
+  let doc = "age = 13\ncats = [\"one\", \"two\", \"three\"]\ndob = \"2012-01-02T15:16:17Z\"\nip = \"192.168.59.254\"\nlarge_float = 5e+22\nperfection = [11, 2, 3, 4]\npi = 3.145\n"
+  let (s, _) = decode_as[EncodeRoundtripStruct](doc)?
+  expect(s.age) == 13
+  expect(s.cats) == ["one", "two", "three"]
+  expect(s.pi) == 3.145
+  expect(s.perfection) == [11, 2, 3, 4]
+  expect(s.large_float) == 5e+22
+
+  let out = Encoder{}.encode_json(s)?
+  expect(out) == doc
+}
+
+test "encode roundtrip preserves local datetimes wall-clock" {
+  let docs = [
+    "d = 1987-07-05T17:45:00\n",
+    "d = 1977-12-21T10:32:00.555\n",
+    "d = 1987-07-05\n",
+    "d = 17:45:00\n",
+    "d = 10:32:00.555\n",
+    "d = 2024-03-10T23:30:00\n",
+    "d = 23:30:00\n",
+  ]
+  for doc in docs {
+    let (v, _) = decode(doc)?
+    let out = Encoder{}.encode(v)?
+    expect(out) == doc
+  }
+}
+
+test "encode array of tables with normal table order" {
+  let doc = TomlValue.Table(
+    entries: {
+      "V": TomlValue.Int(1),
+      "A": TomlValue.Table(entries: {"V": TomlValue.Int(2)}),
+      "B": TomlValue.ArrayOfTables(items: [{"V": TomlValue.Int(3)}]),
+    },
+  )
+  let out = Encoder{}.encode(doc)?
+  expect(out) == "V = 1\n\n[A]\n  V = 2\n\n[[B]]\n  V = 3\n"
+}
+
+test "encode special floats nan, -nan, inf, -inf, 0.0, -0.0" {
+  let doc = TomlValue.Table(
+    entries: {
+      "N1": TomlValue.Float(Float.nan),
+      "N2": TomlValue.Float(Float.nan.copysign(-1.0)),
+      "I1": TomlValue.Float(Float.inf),
+      "I2": TomlValue.Float(-Float.inf),
+      "ZF1": TomlValue.Float(0.0),
+      "ZF2": TomlValue.Float(-0.0),
+    },
+  )
+  let out = Encoder{}.encode(doc)?
+  expect(out) == "I1 = inf\nI2 = -inf\nN1 = nan\nN2 = -nan\nZF1 = 0.0\nZF2 = -0.0\n"
+}
+
+test "encode comprehensive structures, keys, escapes, and inline tables in arrays" {
+  let enc = Encoder{}
+
+  let simple = TomlValue.Table(
+    entries: {
+      "b": TomlValue.Int(1),
+      "a": TomlValue.Table(entries: {"Int": TomlValue.Int(2)}),
+    },
+  )
+  expect(enc.encode(simple)?) == "b = 1\n\n[a]\n  Int = 2\n"
+
+  let aot_order = TomlValue.Table(
+    entries: {
+      "map": TomlValue.Table(
+        entries: {
+          "zero": TomlValue.Int(5),
+          "arr": TomlValue.ArrayOfTables(items: [{"friend": TomlValue.Int(5)}]),
+        },
+      ),
+    },
+  )
+  expect(enc.encode(aot_order)?) == "[map]\n  zero = 5\n\n  [[map.arr]]\n    friend = 5\n"
+
+  let empty_key = TomlValue.Table(entries: {"": TomlValue.Int(1)})
+  expect(enc.encode(empty_key)?) == "\"\" = 1\n"
+
+  let nl_key = TomlValue.Table(entries: {"\n": TomlValue.Str("\n")})
+  expect(enc.encode(nl_key)?) == "\"\\n\" = \"\\n\"\n"
+
+  let empty_tbl_name = TomlValue.Table(entries: {"": TomlValue.Table(entries: {"v": TomlValue.Int(1)})})
+  expect(enc.encode(empty_tbl_name)?) == "[\"\"]\n  v = 1\n"
+
+  let nested_arr_tbl = TomlValue.Table(
+    entries: {
+      "A": TomlValue.Array(
+        items: [
+          TomlValue.Array(
+            items: [
+              TomlValue.Table(
+                entries: {
+                  "I": TomlValue.Int(1),
+                  "M": TomlValue.Table(entries: {"c": TomlValue.Int(2)}),
+                },
+              ),
+            ],
+          ),
+        ],
+      ),
+    },
+  )
+  expect(enc.encode(nested_arr_tbl)?) == "A = [[{I = 1, M = {c = 2}}]]\n"
+
+  let custom_indent = Encoder{indent: "\t"}.encode(
+    TomlValue.Table(entries: {"x": TomlValue.Table(entries: {"y": TomlValue.Int(7)})}),
+  )?
+  expect(custom_indent) == "[x]\n\ty = 7\n"
+
+  let bytes = enc.marshal(TomlValue.Table(entries: {"ok": TomlValue.Bool(true)}))?
+  expect(bytes) == b"ok = true\n"
+}
+
+test "encode error cases" {
+  let enc = Encoder{}
+  match enc.encode(TomlValue.Int(42)) {
+    Ok(_) => fault("expected top-level error")
+    Err(TomlErr.Encode(_)) => ()
+    Err(other) => fault("unexpected ${other}")
+  }
+
+  let with_null = json.Value.Object([("arr", json.Value.List([json.Value.Int(1), json.Value.Null]))])
+  match from_json_value(with_null) {
+    Ok(_) => fault("expected array nil element error")
+    Err(TomlErr.Encode(msg)) => expect(msg) == "toml: cannot encode array with nil element"
+    Err(other) => fault("unexpected ${other}")
+  }
+}
+
+struct JsonItem {
+  name: Str
+} derive Json
+
+struct JsonCfg {
+  title: Str
+  note: Str? = None
+  items: List[JsonItem] = []
+} derive Json
+
+test "encode_json handles Option None omission, ArrayOfTables, and empty AoT" {
+  let cfg = JsonCfg{
+    title: "Demo",
+    note: None,
+    items: [JsonItem{name: "one"}, JsonItem{name: "two"}],
+  }
+  let out = new_encoder().encode_json(cfg)?
+  expect(out) == "title = \"Demo\"\n\n[[items]]\n  name = \"one\"\n\n[[items]]\n  name = \"two\"\n"
+
+  let empty_aot = TomlValue.Table(entries: {"items": TomlValue.ArrayOfTables(items: [])})
+  expect(new_encoder().encode(empty_aot)?) == "items = []\n"
+}

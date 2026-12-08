@@ -1,0 +1,59 @@
+// Error definitions for the LZ4 block and frame codec.
+
+/// Errors returned by LZ4 block and frame operations.
+pub enum Lz4Err {
+  /// Compressed block is corrupted or the destination buffer is too short.
+  InvalidSourceShortBuffer
+  /// Bad or unrecognized LZ4 frame magic number.
+  InvalidFrame
+  /// Unexpected internal state machine error.
+  InternalUnhandledState
+  /// Frame descriptor header checksum mismatch.
+  InvalidHeaderChecksum
+  /// Compressed or uncompressed block checksum mismatch.
+  InvalidBlockChecksum
+  /// Frame content checksum mismatch.
+  InvalidFrameChecksum
+  /// Invalid compression level supplied.
+  OptionInvalidCompressionLevel
+  /// Options cannot be applied to a closed or errored object.
+  OptionClosedOrError
+  /// Invalid block size supplied or encountered.
+  OptionInvalidBlockSize
+  /// Option is not applicable to the target type or configuration.
+  OptionNotApplicable
+  /// Attempted to reset an unclosed writer.
+  WriterNotClosed
+  /// Attempted to write to an already closed writer.
+  WriterClosed
+  /// Invalid or unsupported frame descriptor or dictionary mismatch.
+  InvalidFrameDescriptor
+  /// Frame uncompressed content size does not match declared size.
+  InvalidContentSize
+  /// Input ended unexpectedly before the frame or block finished.
+  UnexpectedEof
+  /// Underlying I/O or stream error.
+  Io(msg: Str)
+} derive Debug, Eq
+
+/// Returns the human-readable error message matching `pierrec/lz4/v4`.
+pub fn (e: Lz4Err) display() -> Str {
+  match e {
+    InvalidSourceShortBuffer => "lz4: invalid source or destination buffer too short"
+    InvalidFrame => "lz4: bad magic number"
+    InternalUnhandledState => "lz4: unhandled state"
+    InvalidHeaderChecksum => "lz4: invalid header checksum"
+    InvalidBlockChecksum => "lz4: invalid block checksum"
+    InvalidFrameChecksum => "lz4: invalid frame checksum"
+    OptionInvalidCompressionLevel => "lz4: invalid compression level"
+    OptionClosedOrError => "lz4: cannot apply options on closed or in error object"
+    OptionInvalidBlockSize => "lz4: invalid block size"
+    OptionNotApplicable => "lz4: option not applicable"
+    WriterNotClosed => "lz4: writer not closed"
+    WriterClosed => "lz4: writer closed"
+    InvalidFrameDescriptor => "lz4: invalid or unsupported frame descriptor"
+    InvalidContentSize => "lz4: content size mismatch"
+    UnexpectedEof => "unexpected EOF"
+    Io(msg) => msg
+  }
+}

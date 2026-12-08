@@ -1,0 +1,880 @@
+// JSON path parsing and zero-copy byte-offset JSON scanner (tidwall/gjson subset for sjson).
+
+struct PathResult {
+  part: Str = ""
+  gpart: Str = ""
+  path: Str = ""
+  force: Bool = false
+  more: Bool = false
+}
+
+fn is_simple_char(ch: UInt8) -> Bool {
+  ch != '|' && ch != '#' && ch != '@' && ch != '*' && ch != '?'
+}
+
+fn is_optimistic_path(path: Str) -> Bool {
+  let b = path.bytes()
+  for i in 0..b.len() {
+    let c = b[i]
+    if c < '.' || c > 'z' {
+      return false
+    }
+    if c > '9' && c < 'A' {
+      return false
+    }
+  }
+  true
+}
+
+fn parse_path(path_in: Str) -> (PathResult, Bool) {
+  var path = path_in
+  var r = PathResult{}
+  let pb = path.bytes()
+  if pb.len() > 0 && pb[0] == ':' {
+    r.force = true
+    path = path[1..].clone()
+  }
+  let b = path.bytes()
+  var i = 0
+  while i < b.len() {
+    if b[i] == '.' {
+      r.part = path[0..i].clone()
+      r.gpart = path[0..i].clone()
+      r.path = path[i + 1..].clone()
+      r.more = true
+      return (r, true)
+    }
+    if !is_simple_char(b[i]) {
+      return (r, false)
+    }
+    if b[i] == '\\' {
+      var epart = BytesBuilder.new()
+      var gpart = BytesBuilder.new()
+      epart.write(b[0..i])
+      gpart.write(b[0..i + 1])
+      i += 1
+      if i < b.len() {
+        epart.write_byte(b[i])
+        gpart.write_byte(b[i])
+        i += 1
+        while i < b.len() {
+          if b[i] == '\\' {
+            gpart.write_byte('\\')
+            i += 1
+            if i < b.len() {
+              epart.write_byte(b[i])
+              gpart.write_byte(b[i])
+            }
+            i += 1
+            continue
+          } else if b[i] == '.' {
+            r.part = epart.freeze().to_str_lossy()
+            r.gpart = gpart.freeze().to_str_lossy()
+            r.path = path[i + 1..].clone()
+            r.more = true
+            return (r, true)
+          } else if !is_simple_char(b[i]) {
+            return (r, false)
+          }
+          epart.write_byte(b[i])
+          gpart.write_byte(b[i])
+          i += 1
+        }
+      }
+      r.part = epart.freeze().to_str_lossy()
+      r.gpart = gpart.freeze().to_str_lossy()
+      return (r, true)
+    }
+    i += 1
+  }
+  r.part = path
+  r.gpart = path
+  (r, true)
+}
+
+// Parses an unsigned integer path segment (rejected when `force` is set or value overflows Int).
+fn atoui(r: PathResult) -> (Int, Bool) {
+  if r.force || r.part == "" {
+    return (0, false)
+  }
+  let b = r.part.bytes()
+  for i in 0..b.len() {
+    if b[i] < '0' || b[i] > '9' {
+      return (0, false)
+    }
+  }
+  if b.len() <= 8 {
+    var n = 0
+    for i in 0..b.len() {
+      n = n * 10 + (Int(b[i]) - Int('0'))
+    }
+    return (n, true)
+  }
+  match Int.parse(r.part) {
+    Some(v) => (v, v >= 0)
+    None => (0, false)
+  }
+}
+
+// ---- JSON scanner and gjson-compatible path query engine ----
+
+enum ScanKind {
+  Null
+  False
+  Number
+  String
+  True
+  Json
+  Invalid
+}
+
+struct ScanSpan {
+  exists: Bool = false
+  kind: ScanKind = ScanKind.Invalid
+  index: Int = 0
+  raw_start: Int = 0
+  raw_end: Int = 0
+  str_val: Str = ""
+  num_val: Float = 0.0
+  indexes: List[Int] = []
+  items: List[ScanSpan] = []
+}
+
+fn (s: ScanSpan) raw_bytes(src: Bytes) -> Bytes {
+  if s.raw_start >= 0 && s.raw_end >= s.raw_start && s.raw_end <= src.len() {
+    src[s.raw_start..s.raw_end]
+  } else {
+    b""
+  }
+}
+
+fn (s: ScanSpan) is_array(src: Bytes) -> Bool {
+  s.exists && s.kind is ScanKind.Json && s.raw_end > s.raw_start && src[s.raw_start] == '['
+}
+
+fn (s: ScanSpan) is_object(src: Bytes) -> Bool {
+  s.exists && s.kind is ScanKind.Json && s.raw_end > s.raw_start && src[s.raw_start] == '{'
+}
+
+fn skip_ws(b: Bytes, pos_in: Int) -> Int {
+  var pos = pos_in
+  while pos < b.len() && b[pos] <= ' ' {
+    pos += 1
+  }
+  pos
+}
+
+fn scan_string_end(b: Bytes, start: Int) -> Int {
+  // start points at opening '"'
+  var i = start + 1
+  while i < b.len() {
+    if b[i] == '"' {
+      return i + 1
+    }
+    if b[i] == '\\' {
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  b.len()
+}
+
+fn scan_squash_end(b: Bytes, start: Int) -> Int {
+  // start points at '{' or '['
+  var depth = 0
+  var i = start
+  while i < b.len() {
+    let c = b[i]
+    if c == '"' {
+      i = scan_string_end(b, i)
+      continue
+    }
+    if c == '{' || c == '[' {
+      depth += 1
+    } else if c == '}' || c == ']' {
+      depth -= 1
+      if depth == 0 {
+        return i + 1
+      }
+    }
+    i += 1
+  }
+  b.len()
+}
+
+fn scan_number_end(b: Bytes, start: Int) -> Int {
+  var i = start
+  while i < b.len() {
+    let c = b[i]
+    if c <= ' ' || c == ',' || c == '}' || c == ']' || c == ':' {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+fn scan_ident_end(b: Bytes, start: Int) -> Int {
+  var i = start
+  while i < b.len() {
+    let c = b[i]
+    if c <= ' ' || c == ',' || c == '}' || c == ']' || c == ':' {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+fn unescape_json_str(raw: Bytes) -> Str {
+  if raw.len() < 2 || raw[0] != '"' {
+    return raw.to_str_lossy()
+  }
+  let end = if raw[raw.len() - 1] == '"' { raw.len() - 1 } else { raw.len() }
+  let inner = raw[1..end]
+  if !inner.contains(b"\\") {
+    return inner.to_str_lossy()
+  }
+  var out = BytesBuilder.with_capacity(inner.len())
+  var i = 0
+  while i < inner.len() {
+    if inner[i] != '\\' {
+      out.write_byte(inner[i])
+      i += 1
+      continue
+    }
+    i += 1
+    if i >= inner.len() {
+      break
+    }
+    let esc = inner[i]
+    i += 1
+    if esc == '"' || esc == '\\' || esc == '/' {
+      out.write_byte(esc)
+    } else if esc == 'b' {
+      out.write_byte(0x08)
+    } else if esc == 'f' {
+      out.write_byte(0x0c)
+    } else if esc == 'n' {
+      out.write_byte('\n')
+    } else if esc == 'r' {
+      out.write_byte('\r')
+    } else if esc == 't' {
+      out.write_byte('\t')
+    } else if esc == 'u' {
+      if i + 4 <= inner.len() {
+        let cp = parse_hex4(inner, i)
+        if cp >= 0 {
+          i += 4
+          if cp >= 0xd800 && cp <= 0xdbff && i + 6 <= inner.len() && inner[i] == '\\' && inner[i + 1] == 'u' {
+            let low = parse_hex4(inner, i + 2)
+            if low >= 0xdc00 && low <= 0xdfff {
+              i += 6
+              let combined = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+              if let Some(r) = Rune.try(combined) {
+                out.write_rune(r)
+              }
+              continue
+            }
+          }
+          if let Some(r) = Rune.try(cp) {
+            out.write_rune(r)
+          }
+          continue
+        }
+      }
+      out.write_byte('u')
+    } else {
+      out.write_byte(esc)
+    }
+  }
+  out.freeze().to_str_lossy()
+}
+
+fn parse_hex4(b: Bytes, off: Int) -> Int {
+  var acc = 0
+  for j in 0..4 {
+    let c = b[off + j]
+    var d = -1
+    if c >= '0' && c <= '9' {
+      d = Int(c) - Int('0')
+    } else if c >= 'a' && c <= 'f' {
+      d = Int(c) - Int('a') + 10
+    } else if c >= 'A' && c <= 'F' {
+      d = Int(c) - Int('A') + 10
+    } else {
+      return -1
+    }
+    acc = (acc << 4) | d
+  }
+  acc
+}
+
+fn scan_value_at(src: Bytes, pos_in: Int) -> ScanSpan {
+  let pos = skip_ws(src, pos_in)
+  if pos >= src.len() {
+    return ScanSpan{}
+  }
+  let c = src[pos]
+  if c == '{' || c == '[' {
+    let end = scan_squash_end(src, pos)
+    return ScanSpan{exists: true, kind: ScanKind.Json, index: pos, raw_start: pos, raw_end: end}
+  }
+  if c == '"' {
+    let end = scan_string_end(src, pos)
+    let raw = src[pos..end]
+    return ScanSpan{
+      exists: true,
+      kind: ScanKind.String,
+      index: pos,
+      raw_start: pos,
+      raw_end: end,
+      str_val: unescape_json_str(raw),
+    }
+  }
+  if (c >= '0' && c <= '9') || c == '-' {
+    let end = scan_number_end(src, pos)
+    let text = src[pos..end].to_str_lossy()
+    let num = Float.parse(text) ?? 0.0
+    return ScanSpan{
+      exists: true,
+      kind: ScanKind.Number,
+      index: pos,
+      raw_start: pos,
+      raw_end: end,
+      str_val: text,
+      num_val: num,
+    }
+  }
+  if c == 't' && pos + 4 <= src.len() && src[pos..pos + 4] == b"true" {
+    let end = scan_ident_end(src, pos)
+    if end == pos + 4 {
+      return ScanSpan{exists: true, kind: ScanKind.True, index: pos, raw_start: pos, raw_end: end, str_val: "true", num_val: 1.0}
+    }
+  }
+  if c == 'f' && pos + 5 <= src.len() && src[pos..pos + 5] == b"false" {
+    let end = scan_ident_end(src, pos)
+    if end == pos + 5 {
+      return ScanSpan{exists: true, kind: ScanKind.False, index: pos, raw_start: pos, raw_end: end, str_val: "false", num_val: 0.0}
+    }
+  }
+  if c == 'n' && pos + 4 <= src.len() && src[pos..pos + 4] == b"null" {
+    let end = scan_ident_end(src, pos)
+    if end == pos + 4 {
+      return ScanSpan{exists: true, kind: ScanKind.Null, index: pos, raw_start: pos, raw_end: end}
+    }
+  }
+  ScanSpan{}
+}
+
+fn scan_parse(src: Bytes) -> ScanSpan {
+  scan_value_at(src, 0)
+}
+
+fn scan_array_elements(src: Bytes, arr: ScanSpan) -> List[ScanSpan] {
+  var elems: List[ScanSpan] = []
+  if !arr.is_array(src) {
+    return elems
+  }
+  var pos = skip_ws(src, arr.raw_start + 1)
+  let limit = if arr.raw_end > arr.raw_start && src[arr.raw_end - 1] == ']' { arr.raw_end - 1 } else { arr.raw_end }
+  while pos < limit {
+    if src[pos] == ']' {
+      break
+    }
+    if src[pos] == ',' {
+      pos = skip_ws(src, pos + 1)
+      continue
+    }
+    let item = scan_value_at(src, pos)
+    if !item.exists || item.raw_end <= pos {
+      break
+    }
+    elems.push(item)
+    pos = skip_ws(src, item.raw_end)
+    if pos < limit && src[pos] == ',' {
+      pos = skip_ws(src, pos + 1)
+    } else if pos < limit && src[pos] != ']' {
+      // Malformed separator; advance cautiously to avoid infinite loop.
+      pos += 1
+    }
+  }
+  elems
+}
+
+struct ObjMember {
+  key: Str
+  val: ScanSpan
+}
+
+fn scan_object_members(src: Bytes, obj: ScanSpan) -> List[ObjMember] {
+  var members: List[ObjMember] = []
+  if !obj.is_object(src) {
+    return members
+  }
+  var pos = skip_ws(src, obj.raw_start + 1)
+  let limit = if obj.raw_end > obj.raw_start && src[obj.raw_end - 1] == '}' { obj.raw_end - 1 } else { obj.raw_end }
+  while pos < limit {
+    if src[pos] == '}' {
+      break
+    }
+    if src[pos] == ',' {
+      pos = skip_ws(src, pos + 1)
+      continue
+    }
+    if src[pos] != '"' {
+      pos += 1
+      pos = skip_ws(src, pos)
+      continue
+    }
+    let key_end = scan_string_end(src, pos)
+    let key = unescape_json_str(src[pos..key_end])
+    pos = skip_ws(src, key_end)
+    if pos >= limit {
+      break
+    }
+    if src[pos] != ':' {
+      pos += 1
+      continue
+    }
+    pos = skip_ws(src, pos + 1)
+    let val = scan_value_at(src, pos)
+    if !val.exists || val.raw_end <= pos {
+      break
+    }
+    members.push(ObjMember{key: key, val: val})
+    pos = skip_ws(src, val.raw_end)
+    if pos < limit && src[pos] == ',' {
+      pos = skip_ws(src, pos + 1)
+    }
+  }
+  members
+}
+
+// ---- gjson path segment parsing and evaluation ----
+
+struct GPathSeg {
+  key: Str
+  wild: Bool
+  is_query: Bool
+  query_all: Bool
+  query_body: Str
+  is_count_or_proj: Bool
+  rest: Str
+  has_rest: Bool
+}
+
+fn unescape_gpart(s: Str) -> Str {
+  if !s.contains("\\") {
+    return s
+  }
+  let b = s.bytes()
+  var out = BytesBuilder.with_capacity(b.len())
+  var i = 0
+  while i < b.len() {
+    if b[i] == '\\' && i + 1 < b.len() {
+      i += 1
+    }
+    out.write_byte(b[i])
+    i += 1
+  }
+  out.freeze().to_str_lossy()
+}
+
+fn split_gpath_seg(path: Str) -> GPathSeg {
+  let b = path.bytes()
+  if b.len() > 0 && b[0] == '#' {
+    if b.len() == 1 {
+      return GPathSeg{key: "#", wild: false, is_query: false, query_all: false, query_body: "", is_count_or_proj: true, rest: "", has_rest: false}
+    }
+    if b[1] == '.' {
+      return GPathSeg{key: "#", wild: false, is_query: false, query_all: false, query_body: "", is_count_or_proj: true, rest: path[2..].clone(), has_rest: true}
+    }
+    if b[1] == '(' {
+      // Find matching ')' respecting quotes and backslash escapes.
+      var depth = 0
+      var in_str = false
+      var i = 1
+      while i < b.len() {
+        let c = b[i]
+        if in_str {
+          if c == '\\' {
+            i += 2
+            continue
+          }
+          if c == '"' {
+            in_str = false
+          }
+          i += 1
+          continue
+        }
+        if c == '"' {
+          in_str = true
+        } else if c == '(' {
+          depth += 1
+        } else if c == ')' {
+          depth -= 1
+          if depth == 0 {
+            let body = path[2..i].clone()
+            var qall = false
+            var next_pos = i + 1
+            if next_pos < b.len() && b[next_pos] == '#' {
+              qall = true
+              next_pos += 1
+            }
+            var rest = ""
+            var has_rest = false
+            if next_pos < b.len() && b[next_pos] == '.' {
+              rest = path[next_pos + 1..].clone()
+              has_rest = true
+            } else if next_pos < b.len() {
+              rest = path[next_pos..].clone()
+              has_rest = true
+            }
+            return GPathSeg{
+              key: "#",
+              wild: false,
+              is_query: true,
+              query_all: qall,
+              query_body: body,
+              is_count_or_proj: false,
+              rest: rest,
+              has_rest: has_rest,
+            }
+          }
+        }
+        i += 1
+      }
+    }
+  }
+
+  var has_wild = false
+  var out = BytesBuilder.new()
+  var i = 0
+  while i < b.len() {
+    let c = b[i]
+    if c == '\\' {
+      i += 1
+      if i < b.len() {
+        out.write_byte(b[i])
+        i += 1
+      }
+      continue
+    }
+    if c == '.' {
+      return GPathSeg{
+        key: out.freeze().to_str_lossy(),
+        wild: has_wild,
+        is_query: false,
+        query_all: false,
+        query_body: "",
+        is_count_or_proj: false,
+        rest: path[i + 1..].clone(),
+        has_rest: true,
+      }
+    }
+    if c == '*' || c == '?' {
+      has_wild = true
+    }
+    out.write_byte(c)
+    i += 1
+  }
+  GPathSeg{
+    key: out.freeze().to_str_lossy(),
+    wild: has_wild,
+    is_query: false,
+    query_all: false,
+    query_body: "",
+    is_count_or_proj: false,
+    rest: "",
+    has_rest: false,
+  }
+}
+
+fn wildcard_match(pattern: Str, target: Str) -> Bool {
+  let p = pattern.bytes()
+  let s = target.bytes()
+  var pi = 0
+  var si = 0
+  var star = -1
+  var match_si = 0
+  while si < s.len() {
+    if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+      pi += 1
+      si += 1
+    } else if pi < p.len() && p[pi] == '*' {
+      star = pi
+      match_si = si
+      pi += 1
+    } else if star != -1 {
+      pi = star + 1
+      match_si += 1
+      si = match_si
+    } else {
+      return false
+    }
+  }
+  while pi < p.len() && p[pi] == '*' {
+    pi += 1
+  }
+  pi == p.len()
+}
+
+fn eval_query_cond(src: Bytes, elem: ScanSpan, body: Str) -> Bool {
+  let b = body.trim().bytes()
+  var op_pos = -1
+  var op = ""
+  var op_len = 0
+  var in_str = false
+  var i = 0
+  while i < b.len() {
+    let c = b[i]
+    if in_str {
+      if c == '\\' {
+        i += 2
+        continue
+      }
+      if c == '"' {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if c == '"' {
+      in_str = true
+      i += 1
+      continue
+    }
+    if i + 1 < b.len() {
+      let two = body.trim()[i..i + 2]
+      if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "!%" {
+        op_pos = i
+        op = two
+        op_len = 2
+        break
+      }
+    }
+    if c == '=' || c == '<' || c == '>' || c == '%' {
+      op_pos = i
+      op = body.trim()[i..i + 1]
+      op_len = 1
+      break
+    }
+    i += 1
+  }
+
+  let trimmed = body.trim()
+  if op_pos < 0 {
+    if trimmed == "" {
+      return is_truthy(src, elem)
+    }
+    let v = scan_get_in(src, elem, trimmed)
+    return is_truthy(src, v)
+  }
+  let lhs_path = trimmed[0..op_pos].trim()
+  let rhs_raw = trimmed[op_pos + op_len..].trim()
+  let lhs = if lhs_path == "" { elem } else { scan_get_in(src, elem, lhs_path) }
+  if !lhs.exists {
+    return false
+  }
+  if op == "%" || op == "!%" {
+    var pat = rhs_raw
+    if pat.len() >= 2 && pat.starts_with("\"") && pat.ends_with("\"") {
+      pat = unescape_json_str(pat.bytes())
+    }
+    let m = wildcard_match(pat, span_as_str(src, lhs))
+    return if op == "%" { m } else { !m }
+  }
+  if rhs_raw.starts_with("\"") && rhs_raw.ends_with("\"") && rhs_raw.len() >= 2 {
+    let rstr = unescape_json_str(rhs_raw.bytes())
+    let lstr = span_as_str(src, lhs)
+    if op == "=" || op == "==" {
+      return (lhs.kind is ScanKind.String) && lstr == rstr
+    } else if op == "!=" {
+      return !(lhs.kind is ScanKind.String) || lstr != rstr
+    } else if op == "<" {
+      return (lhs.kind is ScanKind.String) && lstr < rstr
+    } else if op == "<=" {
+      return (lhs.kind is ScanKind.String) && lstr <= rstr
+    } else if op == ">" {
+      return (lhs.kind is ScanKind.String) && lstr > rstr
+    } else if op == ">=" {
+      return (lhs.kind is ScanKind.String) && lstr >= rstr
+    }
+  }
+  if rhs_raw == "true" {
+    return if op == "=" || op == "==" { lhs.kind is ScanKind.True } else if op == "!=" { !(lhs.kind is ScanKind.True) } else { false }
+  }
+  if rhs_raw == "false" {
+    return if op == "=" || op == "==" { lhs.kind is ScanKind.False } else if op == "!=" { !(lhs.kind is ScanKind.False) } else { false }
+  }
+  if rhs_raw == "null" {
+    return if op == "=" || op == "==" { lhs.kind is ScanKind.Null } else if op == "!=" { !(lhs.kind is ScanKind.Null) } else { false }
+  }
+  if let Some(rnum) = Float.parse(rhs_raw) {
+    if !(lhs.kind is ScanKind.Number) {
+      return op == "!="
+    }
+    let lnum = lhs.num_val
+    if op == "=" || op == "==" {
+      return lnum == rnum
+    } else if op == "!=" {
+      return lnum != rnum
+    } else if op == "<" {
+      return lnum < rnum
+    } else if op == "<=" {
+      return lnum <= rnum
+    } else if op == ">" {
+      return lnum > rnum
+    } else if op == ">=" {
+      return lnum >= rnum
+    }
+  }
+  false
+}
+
+fn span_as_str(src: Bytes, s: ScanSpan) -> Str {
+  match s.kind {
+    String => s.str_val
+    Number | True | False => s.str_val
+    Null => ""
+    Json => s.raw_bytes(src).to_str_lossy()
+    Invalid => ""
+  }
+}
+
+fn is_truthy(src: Bytes, s: ScanSpan) -> Bool {
+  if !s.exists {
+    return false
+  }
+  match s.kind {
+    True => true
+    False | Null | Invalid => false
+    Number => s.num_val != 0.0
+    String => s.str_val != ""
+    Json => {
+      let r = s.raw_bytes(src)
+      r != b"{}" && r != b"[]"
+    }
+  }
+}
+
+fn parse_nonneg_int(s: Str) -> Int? {
+  if s == "" {
+    return None
+  }
+  for c in s.bytes() {
+    if c < '0' || c > '9' {
+      return None
+    }
+  }
+  match Int.parse(s) {
+    Some(v) => if v >= 0 { Some(v) } else { None }
+    None => None
+  }
+}
+
+fn scan_get_in(src: Bytes, container: ScanSpan, path: Str) -> ScanSpan {
+  if !container.exists {
+    return ScanSpan{}
+  }
+  let seg = split_gpath_seg(path)
+
+  if seg.is_count_or_proj {
+    if !container.is_array(src) {
+      return ScanSpan{}
+    }
+    let elems = scan_array_elements(src, container)
+    if !seg.has_rest {
+      return ScanSpan{
+        exists: true,
+        kind: ScanKind.Number,
+        index: 0,
+        raw_start: 0,
+        raw_end: 0,
+        str_val: "${elems.len()}",
+        num_val: Float(elems.len()),
+      }
+    }
+    var indexes: List[Int] = []
+    var items: List[ScanSpan] = []
+    for el in elems {
+      let sub = scan_get_in(src, el, seg.rest)
+      if sub.exists {
+        if sub.index > 0 {
+          indexes.push(sub.index)
+          items.push(sub)
+        } else if !sub.indexes.is_empty() {
+          // Nested projection cannot map back cleanly to single-level replacement in sjson;
+          // drop indexes to match gjson/sjson TestIssue101 behavior.
+          return ScanSpan{exists: true, kind: ScanKind.Json, index: 0}
+        }
+      }
+    }
+    return ScanSpan{exists: true, kind: ScanKind.Json, index: 0, indexes: indexes, items: items}
+  }
+
+  if seg.is_query {
+    if !container.is_array(src) {
+      return ScanSpan{}
+    }
+    let elems = scan_array_elements(src, container)
+    if !seg.query_all {
+      for el in elems {
+        if eval_query_cond(src, el, seg.query_body) {
+          return if seg.has_rest { scan_get_in(src, el, seg.rest) } else { el }
+        }
+      }
+      return ScanSpan{}
+    }
+    var indexes: List[Int] = []
+    var items: List[ScanSpan] = []
+    for el in elems {
+      if eval_query_cond(src, el, seg.query_body) {
+        let sub = if seg.has_rest { scan_get_in(src, el, seg.rest) } else { el }
+        if sub.exists {
+          if sub.index > 0 {
+            indexes.push(sub.index)
+            items.push(sub)
+          } else if !sub.indexes.is_empty() {
+            return ScanSpan{exists: true, kind: ScanKind.Json, index: 0}
+          }
+        }
+      }
+    }
+    return ScanSpan{exists: !items.is_empty(), kind: ScanKind.Json, index: 0, indexes: indexes, items: items}
+  }
+
+  if container.is_object(src) {
+    let members = scan_object_members(src, container)
+    for m in members {
+      let matched = if seg.wild { wildcard_match(seg.key, m.key) } else { m.key == seg.key }
+      if matched {
+        return if seg.has_rest { scan_get_in(src, m.val, seg.rest) } else { m.val }
+      }
+    }
+    return ScanSpan{}
+  }
+
+  if container.is_array(src) {
+    if let Some(idx) = parse_nonneg_int(seg.key) {
+      let elems = scan_array_elements(src, container)
+      if idx >= 0 && idx < elems.len() {
+        let el = elems[idx]
+        return if seg.has_rest { scan_get_in(src, el, seg.rest) } else { el }
+      }
+    }
+    return ScanSpan{}
+  }
+
+  ScanSpan{}
+}
+
+fn scan_get(src: Bytes, path: Str) -> ScanSpan {
+  let root = scan_parse(src)
+  if !root.exists {
+    return ScanSpan{}
+  }
+  scan_get_in(src, root, path)
+}

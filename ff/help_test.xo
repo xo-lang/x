@@ -1,0 +1,259 @@
+// Tests for help rendering, flag format verbs, sections, and rewrapping ported from go_refs/ff/ffhelp/*_test.go.
+
+test "format_flag supports all ffhelp format verbs and Empties" {
+  var fs = new_flag_set("flags")
+  let foo = fs.add_flag(FlagConfig{
+    short_name: Some('f'),
+    long_name: "foo",
+    storage: FlagStorage.StrVal(v: str_value("hello world")),
+    usage: "usage text",
+    placeholder: "STR",
+  })?
+  let bar = fs.add_flag(FlagConfig{
+    short_name: Some('b'),
+    storage: FlagStorage.BoolVal(v: bool_value(false)),
+  })?
+  let baz = fs.add_flag(FlagConfig{
+    long_name: "baz",
+    storage: FlagStorage.BoolVal(v: bool_value(true)),
+    placeholder: "XX",
+  })?
+
+  let verbs: List[(Str, Str, Str, Str)] = [
+    ("%s", "f, foo", "b", "baz"),
+    ("%+s", "-f, --foo", "-b", "--baz"),
+    ("%#+s", "-f, --foo", "-b", "    --baz"),
+    ("%v", "f, foo STR", "b", "baz XX"),
+    ("%+v", "-f, --foo STR", "-b", "--baz XX"),
+    ("%#+v", "-f, --foo STR", "-b", "    --baz XX"),
+    ("%n", "f", "b", ""),
+    ("%+n", "-f", "-b", ""),
+    ("%l", "foo", "", "baz"),
+    ("%+l", "--foo", "", "--baz"),
+    ("%d", "hello world", "", "true"),
+    ("%u", "usage text", "", ""),
+    ("%k", "STR", "", "XX"),
+  ]
+
+  for (fmt_str, want_foo, want_bar, want_baz) in verbs {
+    expect(format_flag(foo, fmt_str)) == want_foo
+    expect(format_flag(bar, fmt_str)) == want_bar
+    expect(format_flag(baz, fmt_str)) == want_baz
+  }
+
+  let empty_ph = fs.add_flag(FlagConfig{
+    long_name: "np",
+    storage: FlagStorage.IntVal(v: int_value(0)),
+    usage: "foo value",
+    no_placeholder: true,
+  })?
+  expect(format_flag(empty_ph, "%k")) == ""
+  expect(format_flag(empty_ph, "%d")) == "0"
+
+  let empty_def = fs.add_flag(FlagConfig{
+    short_name: Some('d'),
+    long_name: "nd",
+    storage: FlagStorage.DurationVal(v: duration_value(1s)),
+    usage: "bar value",
+    no_default: true,
+  })?
+  expect(format_flag(empty_def, "%k")) == "DURATION"
+  expect(format_flag(empty_def, "%d")) == ""
+}
+
+test "help_flags basic, usage, and OnlyLong alignment" {
+  var fs = new_flag_set("fftest")
+  let _ = fs.duration_flag(Some('d'), "dur", 0s, "duration flag")
+  let _ = fs.str_flag(Some('s'), "str", "", "string flag")
+
+  let want_basic = [
+    "NAME",
+    "  fftest",
+    "",
+    "FLAGS",
+    "  -d, --dur DURATION   duration flag (default: 0s)",
+    "  -s, --str STRING     string flag",
+  ].join("\n")
+  expect(help_flags(fs).to_str().trim()) == want_basic
+
+  let usage_lines = [
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nam diam eros,",
+    "vestibulum at pulvinar vulputate, vehicula id lacus. Class aptent taciti",
+  ]
+  let want_usage = [
+    "NAME",
+    "  fftest",
+    "",
+    "USAGE",
+    "  Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nam diam eros,",
+    "  vestibulum at pulvinar vulputate, vehicula id lacus. Class aptent taciti",
+    "",
+    "FLAGS",
+    "  -d, --dur DURATION   duration flag (default: 0s)",
+    "  -s, --str STRING     string flag",
+  ].join("\n")
+  expect(help_flags(fs, usage_lines).to_str().trim()) == want_usage
+
+  var fs_long = new_flag_set("fftest")
+  let _ = fs_long.bool_long("alpha", "alpha usage")
+  let _ = fs_long.bool_long("beta", "beta usage")
+  let want_only_long = [
+    "NAME",
+    "  fftest",
+    "",
+    "FLAGS",
+    "  --alpha   alpha usage",
+    "  --beta    beta usage",
+  ].join("\n")
+  expect(help_flags(fs_long).to_str().trim()) == want_only_long
+}
+
+test "new_flags_section and StdFlags help rendering" {
+  let core = make_core_set(TestVars{a: true})
+  let want_core = [
+    "FLAGS",
+    "  -s, --str STRING     string",
+    "  -i, --int INT        int (default: 0)",
+    "  -f, --flt FLOAT64    float64 (default: 0)",
+    "  -a, --aflag BOOL     bool a (default: true)",
+    "  -b, --bflag          bool b",
+    "  -c, --cflag          bool c",
+    "  -d, --dur DURATION   time.Duration (default: 0s)",
+    "  -x, --xxx STR        collection of strings (repeatable)",
+  ].join("\n")
+  expect(new_flags_section(core).to_str().trim()) == want_core
+
+  let stdfs = make_std_set(TestVars{a: true})
+  let want_std = [
+    "NAME",
+    "  fftest",
+    "",
+    "FLAGS",
+    "  -s STRING     string",
+    "  -i INT        int (default: 0)",
+    "  -f FLOAT64    float64 (default: 0)",
+    "  -a BOOL       bool a (default: true)",
+    "  -b            bool b",
+    "  -c            bool c",
+    "  -d DURATION   time.Duration (default: 0s)",
+    "  -x STRING     collection of strings (repeatable)",
+  ].join("\n")
+  expect(help_flags(stdfs).to_str().trim()) == want_std
+}
+
+test "help_command renders root, foo, and bar subcommand trees with shared alignment" {
+  let out = Mutex[CmdCaptured?].new(None)
+  let root_want = [
+    "COMMAND",
+    "  testcmd",
+    "",
+    "USAGE",
+    "  testcmd [FLAGS] <SUBCOMMAND> ...",
+    "",
+    lorem_ipsum_text(),
+    "",
+    "SUBCOMMANDS",
+    "  foo   the foo subcommand",
+    "",
+    "FLAGS",
+    "  -v, --verbose              verbose logging",
+    "      --config-file STRING   config file",
+  ].join("\n")
+
+  let foo_want = [
+    "COMMAND",
+    "  foo -- the foo subcommand",
+    "",
+    "USAGE",
+    "  foo [FLAGS] <SUBCOMMAND> ...",
+    "",
+    "SUBCOMMANDS",
+    "  bar   the bar subcommand",
+    "",
+    "FLAGS (foo)",
+    "  -a, --alpha INT            alpha integer (default: 10)",
+    "  -b, --beta                 beta boolean",
+    "",
+    "FLAGS (root)",
+    "  -v, --verbose              verbose logging",
+    "      --config-file STRING   config file",
+  ].join("\n")
+
+  let bar_want = [
+    "COMMAND",
+    "  bar -- the bar subcommand",
+    "",
+    "USAGE",
+    "  bar [FLAGS] ...",
+    "",
+    "FLAGS (bar)",
+    "  -d, --delta δ              delta `δ` duration (default: 3s)",
+    "  -e, --epsilon FLOAT64      epsilon float (default: 3.21)",
+    "",
+    "FLAGS (foo)",
+    "  -a, --alpha INT            alpha integer (default: 10)",
+    "  -b, --beta                 beta boolean",
+    "",
+    "FLAGS (root)",
+    "  -v, --verbose              verbose logging",
+    "      --config-file STRING   config file",
+  ].join("\n")
+
+  let c0 = make_test_command_tree(out)
+  expect(help_command(c0).to_str().trim()) == root_want
+
+  let cases: List[(List[Str], Str)] = [
+    ([], root_want),
+    (["-h"], root_want),
+    (["--help"], root_want),
+    (["-v", "foo"], foo_want),
+    (["-v", "foo", "bar", "--alpha=9"], bar_want),
+  ]
+
+  for (args, want) in cases {
+    var cmd = make_test_command_tree(out)
+    let res = cmd.parse_and_run_with(args, os.env, os.fs)
+    match res {
+      Ok(_) => ()
+      Err(e) => expect(e.is_help() || e.is_no_exec())
+    }
+    expect(help_command(cmd).to_str().trim()) == want
+  }
+}
+
+test "rewrap_at wraps paragraphs across widths and strips leading tabs" {
+  let single40 = [
+    "Lorem ipsum dolor sit amet, consectetur",
+    "adipiscing elit. Nam diam eros,",
+    "vestibulum at pulvinar vulputate,",
+    "vehicula id lacus. Class aptent taciti",
+    "sociosqu ad litora torquent per conubia",
+    "nostra, per inceptos himenaeos. Mauris",
+    "venenatis felis orci, ac consectetur mi",
+    "molestie ac. Integer pharetra pharetra",
+    "odio. Maecenas metus eros, viverra eget",
+    "efficitur ut, feugiat in tortor.",
+  ].join("\n")
+
+  let single80 = [
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nam diam eros,",
+    "vestibulum at pulvinar vulputate, vehicula id lacus. Class aptent taciti",
+    "sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Mauris",
+    "venenatis felis orci, ac consectetur mi molestie ac. Integer pharetra pharetra",
+    "odio. Maecenas metus eros, viverra eget efficitur ut, feugiat in tortor.",
+  ].join("\n")
+
+  let single120 = [
+    "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nam diam eros, vestibulum at pulvinar vulputate, vehicula id",
+    "lacus. Class aptent taciti sociosqu ad litora torquent per conubia nostra, per inceptos himenaeos. Mauris venenatis",
+    "felis orci, ac consectetur mi molestie ac. Integer pharetra pharetra odio. Maecenas metus eros, viverra eget efficitur",
+    "ut, feugiat in tortor.",
+  ].join("\n")
+
+  expect(rewrap_at(single120, 80)) == single80
+  expect(rewrap_at(single40, 120)) == single120
+
+  let para_split = "\t" + single80 + "\n\n\n\n\t" + single80
+  let para_120 = single120 + "\n\n" + single120
+  expect(rewrap_at(para_split, 120)) == para_120
+}

@@ -1,0 +1,108 @@
+// Port of golang.org/x/sync/syncmap to Xo 0.58.
+
+/// A concurrent map safe for simultaneous use by multiple tasks without additional locking.
+///
+/// Backed by a `Mutex[Map[K, V]]` with shared read-lock fast paths for `load`, `len`,
+/// and `range`, and copies sharing the same underlying synchronized map.
+pub struct SyncMap[K: Hash, V: Eq] {
+  mu: Mutex[Map[K, V]]
+}
+
+/// Creates a new empty `SyncMap`.
+pub fn new_sync_map[K: Hash, V: Eq]() -> SyncMap[K, V] {
+  SyncMap[K, V]{mu: Mutex[Map[K, V]].new({})}
+}
+
+/// Returns the value stored in the map for `key`, or `None` if no value is present.
+pub fn (m: SyncMap[K, V]) load(key: K) -> V? {
+  m.mu.with_read(fn(mp) { mp.get(key) })
+}
+
+/// Sets the value for `key` to `val`.
+pub fn (m: SyncMap[K, V]) store(key: K, val: V) {
+  m.mu.with(fn(var mp) { mp.put(key, val) })
+}
+
+/// Returns the existing value for `key` if present; otherwise stores and returns `val`.
+///
+/// The `Bool` result is `true` if the value was loaded, `false` if stored.
+pub fn (m: SyncMap[K, V]) load_or_store(key: K, val: V) -> (V, Bool) {
+  m.mu.with(fn(var mp) -> (V, Bool) {
+    match mp.get(key) {
+      Some(existing) => (existing, true)
+      None => {
+        mp.put(key, val)
+        (val, false)
+      }
+    }
+  })
+}
+
+/// Deletes the value for `key`, returning the previous value if any.
+pub fn (m: SyncMap[K, V]) load_and_delete(key: K) -> V? {
+  m.mu.with(fn(var mp) -> V? { mp.remove(key) })
+}
+
+/// Deletes the value for `key`.
+pub fn (m: SyncMap[K, V]) delete(key: K) {
+  m.mu.with(fn(var mp) { let _ = mp.remove(key) })
+}
+
+/// Swaps the value for `key` with `new_val` and returns the previous value, if any.
+pub fn (m: SyncMap[K, V]) swap(key: K, new_val: V) -> V? {
+  m.mu.with(fn(var mp) -> V? {
+    let prev = mp.get(key)
+    mp.put(key, new_val)
+    prev
+  })
+}
+
+/// Swaps the old and new values for `key` if the value stored equals `old`.
+pub fn (m: SyncMap[K, V]) compare_and_swap(key: K, old: V, new_val: V) -> Bool {
+  m.mu.with(fn(var mp) -> Bool {
+    match mp.get(key) {
+      Some(cur) if cur == old => {
+        mp.put(key, new_val)
+        true
+      }
+      _ => false
+    }
+  })
+}
+
+/// Deletes the entry for `key` if its value is present and equal to `old`.
+pub fn (m: SyncMap[K, V]) compare_and_delete(key: K, old: V) -> Bool {
+  m.mu.with(fn(var mp) -> Bool {
+    match mp.get(key) {
+      Some(cur) if cur == old => {
+        let _ = mp.remove(key)
+        true
+      }
+      _ => false
+    }
+  })
+}
+
+/// Calls `f` sequentially for each key and value present in a consistent snapshot of the map.
+///
+/// If `f` returns `false`, iteration stops early. Because iteration uses an immutable
+/// persistent map snapshot taken under a read lock, `f` may safely call `m`'s methods
+/// without deadlocking.
+pub fn (m: SyncMap[K, V]) range[fx: Effects](f: fn(K, V) -> Bool uses fx) uses fx {
+  let snap = m.mu.with_read(fn(mp) { mp })
+  for (k, v) in snap {
+    if !f(k, v) {
+      break
+    }
+  }
+}
+
+/// Deletes all entries from the map.
+pub fn (m: SyncMap[K, V]) clear() {
+  m.mu.with(fn(var mp) { mp = {} })
+}
+
+/// Returns the number of entries currently in the map.
+pub fn (m: SyncMap[K, V]) len() -> Int {
+  m.mu.with_read(fn(mp) { mp.len() })
+}

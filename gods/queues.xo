@@ -1,0 +1,372 @@
+// Queue implementations: `CircularBuffer[T]`, `PriorityQueue[T]`,
+// `ArrayQueue[T]`, and `LinkedQueue[T]`, with iterators and JSON codecs.
+
+use std/json
+
+// ============================================================================
+// CircularBuffer[T]
+// ============================================================================
+
+/// Fixed-capacity FIFO circular ring buffer (`max_size >= 1`).
+/// When full, `enqueue` overwrites the oldest unread element.
+pub struct CircularBuffer[T: Eq] {
+  buf: List[T?]
+  start: Int
+  end_pos: Int
+  is_full: Bool
+  max_size: Int
+  len: Int
+}
+
+/// Bidirectional iterator over a `CircularBuffer[T]` in FIFO order.
+pub struct CircularBufferIterator[T: Eq] {
+  vals: List[T]
+  idx: Int
+}
+
+/// Creates a new `CircularBuffer[T]` holding up to `max_size` elements (`max_size >= 1`).
+pub fn circular_buffer[T: Eq](max_size: Int) -> CircularBuffer[T] ! GodsErr {
+  if max_size < 1 {
+    return Err(GodsErr.InvalidMaxSize(size: max_size))
+  }
+  CircularBuffer[T]{
+    buf: List.filled(max_size, None),
+    start: 0,
+    end_pos: 0,
+    is_full: false,
+    max_size: max_size,
+    len: 0,
+  }
+}
+
+/// Adds `value` to the end of the buffer, overwriting the oldest element if full.
+pub fn (var self: CircularBuffer[T]) enqueue(value: T) {
+  if self.full() {
+    let _ = self.dequeue()
+  }
+  self.buf[self.end_pos] = Some(value)
+  self.end_pos += 1
+  if self.end_pos >= self.max_size {
+    self.end_pos = 0
+  }
+  if self.end_pos == self.start {
+    self.is_full = true
+  }
+  self.len = self.calc_size()
+}
+
+/// Removes and returns the oldest element, or `None` if empty.
+pub fn (var self: CircularBuffer[T]) dequeue() -> T? {
+  if self.empty() {
+    return None
+  }
+  let v = self.buf[self.start]
+  self.buf[self.start] = None
+  self.start += 1
+  if self.start >= self.max_size {
+    self.start = 0
+  }
+  self.is_full = false
+  self.len -= 1
+  v
+}
+
+/// Returns the oldest element without removing it, or `None` if empty.
+pub fn (self: CircularBuffer[T]) peek() -> T? {
+  if self.empty() {
+    return None
+  }
+  self.buf[self.start]
+}
+
+/// Returns `true` if empty.
+pub fn (self: CircularBuffer[T]) empty() -> Bool { self.len == 0 }
+
+/// Returns `true` if buffer has reached `max_size`.
+pub fn (self: CircularBuffer[T]) full() -> Bool { self.len == self.max_size }
+
+/// Returns the current number of stored elements.
+pub fn (self: CircularBuffer[T]) size() -> Int { self.len }
+
+/// Returns the fixed maximum capacity of the buffer.
+pub fn (self: CircularBuffer[T]) capacity() -> Int { self.max_size }
+
+/// Removes all elements while keeping `max_size`.
+pub fn (var self: CircularBuffer[T]) clear() {
+  self.buf = List.filled(self.max_size, None)
+  self.start = 0
+  self.end_pos = 0
+  self.is_full = false
+  self.len = 0
+}
+
+/// Returns all stored elements in FIFO order.
+pub fn (self: CircularBuffer[T]) values() -> List[T] {
+  var out = List[T].with_capacity(self.len)
+  var i = 0
+  while i < self.len {
+    let pos = (self.start + i) % self.max_size
+    match self.buf[pos] {
+      Some(v) => out.push(v)
+      None => ()
+    }
+    i += 1
+  }
+  out
+}
+
+fn (self: CircularBuffer[T]) calc_size() -> Int {
+  if self.end_pos < self.start {
+    return self.max_size - self.start + self.end_pos
+  }
+  if self.end_pos == self.start {
+    if self.is_full {
+      return self.max_size
+    }
+    return 0
+  }
+  self.end_pos - self.start
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: CircularBuffer[T]) display() -> Str {
+  "CircularBuffer\n" + join_display_values(self.values())
+}
+
+/// Encodes `CircularBuffer[T]` as a JSON array in FIFO order.
+pub fn circular_buffer_to_json[T: Json](cb: CircularBuffer[T]) -> Bytes {
+  json.encode(cb.values())
+}
+
+/// Decodes a JSON array into an existing `CircularBuffer[T]` (overwriting if longer than capacity).
+pub fn circular_buffer_from_json[T: Json](data: Bytes, max_size: Int) -> CircularBuffer[T] ! GodsErr {
+  var cb = circular_buffer[T](max_size)?
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  for item in items {
+    cb.enqueue(item)
+  }
+  cb
+}
+
+/// Returns a stateful bidirectional iterator starting before the first element.
+pub fn (self: CircularBuffer[T]) iterator() -> CircularBufferIterator[T] {
+  CircularBufferIterator[T]{vals: self.values(), idx: -1}
+}
+
+/// Advances to next element.
+pub fn (var it: CircularBufferIterator[T]) next() -> Bool {
+  if it.idx < it.vals.len() {
+    it.idx += 1
+  }
+  it.idx >= 0 && it.idx < it.vals.len()
+}
+
+/// Moves backward to previous element.
+pub fn (var it: CircularBufferIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.idx >= 0 && it.idx < it.vals.len()
+}
+
+/// Returns current element.
+pub fn (it: CircularBufferIterator[T]) value() -> T { it.vals[it.idx] }
+
+/// Returns current index.
+pub fn (it: CircularBufferIterator[T]) index() -> Int { it.idx }
+
+/// Resets iterator to one-before-first.
+pub fn (var it: CircularBufferIterator[T]) begin() { it.idx = -1 }
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: CircularBufferIterator[T]) end() { it.idx = it.vals.len() }
+
+/// Moves to first element.
+pub fn (var it: CircularBufferIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves to last element.
+pub fn (var it: CircularBufferIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` returns `true`.
+pub fn (var it: CircularBufferIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` returns `true`.
+pub fn (var it: CircularBufferIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+// ============================================================================
+// PriorityQueue[T]
+// ============================================================================
+
+/// Unbounded priority queue backed by `BinaryHeap[T]`.
+pub struct PriorityQueue[T: Eq] {
+  heap: BinaryHeap[T]
+}
+
+/// Creates a new `PriorityQueue[T]` using natural `Ord` ordering (min-first).
+pub fn priority_queue[T: Ord]() -> PriorityQueue[T] {
+  PriorityQueue[T]{heap: binary_heap[T]()}
+}
+
+/// Creates a new `PriorityQueue[T]` ordered by custom comparator `cmp`.
+pub fn priority_queue_with[T: Eq](cmp: fn(T, T) -> Ordering) -> PriorityQueue[T] {
+  PriorityQueue[T]{heap: binary_heap_with[T](cmp)}
+}
+
+/// Enqueues `value` into the priority queue.
+pub fn (var self: PriorityQueue[T]) enqueue(value: T) {
+  self.heap.push(value)
+}
+
+/// Removes and returns the highest-priority (least) element, or `None` if empty.
+pub fn (var self: PriorityQueue[T]) dequeue() -> T? {
+  self.heap.pop()
+}
+
+/// Returns the highest-priority element without removing it, or `None` if empty.
+pub fn (self: PriorityQueue[T]) peek() -> T? {
+  self.heap.peek()
+}
+
+/// Returns `true` if empty.
+pub fn (self: PriorityQueue[T]) empty() -> Bool { self.heap.empty() }
+
+/// Returns number of elements.
+pub fn (self: PriorityQueue[T]) size() -> Int { self.heap.size() }
+
+/// Removes all elements.
+pub fn (var self: PriorityQueue[T]) clear() { self.heap.clear() }
+
+/// Returns all elements in level-sorted heap order matching `BinaryHeap.values()`.
+pub fn (self: PriorityQueue[T]) values() -> List[T] { self.heap.values() }
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: PriorityQueue[T]) display() -> Str {
+  "PriorityQueue\n" + join_display_values(self.values())
+}
+
+/// Returns a bidirectional iterator over the priority queue.
+pub fn (self: PriorityQueue[T]) iterator() -> BinaryHeapIterator[T] {
+  self.heap.iterator()
+}
+
+/// Encodes `PriorityQueue[T]` as a JSON array.
+pub fn priority_queue_to_json[T: Json](pq: PriorityQueue[T]) -> Bytes {
+  json.encode(pq.values())
+}
+
+/// Decodes a JSON array into a `PriorityQueue[T]` ordered by `cmp`.
+pub fn priority_queue_from_json[T: Json](data: Bytes, cmp: fn(T, T) -> Ordering) -> PriorityQueue[T] ! GodsErr {
+  let h = binary_heap_from_json[T](data, cmp)?
+  PriorityQueue[T]{heap: h}
+}
+
+// ============================================================================
+// ArrayQueue[T] & LinkedQueue[T]
+// ============================================================================
+
+/// FIFO queue backed by `ArrayList[T]`.
+pub struct ArrayQueue[T: Eq] {
+  list: ArrayList[T]
+}
+
+/// Creates a new empty `ArrayQueue[T]`.
+pub fn array_queue[T: Eq]() -> ArrayQueue[T] {
+  ArrayQueue[T]{list: array_list[T]()}
+}
+
+/// Enqueues `value` at the back of the queue.
+pub fn (var self: ArrayQueue[T]) enqueue(value: T) { self.list.push(value) }
+
+/// Dequeues and returns the front element, or `None` if empty.
+pub fn (var self: ArrayQueue[T]) dequeue() -> T? {
+  let v = self.list.get(0)
+  if v.is_some() {
+    self.list.remove(0)
+  }
+  v
+}
+
+/// Peeks at the front element without removing it.
+pub fn (self: ArrayQueue[T]) peek() -> T? { self.list.get(0) }
+
+/// Returns `true` if empty.
+pub fn (self: ArrayQueue[T]) empty() -> Bool { self.list.empty() }
+
+/// Returns the number of elements.
+pub fn (self: ArrayQueue[T]) size() -> Int { self.list.size() }
+
+/// Removes all elements.
+pub fn (var self: ArrayQueue[T]) clear() { self.list.clear() }
+
+/// Returns all elements in FIFO order.
+pub fn (self: ArrayQueue[T]) values() -> List[T] { self.list.values() }
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: ArrayQueue[T]) display() -> Str {
+  "ArrayQueue\n" + join_display_values(self.values())
+}
+
+/// Returns a bidirectional iterator in FIFO order.
+pub fn (self: ArrayQueue[T]) iterator() -> ArrayListIterator[T] { self.list.iterator() }
+
+/// FIFO queue backed by `SinglyLinkedList[T]` with O(1) enqueue and O(1) dequeue.
+pub struct LinkedQueue[T: Eq] {
+  list: SinglyLinkedList[T]
+}
+
+/// Creates a new empty `LinkedQueue[T]`.
+pub fn linked_queue[T: Eq]() -> LinkedQueue[T] {
+  LinkedQueue[T]{list: singly_linked_list[T]()}
+}
+
+/// Enqueues `value` at the tail in O(1).
+pub fn (var self: LinkedQueue[T]) enqueue(value: T) { self.list.add([value]) }
+
+/// Dequeues the head element in O(1), or `None` if empty.
+pub fn (var self: LinkedQueue[T]) dequeue() -> T? {
+  let v = self.list.get(0)
+  if v.is_some() {
+    self.list.remove(0)
+  }
+  v
+}
+
+/// Peeks at the head element without removing it.
+pub fn (self: LinkedQueue[T]) peek() -> T? { self.list.get(0) }
+
+/// Returns `true` if empty.
+pub fn (self: LinkedQueue[T]) empty() -> Bool { self.list.empty() }
+
+/// Returns the number of elements.
+pub fn (self: LinkedQueue[T]) size() -> Int { self.list.size() }
+
+/// Removes all elements.
+pub fn (var self: LinkedQueue[T]) clear() { self.list.clear() }
+
+/// Returns all elements in FIFO order.
+pub fn (self: LinkedQueue[T]) values() -> List[T] { self.list.values() }
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: LinkedQueue[T]) display() -> Str {
+  "LinkedQueue\n" + join_display_values(self.values())
+}

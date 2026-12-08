@@ -1,0 +1,510 @@
+// Comprehensive Mux and Router tests ported faithfully from go_refs/chi/mux_test.go.
+
+use std/http
+use std/task
+
+fn req(method: Str, target: Str, body: Bytes = b"") -> http.Request {
+  new_request(method, target, {}, body)
+}
+
+test "mux basic http methods and handle" {
+  let r = new_router()
+  r.get("/", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "index") })
+  r.get("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "hi get") })
+  r.post("/hi", fn(r: http.Request) -> http.Response uses sync {
+    let b = r.body.to_str() ?? ""
+    http.text(200, "hi post:" + b)
+  })
+  r.put("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "hi put") })
+  r.delete("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "hi delete") })
+  r.patch("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "hi patch") })
+  r.head("/hi", fn(_r: http.Request) -> http.Response uses sync { http.empty(200).with_header("X-Head", "1") })
+  r.options("/hi", fn(_r: http.Request) -> http.Response uses sync { http.empty(204).with_header("X-Opt", "1") })
+  r.trace("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "trace") })
+  r.connect("/hi", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "connect") })
+  r.handle("GET /prefixed", fn(_r: http.Request) -> http.Response uses sync { http.text(200, "prefixed") })
+  r.handle_func("/any", fn(r: http.Request) -> http.Response uses sync { http.text(200, "any:" + r.method) })
+
+  expect(r.serve_http(req("GET", "/")).text()) == Some("index")
+  expect(r.serve_http(req("GET", "/hi")).text()) == Some("hi get")
+  expect(r.serve_http(req("POST", "/hi", b"payload")).text()) == Some("hi post:payload")
+  expect(r.serve_http(req("PUT", "/hi")).text()) == Some("hi put")
+  expect(r.serve_http(req("DELETE", "/hi")).text()) == Some("hi delete")
+  expect(r.serve_http(req("PATCH", "/hi")).text()) == Some("hi patch")
+  expect(r.serve_http(req("HEAD", "/hi")).header("X-Head")) == Some("1")
+  expect(r.serve_http(req("OPTIONS", "/hi")).status) == 204
+  expect(r.serve_http(req("TRACE", "/hi")).text()) == Some("trace")
+  expect(r.serve_http(req("CONNECT", "/hi")).text()) == Some("connect")
+  expect(r.serve_http(req("GET", "/prefixed")).text()) == Some("prefixed")
+  expect(r.serve_http(req("POST", "/prefixed")).status) == 405
+  expect(r.serve_http(req("PUT", "/any")).text()) == Some("any:PUT")
+  expect(r.serve_http(req("GET", "/missing")).status) == 404
+}
+
+test "mux middleware ordering and group with" {
+  let order = Mutex.new("")
+  let r = new_router()
+
+  r.use_mw(fn(next: Handler) -> Handler uses sync {
+    fn(rq: http.Request) -> http.Response uses sync {
+      order.with(fn(var s: Str) { s = s + "mw1>" })
+      let resp = next(rq)
+      order.with(fn(var s: Str) { s = s + ">mw1" })
+      resp
+    }
+  })
+  r.use_mw(fn(next: Handler) -> Handler uses sync {
+    fn(rq: http.Request) -> http.Response uses sync {
+      order.with(fn(var s: Str) { s = s + "mw2>" })
+      let resp = next(rq)
+      order.with(fn(var s: Str) { s = s + ">mw2" })
+      resp
+    }
+  })
+
+  r.get("/plain", fn(_rq: http.Request) -> http.Response uses sync {
+    order.with(fn(var s: Str) { s = s + "H" })
+    http.text(200, "plain")
+  })
+
+  r.with_mw(fn(next: Handler) -> Handler uses sync {
+    fn(rq: http.Request) -> http.Response uses sync {
+      order.with(fn(var s: Str) { s = s + "with>" })
+      let resp = next(rq)
+      order.with(fn(var s: Str) { s = s + ">with" })
+      resp
+    }
+  }).get("/inline", fn(_rq: http.Request) -> http.Response uses sync {
+    order.with(fn(var s: Str) { s = s + "HI" })
+    http.text(200, "inline")
+  })
+
+  expect(r.serve_http(req("GET", "/plain")).text()) == Some("plain")
+  expect(order.with_read(fn(s: Str) -> Str { s })) == "mw1>mw2>H>mw2>mw1"
+
+  order.with(fn(var s: Str) { s = "" })
+  expect(r.serve_http(req("GET", "/inline")).text()) == Some("inline")
+  expect(order.with_read(fn(s: Str) -> Str { s })) == "mw1>mw2>with>HI>with>mw2>mw1"
+}
+
+test "mux nested groups counter" {
+  let counter_key: http.Key[Int] = http.key("test.counter")
+
+  let print_counter: Handler = fn(rq: http.Request) -> http.Response uses sync {
+    let c = rq.value(counter_key) ?? 0
+    http.text(200, "${c}")
+  }
+
+  let inc_mw: Middleware = fn(next: Handler) -> Handler uses sync {
+    fn(rq: http.Request) -> http.Response uses sync {
+      let c = (rq.value(counter_key) ?? 0) + 1
+      next(rq.with_value(counter_key, c))
+    }
+  }
+
+  let r = new_router()
+  r.get("/0", print_counter)
+  let _ = r.group(fn(g1: Mux) uses sync {
+    g1.use_mw(inc_mw)
+    g1.get("/1", print_counter)
+    g1.with_mw(inc_mw).get("/2", print_counter)
+
+    let _ = g1.group(fn(g2: Mux) uses sync {
+      g2.use_mws([inc_mw, inc_mw])
+      g2.get("/3", print_counter)
+    })
+
+    let _ = g1.route("/", fn(sr: Mux) uses sync {
+      sr.use_mws([inc_mw, inc_mw])
+      sr.with_mw(inc_mw).get("/4", print_counter)
+      let _ = sr.group(fn(g3: Mux) uses sync {
+        g3.use_mws([inc_mw, inc_mw])
+        g3.get("/5", print_counter)
+        g3.with_mw(inc_mw).get("/6", print_counter)
+      })
+    })
+  })
+
+  for route_num in ["0", "1", "2", "3", "4", "5", "6"] {
+    let resp = r.serve_http(req("GET", "/" + route_num))
+    expect(resp.status) == 200
+    expect(resp.text()) == Some(route_num)
+  }
+}
+
+test "mux serve_http existing context and pre-populated params" {
+  let test_key: http.Key[Str] = http.key("test.ctx")
+  let r = new_router()
+  r.get("/hi", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, rq.value(test_key) ?? "")
+  })
+  r.not_found(fn(rq: http.Request) -> http.Response uses sync {
+    http.text(404, rq.value(test_key) ?? "")
+  })
+
+  let resp1 = r.serve_http(req("GET", "/hi").with_value(test_key, "hi ctx"))
+  expect(resp1.status) == 200
+  expect(resp1.text()) == Some("hi ctx")
+
+  let resp2 = r.serve_http(req("GET", "/hello").with_value(test_key, "nothing here ctx"))
+  expect(resp2.status) == 404
+  expect(resp2.text()) == Some("nothing here ctx")
+
+  // Pre-populated RouteContext retains existing URLParams.
+  let r2 = new_router()
+  r2.get("/", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "hi " + url_param(rq, "name"))
+  })
+  let existing_ctx = new_route_context()
+  existing_ctx.add_url_param("name", "joe")
+  let resp3 = r2.serve_http(with_route_context(req("GET", "/"), existing_ctx))
+  expect(resp3.text()) == Some("hi joe")
+}
+
+test "mux fault guards late middleware existing path self mount invalid wildcards" {
+  let noop: Handler = fn(_rq: http.Request) -> http.Response uses sync { http.empty(200) }
+  let noop_mw: Middleware = fn(next: Handler) -> Handler uses sync { next }
+
+  // Late Use() after routes defined
+  expect(task.isolate(fn() {
+    let r = new_router()
+    r.get("/", noop)
+    r.use_mw(noop_mw)
+  }).is_err()) == true
+
+  // Duplicate Mount on existing path
+  expect(task.isolate(fn() {
+    let r = new_router()
+    r.get("/", noop)
+    r.mount("/hi", noop)
+    r.mount("/hi", noop)
+  }).is_err()) == true
+
+  // Direct self-mount
+  expect(task.isolate(fn() {
+    let r = new_router()
+    r.get("/ping", noop)
+    r.mount_mux("/", r)
+  }).is_err()) == true
+
+  // Inline mux sharing same tree mounted onto parent
+  expect(task.isolate(fn() {
+    let r = new_router().with_mw(noop_mw)
+    r.mount_mux("/", r.group(fn(g: Mux) uses sync {
+      g.get("/ping", noop)
+    }))
+  }).is_err()) == true
+
+  // Wildcard not at end
+  expect(task.isolate(fn() {
+    let r = new_router()
+    r.get("/*/wildcard/must/be/at/end", noop)
+  }).is_err()) == true
+
+  expect(task.isolate(fn() {
+    let r = new_router()
+    r.get("/*/wildcard/{must}/be/at/end", noop)
+  }).is_err()) == true
+}
+
+test "mux mounting similar patterns and custom 404 405 propagation" {
+  let r = new_router()
+  r.not_found(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(404, "custom 404")
+  })
+  r.method_not_allowed(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(405, "custom 405")
+  })
+  r.get("/hi", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "bye") })
+
+  let r2 = new_router()
+  r2.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "foobar") })
+
+  let r3 = new_router()
+  r3.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "foo") })
+  r3.get("/item", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "foo item") })
+
+  r.mount_mux("/foobar", r2)
+  r.mount_mux("/foo", r3)
+
+  expect(r.serve_http(req("GET", "/hi")).text()) == Some("bye")
+  expect(r.serve_http(req("GET", "/foobar")).text()) == Some("foobar")
+  expect(r.serve_http(req("GET", "/foo")).text()) == Some("foo")
+  expect(r.serve_http(req("GET", "/foo/item")).text()) == Some("foo item")
+  // Subrouter inherits parent custom 404/405.
+  let sub404 = r.serve_http(req("GET", "/foo/missing"))
+  expect(sub404.status) == 404
+  expect(sub404.text()) == Some("custom 404")
+  let sub405 = r.serve_http(req("POST", "/foo/item"))
+  expect(sub405.status) == 405
+  expect(sub405.text()) == Some("custom 405")
+}
+
+test "mux empty and missing params" {
+  let r = new_router()
+  r.get("/users/{x}/{y}/{z}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "${url_param(rq, "x")}-${url_param(rq, "y")}-${url_param(rq, "z")}")
+  })
+  r.get("/user/{userId:\\d+}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "userId = '${url_param(rq, "userId")}'")
+  })
+  r.not_found(fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(404, "nothing here")
+  })
+
+  expect(r.serve_http(req("GET", "/users/a/b/c")).text()) == Some("a-b-c")
+  expect(r.serve_http(req("GET", "/users///c")).text()) == Some("--c")
+  expect(r.serve_http(req("GET", "/user/123")).text()) == Some("userId = '123'")
+  expect(r.serve_http(req("GET", "/user/")).text()) == Some("nothing here")
+}
+
+test "mux regexp routes and suffix slash" {
+  let r = new_router()
+  let _ = r.route("/{param:[0-9]*}/test", fn(sr: Mux) uses sync {
+    sr.get("/", fn(rq: http.Request) -> http.Response uses sync {
+      http.text(200, "Hi: " + url_param(rq, "param"))
+    })
+  })
+  expect(r.serve_http(req("GET", "//test")).text()) == Some("Hi: ")
+
+  let r2 = new_router()
+  r2.get("/foo-{suffix:[a-z]{2,3}}.json", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, url_param(rq, "suffix"))
+  })
+  expect(r2.serve_http(req("GET", "/foo-.json")).text()) == Some("")
+  expect(r2.serve_http(req("GET", "/foo-abc.json")).text()) == Some("abc")
+
+  let r3 = new_router()
+  r3.get("/one/{firstId:[a-z0-9-]+}/{secondId:[a-z]+}/first", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "first")
+  })
+  r3.get("/one/{firstId:[a-z0-9-_]+}/{secondId:[0-9]+}/second", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "second")
+  })
+  r3.delete("/one/{firstId:[a-z0-9-_]+}/{secondId:[0-9]+}/second", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "third")
+  })
+  let _ = r3.route("/one", fn(sr: Mux) uses sync {
+    sr.get("/{dns:[a-z-0-9_]+}", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "_") })
+    sr.get("/{dns:[a-z-0-9_]+}/info", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "_") })
+    sr.delete("/{id:[0-9]+}", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "forth") })
+  })
+
+  expect(r3.serve_http(req("GET", "/one/hello/peter/first")).text()) == Some("first")
+  expect(r3.serve_http(req("GET", "/one/hithere/123/second")).text()) == Some("second")
+  expect(r3.serve_http(req("DELETE", "/one/hithere/123/second")).text()) == Some("third")
+  expect(r3.serve_http(req("DELETE", "/one/123")).text()) == Some("forth")
+
+  // Regexp suffix & slash segment stop rules
+  let r4 = new_router()
+  let report_match = fn(tag: Str) -> Handler {
+    fn(rq: http.Request) -> http.Response uses sync {
+      let params = route_context(rq).or_fault("ctx").url_params()
+      http.text(200, "${tag}: ${params.keys.join(",")} = ${params.values.join(",")}")
+    }
+  }
+  r4.get("/re/{name:[^.]+}.json", report_match("flat"))
+  r4.get("/re/{category}/{id:[^.]+}.json", report_match("nested"))
+  r4.get("/assets/{path:[a-z/]+}.css", report_match("asset"))
+
+  expect(r4.serve_http(req("GET", "/re/a.json")).text()) == Some("flat: name = a")
+  expect(r4.serve_http(req("GET", "/re/a/b.json")).text()) == Some("nested: category,id = a,b")
+  expect(r4.serve_http(req("GET", "/assets/style.css")).text()) == Some("asset: path = style")
+  expect(r4.serve_http(req("GET", "/assets/theme/dark.css")).status) == 404
+}
+
+test "mux subrouter wildcard param" {
+  let h: Handler = fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "param:${url_param(rq, "param")} *:${url_param(rq, "*")}")
+  }
+  let r = new_router()
+  r.get("/bare/{param}", h)
+  r.get("/bare/{param}/*", h)
+  let _ = r.route("/case0", fn(sr: Mux) uses sync {
+    sr.get("/{param}", h)
+    sr.get("/{param}/*", h)
+  })
+
+  expect(r.serve_http(req("GET", "/bare/hi")).text()) == Some("param:hi *:")
+  expect(r.serve_http(req("GET", "/bare/hi/yes")).text()) == Some("param:hi *:yes")
+  expect(r.serve_http(req("GET", "/case0/hi")).text()) == Some("param:hi *:")
+  expect(r.serve_http(req("GET", "/case0/hi/yes")).text()) == Some("param:hi *:yes")
+}
+
+test "mux escaped url params" {
+  let m = new_router()
+  m.get("/api/{identifier}/{region}/{size}/{rotation}/*", fn(rq: http.Request) -> http.Response uses sync {
+    expect(url_param(rq, "identifier")) == "http:%2f%2fexample.com%2fimage.png"
+    expect(url_param(rq, "region")) == "full"
+    expect(url_param(rq, "size")) == "max"
+    expect(url_param(rq, "rotation")) == "0"
+    expect(url_param(rq, "*")) == "color.png"
+    http.text(200, "success")
+  })
+
+  let resp = m.serve_http(req("GET", "/api/http:%2f%2fexample.com%2fimage.png/full/max/0/color.png"))
+  expect(resp.status) == 200
+  expect(resp.text()) == Some("success")
+}
+
+test "mux custom http method and walk" {
+  let r = new_router()
+  let _ = register_method(r, "BOO")
+  r.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, ".") })
+  r.method_func("BOO", "/hi", fn(_rq: http.Request) -> http.Response uses sync {
+    http.text(200, "custom method")
+  })
+
+  expect(r.serve_http(req("GET", "/")).text()) == Some(".")
+  expect(r.serve_http(req("BOO", "/hi")).text()) == Some("custom method")
+
+  let found: Mutex[Map[Str, Str]] = Mutex.new({})
+  let walk_res = walk(r, fn(m: Str, rt: Str, _h: Handler, _mws: List[Middleware]) -> () ! ChiErr uses sync {
+    found.with(fn(var map: Map[Str, Str]) { map[m] = rt })
+    Ok(())
+  })
+  expect(walk_res.is_ok()) == true
+  let snapshot = found.with_read(fn(m: Map[Str, Str]) -> Map[Str, Str] { m.clone() })
+  expect(snapshot.get("GET")) == Some("/")
+  expect(snapshot.get("BOO")) == Some("/hi")
+  expect(snapshot.len()) == 2
+}
+
+test "mux query http method and 405 Allow header" {
+  let r = new_router()
+  r.get("/search", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "get") })
+  r.query("/search", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, "query: " + (rq.body.to_str() ?? ""))
+  })
+  r.method_func("QUERY", "/reports", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "reports") })
+  r.handle_func("/any", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "any") })
+
+  expect(r.serve_http(req("QUERY", "/search", b"select 1")).text()) == Some("query: select 1")
+  expect(r.serve_http(req("GET", "/search")).text()) == Some("get")
+  expect(r.serve_http(req("QUERY", "/reports")).text()) == Some("reports")
+  expect(r.serve_http(req("QUERY", "/any")).text()) == Some("any")
+
+  let resp_405 = r.serve_http(req("POST", "/search"))
+  expect(resp_405.status) == 405
+  let allowed = resp_405.header_values("Allow")
+  expect(allowed.len()) == 2
+  expect(allowed.contains("GET")) == true
+  expect(allowed.contains("QUERY")) == true
+}
+
+test "mux matches and find" {
+  let r = new_router()
+  r.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.empty(200) })
+  r.get("/hi", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "bye") })
+  let _ = r.route("/yo", fn(sr: Mux) uses sync {
+    sr.get("/sup", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "sup") })
+  })
+  let _ = r.route("/articles", fn(sr: Mux) uses sync {
+    sr.get("/{id}", fn(rq: http.Request) -> http.Response uses sync { http.text(200, url_param(rq, "id")) })
+  })
+  let _ = r.route("/users", fn(sr: Mux) uses sync {
+    sr.head("/{id}", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "user") })
+    sr.get("/{id}", fn(rq: http.Request) -> http.Response uses sync { http.text(200, url_param(rq, "id")) })
+  })
+  let _ = r.route("/api", fn(sr: Mux) uses sync {
+    let _ = sr.route("/groups", fn(sr2: Mux) uses sync {
+      let _ = sr2.route("/v2", fn(sr3: Mux) uses sync {
+        sr3.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "groups") })
+        sr3.post("/{id}", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "post") })
+      })
+    })
+  })
+
+  let tctx = new_route_context()
+  expect(r.matches(tctx, "GET", "/users/1")) == true
+  tctx.reset()
+  expect(r.matches(tctx, "HEAD", "/articles/10")) == false
+  tctx.reset()
+  expect(r.matches(tctx, "GET", "/")) == true
+
+  let empty_r = new_router()
+  tctx.reset()
+  expect(empty_r.matches(tctx, "GET", "/")) == false
+
+  tctx.reset()
+  expect(r.find(tctx, "GET", "")) == ""
+  tctx.reset()
+  expect(r.find(tctx, "GET", "/nope")) == ""
+  tctx.reset()
+  expect(r.find(tctx, "GET", "/users/1")) == "/users/{id}"
+  tctx.reset()
+  expect(r.find(tctx, "HEAD", "/articles/10")) == ""
+  tctx.reset()
+  expect(r.find(tctx, "GET", "/yo/sup")) == "/yo/sup"
+  tctx.reset()
+  expect(r.find(tctx, "GET", "/api/groups/v2/")) == "/api/groups/v2/"
+  tctx.reset()
+  expect(r.find(tctx, "POST", "/api/groups/v2/1")) == "/api/groups/v2/{id}"
+}
+
+test "mux walk includes inline with middlewares" {
+  let mw: Middleware = fn(next: Handler) -> Handler uses sync { next }
+  let r = new_router()
+  r.use_mw(mw)
+  r.with_mw(mw).get("/inline", fn(_rq: http.Request) -> http.Response uses sync { http.empty(200) })
+
+  let counts: Mutex[Map[Str, Int]] = Mutex.new({})
+  let walk_res = walk(r, fn(_m: Str, pat: Str, _h: Handler, mws: List[Middleware]) -> () ! ChiErr uses sync {
+    counts.with(fn(var map: Map[Str, Int]) { map[pat] = mws.len() })
+    Ok(())
+  })
+  expect(walk_res.is_ok()) == true
+  let snap = counts.with_read(fn(m: Map[Str, Int]) -> Map[Str, Int] { m.clone() })
+  expect(snap.get("/inline")) == Some(2)
+}
+
+test "mux context is safe across concurrent tasks" {
+  let r = new_router()
+  r.get("/{id}", fn(rq: http.Request) -> http.Response uses sync {
+    http.text(200, url_param(rq, "id"))
+  })
+
+  scope s {
+    var tasks = []
+    var worker = 0
+    while worker < 16 {
+      let id_str = "w${worker}"
+      tasks.push(s.spawn(fn() -> Bool {
+        var iter = 0
+        while iter < 50 {
+          let resp = r.serve_http(req("GET", "/${id_str}"))
+          if resp.status != 200 || resp.text() != Some(id_str) {
+            return false
+          }
+          iter += 1
+        }
+        true
+      }))
+      worker += 1
+    }
+    for t in tasks {
+      expect(t.await) == true
+    }
+  }
+}
+
+test "std/http Router adapter bridge" {
+  let r = new_router()
+  r.get("/", fn(_rq: http.Request) -> http.Response uses sync { http.text(200, "home") })
+  r.post("/echo/{tag}", fn(rq: http.Request) -> http.Response uses sync {
+    let body = rq.body.to_str() ?? ""
+    http.text(201, "${url_param(rq, "tag")}:${body}")
+  })
+
+  let http_r = r.to_http_router()
+  let r1 = http_r.call(http.new_request("GET", "/"))
+  expect(r1.status) == 200
+  expect(r1.text()) == Some("home")
+
+  let r2 = http_r.call(http.new_request("POST", "/echo/v1", {}, b"hello"))
+  expect(r2.status) == 201
+  expect(r2.text()) == Some("v1:hello")
+
+  let r3 = http_r.call(http.new_request("GET", "/nope"))
+  expect(r3.status) == 404
+}

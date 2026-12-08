@@ -1,0 +1,275 @@
+// Port of golang.org/x/sync/semaphore (Weighted) to Xo 0.58.
+use std/task
+
+struct Waiter {
+  id: Int
+  n: Int
+  ready: Chan[()]
+}
+
+struct WeightedState {
+  size: Int
+  cur: Int = 0
+  next_id: Int = 1
+  waiters: List[Waiter] = []
+}
+
+enum EnqueueStep {
+  Acquired
+  Canceled
+  TooBig
+  Wait(id: Int, ready: Chan[()])
+}
+
+/// Provides a fair FIFO weighted semaphore to bound concurrent access to a resource.
+///
+/// Callers request access with a non-negative integer weight. Copies share the same
+/// underlying semaphore state.
+pub struct Weighted {
+  st: Mutex[WeightedState]
+}
+
+/// Creates a new weighted semaphore with maximum combined weight `n`.
+///
+/// Faults if `n < 0`.
+pub fn new_weighted(n: Int) -> Weighted {
+  if n < 0 {
+    fault("semaphore: size < 0")
+  }
+  Weighted{st: Mutex[WeightedState].new(WeightedState{size: n})}
+}
+
+/// Acquires weight `n` without blocking.
+///
+/// Returns `true` if `n` permits were available with no queued waiters ahead, or `false`
+/// otherwise leaving the semaphore unchanged. Faults if `n < 0`.
+pub fn (w: Weighted) try_acquire(n: Int) -> Bool {
+  if n < 0 {
+    fault("semaphore: n < 0")
+  }
+  w.st.with(fn(var st) -> Bool {
+    let available = st.size - st.cur >= n && st.waiters.is_empty()
+    if available {
+      st.cur += n
+    }
+    available
+  })
+}
+
+/// Acquires weight `n`, blocking in FIFO order until permits are available or the
+/// Xo task is canceled.
+///
+/// Faults if `n < 0`. If the task is canceled while waiting, any pending waiter entry
+/// or simultaneously acquired permits are cleanly returned so subsequent waiters never stall.
+pub fn (w: Weighted) acquire(n: Int) {
+  if n < 0 {
+    fault("semaphore: n < 0")
+  }
+  match w.enqueue_or_acquire(n, None) {
+    EnqueueStep.Acquired => return
+    EnqueueStep.Canceled => return
+    EnqueueStep.TooBig => {
+      // Wait until the Xo task is canceled without blocking smaller waiters.
+      let never = Chan[()].new(cap: 0)
+      let _ = never.recv()
+    }
+    EnqueueStep.Wait(id, ready) => {
+      var acquired = false
+      defer {
+        if !acquired {
+          w.cleanup_waiter(id, n)
+        }
+      }
+      let _ = ready.recv()
+      check_task_canceled()
+      acquired = true
+    }
+  }
+}
+
+/// Acquires weight `n`, blocking in FIFO order until permits are available or `token`
+/// is canceled.
+///
+/// Returns `Ok(())` on success or `Err(SyncErr.Canceled)` if `token` is canceled,
+/// leaving the semaphore unchanged. Faults if `n < 0`.
+pub fn (w: Weighted) acquire_or_cancel(token: CancelToken, n: Int) -> () ! SyncErr {
+  if n < 0 {
+    fault("semaphore: n < 0")
+  }
+  match w.enqueue_or_acquire(n, Some(token)) {
+    EnqueueStep.Acquired => return Ok(())
+    EnqueueStep.Canceled => return Err(SyncErr.Canceled)
+    EnqueueStep.TooBig => {
+      let _ = token.done().recv()
+      return Err(SyncErr.Canceled)
+    }
+    EnqueueStep.Wait(id, ready) => {
+      var completed = false
+      defer {
+        if !completed {
+          w.cleanup_waiter(id, n)
+        }
+      }
+      let done_ch = token.done()
+      let won_ready = select {
+        _ = ready.recv() => true
+        _ = done_ch.recv() => false
+      }
+      if !won_ready {
+        w.cleanup_waiter(id, n)
+        completed = true
+        return Err(SyncErr.Canceled)
+      }
+      if token.is_canceled() {
+        w.release(n)
+        completed = true
+        return Err(SyncErr.Canceled)
+      }
+      check_task_canceled()
+      completed = true
+      Ok(())
+    }
+  }
+}
+
+/// Acquires weight `n`, blocking in FIFO order until permits are available or duration `d`
+/// elapses.
+///
+/// Returns `Ok(())` on success or `Err(SyncErr.TimedOut)` if `d` expires first.
+/// Faults if `n < 0`.
+pub fn (w: Weighted) acquire_timeout(d: Duration, n: Int) -> () ! SyncErr uses clock {
+  if n < 0 {
+    fault("semaphore: n < 0")
+  }
+  if d <= 0s {
+    return Err(SyncErr.TimedOut)
+  }
+  match w.enqueue_or_acquire(n, None) {
+    EnqueueStep.Acquired => return Ok(())
+    EnqueueStep.Canceled => return Err(SyncErr.Canceled)
+    EnqueueStep.TooBig => {
+      let never = Chan[()].new(cap: 0)
+      select {
+        _ = never.recv() => ()
+        after d => return Err(SyncErr.TimedOut)
+      }
+      return Err(SyncErr.TimedOut)
+    }
+    EnqueueStep.Wait(id, ready) => {
+      var completed = false
+      defer {
+        if !completed {
+          w.cleanup_waiter(id, n)
+        }
+      }
+      let won_ready = select {
+        _ = ready.recv() => true
+        after d => false
+      }
+      if !won_ready {
+        w.cleanup_waiter(id, n)
+        completed = true
+        return Err(SyncErr.TimedOut)
+      }
+      check_task_canceled()
+      completed = true
+      Ok(())
+    }
+  }
+}
+
+/// Releases weight `n` back to the semaphore and wakes queued FIFO waiters whose
+/// weight fits within the newly available capacity.
+///
+/// Faults if `n < 0` or if `n` exceeds the currently held permits.
+pub fn (w: Weighted) release(n: Int) {
+  if n < 0 {
+    fault("semaphore: n < 0")
+  }
+  let (valid, wake) = w.st.with(fn(var st) -> (Bool, List[Chan[()]]) {
+    if st.cur - n < 0 {
+      return (false, [])
+    }
+    st.cur -= n
+    (true, st.notify_waiters())
+  })
+  if !valid {
+    fault("semaphore: released more than held")
+  }
+  wake_all(wake)
+}
+
+fn (w: Weighted) enqueue_or_acquire(n: Int, token: CancelToken?) -> EnqueueStep {
+  w.st.with(fn(var st) -> EnqueueStep {
+    if let Some(tok) = token {
+      if tok.is_canceled() {
+        return EnqueueStep.Canceled
+      }
+    }
+    if st.size - st.cur >= n && st.waiters.is_empty() {
+      st.cur += n
+      return EnqueueStep.Acquired
+    }
+    if n > st.size {
+      return EnqueueStep.TooBig
+    }
+    let id = st.next_id
+    st.next_id += 1
+    let ready = Chan[()].new(cap: 0)
+    st.waiters.push(Waiter{id: id, n: n, ready: ready})
+    EnqueueStep.Wait(id: id, ready: ready)
+  })
+}
+
+fn (w: Weighted) cleanup_waiter(id: Int, n: Int) {
+  let wake = w.st.with(fn(var st) -> List[Chan[()]] {
+    let (removed, is_front) = st.remove_waiter(id)
+    if removed {
+      if is_front && st.size > st.cur {
+        return st.notify_waiters()
+      }
+      return []
+    }
+    // Waiter was already dequeued and granted tokens by notify_waiters().
+    st.cur -= n
+    st.notify_waiters()
+  })
+  wake_all(wake)
+}
+
+fn (var st: WeightedState) remove_waiter(id: Int) -> (Bool, Bool) {
+  for (i, w) in st.waiters.indexed() {
+    if w.id == id {
+      let _ = st.waiters.remove_at(i)
+      return (true, i == 0)
+    }
+  }
+  (false, false)
+}
+
+fn (var st: WeightedState) notify_waiters() -> List[Chan[()]] {
+  var wake: List[Chan[()]] = []
+  while !st.waiters.is_empty() {
+    let head = st.waiters[0]
+    if st.size - st.cur < head.n {
+      break
+    }
+    st.cur += head.n
+    let _ = st.waiters.remove_at(0)
+    wake.push(head.ready)
+  }
+  wake
+}
+
+fn wake_all(wake: List[Chan[()]]) {
+  for ch in wake {
+    ch.close()
+  }
+}
+
+fn check_task_canceled() {
+  if task.is_canceled() {
+    let never = Chan[()].new(cap: 0)
+    let _ = never.recv()
+  }
+}

@@ -1,0 +1,179 @@
+// Tests for Expr, ConcatExpr, AliasExpr, Eq, NotEq, Lt, LtOrEq, Gt, GtOrEq,
+// Like, NotLike, ILike, NotILike, And, and Or.
+
+test "concat_expr joins strings and Sqlizers" {
+  let b = concat_expr([
+    sql_str("COALESCE(name,"),
+    sql_expr(expr("CONCAT(?,' ',?)", [sql_str("f"), sql_str("l")])),
+    sql_str(")"),
+  ])
+  let (query, args) = b.to_sql()?
+  expect(query) == "COALESCE(name,CONCAT(?,' ',?))"
+  expect(args) == [sql_str("f"), sql_str("l")]
+}
+
+test "concat_expr rejects non-string non-Sqlizer values" {
+  let b = concat_expr([sql_str("prefix"), sql_int(123), sql_str("suffix")])
+  let res = b.to_sql()
+  match res {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.display().contains("123 is not"))
+  }
+}
+
+test "eq and not_eq basic, empty, list, null, bytes, and ordering" {
+  let (s1, a1) = eq({"id": sql_int(1)}).to_sql()?
+  expect(s1) == "id = ?"
+  expect(a1) == [sql_int(1)]
+
+  let (s2, a2) = eq({}).to_sql()?
+  expect(s2) == "(1=1)"
+  expect(a2) == []
+
+  let (s3, a3) = eq({"id": sql_ints([1, 2, 3])}).to_sql()?
+  expect(s3) == "id IN (?,?,?)"
+  expect(a3) == [sql_int(1), sql_int(2), sql_int(3)]
+
+  let (s4, a4) = not_eq({"id": sql_int(1)}).to_sql()?
+  expect(s4) == "id <> ?"
+  expect(a4) == [sql_int(1)]
+
+  let (s5, a5) = not_eq({"id": sql_ints([1, 2, 3])}).to_sql()?
+  expect(s5) == "id NOT IN (?,?,?)"
+  expect(a5) == [sql_int(1), sql_int(2), sql_int(3)]
+
+  let (s6, a6) = eq({"id": sql_list([])}).to_sql()?
+  expect(s6) == "(1=0)"
+  expect(a6) == []
+
+  let (s7, a7) = not_eq({"id": sql_list([])}).to_sql()?
+  expect(s7) == "(1=1)"
+  expect(a7) == []
+
+  let (s8, a8) = eq({"id": sql_bytes(b"test")}).to_sql()?
+  expect(s8) == "id = ?"
+  expect(a8) == [sql_bytes(b"test")]
+
+  let (s9, a9) = eq({"c": sql_int(3), "a": sql_int(1), "b": sql_int(2)}).to_sql()?
+  expect(s9) == "a = ? AND b = ? AND c = ?"
+  expect(a9) == [sql_int(1), sql_int(2), sql_int(3)]
+}
+
+test "eq and not_eq with null and optional values" {
+  let (s1, a1) = not_eq({"name": sql_null()}).to_sql()?
+  expect(s1) == "name IS NOT NULL"
+  expect(a1) == []
+
+  let (s2, a2) = eq({"name": sql_null()}).to_sql()?
+  expect(s2) == "name IS NULL"
+  expect(a2) == []
+
+  let none_str: Str? = None
+  let (s3, a3) = eq({"name": sql_opt_str(none_str)}).to_sql()?
+  expect(s3) == "name IS NULL"
+  expect(a3) == []
+
+  let some_str: Str? = Some("Name")
+  let (s4, a4) = eq({"name": sql_opt_str(some_str)}).to_sql()?
+  expect(s4) == "name = ?"
+  expect(a4) == [sql_str("Name")]
+
+  let none_id: Int? = None
+  let (s5, a5) = eq({"user_id": sql_opt_int(none_id)}).to_sql()?
+  expect(s5) == "user_id IS NULL"
+  expect(a5) == []
+
+  let some_id: Int? = Some(10)
+  let (s6, a6) = eq({"user_id": sql_opt_int(some_id)}).to_sql()?
+  expect(s6) == "user_id = ?"
+  expect(a6) == [sql_int(10)]
+}
+
+test "lt, lt_or_eq, gt, gt_or_eq comparisons and errors" {
+  let (s1, a1) = lt({"id": sql_int(1)}).to_sql()?
+  expect(s1) == "id < ?"
+  expect(a1) == [sql_int(1)]
+
+  let (s2, a2) = lt_or_eq({"id": sql_int(1)}).to_sql()?
+  expect(s2) == "id <= ?"
+  expect(a2) == [sql_int(1)]
+
+  let (s3, a3) = gt({"id": sql_int(1)}).to_sql()?
+  expect(s3) == "id > ?"
+  expect(a3) == [sql_int(1)]
+
+  let (s4, a4) = gt_or_eq({"id": sql_int(1)}).to_sql()?
+  expect(s4) == "id >= ?"
+  expect(a4) == [sql_int(1)]
+
+  let (s5, a5) = lt({"c": sql_int(3), "a": sql_int(1), "b": sql_int(2)}).to_sql()?
+  expect(s5) == "a < ? AND b < ? AND c < ?"
+  expect(a5) == [sql_int(1), sql_int(2), sql_int(3)]
+
+  expect(lt({"x": sql_null()}).to_sql() is Err(_))
+  expect(gt({"x": sql_ints([1, 2])}).to_sql() is Err(_))
+}
+
+test "like, not_like, i_like, not_i_like and error checks" {
+  let (s1, a1) = like({"name": sql_str("%irrel")}).to_sql()?
+  expect(s1) == "name LIKE ?"
+  expect(a1) == [sql_str("%irrel")]
+
+  let (s2, a2) = not_like({"name": sql_str("%irrel")}).to_sql()?
+  expect(s2) == "name NOT LIKE ?"
+  expect(a2) == [sql_str("%irrel")]
+
+  let (s3, a3) = i_like({"name": sql_str("sq%")}).to_sql()?
+  expect(s3) == "name ILIKE ?"
+  expect(a3) == [sql_str("sq%")]
+
+  let (s4, a4) = not_i_like({"name": sql_str("sq%")}).to_sql()?
+  expect(s4) == "name NOT ILIKE ?"
+  expect(a4) == [sql_str("sq%")]
+
+  expect(like({"name": sql_null()}).to_sql() is Err(_))
+  expect(like({"name": sql_strs(["a", "b"])}).to_sql() is Err(_))
+}
+
+test "empty and and or conjunctions" {
+  let (sa, aa) = and([]).to_sql()?
+  expect(sa) == "(1=1)"
+  expect(aa) == []
+
+  let (so, ao) = or([]).to_sql()?
+  expect(so) == "(1=0)"
+  expect(ao) == []
+}
+
+test "expr escapes ?? and expands nested Sqlizers respecting quotes" {
+  let b_esc = expr("count(??)", [sql_expr(expr("x"))])
+  let (se, ae) = b_esc.to_sql()?
+  expect(se) == "count(??)"
+  expect(ae.len()) == 1
+
+  let b1 = expr("count(?)", [sql_expr(expr("nullif(a,?)", [sql_str("b")]))])
+  let (s1, a1) = b1.to_sql()?
+  expect(s1) == "count(nullif(a,?))"
+  expect(a1) == [sql_str("b")]
+
+  let b2 = expr("extract(? from ?)", [sql_expr(expr("epoch")), sql_str("2001-02-03")])
+  let (s2, a2) = b2.to_sql()?
+  expect(s2) == "extract(epoch from ?)"
+  expect(a2) == [sql_str("2001-02-03")]
+
+  let b3 = expr(
+    "JOIN t1 ON ?",
+    [
+      sql_expr(and([eq({"id": sql_int(1)}), expr("NOT c1"), expr("? @@ ?", [sql_str("x"), sql_str("y")])])),
+    ],
+  )
+  let (s3, a3) = b3.to_sql()?
+  expect(s3) == "JOIN t1 ON (id = ? AND NOT c1 AND ? @@ ?)"
+  expect(a3) == [sql_int(1), sql_str("x"), sql_str("y")]
+
+  // Quoted ? inside single quotes is NOT expanded when expanding a Sqlizer arg outside
+  let b4 = expr("SELECT '?' WHERE ?", [sql_expr(eq({"k": sql_int(9)}))])
+  let (s4, a4) = b4.to_sql()?
+  expect(s4) == "SELECT '?' WHERE k = ?"
+  expect(a4) == [sql_int(9)]
+}

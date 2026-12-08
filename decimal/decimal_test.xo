@@ -1,0 +1,397 @@
+use std/json
+use std/random
+
+test "Decimal constructors: new, from_int, from_uint64_bits, from_float, from_float32, from_float_with_exp" {
+  expect(zero().to_str()) == "0"
+  expect(one().to_str()) == "1"
+
+  let inputs = [
+    (0, 0, "0"),
+    (123456, 0, "123456"),
+    (123456, -2, "1234.56"),
+    (123456, -6, "0.123456"),
+    (123456, -8, "0.00123456"),
+    (123456, 3, "123456000"),
+    (-123456, -2, "-1234.56"),
+    (-123456, 2, "-12345600"),
+    (0, -5, "0"),
+    (0, 5, "0"),
+  ]
+  for item in inputs {
+    let (v, e, want) = item
+    expect(new(v, e)?.to_str()) == want
+  }
+
+  expect(new(1, EXP_MAX + 1).is_err()) == true
+  expect(new(1, EXP_MIN - 1).is_err()) == true
+
+  expect(from_int(Int.min).to_str()) == "-9223372036854775808"
+  expect(from_int32(Int32(-123)).to_str()) == "-123"
+  expect(from_uint64_bits(-1).to_str()) == "18446744073709551615"
+
+  // Float64 conversions matching shopspring/decimal
+  expect(from_float(0.0)?.to_str()) == "0"
+  expect(from_float(-0.0)?.to_str()) == "0"
+  expect(from_float(123.456)?.to_str()) == "123.456"
+  expect(from_float(-123.456)?.to_str()) == "-123.456"
+  expect(from_float(0.000123)?.to_str()) == "0.000123"
+  expect(from_float(1234567890.123456)?.to_str()) == "1234567890.123456"
+  expect(from_float(1.0 / 0.0).is_err()) == true
+  expect(from_float(Float.from_bits(0x7FF8000000000001)).is_err()) == true
+
+  // Float32 Dragon4 shortest decimal tests
+  expect(from_float32(Float32(0.0))?.to_str()) == "0"
+  expect(from_float32(Float32(-0.0))?.to_str()) == "0"
+  expect(from_float32(Float32(0.1))?.to_str()) == "0.1"
+  expect(from_float32(Float32(-123.45))?.to_str()) == "-123.45"
+  expect(from_float32(Float32(1e-30))?.to_str()) == "0.000000000000000000000000000001"
+  expect(from_float32(Float32.from_bits(UInt32(1)))?.to_str()) == "0.000000000000000000000000000000000000000000001"
+  expect(from_float32(Float32(1.0 / 0.0)).is_err()) == true
+
+  // NewFromFloatWithExponent
+  expect(from_float_with_exp(123.456, -2)?.to_str()) == "123.46"
+  expect(from_float_with_exp(123.456, -1)?.to_str()) == "123.5"
+  expect(from_float_with_exp(123.456, 0)?.to_str()) == "123"
+  expect(from_float_with_exp(123.456, 1)?.to_str()) == "120"
+  expect(from_float_with_exp(-123.456, -2)?.to_str()) == "-123.46"
+}
+
+test "Decimal parse / from_str: standard, scientific notation, underscores, Unicode minus, invalid" {
+  let valid_cases = [
+    ("0", "0", 0),
+    ("-0", "0", 0),
+    ("-0.00", "0", -2),
+    ("12345678901234567890.1234567890", "12345678901234567890.123456789", -10),
+    (".5", "0.5", -1),
+    ("-.05", "-0.05", -2),
+    ("+42.50", "42.5", -2),
+    ("\u{2212}123.45", "-123.45", -2),
+    ("1.23e4", "12300", 2),
+    ("1.23E-4", "0.000123", -6),
+    ("-1.5e+3", "-1500", 2),
+    ("0e10", "0", 10),
+    // Underscore cases (Go 1.13 / decimal_go113_test)
+    ("1_000_000", "1000000", 0),
+    ("1_234.567_8", "1234.5678", -4),
+    ("-10_000_000.00_5", "-10000000.005", -3),
+    ("1_2.3_4e+1_0", "123400000000", 8),
+    ("1_000e-2", "10", -2),
+  ]
+  for c in valid_cases {
+    let (input, want_str, want_exp) = c
+    let d = parse(input)?
+    expect(d.to_str()) == want_str
+    expect(d.exponent()) == want_exp
+  }
+
+  let invalid_cases = [
+    "",
+    ".",
+    "-",
+    "+",
+    "+-1",
+    "abc",
+    "1.2.3",
+    "1e",
+    "1e+",
+    "1e-",
+    "1e1e1",
+    "1e1.5",
+    " 1.2",
+    "1.2 ",
+    "_1",
+    "1_",
+    "1__2",
+    "1_.2",
+    "1._2",
+    "._1",
+    "1e_2",
+    "1_e2",
+    "1e2_",
+    "1e2147483648",
+    "1e-2147483649",
+  ]
+  for bad in invalid_cases {
+    expect(parse(bad).is_err()) == true
+  }
+
+  expect(from_formatted_str("$1,234,567.89")?.to_str()) == "1234567.89"
+  expect(from_formatted_str("-$ 99,000.50")?.to_str()) == "-99000.5"
+}
+
+test "Decimal arithmetic: add, sub, mul, div, div_round, quo_rem, mod" {
+  let a = parse("123.456")?
+  let b = parse("0.544")?
+  expect(a.add(b)?.to_str()) == "124"
+  expect(a.sub(b)?.to_str()) == "122.912"
+  expect(b.sub(a)?.to_str()) == "-122.912"
+  expect(a.mul(b)?.to_str()) == "67.160064"
+
+  // Zero exponent edge cases
+  let z_huge = new(0, 1000000)?
+  expect(z_huge.add(a)?.to_str()) == "123.456"
+  expect(a.add(z_huge)?.to_str()) == "123.456"
+
+  // Division & DivRound
+  let d1 = parse("1")?
+  let d3 = parse("3")?
+  let d2 = parse("2")?
+  expect(d1.div(d3)?.to_str()) == "0.3333333333333333"
+  expect(d2.div(d3)?.to_str()) == "0.6666666666666667"
+  expect(parse("10")?.div(d2)?.to_str()) == "5"
+  expect(d1.div_round(d2, 0)?.to_str()) == "1"
+  expect(parse("-1")?.div_round(d2, 0)?.to_str()) == "-1"
+  expect(parse("1.5")?.div_round(parse("1")?, -1)?.to_str()) == "0"
+  expect(parse("15")?.div_round(parse("1")?, -1)?.to_str()) == "20"
+  expect(d1.div(zero()).is_err()) == true
+
+  // QuoRem invariant: q * d + r == self
+  let q_cases = [
+    ("10", "3", 2, "3.33", "0.01"),
+    ("-10", "3", 2, "-3.33", "-0.01"),
+    ("5.5", "2", 0, "2", "1.5"),
+    ("1.25", "0.5", 0, "2", "0.25"),
+    ("123.456", "7.89", 4, "15.6471", "0.000381"),
+  ]
+  for qc in q_cases {
+    let (xs, ys, prec, wq, wr) = qc
+    let x = parse(xs)?
+    let y = parse(ys)?
+    let (q, r) = x.quo_rem(y, prec)?
+    expect(q.to_str()) == wq
+    expect(r.to_str()) == wr
+    expect(q.mul(y)?.add(r)?.equal(x)) == true
+  }
+
+  // Mod
+  expect(parse("5.5")?.mod(parse("2")?)?.to_str()) == "1.5"
+  expect(parse("-5")?.mod(parse("2")?)?.to_str()) == "-1"
+  expect(parse("5")?.mod(parse("0.25")?)?.to_str()) == "0"
+}
+
+test "Decimal comparison, predicates, integer part, float conversion, shift, normalize" {
+  let x = parse("1.200")?
+  let y = parse("1.2")?
+  expect(x == y) == false
+  expect(x.equal(y)) == true
+  expect(x.cmp(y)) == Ordering.Equal
+  expect(x.normalize() == y.normalize()) == true
+  expect(zero().shift(5)?.normalize()) == zero()
+
+  expect(parse("123.45")?.is_integer()) == false
+  expect(parse("123.00")?.is_integer()) == true
+  expect(parse("12300")?.is_integer()) == true
+  expect(parse("0.000")?.is_integer()) == true
+
+  expect(parse("-123.99")?.int_part()?) == -123
+  expect(parse("123.99")?.bigint_part()?) == big_from_int(123)
+  expect(parse("0.005")?.num_digits()) == 1
+  expect(parse("-12345.67")?.num_digits()) == 7
+
+  expect(parse("1.23")?.shift(2)?.to_str()) == "123"
+  expect(parse("1.23")?.shift(-2)?.to_str()) == "0.0123"
+
+  // Large magnitude compare without exponent explosion
+  let big_d = parse("1e500000")?
+  let small_d = parse("1e-500000")?
+  expect(big_d.gt(small_d)) == true
+  expect(small_d.neg().gt(big_d.neg())) == true
+
+  // Float64 conversion & exactness flag
+  let (f1, ex1) = parse("0.5")?.to_float64()
+  expect(f1) == 0.5
+  expect(ex1) == true
+  let (f2, ex2) = parse("0.1")?.to_float64()
+  expect(f2) == 0.1
+  expect(ex2) == true
+  let (_, ex3) = parse("0.1000000000000000000001")?.to_float64()
+  expect(ex3) == false
+}
+
+test "Decimal rounding modes and formatting" {
+  // Half away from zero (Round)
+  expect(parse("5.45")?.round(1)?.to_str()) == "5.5"
+  expect(parse("-5.45")?.round(1)?.to_str()) == "-5.5"
+  expect(parse("5.449")?.round(1)?.to_str()) == "5.4"
+  expect(parse("156")?.round(-2)?.to_str()) == "200"
+  expect(parse("149")?.round(-2)?.to_str()) == "100"
+  expect(parse("12")?.round(2)?.to_str_exact()) == "12"
+
+  // Banker's rounding (RoundBank)
+  expect(parse("5.45")?.round_bank(1)?.to_str()) == "5.4"
+  expect(parse("5.55")?.round_bank(1)?.to_str()) == "5.6"
+  expect(parse("-5.45")?.round_bank(1)?.to_str()) == "-5.4"
+  expect(parse("-5.55")?.round_bank(1)?.to_str()) == "-5.6"
+  expect(parse("2.5")?.round_bank(0)?.to_str()) == "2"
+  expect(parse("3.5")?.round_bank(0)?.to_str()) == "4"
+
+  // RoundUp / RoundDown / Truncate / Ceil / Floor
+  expect(parse("5.41")?.round_up(1)?.to_str()) == "5.5"
+  expect(parse("-5.41")?.round_up(1)?.to_str()) == "-5.5"
+  expect(parse("5.49")?.round_down(1)?.to_str()) == "5.4"
+  expect(parse("-5.49")?.truncate(1)?.to_str()) == "-5.4"
+  expect(parse("5.1")?.ceil()?.to_str()) == "6"
+  expect(parse("-5.9")?.ceil()?.to_str()) == "-5"
+  expect(parse("5.9")?.floor()?.to_str()) == "5"
+  expect(parse("-5.1")?.floor()?.to_str()) == "-6"
+
+  // Cash rounding
+  expect(parse("1.23")?.round_cash(5)?.to_str_fixed(2)?) == "1.25"
+  expect(parse("1.22")?.round_cash(5)?.to_str_fixed(2)?) == "1.20"
+  expect(parse("1.225")?.round_cash(5)?.to_str_fixed(2)?) == "1.25"
+  expect(parse("1.12")?.to_str_fixed_cash(25)?) == "1.00"
+  expect(parse("1.13")?.to_str_fixed_cash(25)?) == "1.25"
+  expect(parse("1.50")?.to_str_fixed_cash(100)?) == "2.00"
+  expect(parse("1.50")?.round_cash(3).is_err()) == true
+
+  // Fixed & Scientific formatting
+  expect(parse("1.234")?.to_str_fixed(2)?) == "1.23"
+  expect(parse("1.2")?.to_str_fixed(4)?) == "1.2000"
+  expect(zero().to_str_fixed(2)?) == "0.00"
+  expect(parse("5.45")?.to_str_fixed_bank(1)?) == "5.4"
+  expect(parse("12300")?.to_str_scientific()) == "1.23e+4"
+  expect(parse("-0.005")?.to_str_scientific()) == "-5e-3"
+  expect(zero().to_str_scientific()) == "0"
+}
+
+test "Decimal aggregates: sum, avg, min, max" {
+  let xs = [parse("1.5")?, parse("2.5")?, parse("-1.0")?, parse("5.0")?]
+  expect(sum(xs)?.to_str()) == "8"
+  expect(avg(xs)?.to_str()) == "2"
+  expect(min_decimal(xs)?.to_str()) == "-1"
+  expect(max_decimal(xs)?.to_str()) == "5"
+  expect(min_of(parse("1.2")?, parse("1.20")?).equal(parse("1.2")?)) == true
+  expect(max_of(parse("-5")?, parse("-1")?).to_str()) == "-1"
+
+  expect(sum([])?.to_str()) == "0"
+  expect(avg([]).is_err()) == true
+  expect(min_decimal([]).is_err()) == true
+  expect(max_decimal([]).is_err()) == true
+}
+
+test "Decimal pow, sqrt, root, ln, exp_taylor, exp_hull_abrham, trig" {
+  // Integer & negative powers
+  expect(parse("2")?.pow(from_int(10))?.to_str()) == "1024"
+  expect(parse("0")?.pow(zero())?.to_str()) == "1"
+  expect(parse("0")?.pow(from_int(3))?.to_str()) == "0"
+  expect(parse("0")?.pow(from_int(-1)).is_err()) == true
+  expect(parse("2")?.pow(from_int(-3))?.to_str()) == "0.125"
+  expect(parse("1.5")?.pow(from_int(3))?.to_str()) == "3.375"
+
+  // Fractional powers: 9^0.5 == 3, 27^(1/3) approx 3, 2^0.5
+  let s9 = parse("9")?.pow_with_precision(parse("0.5")?, 12)?
+  expect(s9.round(8)?.to_str()) == "3"
+  let p2 = parse("2")?.pow_with_precision(parse("0.5")?, 16)?
+  expect(p2.round(12)?.to_str()) == "1.414213562373"
+
+  // Sqrt & Root
+  expect(parse("2")?.sqrt(12)?.to_str()) == "1.414213562373"
+  expect(parse("27")?.root(3, 12)?.to_str()) == "3"
+  expect(parse("-8")?.root(3, 12)?.to_str()) == "-2"
+  expect(parse("-4")?.sqrt(4).is_err()) == true
+
+  // Ln & Exp
+  expect(one().ln(10)?.to_str()) == "0"
+  expect(parse("2")?.ln(12)?.to_str()) == "0.69314718056"
+  expect(parse("10")?.ln(12)?.to_str()) == "2.302585092994"
+  expect(zero().exp_taylor(10)?.to_str()) == "1"
+  expect(one().exp_taylor(12)?.to_str()) == "2.718281828459"
+  expect(from_int(-1).exp_taylor(12)?.to_str()) == "0.367879441171"
+  expect(one().exp_hull_abrham(5)?.to_str()) == "2.7183"
+  expect(from_int(2).exp_hull_abrham(8)?.to_str()) == "7.3890561"
+
+  // Trig: sin(0)=0, cos(0)=1, tan(0)=0, atan(1)=pi/4, sin^2 + cos^2 == 1
+  expect(zero().sin()?.to_str()) == "0"
+  expect(zero().cos()?.to_str()) == "1"
+  expect(zero().tan()?.to_str()) == "0"
+  let qpi = one().atan(14)?
+  expect(qpi.to_str()) == "0.78539816339745"
+  let x = parse("1.23")?
+  let sx = x.sin(16)?
+  let cx = x.cos(16)?
+  let identity = sx.mul(sx)?.add(cx.mul(cx)?)?
+  expect(identity.round(13)?.to_str()) == "1"
+  expect(x.tan(12)?.equal(sx.div_round(cx, 12)?)) == true
+}
+
+test "Decimal codecs: JSON, UnquotedDecimal, binary, text" {
+  let d = parse("123456789012345678901234567890.123456789")?
+  let encoded = json.encode(d)
+  expect(encoded.to_str() ?? "") == "\"123456789012345678901234567890.123456789\""
+  let decoded = json.decode[Decimal](encoded)?
+  expect(decoded) == d
+
+  // JSON also decodes unquoted integer and float numbers
+  expect(json.decode[Decimal](b"42")?.to_str()) == "42"
+  expect(json.decode[Decimal](b"12.5")?.to_str()) == "12.5"
+  expect(json.decode[Decimal?](b"null")?) == None
+  expect(json.decode[Decimal?](b"\"9.99\"")?) == Some(parse("9.99")?)
+
+  // UnquotedDecimal preserves arbitrary precision unquoted JSON numbers
+  let uq = UnquotedDecimal{value: d}
+  let uq_bytes = json.encode(uq)
+  expect(uq_bytes.to_str() ?? "") == "123456789012345678901234567890.123456789"
+  expect(json.decode[UnquotedDecimal](uq_bytes)?.value) == d
+
+  // unmarshal_json handles quoted, unquoted arbitrary precision, and null
+  expect(unmarshal_json(uq_bytes)?) == d
+  expect(unmarshal_json(b"null")?) == zero()
+
+  // Binary roundtrip
+  let samples = [
+    zero(),
+    one(),
+    parse("-123456789012345678901234567890.987654321")?,
+    new(1, -500)?,
+    new(-999, 500)?,
+  ]
+  for s in samples {
+    let bin = s.marshal_binary()
+    let rt = unmarshal_binary(bin)?
+    expect(rt) == s
+    expect(rt.marshal_text().to_str() ?? "") == s.to_str()
+  }
+  expect(unmarshal_binary(b"123").is_err()) == true
+}
+
+test "Decimal property: arithmetic & Dragon4 Float32 roundtrip" {
+  let rng = random.seeded(b"decimal-prop-seed-00000000000001")
+  var i = 0
+  while i < 60 {
+    let v1 = rng.int(-1000000000, 1000000000)
+    let v2 = rng.int(-1000000000, 1000000000)
+    let e1 = rng.int(-20, 20)
+    let e2 = rng.int(-20, 20)
+    let a = new(v1, e1)?
+    let b = new(v2, e2)?
+
+    expect(a.add(b)?.sub(b)?.equal(a)) == true
+    expect(a.mul(b)?.equal(b.mul(a)?)) == true
+    expect(parse(a.to_str())?.equal(a)) == true
+    expect(parse(a.to_str_scientific())?.equal(a)) == true
+
+    if !b.is_zero() {
+      let prec = rng.int(-2, 10)
+      let (q, r) = a.quo_rem(b, prec)?
+      expect(q.mul(b)?.add(r)?.equal(a)) == true
+    }
+
+    // Float32 Dragon4 round-trip: Float32(parse(d.to_str())) == f32
+    let bits = UInt32(rng.word() & 0xFFFFFFFF)
+    let f32 = Float32.from_bits(bits)
+    let f32_exp = (Int(bits) >> 23) & 0xFF
+    if f32_exp != 255 {
+      let df = from_float32(f32)?
+      let parsed_back = Float.parse(df.to_str()) ?? 0.0
+      expect(Float32(parsed_back)) == f32
+    }
+    i += 1
+  }
+
+  // Gob-compatible sign bytes 2/3 in unmarshal_binary & negative zero edge
+  let pos_bin = b"\xff\xff\xff\xfe\x02\x04\xd2" // exp=-2, sign=2(+), val=1234
+  let neg_bin = b"\xff\xff\xff\xfe\x03\x04\xd2" // exp=-2, sign=3(-), val=1234
+  expect(unmarshal_binary(pos_bin)?.to_str()) == "12.34"
+  expect(unmarshal_binary(neg_bin)?.to_str()) == "-12.34"
+  expect(unmarshal_binary(b"\x00\x00\x4e\x20\x00\x01").is_err()) == true // exp=20000 > default max_exp=10000
+}

@@ -1,0 +1,210 @@
+// Top-level goldmark Markdown facade combining CommonMark + GFM parsing and HTML rendering.
+
+/// Post-parse AST transformation hook run before rendering.
+pub type AstTransformerFn = fn(var Document)
+
+/// Configured CommonMark / GFM Markdown parser and HTML renderer pipeline.
+pub struct Markdown {
+  pub parser_config: ParserConfig
+  pub html_config: HtmlConfig
+  pub ast_transformers: List[AstTransformerFn]
+}
+
+/// Returns a new pure CommonMark `Markdown` pipeline with safe HTML5 defaults.
+pub fn default_markdown() -> Markdown {
+  Markdown{
+    parser_config: default_parser_config(),
+    html_config: default_html_config(),
+    ast_transformers: [],
+  }
+}
+
+/// Returns a new `Markdown` pipeline with all GFM extensions enabled
+/// (tables, task lists, strikethrough, and linkify autolinks).
+pub fn gfm_markdown() -> Markdown {
+  Markdown{
+    parser_config: gfm_parser_config(),
+    html_config: default_html_config(),
+    ast_transformers: [],
+  }
+}
+
+/// Enables or disables automatic unique `id` generation on headings.
+pub fn (m: Markdown) with_auto_heading_id(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.auto_heading_id = v
+  next
+}
+
+/// Enables or disables `{#id .class attr="val"}` attribute parsing on headings.
+pub fn (m: Markdown) with_attribute(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.attribute = v
+  next
+}
+
+/// Enables or disables GFM tables.
+pub fn (m: Markdown) with_table(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.enable_table = v
+  next
+}
+
+/// Enables or disables GFM task list checkboxes (`[ ]` / `[x]`).
+pub fn (m: Markdown) with_tasklist(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.enable_tasklist = v
+  next
+}
+
+/// Enables or disables GFM strikethrough (`~` / `~~`).
+pub fn (m: Markdown) with_strikethrough(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.enable_strikethrough = v
+  next
+}
+
+/// Enables or disables GFM bare URL / `www.` / email linkification.
+pub fn (m: Markdown) with_linkify(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.enable_linkify = v
+  next
+}
+
+/// Enables all GFM extensions (`table`, `tasklist`, `strikethrough`, `linkify`).
+pub fn (m: Markdown) with_gfm(v: Bool = true) -> Markdown {
+  var next = m
+  next.parser_config.enable_table = v
+  next.parser_config.enable_tasklist = v
+  next.parser_config.enable_strikethrough = v
+  next.parser_config.enable_linkify = v
+  next
+}
+
+/// Configures custom Linkify protocol prefixes (e.g. `["ssh:"]`).
+pub fn (m: Markdown) with_linkify_allowed_protocols(protos: List[Str]) -> Markdown {
+  var next = m
+  next.parser_config.enable_linkify = true
+  next.parser_config.linkify_use_custom_protocols = true
+  next.parser_config.linkify_allowed_protocols = protos
+  next
+}
+
+/// Configures a custom regular expression pattern for protocol URL linkification.
+pub fn (m: Markdown) with_linkify_url_pattern(pat: Str) -> Markdown {
+  var next = m
+  next.parser_config.enable_linkify = true
+  next.parser_config.linkify_url_pattern = pat
+  next
+}
+
+/// Configures a custom regular expression pattern for `www.` linkification.
+pub fn (m: Markdown) with_linkify_www_pattern(pat: Str) -> Markdown {
+  var next = m
+  next.parser_config.enable_linkify = true
+  next.parser_config.linkify_www_pattern = pat
+  next
+}
+
+/// Configures a custom regular expression pattern for email linkification.
+pub fn (m: Markdown) with_linkify_email_pattern(pat: Str) -> Markdown {
+  var next = m
+  next.parser_config.enable_linkify = true
+  next.parser_config.linkify_email_pattern = pat
+  next
+}
+
+/// Configures XHTML self-closing tag output (`<br />`, `<hr />`, `<img />`).
+pub fn (m: Markdown) with_xhtml(v: Bool = true) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_xhtml(v)
+  next
+}
+
+/// Allows raw HTML blocks/inlines and unsafe URLs to render verbatim.
+pub fn (m: Markdown) with_unsafe(v: Bool = true) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_unsafe(v)
+  next
+}
+
+/// Renders soft line breaks as `<br>` / `<br />` tags.
+pub fn (m: Markdown) with_hard_wraps(v: Bool = true) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_hard_wraps(v)
+  next
+}
+
+/// Sets the HTML renderer's table cell alignment output mode.
+pub fn (m: Markdown) with_table_cell_align_method(method: TableCellAlignMethod) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_table_cell_align_method(method)
+  next
+}
+
+/// Overrides built-in rendering for a specific `NodeKind`.
+pub fn (m: Markdown) with_node_renderer(kind: NodeKind, f: NodeRendererFn) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_node_renderer(kind, f)
+  next
+}
+
+/// Overrides built-in rendering for multiple `NodeKind`s.
+pub fn (m: Markdown) with_node_renderers(entries: List[(NodeKind, NodeRendererFn)]) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_node_renderers(entries)
+  next
+}
+
+/// Wraps the active renderer for `kind` with a decorator function.
+pub fn (m: Markdown) with_node_renderer_decorator(kind: NodeKind, d: NodeRendererDecorator) -> Markdown {
+  var next = m
+  next.html_config = next.html_config.with_node_renderer_decorator(kind, d)
+  next
+}
+
+/// Registers an AST transformation pass executed after parsing and before HTML rendering.
+pub fn (m: Markdown) with_ast_transformer(t: AstTransformerFn) -> Markdown {
+  var next = m
+  next.ast_transformers.push(t)
+  next
+}
+
+/// Parses `source` bytes into a CommonMark / GFM AST `Document` and runs registered AST transformers.
+pub fn (m: Markdown) parse_bytes(source: Bytes) -> Document {
+  var doc = parse_document(source, m.parser_config)
+  for t in m.ast_transformers {
+    t(doc)
+  }
+  doc
+}
+
+/// Parses a UTF-8 `Str` into an AST `Document`.
+pub fn (m: Markdown) parse(source: Str) -> Document {
+  m.parse_bytes(source.bytes())
+}
+
+/// Renders an AST `Document` into HTML.
+pub fn (m: Markdown) render(doc: Document) -> Str {
+  render_html(doc, m.html_config)
+}
+
+/// Parses `source` bytes and renders directly to HTML.
+pub fn (m: Markdown) convert_bytes(source: Bytes) -> Str {
+  m.render(m.parse_bytes(source))
+}
+
+/// Parses UTF-8 `source` string and renders directly to HTML.
+pub fn (m: Markdown) convert(source: Str) -> Str {
+  m.render(m.parse(source))
+}
+
+/// Convenience helper converting Markdown `source` using pure CommonMark defaults.
+pub fn convert(source: Str) -> Str {
+  default_markdown().convert(source)
+}
+
+/// Convenience helper converting Markdown `source` using GFM defaults (tables, tasklists, strikethrough, linkify).
+pub fn convert_gfm(source: Str) -> Str {
+  gfm_markdown().convert(source)
+}

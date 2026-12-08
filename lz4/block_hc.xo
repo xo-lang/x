@@ -1,0 +1,379 @@
+// High-compression (HC) LZ4 block encoder and dictionary-aware block compressor,
+// ported faithfully from pierrec/lz4/v4/internal/lz4block.
+
+const HC_MIN_RUN: Int = 16
+
+struct HcTables {
+  hash_table: List[Int]
+  chain_table: List[Int]
+  gen: Int
+  start: Int
+}
+
+struct HcDict {
+  dict: Bytes
+  hash_table: List[Int]
+  chain_table: List[Int]
+}
+
+/// Stateful high-compression (HC) LZ4 block compressor.
+pub struct CompressorHC {
+  /// Search depth (`Fast` / `Of(0)` selects `65536`, `Level1..Level9` select `512..131072`).
+  pub level: CompressionLevel
+  tables: HcTables
+  dict_state: HcDict?
+}
+
+/// Creates a new `CompressorHC` configured with `level` (default `Level9`).
+pub fn new_compressor_hc(level: CompressionLevel = CompressionLevel.Level9) -> CompressorHC {
+  CompressorHC{
+    level: level,
+    tables: new_hc_tables(),
+    dict_state: None,
+  }
+}
+
+fn new_hc_tables() -> HcTables {
+  HcTables{
+    hash_table: List[Int].filled(HT_SIZE, 0),
+    chain_table: List[Int].filled(WIN_SIZE, 0),
+    gen: 1,
+    start: 0,
+  }
+}
+
+fn (var t: HcTables) reset_for_call() {
+  if t.hash_table.len() != HT_SIZE {
+    t.hash_table = List[Int].filled(HT_SIZE, 0)
+    t.chain_table = List[Int].filled(WIN_SIZE, 0)
+    t.gen = 1
+  } else {
+    t.gen += 1
+    if t.gen > 1 << 30 {
+      for i in 0..HT_SIZE {
+        t.hash_table.set(i, 0)
+      }
+      t.gen = 1
+    }
+  }
+  t.start = 0
+}
+
+fn (t: HcTables) get_hash(h: Int) -> Int {
+  let entry = t.hash_table[h]
+  if (entry >> 32) == t.gen {
+    entry & MASK32
+  } else {
+    0
+  }
+}
+
+fn (var t: HcTables) set_hash(h: Int, pos: Int) {
+  t.hash_table.set(h, (t.gen << 32) | (pos & MASK32))
+}
+
+fn block_hash_hc(x: Int) -> Int {
+  ((x & MASK32).wrapping_mul(2654435761) & MASK32).shr_logical(16)
+}
+
+fn run_length_bytes(src: Bytes, i: Int, b: Int, max_len: Int) -> Int {
+  let pattern = (b & 0xff).wrapping_mul(0x0101010101010101)
+  var n = 0
+  while n < max_len {
+    let diff = load64_le(src, i + n) ^ pattern
+    if diff != 0 {
+      let pos = n + (diff.trailing_zeros() >> 3)
+      return if pos > max_len { max_len } else { pos }
+    }
+    n += 8
+  }
+  max_len
+}
+
+fn (t: HcTables) find_run_match(src: Bytes, si: Int, sn: Int, max_len: Int, depth: Int, h: Int, b: Int, k: Int) -> (Int, Int) {
+  var m_len = 0
+  var offset = 0
+  var next = t.get_hash(h)
+  var tries = depth
+  while tries > 0 && next > 0 && si - next < WIN_SIZE {
+    var cand = next
+    next = t.chain_table[next & WIN_MASK]
+    tries -= 1
+    var ml = 0
+    if next == cand - 1 && Int(src[cand]) == b && Int(src[next]) == b {
+      var rc = k + 1
+      let d = si - cand
+      if d > k {
+        rc = run_length_bytes(src, cand, b, k + 1)
+      } else {
+        let r = run_length_bytes(src, cand, b, d)
+        if r < d {
+          rc = r
+        }
+      }
+      var last = cand
+      while tries > 1 && next > 0 && si - next < WIN_SIZE && next == last - 1 && Int(src[next]) == b {
+        last = next
+        next = t.chain_table[next & WIN_MASK]
+        tries -= 1
+      }
+      if rc > k {
+        ml = k
+      } else if k - rc <= cand - last {
+        cand -= k - rc
+        ml = match_length_bytes(src, cand, si, sn)
+      } else {
+        ml = rc + cand - last
+        cand = last
+      }
+    } else {
+      if src[cand + m_len] != src[si + m_len] {
+        continue
+      }
+      ml = match_length_bytes(src, cand, si, sn)
+    }
+    if ml < MIN_MATCH || ml <= m_len {
+      continue
+    }
+    m_len = ml
+    offset = si - cand
+    if m_len >= max_len {
+      break
+    }
+  }
+  (m_len, offset)
+}
+
+fn hc_depth_of(level: CompressionLevel) -> Int ! Lz4Err {
+  let c = level.code()
+  if c < 0 {
+    return Err(Lz4Err.OptionInvalidCompressionLevel)
+  }
+  if c == 0 {
+    return Ok(WIN_SIZE)
+  }
+  Ok(c)
+}
+
+/// Compresses `src` using high-compression LZ4 block encoding at `level` (default `Level9`).
+pub fn compress_block_hc(src: Bytes, level: CompressionLevel = CompressionLevel.Level9) -> Bytes ! Lz4Err {
+  var c = new_compressor_hc(level)
+  c.compress_block(src)
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using high-compression LZ4 block encoding.
+pub fn compress_block_hc_into(src: Bytes, max_dst_len: Int, level: CompressionLevel = CompressionLevel.Level9) -> Bytes? ! Lz4Err {
+  var c = new_compressor_hc(level)
+  c.compress_block_into(src, max_dst_len)
+}
+
+/// Compresses `src` using `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: CompressorHC) compress_block(src: Bytes) -> Bytes ! Lz4Err {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_into(src, bound)? {
+    Some(out) => Ok(out)
+    None => Ok(b"")
+  }
+}
+
+/// Compresses `src` into at most `max_dst_len` bytes using `c`.
+pub fn (var c: CompressorHC) compress_block_into(src: Bytes, max_dst_len: Int) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  if src.len() > 0x7fffffff {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let depth = hc_depth_of(c.level)?
+  c.tables.reset_for_call()
+  compress_hc_core(c.tables, src, max_dst_len, depth)
+}
+
+fn (var c: CompressorHC) init_dict(dict0: Bytes) -> Bytes {
+  var d = dict0
+  if d.len() > WIN_SIZE {
+    d = d[d.len() - WIN_SIZE..]
+  }
+  if d.is_empty() {
+    return b""
+  }
+  if let Some(existing) = c.dict_state {
+    if existing.dict == d {
+      return d
+    }
+  }
+  var ht = List[Int].filled(HT_SIZE, 0)
+  var ct = List[Int].filled(WIN_SIZE, 0)
+  var j = 0
+  while j + MIN_MATCH <= d.len() {
+    let h = block_hash_hc(load32_le(d, j))
+    let prev = ht[h]
+    ct.set(j & WIN_MASK, if (prev >> 32) == 1 { prev & MASK32 } else { 0 })
+    ht.set(h, (1 << 32) | (j & MASK32))
+    j += 1
+  }
+  c.dict_state = Some(HcDict{dict: d, hash_table: ht, chain_table: ct})
+  d
+}
+
+/// Compresses `src` with `dict` using `c`, allocating up to `compress_block_bound(src.len())` bytes.
+pub fn (var c: CompressorHC) compress_block_with_dict(src: Bytes, dict: Bytes) -> Bytes ! Lz4Err {
+  let bound = compress_block_bound(src.len())
+  match c.compress_block_with_dict_into(src, bound, dict)? {
+    Some(out) => Ok(out)
+    None => Ok(b"")
+  }
+}
+
+/// Compresses `src` with `dict` into at most `max_dst_len` bytes using `c`.
+pub fn (var c: CompressorHC) compress_block_with_dict_into(src: Bytes, max_dst_len: Int, dict0: Bytes) -> Bytes? ! Lz4Err {
+  if max_dst_len < 0 {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let dict = c.init_dict(dict0)
+  if dict.is_empty() {
+    return c.compress_block_into(src, max_dst_len)
+  }
+  if src.len() > 0x7fffffff - WIN_SIZE {
+    return Err(Lz4Err.InvalidSourceShortBuffer)
+  }
+  let depth = hc_depth_of(c.level)?
+  if let Some(d_state) = c.dict_state {
+    var ht = List[Int].filled(HT_SIZE, 0)
+    var ct = List[Int].filled(WIN_SIZE, 0)
+    for i in 0..HT_SIZE {
+      ht.set(i, d_state.hash_table[i])
+    }
+    for i in 0..WIN_SIZE {
+      ct.set(i, d_state.chain_table[i])
+    }
+    c.tables = HcTables{
+      hash_table: ht,
+      chain_table: ct,
+      gen: 1,
+      start: dict.len(),
+    }
+  }
+  var combined = BytesBuilder.with_capacity(dict.len() + src.len())
+  combined.write(dict)
+  combined.write(src)
+  compress_hc_core(c.tables, combined.freeze(), max_dst_len, depth)
+}
+
+fn compress_hc_core(var t: HcTables, src: Bytes, max_dst_len: Int, depth: Int) -> Bytes? ! Lz4Err {
+  let start = t.start
+  let is_not_compressible = max_dst_len < compress_block_bound(src.len() - start)
+  let cap_hint = if max_dst_len < src.len() - start { max_dst_len } else { src.len() - start + 16 }
+  var dst = BytesBuilder.with_capacity(if cap_hint > 0 { cap_hint } else { 0 })
+
+  var si = start
+  var anchor = start
+  let sn = src.len() - MF_LIMIT
+
+  if sn > si {
+    while si < sn {
+      var match_val = load32_le(src, si)
+      let h = block_hash_hc(match_val)
+      let max_len = (sn - si + 7) & (0 - 8)
+
+      var m_len = 0
+      var offset = 0
+      var k = 0
+      let b = match_val & 0xff
+      let cand_head = t.get_hash(h)
+      if match_val == b.wrapping_mul(0x01010101) && cand_head > 0 && si - cand_head < WIN_SIZE {
+        k = run_length_bytes(src, si, b, max_len)
+        if k >= HC_MIN_RUN {
+          (m_len, offset) = t.find_run_match(src, si, sn, max_len, depth, h, b, k)
+        }
+      }
+      if k < HC_MIN_RUN {
+        var next = cand_head
+        var tries = depth
+        while tries > 0 && next > 0 && si - next < WIN_SIZE {
+          let cand = next
+          next = t.chain_table[next & WIN_MASK]
+          tries -= 1
+          if src[cand + m_len] != src[si + m_len] {
+            continue
+          }
+          let ml = match_length_bytes(src, cand, si, sn)
+          if ml < MIN_MATCH || ml <= m_len {
+            continue
+          }
+          m_len = ml
+          offset = si - cand
+          if m_len >= max_len {
+            break
+          }
+        }
+      }
+
+      t.chain_table.set(si & WIN_MASK, t.get_hash(h))
+      t.set_hash(h, si)
+
+      if m_len == 0 {
+        si += 1 + ((si - anchor) >> ADAPT_SKIP_LOG)
+        continue
+      }
+
+      var win_start = si + 1
+      let ws_min = si + m_len - WIN_SIZE
+      if ws_min > win_start {
+        win_start = ws_min
+      }
+      if k > MIN_MATCH && win_start == si + 1 {
+        let run_n = if k - MIN_MATCH < m_len - 1 { k - MIN_MATCH } else { m_len - 1 }
+        for j in si + 1..=si + run_n {
+          t.chain_table.set(j & WIN_MASK, j - 1)
+        }
+        t.set_hash(h, si + run_n)
+        win_start += run_n
+      }
+      var ws = win_start
+      let ml_end = si + m_len
+      while ws < ml_end {
+        match_val = match_val.shr_logical(8) | Int(src[ws + 3]).wrapping_shl(24)
+        let h_cur = block_hash_hc(match_val)
+        t.chain_table.set(ws & WIN_MASK, t.get_hash(h_cur))
+        t.set_hash(h_cur, ws)
+        ws += 1
+      }
+
+      let l_len = si - anchor
+      si += m_len
+      m_len -= MIN_MATCH
+      write_fast_sequence(dst, max_dst_len, src, anchor, l_len, offset, m_len)?
+      anchor = si
+    }
+
+    if is_not_compressible && dst.len() == 0 {
+      return Ok(None)
+    }
+  }
+
+  write_fast_last_literals(dst, max_dst_len, src, anchor, start, is_not_compressible)
+}
+
+/// Dictionary-capable block compressor dispatching between fast and HC levels.
+pub struct DictCompressor {
+  fast: Compressor
+  hc: CompressorHC
+}
+
+/// Creates a new `DictCompressor` for block-by-block frame compression with a dictionary.
+pub fn new_dict_compressor() -> DictCompressor {
+  DictCompressor{
+    fast: new_compressor(),
+    hc: new_compressor_hc(CompressionLevel.Level9),
+  }
+}
+
+/// Compresses `src` with `dict` into at most `max_dst_len` bytes at `level`.
+pub fn (var c: DictCompressor) compress_block_into(src: Bytes, max_dst_len: Int, dict: Bytes, level: CompressionLevel) -> Bytes? ! Lz4Err {
+  if level.code() == 0 {
+    return c.fast.compress_block_with_dict_into(src, max_dst_len, dict)
+  }
+  c.hc.level = level
+  c.hc.compress_block_with_dict_into(src, max_dst_len, dict)
+}

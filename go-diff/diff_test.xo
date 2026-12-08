@@ -1,0 +1,540 @@
+// Comprehensive diff tests ported from sergi/go-diff/diffmatchpatch/diff_test.go.
+
+use std/time
+
+fn diff_rebuild_texts(diffs: List[Diff]) -> (Str, Str) {
+  var s1 = StrBuilder.new()
+  var s2 = StrBuilder.new()
+  for d in diffs {
+    if d.kind != Operation.Insert {
+      s1.write(d.text)
+    }
+    if d.kind != Operation.Delete {
+      s2.write(d.text)
+    }
+  }
+  (s1.freeze(), s2.freeze())
+}
+
+test "diff_common_prefix and diff_common_suffix" {
+  let dmp = new()
+  expect(dmp.diff_common_prefix("abc", "xyz")) == 0
+  expect(dmp.diff_common_prefix("1234abcdef", "1234xyz")) == 4
+  expect(dmp.diff_common_prefix("1234", "1234xyz")) == 4
+
+  expect(dmp.diff_common_suffix("abc", "xyz")) == 0
+  expect(dmp.diff_common_suffix("abcdef1234", "xyz1234")) == 4
+  expect(dmp.diff_common_suffix("1234", "xyz1234")) == 4
+  expect(common_suffix_length("123".runes(), "a3".runes())) == 1
+}
+
+test "diff_common_overlap handles empty, whole, partial, and multi-byte strings" {
+  let dmp = new()
+  expect(dmp.diff_common_overlap("", "abcd")) == 0
+  expect(dmp.diff_common_overlap("abc", "abcd")) == 3
+  expect(dmp.diff_common_overlap("123456", "abcd")) == 0
+  expect(dmp.diff_common_overlap("123456xxx", "xxxabcd")) == 3
+  expect(dmp.diff_common_overlap("fi", "\u{fb01}i")) == 0
+}
+
+test "diff_half_match finds half matches and respects zero timeout" {
+  var dmp = new()
+  dmp.diff_timeout = 1s
+
+  expect(dmp.diff_half_match("1234567890", "abcdef")) == None
+  expect(dmp.diff_half_match("12345", "23")) == None
+  expect(dmp.diff_half_match("1234567890", "a345678z")) == Some(["12", "90", "a", "z", "345678"])
+  expect(dmp.diff_half_match("a345678z", "1234567890")) == Some(["a", "z", "12", "90", "345678"])
+  expect(dmp.diff_half_match("abc56789z", "1234567890")) == Some(["abc", "z", "1234", "0", "56789"])
+  expect(dmp.diff_half_match("a23456xyz", "1234567890")) == Some(["a", "xyz", "1", "7890", "23456"])
+  expect(dmp.diff_half_match("121231234123451234123121", "a1234123451234z")) == Some(["12123", "123121", "a", "z", "1234123451234"])
+  expect(dmp.diff_half_match("x-=-=-=-=-=-=-=-=-=-=-=-=", "xx-=-=-=-=-=-=-=")) == Some(["", "-=-=-=-=-=", "x", "", "x-=-=-=-=-=-=-="])
+  expect(dmp.diff_half_match("-=-=-=-=-=-=-=-=-=-=-=-=y", "-=-=-=-=-=-=-=yy")) == Some(["-=-=-=-=-=", "", "", "y", "-=-=-=-=-=-=-=y"])
+  expect(dmp.diff_half_match("qHilloHelloHew", "xHelloHeHulloy")) == Some(["qHillo", "w", "x", "Hulloy", "HelloHe"])
+
+  dmp.diff_timeout = 0s
+  expect(dmp.diff_half_match("qHilloHelloHew", "xHelloHeHulloy")) == None
+}
+
+test "diff_bisect_split yields valid UTF-8 diffs" {
+  let dmp = new()
+  let diffs = dmp.diff_bisect_split("STUV\x05WX\x05YZ\x05[".runes(), "WĺĻļ\x05YZ\x05ĽľĿŀZ".runes(), 7, 6, None)
+  expect(diffs.is_empty()) == false
+  for d in diffs {
+    expect(d.text.bytes().to_str() is Some(_)) == true
+  }
+}
+
+test "diff_lines_to_chars and diff_chars_to_lines roundtrip including >256 lines" {
+  let dmp = new()
+  let (c1, c2, l1) = dmp.diff_lines_to_chars("", "alpha\r\nbeta\r\n\r\n\r\n")
+  expect((c1, c2, l1)) == ("", "\x01\x02\x03\x03", ["", "alpha\r\n", "beta\r\n", "\r\n"])
+
+  expect(dmp.diff_lines_to_chars("a", "b")) == ("\x01", "\x02", ["", "a", "b"])
+  expect(dmp.diff_lines_to_chars("alpha\nbeta\nalpha", "")) == ("\x01\x02\x03", "", ["", "alpha\n", "beta\n", "alpha"])
+  expect(dmp.diff_lines_to_chars("abc\ndefg\n12345\n", "abc\ndef\n12345\n678")) == ("\x01\x02\x03", "\x01\x04\x03\x05", ["", "abc\n", "defg\n", "12345\n", "def\n", "678"])
+
+  // >256 lines
+  let n = 300
+  var line_list = [""]
+  var char_list: List[Int] = []
+  for x in 1..n + 1 {
+    line_list.push("${x}\n")
+    char_list.push(x)
+  }
+  let lines = line_list.join("")
+  let chars = indexes_to_string(char_list)
+  let (ac1, ac2, al) = dmp.diff_lines_to_chars(lines, "")
+  expect(ac1) == chars
+  expect(ac2) == ""
+  expect(al) == line_list
+
+  let hydrated = dmp.diff_chars_to_lines([
+    Diff{kind: Operation.Equal, text: "\x01\x02\x01"},
+    Diff{kind: Operation.Insert, text: "\x02\x01\x02"},
+  ], ["", "alpha\n", "beta\n"])
+  expect(hydrated) == [
+    Diff{kind: Operation.Equal, text: "alpha\nbeta\nalpha\n"},
+    Diff{kind: Operation.Insert, text: "beta\nalpha\nbeta\n"},
+  ]
+
+  let big_hydrated = dmp.diff_chars_to_lines([Diff{kind: Operation.Delete, text: chars}], line_list)
+  expect(big_hydrated) == [Diff{kind: Operation.Delete, text: line_list.join("")}]
+}
+
+test "diff_lines_to_chars handles massive line counts beyond 65536 unique lines" {
+  let dmp = new()
+  var sb = StrBuilder.new()
+  for i in 0..70000 {
+    sb.write("line-${i}\n")
+  }
+  let text = sb.freeze()
+  let (t1, t2, tt) = dmp.diff_lines_to_chars("", text)
+  var diffs = dmp.diff_main(t1, t2, false)
+  diffs = dmp.diff_chars_to_lines(diffs, tt)
+  expect(diffs.len()) == 1
+  expect(diffs[0].kind) == Operation.Insert
+  expect(diffs[0].text.len()) == text.len()
+}
+
+test "diff_cleanup_merge merges edits, factors prefixes/suffixes, and slides edits" {
+  let dmp = new()
+  let eq = Operation.Equal
+  let del = Operation.Delete
+  let ins = Operation.Insert
+
+  let cases: List[(List[Diff], List[Diff])] = [
+    ([], []),
+    ([Diff{kind: eq, text: "a"}, Diff{kind: del, text: "b"}, Diff{kind: ins, text: "c"}], [Diff{kind: eq, text: "a"}, Diff{kind: del, text: "b"}, Diff{kind: ins, text: "c"}]),
+    ([Diff{kind: eq, text: "a"}, Diff{kind: eq, text: "b"}, Diff{kind: eq, text: "c"}], [Diff{kind: eq, text: "abc"}]),
+    ([Diff{kind: del, text: "a"}, Diff{kind: del, text: "b"}, Diff{kind: del, text: "c"}], [Diff{kind: del, text: "abc"}]),
+    ([Diff{kind: ins, text: "a"}, Diff{kind: ins, text: "b"}, Diff{kind: ins, text: "c"}], [Diff{kind: ins, text: "abc"}]),
+    ([Diff{kind: del, text: "a"}, Diff{kind: ins, text: "b"}, Diff{kind: del, text: "c"}, Diff{kind: ins, text: "d"}, Diff{kind: eq, text: "e"}, Diff{kind: eq, text: "f"}], [Diff{kind: del, text: "ac"}, Diff{kind: ins, text: "bd"}, Diff{kind: eq, text: "ef"}]),
+    ([Diff{kind: del, text: "a"}, Diff{kind: ins, text: "abc"}, Diff{kind: del, text: "dc"}], [Diff{kind: eq, text: "a"}, Diff{kind: del, text: "d"}, Diff{kind: ins, text: "b"}, Diff{kind: eq, text: "c"}]),
+    ([Diff{kind: eq, text: "x"}, Diff{kind: del, text: "a"}, Diff{kind: ins, text: "abc"}, Diff{kind: del, text: "dc"}, Diff{kind: eq, text: "y"}], [Diff{kind: eq, text: "xa"}, Diff{kind: del, text: "d"}, Diff{kind: ins, text: "b"}, Diff{kind: eq, text: "cy"}]),
+    ([Diff{kind: eq, text: "x"}, Diff{kind: del, text: "\u{0101}"}, Diff{kind: ins, text: "\u{0101}bc"}, Diff{kind: del, text: "dc"}, Diff{kind: eq, text: "y"}], [Diff{kind: eq, text: "x\u{0101}"}, Diff{kind: del, text: "d"}, Diff{kind: ins, text: "b"}, Diff{kind: eq, text: "cy"}]),
+    ([Diff{kind: eq, text: "a"}, Diff{kind: ins, text: "ba"}, Diff{kind: eq, text: "c"}], [Diff{kind: ins, text: "ab"}, Diff{kind: eq, text: "ac"}]),
+    ([Diff{kind: eq, text: "c"}, Diff{kind: ins, text: "ab"}, Diff{kind: eq, text: "a"}], [Diff{kind: eq, text: "ca"}, Diff{kind: ins, text: "ba"}]),
+    ([Diff{kind: eq, text: "a"}, Diff{kind: del, text: "b"}, Diff{kind: eq, text: "c"}, Diff{kind: del, text: "ac"}, Diff{kind: eq, text: "x"}], [Diff{kind: del, text: "abc"}, Diff{kind: eq, text: "acx"}]),
+    ([Diff{kind: eq, text: "x"}, Diff{kind: del, text: "ca"}, Diff{kind: eq, text: "c"}, Diff{kind: del, text: "b"}, Diff{kind: eq, text: "a"}], [Diff{kind: eq, text: "xca"}, Diff{kind: del, text: "cba"}]),
+  ]
+  for (inp, expected) in cases {
+    expect(dmp.diff_cleanup_merge(inp)) == expected
+  }
+}
+
+test "diff_cleanup_semantic_score ranks logical boundaries" {
+  expect(diff_cleanup_semantic_score("", "AAA")) == 6
+  expect(diff_cleanup_semantic_score("AAA\n\n", "BBB")) == 5
+  expect(diff_cleanup_semantic_score("AAA", "\n\nBBB")) == 5
+  expect(diff_cleanup_semantic_score("AAA", "\r\n\r\nBBB")) == 5
+  expect(diff_cleanup_semantic_score("AAA\n", "BBB")) == 4
+  expect(diff_cleanup_semantic_score("AAA.", " BBB")) == 3
+  expect(diff_cleanup_semantic_score("AAA", " BBB")) == 2
+  expect(diff_cleanup_semantic_score("AAA", "-BBB")) == 1
+  expect(diff_cleanup_semantic_score("AAA", "BBB")) == 0
+}
+
+test "diff_cleanup_semantic_lossless aligns edits to word, line, and UTF-8 boundaries" {
+  let dmp = new()
+  let eq = Operation.Equal
+  let del = Operation.Delete
+  let ins = Operation.Insert
+
+  let cases: List[(List[Diff], List[Diff])] = [
+    ([], []),
+    ([Diff{kind: eq, text: "AAA\r\n\r\nBBB"}, Diff{kind: ins, text: "\r\nDDD\r\n\r\nBBB"}, Diff{kind: eq, text: "\r\nEEE"}], [Diff{kind: eq, text: "AAA\r\n\r\n"}, Diff{kind: ins, text: "BBB\r\nDDD\r\n\r\n"}, Diff{kind: eq, text: "BBB\r\nEEE"}]),
+    ([Diff{kind: eq, text: "éa"}, Diff{kind: ins, text: "Xéa"}, Diff{kind: eq, text: "b"}], [Diff{kind: ins, text: "éaX"}, Diff{kind: eq, text: "éab"}]),
+    ([Diff{kind: eq, text: "AAA\r\nBBB"}, Diff{kind: ins, text: " DDD\r\nBBB"}, Diff{kind: eq, text: " EEE"}], [Diff{kind: eq, text: "AAA\r\n"}, Diff{kind: ins, text: "BBB DDD\r\n"}, Diff{kind: eq, text: "BBB EEE"}]),
+    ([Diff{kind: eq, text: "The c"}, Diff{kind: ins, text: "ow and the c"}, Diff{kind: eq, text: "at."}], [Diff{kind: eq, text: "The "}, Diff{kind: ins, text: "cow and the "}, Diff{kind: eq, text: "cat."}]),
+    ([Diff{kind: eq, text: "The-c"}, Diff{kind: ins, text: "ow-and-the-c"}, Diff{kind: eq, text: "at."}], [Diff{kind: eq, text: "The-"}, Diff{kind: ins, text: "cow-and-the-"}, Diff{kind: eq, text: "cat."}]),
+    ([Diff{kind: eq, text: "a"}, Diff{kind: del, text: "a"}, Diff{kind: eq, text: "ax"}], [Diff{kind: del, text: "a"}, Diff{kind: eq, text: "aax"}]),
+    ([Diff{kind: eq, text: "xa"}, Diff{kind: del, text: "a"}, Diff{kind: eq, text: "a"}], [Diff{kind: eq, text: "xaa"}, Diff{kind: del, text: "a"}]),
+    ([Diff{kind: eq, text: "The xxx. The "}, Diff{kind: ins, text: "zzz. The "}, Diff{kind: eq, text: "yyy."}], [Diff{kind: eq, text: "The xxx."}, Diff{kind: ins, text: " The zzz."}, Diff{kind: eq, text: " The yyy."}]),
+    ([Diff{kind: eq, text: "The ♕. The "}, Diff{kind: ins, text: "♔. The "}, Diff{kind: eq, text: "♖."}], [Diff{kind: eq, text: "The ♕."}, Diff{kind: ins, text: " The ♔."}, Diff{kind: eq, text: " The ♖."}]),
+    ([Diff{kind: eq, text: "♕♕"}, Diff{kind: ins, text: "♔♔"}, Diff{kind: eq, text: "♖♖"}], [Diff{kind: eq, text: "♕♕"}, Diff{kind: ins, text: "♔♔"}, Diff{kind: eq, text: "♖♖"}]),
+  ]
+  for (inp, expected) in cases {
+    expect(dmp.diff_cleanup_semantic_lossless(inp)) == expected
+  }
+}
+
+test "diff_cleanup_semantic eliminates trivial equalities and extracts overlaps" {
+  let dmp = new()
+  let eq = Operation.Equal
+  let del = Operation.Delete
+  let ins = Operation.Insert
+
+  let cases: List[(List[Diff], List[Diff])] = [
+    ([], []),
+    ([Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "cd"}, Diff{kind: eq, text: "12"}, Diff{kind: del, text: "e"}], [Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "cd"}, Diff{kind: eq, text: "12"}, Diff{kind: del, text: "e"}]),
+    ([Diff{kind: del, text: "abc"}, Diff{kind: ins, text: "ABC"}, Diff{kind: eq, text: "1234"}, Diff{kind: del, text: "wxyz"}], [Diff{kind: del, text: "abc"}, Diff{kind: ins, text: "ABC"}, Diff{kind: eq, text: "1234"}, Diff{kind: del, text: "wxyz"}]),
+    ([Diff{kind: del, text: "a"}, Diff{kind: eq, text: "b"}, Diff{kind: del, text: "c"}], [Diff{kind: del, text: "abc"}, Diff{kind: ins, text: "b"}]),
+    ([Diff{kind: del, text: "ab"}, Diff{kind: eq, text: "cd"}, Diff{kind: del, text: "e"}, Diff{kind: eq, text: "f"}, Diff{kind: ins, text: "g"}], [Diff{kind: del, text: "abcdef"}, Diff{kind: ins, text: "cdfg"}]),
+    ([Diff{kind: ins, text: "1"}, Diff{kind: eq, text: "A"}, Diff{kind: del, text: "B"}, Diff{kind: ins, text: "2"}, Diff{kind: eq, text: "_"}, Diff{kind: ins, text: "1"}, Diff{kind: eq, text: "A"}, Diff{kind: del, text: "B"}, Diff{kind: ins, text: "2"}], [Diff{kind: del, text: "AB_AB"}, Diff{kind: ins, text: "1A2_1A2"}]),
+    ([Diff{kind: eq, text: "The c"}, Diff{kind: del, text: "ow and the c"}, Diff{kind: eq, text: "at."}], [Diff{kind: eq, text: "The "}, Diff{kind: del, text: "cow and the "}, Diff{kind: eq, text: "cat."}]),
+    ([Diff{kind: del, text: "abcxx"}, Diff{kind: ins, text: "xxdef"}], [Diff{kind: del, text: "abcxx"}, Diff{kind: ins, text: "xxdef"}]),
+    ([Diff{kind: del, text: "abcxxx"}, Diff{kind: ins, text: "xxxdef"}], [Diff{kind: del, text: "abc"}, Diff{kind: eq, text: "xxx"}, Diff{kind: ins, text: "def"}]),
+    ([Diff{kind: del, text: "xxxabc"}, Diff{kind: ins, text: "defxxx"}], [Diff{kind: ins, text: "def"}, Diff{kind: eq, text: "xxx"}, Diff{kind: del, text: "abc"}]),
+    ([Diff{kind: del, text: "abcd1212"}, Diff{kind: ins, text: "1212efghi"}, Diff{kind: eq, text: "----"}, Diff{kind: del, text: "A3"}, Diff{kind: ins, text: "3BC"}], [Diff{kind: del, text: "abcd"}, Diff{kind: eq, text: "1212"}, Diff{kind: ins, text: "efghi"}, Diff{kind: eq, text: "----"}, Diff{kind: del, text: "A"}, Diff{kind: eq, text: "3"}, Diff{kind: ins, text: "BC"}]),
+    ([Diff{kind: eq, text: "James McCarthy "}, Diff{kind: del, text: "close to "}, Diff{kind: eq, text: "sign"}, Diff{kind: del, text: "ing"}, Diff{kind: ins, text: "s"}, Diff{kind: eq, text: " new "}, Diff{kind: del, text: "E"}, Diff{kind: ins, text: "fi"}, Diff{kind: eq, text: "ve"}, Diff{kind: ins, text: "-yea"}, Diff{kind: eq, text: "r"}, Diff{kind: del, text: "ton"}, Diff{kind: eq, text: " deal"}, Diff{kind: ins, text: " at Everton"}], [Diff{kind: eq, text: "James McCarthy "}, Diff{kind: del, text: "close to "}, Diff{kind: eq, text: "sign"}, Diff{kind: del, text: "ing"}, Diff{kind: ins, text: "s"}, Diff{kind: eq, text: " new "}, Diff{kind: ins, text: "five-year deal at "}, Diff{kind: eq, text: "Everton"}, Diff{kind: del, text: " deal"}]),
+    ([Diff{kind: ins, text: "星球大戰：新的希望 "}, Diff{kind: eq, text: "star wars: "}, Diff{kind: del, text: "episodio iv - un"}, Diff{kind: eq, text: "a n"}, Diff{kind: del, text: "u"}, Diff{kind: eq, text: "e"}, Diff{kind: del, text: "va"}, Diff{kind: ins, text: "w"}, Diff{kind: eq, text: " "}, Diff{kind: del, text: "es"}, Diff{kind: ins, text: "ho"}, Diff{kind: eq, text: "pe"}, Diff{kind: del, text: "ranza"}], [Diff{kind: ins, text: "星球大戰：新的希望 "}, Diff{kind: eq, text: "star wars: "}, Diff{kind: del, text: "episodio iv - una nueva esperanza"}, Diff{kind: ins, text: "a new hope"}]),
+    ([Diff{kind: ins, text: "킬러 인 "}, Diff{kind: eq, text: "리커버리"}, Diff{kind: del, text: " 보이즈"}], [Diff{kind: ins, text: "킬러 인 "}, Diff{kind: eq, text: "리커버리"}, Diff{kind: del, text: " 보이즈"}]),
+  ]
+  for (inp, expected) in cases {
+    expect(dmp.diff_cleanup_semantic(inp)) == expected
+  }
+}
+
+test "diff_cleanup_efficiency respects diff_edit_cost" {
+  var dmp = new()
+  dmp.diff_edit_cost = 4
+  let eq = Operation.Equal
+  let del = Operation.Delete
+  let ins = Operation.Insert
+
+  let cases: List[(List[Diff], List[Diff])] = [
+    ([], []),
+    ([Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "12"}, Diff{kind: eq, text: "wxyz"}, Diff{kind: del, text: "cd"}, Diff{kind: ins, text: "34"}], [Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "12"}, Diff{kind: eq, text: "wxyz"}, Diff{kind: del, text: "cd"}, Diff{kind: ins, text: "34"}]),
+    ([Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "12"}, Diff{kind: eq, text: "xyz"}, Diff{kind: del, text: "cd"}, Diff{kind: ins, text: "34"}], [Diff{kind: del, text: "abxyzcd"}, Diff{kind: ins, text: "12xyz34"}]),
+    ([Diff{kind: ins, text: "12"}, Diff{kind: eq, text: "x"}, Diff{kind: del, text: "cd"}, Diff{kind: ins, text: "34"}], [Diff{kind: del, text: "xcd"}, Diff{kind: ins, text: "12x34"}]),
+    ([Diff{kind: del, text: "ab"}, Diff{kind: ins, text: "12"}, Diff{kind: eq, text: "xy"}, Diff{kind: ins, text: "34"}, Diff{kind: eq, text: "z"}, Diff{kind: del, text: "cd"}, Diff{kind: ins, text: "56"}], [Diff{kind: del, text: "abxyzcd"}, Diff{kind: ins, text: "12xy34z56"}]),
+  ]
+  for (inp, expected) in cases {
+    expect(dmp.diff_cleanup_efficiency(inp)) == expected
+  }
+
+  dmp.diff_edit_cost = 5
+  expect(dmp.diff_cleanup_efficiency([
+    Diff{kind: del, text: "ab"},
+    Diff{kind: ins, text: "12"},
+    Diff{kind: eq, text: "wxyz"},
+    Diff{kind: del, text: "cd"},
+    Diff{kind: ins, text: "34"},
+  ])) == [
+    Diff{kind: del, text: "abwxyzcd"},
+    Diff{kind: ins, text: "12wxyz34"},
+  ]
+}
+
+test "diff_pretty_html and diff_pretty_text format diffs" {
+  let dmp = new()
+  let diffs = [
+    Diff{kind: Operation.Equal, text: "a\n"},
+    Diff{kind: Operation.Delete, text: "<B>b</B>"},
+    Diff{kind: Operation.Insert, text: "c&d"},
+  ]
+  expect(dmp.diff_pretty_html(diffs)) == "<span>a&para;<br></span><del style=\"background:#ffe6e6;\">&lt;B&gt;b&lt;/B&gt;</del><ins style=\"background:#e6ffe6;\">c&amp;d</ins>"
+  expect(dmp.diff_pretty_text(diffs)) == "a\n\x1b[31m<B>b</B>\x1b[0m\x1b[32mc&d\x1b[0m"
+
+  let multiline = [
+    Diff{kind: Operation.Equal, text: "a\n"},
+    Diff{kind: Operation.Delete, text: "b\nc\n"},
+    Diff{kind: Operation.Equal, text: "def"},
+    Diff{kind: Operation.Insert, text: "\ng\nh"},
+    Diff{kind: Operation.Equal, text: "\ni"},
+  ]
+  expect(dmp.diff_pretty_text(multiline)) == "a\n\x1b[31mb\x1b[0m\n\x1b[31mc\x1b[0m\n\x1b[31m\x1b[0mdef\x1b[32m\x1b[0m\n\x1b[32mg\x1b[0m\n\x1b[32mh\x1b[0m\ni"
+}
+
+test "diff_text1 and diff_text2 reconstruct source and destination" {
+  let dmp = new()
+  let diffs = [
+    Diff{kind: Operation.Equal, text: "jump"},
+    Diff{kind: Operation.Delete, text: "s"},
+    Diff{kind: Operation.Insert, text: "ed"},
+    Diff{kind: Operation.Equal, text: " over "},
+    Diff{kind: Operation.Delete, text: "the"},
+    Diff{kind: Operation.Insert, text: "a"},
+    Diff{kind: Operation.Equal, text: " lazy"},
+  ]
+  expect(dmp.diff_text1(diffs)) == "jumps over the lazy"
+  expect(dmp.diff_text2(diffs)) == "jumped over a lazy"
+}
+
+test "diff_to_delta and diff_from_delta encode, decode, and report invalid inputs" {
+  let dmp = new()
+  let err_cases: List[(Str, Str, Str)] = [
+    ("jumps over the lazyx", "=4\t-1\t+ed\t=6\t-3\t+a\t=5\t+old dog", "Delta length (19) is different from source text length (20)"),
+    ("umps over the lazy", "=4\t-1\t+ed\t=6\t-3\t+a\t=5\t+old dog", "Delta length (19) is different from source text length (18)"),
+    ("", "+%c3%xy", "invalid URL escape \"%xy\""),
+    ("", "+%c3xy", "invalid UTF-8 token: \"\\xc3xy\""),
+    ("", "a", "Invalid diff operation in diff_from_delta: a"),
+    ("", "-", "Invalid number in diff_from_delta: "),
+    ("", "--1", "Negative number in diff_from_delta: -1"),
+    ("", "", ""),
+  ]
+  for (text, delta, err_prefix) in err_cases {
+    match dmp.diff_from_delta(text, delta) {
+      Ok(got) => {
+        expect(err_prefix) == ""
+        expect(got) == []
+      }
+      Err(e) => {
+        expect(err_prefix.is_empty()) == false
+        expect(e.display().starts_with(err_prefix)) == true
+      }
+    }
+  }
+
+  let diffs = [
+    Diff{kind: Operation.Equal, text: "jump"},
+    Diff{kind: Operation.Delete, text: "s"},
+    Diff{kind: Operation.Insert, text: "ed"},
+    Diff{kind: Operation.Equal, text: " over "},
+    Diff{kind: Operation.Delete, text: "the"},
+    Diff{kind: Operation.Insert, text: "a"},
+    Diff{kind: Operation.Equal, text: " lazy"},
+    Diff{kind: Operation.Insert, text: "old dog"},
+  ]
+  let text1 = dmp.diff_text1(diffs)
+  expect(text1) == "jumps over the lazy"
+  let delta = dmp.diff_to_delta(diffs)
+  expect(delta) == "=4\t-1\t+ed\t=6\t-3\t+a\t=5\t+old dog"
+  expect(dmp.diff_from_delta(text1, delta)?) == diffs
+
+  let special_diffs = [
+    Diff{kind: Operation.Equal, text: "\u{0680} \x00 \t %"},
+    Diff{kind: Operation.Delete, text: "\u{0681} \x01 \n ^"},
+    Diff{kind: Operation.Insert, text: "\u{0682} \x02 \\ |"},
+  ]
+  let st1 = dmp.diff_text1(special_diffs)
+  expect(st1) == "\u{0680} \x00 \t %\u{0681} \x01 \n ^"
+  let sdelta = dmp.diff_to_delta(special_diffs)
+  expect(sdelta) == "=7\t-7\t+%DA%82 %02 %5C %7C"
+  expect(dmp.diff_from_delta(st1, sdelta)?) == special_diffs
+
+  let unchanged = [Diff{kind: Operation.Insert, text: "A-Z a-z 0-9 - _ . ! ~ * ' ( ) ; / ? : @ & = + $ , # "}]
+  let udelta = dmp.diff_to_delta(unchanged)
+  expect(udelta) == "+A-Z a-z 0-9 - _ . ! ~ * ' ( ) ; / ? : @ & = + $ , # "
+  expect(dmp.diff_from_delta("", udelta)?) == unchanged
+}
+
+test "diff_xindex translates locations across edits" {
+  let dmp = new()
+  expect(dmp.diff_xindex([
+    Diff{kind: Operation.Delete, text: "a"},
+    Diff{kind: Operation.Insert, text: "1234"},
+    Diff{kind: Operation.Equal, text: "xyz"},
+  ], 2)) == 5
+  expect(dmp.diff_xindex([
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "1234"},
+    Diff{kind: Operation.Equal, text: "xyz"},
+  ], 3)) == 1
+}
+
+test "diff_levenshtein counts insertions, deletions, and substitutions in runes" {
+  let dmp = new()
+  expect(dmp.diff_levenshtein([
+    Diff{kind: Operation.Delete, text: "абв"},
+    Diff{kind: Operation.Insert, text: "1234"},
+    Diff{kind: Operation.Equal, text: "эюя"},
+  ])) == 4
+  expect(dmp.diff_levenshtein([
+    Diff{kind: Operation.Equal, text: "эюя"},
+    Diff{kind: Operation.Delete, text: "абв"},
+    Diff{kind: Operation.Insert, text: "1234"},
+  ])) == 4
+  expect(dmp.diff_levenshtein([
+    Diff{kind: Operation.Delete, text: "абв"},
+    Diff{kind: Operation.Equal, text: "эюя"},
+    Diff{kind: Operation.Insert, text: "1234"},
+  ])) == 7
+}
+
+struct AdvancingClock {
+  v: time.Virtual
+  step: Duration
+  calls: Atomic[Int]
+}
+
+fn (c: AdvancingClock) now() -> Time {
+  let n = c.calls.add(1)
+  if n > 1 {
+    c.v.advance(c.step)
+  }
+  c.v.now()
+}
+
+fn (c: AdvancingClock) sleep(d: Duration) { c.v.sleep(d) }
+fn (c: AdvancingClock) sleep_or_cancel(d: Duration) -> () ! ClockErr { c.v.sleep_or_cancel(d) }
+fn (c: AdvancingClock) since(t: Time) -> Duration { c.v.since(t) }
+
+test "diff_bisect_clock respects deadline, None deadline, and expired deadline" {
+  let dmp = new()
+  let now = os.clock.now()
+  let want_normal = [
+    Diff{kind: Operation.Delete, text: "c"},
+    Diff{kind: Operation.Insert, text: "m"},
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "t"},
+    Diff{kind: Operation.Insert, text: "p"},
+  ]
+  expect(dmp.diff_bisect_clock("cat", "map", Some(now + 1h), os.clock)) == want_normal
+  expect(dmp.diff_bisect_clock("cat", "map", None, os.clock)) == want_normal
+  expect(dmp.diff_bisect_clock("cat", "map", Some(now - 1s), os.clock)) == [
+    Diff{kind: Operation.Delete, text: "cat"},
+    Diff{kind: Operation.Insert, text: "map"},
+  ]
+
+  let lossy = b"\xe0\xe5".to_str_lossy()
+  expect(dmp.diff_bisect_clock(lossy, lossy, Some(now + 1m), os.clock)) == [
+    Diff{kind: Operation.Equal, text: "\u{FFFD}\u{FFFD}"},
+  ]
+}
+
+test "diff_main computes trivial and real diffs" {
+  var dmp = new()
+  expect(dmp.diff_main("", "", false)) == []
+  expect(dmp.diff_main("abc", "abc", false)) == [Diff{kind: Operation.Equal, text: "abc"}]
+  expect(dmp.diff_main("abc", "ab123c", false)) == [
+    Diff{kind: Operation.Equal, text: "ab"},
+    Diff{kind: Operation.Insert, text: "123"},
+    Diff{kind: Operation.Equal, text: "c"},
+  ]
+  expect(dmp.diff_main("a123bc", "abc", false)) == [
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "123"},
+    Diff{kind: Operation.Equal, text: "bc"},
+  ]
+  expect(dmp.diff_main("abc", "a123b456c", false)) == [
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Insert, text: "123"},
+    Diff{kind: Operation.Equal, text: "b"},
+    Diff{kind: Operation.Insert, text: "456"},
+    Diff{kind: Operation.Equal, text: "c"},
+  ]
+  expect(dmp.diff_main("a123b456c", "abc", false)) == [
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "123"},
+    Diff{kind: Operation.Equal, text: "b"},
+    Diff{kind: Operation.Delete, text: "456"},
+    Diff{kind: Operation.Equal, text: "c"},
+  ]
+
+  dmp.diff_timeout = 0s
+  expect(dmp.diff_main("a", "b", false)) == [
+    Diff{kind: Operation.Delete, text: "a"},
+    Diff{kind: Operation.Insert, text: "b"},
+  ]
+  expect(dmp.diff_main("Apples are a fruit.", "Bananas are also fruit.", false)) == [
+    Diff{kind: Operation.Delete, text: "Apple"},
+    Diff{kind: Operation.Insert, text: "Banana"},
+    Diff{kind: Operation.Equal, text: "s are a"},
+    Diff{kind: Operation.Insert, text: "lso"},
+    Diff{kind: Operation.Equal, text: " fruit."},
+  ]
+  expect(dmp.diff_main("ax\t", "\u{0680}x\x00", false)) == [
+    Diff{kind: Operation.Delete, text: "a"},
+    Diff{kind: Operation.Insert, text: "\u{0680}"},
+    Diff{kind: Operation.Equal, text: "x"},
+    Diff{kind: Operation.Delete, text: "\t"},
+    Diff{kind: Operation.Insert, text: "\x00"},
+  ]
+  expect(dmp.diff_main("1ayb2", "abxab", false)) == [
+    Diff{kind: Operation.Delete, text: "1"},
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "y"},
+    Diff{kind: Operation.Equal, text: "b"},
+    Diff{kind: Operation.Delete, text: "2"},
+    Diff{kind: Operation.Insert, text: "xab"},
+  ]
+  expect(dmp.diff_main("abcy", "xaxcxabc", false)) == [
+    Diff{kind: Operation.Insert, text: "xaxcx"},
+    Diff{kind: Operation.Equal, text: "abc"},
+    Diff{kind: Operation.Delete, text: "y"},
+  ]
+  expect(dmp.diff_main("ABCDa=bcd=efghijklmnopqrsEFGHIJKLMNOefg", "a-bcd-efghijklmnopqrs", false)) == [
+    Diff{kind: Operation.Delete, text: "ABCD"},
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Delete, text: "="},
+    Diff{kind: Operation.Insert, text: "-"},
+    Diff{kind: Operation.Equal, text: "bcd"},
+    Diff{kind: Operation.Delete, text: "="},
+    Diff{kind: Operation.Insert, text: "-"},
+    Diff{kind: Operation.Equal, text: "efghijklmnopqrs"},
+    Diff{kind: Operation.Delete, text: "EFGHIJKLMNOefg"},
+  ]
+  expect(dmp.diff_main("a [[Pennsylvania]] and [[New", " and [[Pennsylvania]]", false)) == [
+    Diff{kind: Operation.Insert, text: " "},
+    Diff{kind: Operation.Equal, text: "a"},
+    Diff{kind: Operation.Insert, text: "nd"},
+    Diff{kind: Operation.Equal, text: " [[Pennsylvania]]"},
+    Diff{kind: Operation.Delete, text: " and [[New"},
+  ]
+}
+
+test "diff_main_clock terminates deterministically on timeout" {
+  var dmp = new()
+  dmp.diff_timeout = 200ms
+  let a = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz".repeat(4)
+  let b = "9876543210zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA".repeat(4)
+  let clock = AdvancingClock{v: time.virtual(Time.UNIX_EPOCH), step: 150ms, calls: Atomic[Int].new(0)}
+  let diffs = dmp.diff_main_clock(a, b, false, clock)
+  expect(diff_rebuild_texts(diffs)) == (a, b)
+}
+
+test "diff_main with checklines preserves reconstructed texts" {
+  var dmp = new()
+  dmp.diff_timeout = 0s
+  let cases: List[(Str, Str, Bool)] = [
+    (
+      "1234567890\n".repeat(13),
+      "abcdefghij\n".repeat(13),
+      true,
+    ),
+    (
+      "1234567890".repeat(13),
+      "abcdefghij".repeat(13),
+      true,
+    ),
+    (
+      "1234567890\n".repeat(13),
+      "abcdefghij\n1234567890\n1234567890\n1234567890\nabcdefghij\n1234567890\n1234567890\n1234567890\nabcdefghij\n1234567890\n1234567890\n1234567890\nabcdefghij\n",
+      false,
+    ),
+  ]
+  for (t1, t2, exact_match) in cases {
+    let without = dmp.diff_main(t1, t2, false)
+    let with_lines = dmp.diff_main(t1, t2, true)
+    if exact_match {
+      expect(without) == with_lines
+    }
+    expect(diff_rebuild_texts(without)) == diff_rebuild_texts(with_lines)
+  }
+}
+
+test "diff_lines_to_chars handles trailing line without final newline" {
+  let dmp = new()
+  let s1 = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10 text1"
+  let s2 = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10 text2"
+  let (t1, t2, tt) = dmp.diff_lines_to_chars(s1, s2)
+  var diffs = dmp.diff_main(t1, t2, false)
+  diffs = dmp.diff_chars_to_lines(diffs, tt)
+  expect(diffs) == [
+    Diff{kind: Operation.Equal, text: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\n"},
+    Diff{kind: Operation.Delete, text: "line 10 text1"},
+    Diff{kind: Operation.Insert, text: "line 10 text2"},
+  ]
+}

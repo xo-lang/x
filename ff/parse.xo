@@ -1,0 +1,210 @@
+/// Layered flag parsing combining CLI args (highest priority), environment variables, and config files (lowest priority).
+
+/// Computes the candidate environment variable names for flag `f` under `po`.
+pub fn get_env_var_keys(f: Flag, po: ParseOptions) -> List[Str] {
+  var keys: List[Str] = []
+  if let Some(long_name) = f.get_long_name() {
+    keys.push(get_env_var_key(long_name, po))
+  }
+  if po.env_var_short_names {
+    if let Some(short_name) = f.get_short_name() {
+      keys.push(get_env_var_key("${short_name}", po))
+    }
+  }
+  keys
+}
+
+/// Maps `flag_name` to its environment variable key according to `po` prefix and case rules.
+pub fn get_env_var_key(flag_name: Str, po: ParseOptions) -> Str {
+  var key = flag_name.trim_start_chars("-")
+  let repl = Replacer.new([("-", "_"), (".", "_"), ("/", "_")])
+  key = repl.replace(key)
+  if po.env_var_case_sensitive {
+    if po.env_var_prefix != "" {
+      key = "${po.env_var_prefix}_${key}"
+    }
+    key
+  } else {
+    let prefix = po.env_var_prefix.to_upper()
+    if prefix != "" {
+      key = "${prefix}_${key}"
+    }
+    key.to_upper()
+  }
+}
+
+/// Splits `s` on `separator`, keeping occurrences preceded by `\` as literal `separator` text.
+pub fn split_escape(s: Str, separator: Str) -> List[Str] {
+  let escape = "\\"
+  var tokens = s.split(separator)
+  if tokens.len() < 2 {
+    return tokens
+  }
+  var i = tokens.len() - 2
+  while i >= 0 {
+    if tokens[i].ends_with(escape) {
+      let head = tokens[i].trim_suffix(escape) + separator + tokens[i + 1]
+      var rebuilt: List[Str] = []
+      var j = 0
+      while j < i {
+        rebuilt.push(tokens[j])
+        j += 1
+      }
+      rebuilt.push(head)
+      j = i + 2
+      while j < tokens.len() {
+        rebuilt.push(tokens[j])
+        j += 1
+      }
+      tokens = rebuilt
+    }
+    i -= 1
+  }
+  tokens
+}
+
+fn mark_provided_list(flags: List[Flag], var provided: Set[Str]) {
+  for f in flags {
+    if f.is_set() {
+      provided.add(flag_identity_key(f))
+    }
+  }
+}
+
+fn build_env_map(flags: List[Flag], po: ParseOptions) -> Map[Str, List[Flag]] ! FfErr {
+  var env2flags: Map[Str, List[Flag]] = {}
+  var order: List[Str] = []
+  for f in flags {
+    for key in get_env_var_keys(f, po) {
+      if !env2flags.contains(key) {
+        order.push(key)
+      }
+      env2flags.update(key, [], fn(var xs) { xs.push(f) })
+    }
+  }
+  if po.env_var_enabled {
+    for key in order {
+      let matched = env2flags.get(key) ?? []
+      if matched.len() > 1 {
+        return Err(FfErr.DuplicateFlag(
+          name: get_flag_name_string(matched[0]),
+          existing: get_flag_name_string(matched[1]),
+          key: key,
+        ))
+      }
+    }
+  }
+  Ok(env2flags)
+}
+
+fn apply_env_to_target(var target: ConfigTarget, po: ParseOptions) -> () ! FfErr uses env {
+  if !po.env_var_enabled {
+    return Ok(())
+  }
+  let env_cap = po.env_cap ?? return Ok(())
+  for f in target.walk_all_flags() {
+    if target.provided.contains(flag_identity_key(f)) {
+      continue
+    }
+    for key in get_env_var_keys(f, po) {
+      if let Some(val) = env_cap.get(key) {
+        let vals = if po.env_var_split != "" {
+          split_escape(val, po.env_var_split)
+        } else {
+          [val]
+        }
+        let lookup = flag_lookup_key(f)
+        for v in vals {
+          target.apply_value(lookup, v) ?? err => {
+            return Err(FfErr.FlagValueErr(flag_name: "${key}=\"${val}\"", msg: err.display()))
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn resolve_config_file(po: ParseOptions, target: ConfigTarget) -> Str {
+  if po.config_file_name != "" {
+    return po.config_file_name
+  }
+  if po.config_flag_name != "" {
+    if let Some(f) = target.lookup_flag(po.config_flag_name) {
+      return f.get_value()
+    }
+  }
+  ""
+}
+
+fn read_config_text(config_file: Str, po: ParseOptions) -> Str? ! FfErr uses fs.read {
+  let files = po.fs_cap ?? return Err(FfErr.ParseConfigErr("filesystem capability is required to read config file ${config_file}"))
+  match files.read_text(config_file) {
+    Ok(content) => Ok(Some(content))
+    Err(FsErr.NotFound(p)) => {
+      if po.config_allow_missing_file {
+        Ok(None)
+      } else {
+        Err(FfErr.FsErr(FsErr.NotFound(p)))
+      }
+    }
+    Err(other) => Err(FfErr.FsErr(other))
+  }
+}
+
+fn parse_target(var target: ConfigTarget, args: List[Str], options: List[ParseOpt]) -> () ! FfErr uses (env, fs.read) {
+  let po = apply_parse_opts(options)
+  target.env2flags = build_env_map(target.walk_all_flags(), po)?
+  target.ignore_flag_names = po.config_key_ignore_flag_names
+  target.ignore_env_vars = po.config_key_ignore_env_vars
+  target.ignore_undefined_flags = po.config_ignore_undefined_flags
+
+  // Priority 1: CLI arguments.
+  target.parse_cli_args(args)?
+  var provided: Set[Str] = #{}
+  mark_provided_list(target.walk_all_flags(), provided)
+  target.provided = provided
+
+  // Priority 2: Environment variables.
+  apply_env_to_target(target, po)?
+  mark_provided_list(target.walk_all_flags(), provided)
+  target.provided = provided
+
+  // Priority 3: Config file.
+  let cfg_file = resolve_config_file(po, target)
+  if cfg_file != "" {
+    if let Some(parser) = po.config_parse_fn {
+      if let Some(content) = read_config_text(cfg_file, po)? {
+        parser(content, target)?
+      }
+    }
+  }
+
+  Ok(())
+}
+
+/// Parses a `FlagSet` from `args`, environment variables, and config files according to `options`.
+pub fn parse(var fs: FlagSet, args: List[Str], options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read) {
+  var target = new_flag_set_target(fs, {}, #{}, false, false, false)
+  let res = parse_target(target, args, options)
+  if let Some(updated) = target.into_flag_set() {
+    fs = updated
+  }
+  res
+}
+
+/// Convenience variant of `parse` that supplies `env` and `files` capabilities automatically.
+pub fn parse_with(var fs: FlagSet, args: List[Str], env: Env, files: Fs, options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read) {
+  let opts = [with_env(env), with_filesystem(files)] + options
+  parse(fs, args, opts)
+}
+
+/// Parses any `Flags` implementation from `args`, environment variables, and config files.
+pub fn parse_flags(var fl: Flags, args: List[Str], options: List[ParseOpt] = []) -> () ! FfErr uses (env, fs.read) {
+  var target = new_flags_target(fl, {}, #{}, false, false, false)
+  let res = parse_target(target, args, options)
+  if let Some(updated) = target.into_flags() {
+    fl = updated
+  }
+  res
+}

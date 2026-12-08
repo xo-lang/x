@@ -1,0 +1,48 @@
+// Tests for InsertBuilder ported from insert_test.go.
+use std/task
+
+test "insert builder full query to_sql" {
+  let b = insert("")
+    .prefix("WITH prefix AS ?", [sql_int(0)])
+    .into("a")
+    .options(["DELAYED", "IGNORE"])
+    .columns(["b", "c"])
+    .values([sql_int(1), sql_int(2)])
+    .values([sql_int(3), sql_expr(expr("? + 1", [sql_int(4)]))])
+    .suffix("RETURNING ?", [sql_int(5)])
+
+  let (sql_str, args) = b.to_sql()?
+  expect(sql_str) == "WITH prefix AS ? INSERT DELAYED IGNORE INTO a (b,c) VALUES (?,?),(?,? + 1) RETURNING ?"
+  expect(args) == [sql_int(0), sql_int(1), sql_int(2), sql_int(3), sql_int(4), sql_int(5)]
+}
+
+test "insert builder error cases and must_sql fault" {
+  expect(insert("").values([sql_int(1)]).to_sql() is Err(_))
+  expect(insert("x").to_sql() is Err(_))
+  let iso = task.isolate(fn() -> (Str, List[SqlVal]) {
+    insert("").must_sql()
+  })
+  expect(iso is Err(_))
+}
+
+test "insert builder placeholders, set_map, from_select, and replace" {
+  let b = insert("test").values([sql_int(1), sql_int(2)])
+  let (s1, _) = b.placeholder_format(QUESTION).to_sql()?
+  expect(s1) == "INSERT INTO test VALUES (?,?)"
+  let (s2, _) = b.placeholder_format(DOLLAR).to_sql()?
+  expect(s2) == "INSERT INTO test VALUES ($1,$2)"
+
+  let (s3, a3) = insert("table")
+    .set_map({"field3": sql_int(3), "field1": sql_int(1), "field2": sql_int(2)})
+    .to_sql()?
+  expect(s3) == "INSERT INTO table (field1,field2,field3) VALUES (?,?,?)"
+  expect(a3) == [sql_int(1), sql_int(2), sql_int(3)]
+
+  let sb = select_stmt(["field1"]).from("table1").where_eq({"field1": sql_int(1)})
+  let (s4, a4) = insert("table2").columns(["field1"]).from_select(sb).to_sql()?
+  expect(s4) == "INSERT INTO table2 (field1) SELECT field1 FROM table1 WHERE field1 = ?"
+  expect(a4) == [sql_int(1)]
+
+  let (s5, _) = replace("table").values([sql_int(1)]).to_sql()?
+  expect(s5) == "REPLACE INTO table VALUES (?)"
+}

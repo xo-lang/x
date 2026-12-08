@@ -1,0 +1,518 @@
+// Single-pass INI lexer faithfully reproducing go-ini/ini v2 lexical rules.
+
+enum TokenKind {
+  TokEof
+  TokSection
+  TokKey
+  TokBooleanKey
+  TokNestedValue
+  TokRawBody
+}
+
+struct Token {
+  kind: TokenKind = TokenKind.TokEof
+  name: Str = ""
+  value: Str = ""
+  comment: Str = ""
+  raw: Bool = false
+  line: Int = 0
+  column: Int = 1
+}
+
+fn (t: Token) errorf(kind: ParseErrKind) -> IniErr {
+  IniErr.Parse(line: t.line, column: t.column, kind: kind)
+}
+
+struct CharSet {
+  chars: Str
+  chars_bytes: Bytes
+  ascii: Bool
+  lo_mask: Int
+  hi_mask: Int
+}
+
+fn new_char_set(chars: Str) -> CharSet {
+  let b = chars.bytes()
+  var ascii = true
+  var lo = 0
+  var hi = 0
+  for byte in b {
+    let n = Int(byte)
+    if n < 128 {
+      if n < 64 {
+        lo = lo | (1.wrapping_shl(n))
+      } else {
+        hi = hi | (1.wrapping_shl(n - 64))
+      }
+    } else {
+      ascii = false
+    }
+  }
+  CharSet{chars: chars, chars_bytes: b, ascii: ascii, lo_mask: lo, hi_mask: hi}
+}
+
+fn (c: CharSet) has_byte(byte: UInt8) -> Bool {
+  let n = Int(byte)
+  if n >= 128 {
+    return false
+  }
+  if n < 64 {
+    (c.lo_mask & (1.wrapping_shl(n))) != 0
+  } else {
+    (c.hi_mask & (1.wrapping_shl(n - 64))) != 0
+  }
+}
+
+fn (c: CharSet) index(s: Bytes) -> Int {
+  if c.chars == "" {
+    return -1
+  }
+  if c.ascii {
+    for i in 0..s.len() {
+      if c.has_byte(s[i]) {
+        return i
+      }
+    }
+    return -1
+  }
+  match s.find_any(c.chars) {
+    Some(idx) => idx
+    None => -1
+  }
+}
+
+fn (c: CharSet) has_prefix(s: Bytes) -> Bool {
+  if c.chars == "" || s.is_empty() {
+    return false
+  }
+  if s[0] < 0x80 {
+    return c.has_byte(s[0])
+  }
+  !c.ascii && starts_with_any_bytes(s, c.chars)
+}
+
+fn starts_with_any_bytes(s: Bytes, chars: Str) -> Bool {
+  if s.is_empty() || chars == "" {
+    return false
+  }
+  let (r, sz) = s.decode_rune(0)
+  if sz == 0 {
+    return false
+  }
+  // If decode_rune saw an invalid byte it returns U+FFFD, which only matches if U+FFFD is literally in chars;
+  // check s[0] validity explicitly to mirror utf8.RuneError != U+FFFD in Go when invalid.
+  if r == '\u{FFFD}' && (s.len() < 3 || s[0] != 0xef || s[1] != 0xbf || s[2] != 0xbd) {
+    return false
+  }
+  chars.contains_rune(r)
+}
+
+fn is_ascii_space(b: UInt8) -> Bool {
+  b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0b' || b == '\x0c'
+}
+
+fn trim_left_space_bytes(s: Bytes) -> Bytes {
+  for i in 0..s.len() {
+    if s[i] >= 0x80 {
+      return s[i..].trim_start_where(fn(r) { r.is_space() })
+    }
+    if !is_ascii_space(s[i]) {
+      return s[i..]
+    }
+  }
+  b""
+}
+
+fn trim_space_bytes(s: Bytes) -> Bytes {
+  s.trim()
+}
+
+fn skip_bom_bytes(src_in: Bytes) -> Bytes {
+  var src = src_in
+  while {
+    if src.len() >= 2 && ((src[0] == 0xfe && src[1] == 0xff) || (src[0] == 0xff && src[1] == 0xfe)) {
+      src = src[2..]
+    } else if src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+      src = src[3..]
+    } else {
+      return src
+    }
+  }
+}
+
+struct Lexer {
+  src: Bytes
+  pos: Int = 0
+  eof: Bool = false
+  opts: LoadOptions
+  comment_set: CharSet
+  delimiter_set: CharSet
+  line: Int = 0
+  comments: List[Bytes] = []
+  last_value_empty: Bool = false
+  in_raw: Bool = false
+  raw_chunks: List[Bytes] = []
+  raw_len: Int = 0
+}
+
+fn new_lexer(src: Bytes, opts: LoadOptions) -> Lexer {
+  Lexer{
+    src: skip_bom_bytes(src),
+    opts: opts,
+    comment_set: new_char_set(opts.comment_symbols),
+    delimiter_set: new_char_set(opts.key_value_delimiters),
+  }
+}
+
+fn (var l: Lexer) read_line() -> Bytes {
+  let rest = l.src[l.pos..]
+  match rest.find(b"\n") {
+    None => {
+      l.pos = l.src.len()
+      l.eof = true
+      l.line += 1
+      rest
+    }
+    Some(i) => {
+      l.pos += i + 1
+      l.line += 1
+      rest[0..i + 1]
+    }
+  }
+}
+
+fn (var l: Lexer) unread(line: Bytes) {
+  l.pos -= line.len()
+  l.eof = false
+  l.line -= 1
+}
+
+fn (var l: Lexer) take_comment() -> Str {
+  if l.comments.is_empty() {
+    return ""
+  }
+  let joined = Bytes.join(l.comments, b"")
+  l.comments = []
+  trim_space_bytes(joined).to_str_lossy()
+}
+
+fn (var l: Lexer) raw_body() -> Token {
+  let joined = Bytes.join(l.raw_chunks, b"")
+  l.raw_chunks = []
+  l.raw_len = 0
+  Token{kind: TokenKind.TokRawBody, value: joined.to_str_lossy()}
+}
+
+fn (var l: Lexer) next() -> Token ! IniErr {
+  while !l.eof {
+    let raw = l.read_line()
+    let line_num = l.line
+    if l.opts.allow_nested_values && l.last_value_empty && !raw.is_empty() && (raw[0] == ' ' || raw[0] == '\t') {
+      let trimmed_left = trim_left_space_bytes(raw)
+      let col = raw[0..raw.len() - trimmed_left.len()].rune_count() + 1
+      let val = trim_space_bytes(raw).to_str_lossy()
+      return Ok(Token{kind: TokenKind.TokNestedValue, value: val, line: line_num, column: col})
+    }
+
+    let line = trim_left_space_bytes(raw)
+    let col = raw[0..raw.len() - line.len()].rune_count() + 1
+    if line.is_empty() {
+      continue
+    }
+    if l.comment_set.has_prefix(line) {
+      l.comments.push(line)
+      continue
+    }
+    if line[0] == '[' {
+      if l.raw_len > 0 {
+        l.unread(raw)
+        return Ok(l.raw_body())
+      }
+      var tok = l.lex_section(line) ?? kind => return Err(IniErr.Parse(line: line_num, column: col, kind: kind))
+      tok.line = line_num
+      tok.column = col
+      return Ok(tok)
+    }
+    if l.in_raw {
+      l.raw_chunks.push(line)
+      l.raw_len += line.len()
+      continue
+    }
+    match l.lex_key(line) {
+      Err(kind) => return Err(IniErr.Parse(line: line_num, column: col, kind: kind))
+      Ok(None) => continue
+      Ok(Some(tok_val)) => {
+        var tok = tok_val
+        tok.line = line_num
+        tok.column = col
+        return Ok(tok)
+      }
+    }
+  }
+  if l.raw_len > 0 {
+    return Ok(l.raw_body())
+  }
+  Ok(Token{kind: TokenKind.TokEof, comment: l.take_comment()})
+}
+
+fn (var l: Lexer) lex_section(line: Bytes) -> Token ! ParseErrKind {
+  let close_idx = line.rfind(b"]") ?? return Err(ParseErrKind.UnclosedSection(line: line.to_str_lossy()))
+  let name = line[1..close_idx].to_str_lossy()
+  let after = line[close_idx + 1..]
+  let ci = l.comment_set.index(after)
+  if ci > -1 {
+    l.comments.push(after[ci..])
+  }
+  l.last_value_empty = false
+  l.in_raw = false
+  for s in l.opts.raw_sections {
+    if s == name || ((l.opts.case_insensitive || l.opts.case_insensitive_sections) && s.equal_fold(name)) {
+      l.in_raw = true
+      break
+    }
+  }
+  Ok(Token{kind: TokenKind.TokSection, name: name, comment: l.take_comment(), raw: l.in_raw})
+}
+
+fn (var l: Lexer) lex_key(line: Bytes) -> Token? ! ParseErrKind {
+  match read_key_name(l.delimiter_set, line) {
+    Ok((name, offset)) => {
+      let val = l.read_value(line[offset..])?
+      l.last_value_empty = val == ""
+      Ok(Some(Token{kind: TokenKind.TokKey, name: name, value: val, comment: l.take_comment()}))
+    }
+    Err(kind) => {
+      if (kind is ParseErrKind.DelimiterNotFound(_)) && l.opts.allow_boolean_keys {
+        let name = l.read_value(line)?
+        return Ok(Some(Token{kind: TokenKind.TokBooleanKey, name: name, comment: l.take_comment()}))
+      }
+      if ((kind is ParseErrKind.DelimiterNotFound(_)) || (kind is ParseErrKind.EmptyKeyName(_))) &&
+        l.opts.skip_unrecognizable_lines {
+        return Ok(None)
+      }
+      Err(kind)
+    }
+  }
+}
+
+fn read_key_name(delimiters: CharSet, line: Bytes) -> (Str, Int) ! ParseErrKind {
+  var key_quote = b""
+  if line[0] == '"' {
+    if line.len() > 6 && line[0..3] == b"\"\"\"" {
+      key_quote = b"\"\"\""
+    } else {
+      key_quote = b"\""
+    }
+  } else if line[0] == '`' {
+    key_quote = b"`"
+  }
+
+  if !key_quote.is_empty() {
+    let start_idx = key_quote.len()
+    let pos_rel = line[start_idx..].find(key_quote) ?? return Err(ParseErrKind.MissingClosingKeyQuote(line: line.to_str_lossy()))
+    let pos = pos_rel + start_idx
+    let delim_idx = delimiters.index(line[pos + start_idx..])
+    if delim_idx < 0 {
+      return Err(ParseErrKind.DelimiterNotFound(line: line.to_str_lossy()))
+    }
+    let end_idx = pos + delim_idx
+    let name = trim_space_bytes(line[start_idx..pos]).to_str_lossy()
+    return Ok((name, end_idx + start_idx + 1))
+  }
+
+  let end_idx = delimiters.index(line)
+  if end_idx < 0 {
+    return Err(ParseErrKind.DelimiterNotFound(line: line.to_str_lossy()))
+  }
+  if end_idx == 0 {
+    return Err(ParseErrKind.EmptyKeyName(line: line.to_str_lossy()))
+  }
+  let name = trim_space_bytes(line[0..end_idx]).to_str_lossy()
+  Ok((name, end_idx + 1))
+}
+
+fn (l: Lexer) value_quote(line: Bytes) -> Bytes {
+  if line.len() > 3 && line[0..3] == b"\"\"\"" {
+    b"\"\"\""
+  } else if line[0] == '`' {
+    b"`"
+  } else if l.opts.unescape_value_double_quotes && line[0] == '"' {
+    b"\""
+  } else {
+    b""
+  }
+}
+
+fn (var l: Lexer) read_value(in_bytes: Bytes) -> Str ! ParseErrKind {
+  var line = trim_left_space_bytes(in_bytes)
+  if line.is_empty() {
+    if l.opts.allow_python_multiline_values && in_bytes.ends_with(b"\n") {
+      return Ok(l.read_python_multilines(b""))
+    }
+    return Ok("")
+  }
+
+  let q = l.value_quote(line)
+  if !q.is_empty() {
+    return l.read_quoted(line, q)
+  }
+
+  let ends_line = line[line.len() - 1] == '\n'
+  line = trim_space_bytes(line)
+  if !l.opts.ignore_continuation && line.ends_with(b"\\") {
+    return Ok(l.read_continuation_lines(line[0..line.len() - 1]))
+  }
+  if !l.opts.ignore_inline_comment {
+    line = l.cut_inline_comment(line)
+  }
+
+  if !l.opts.preserve_surrounding_quotes && (has_surrounded_quote(line, '\'') || has_surrounded_quote(line, '"')) {
+    return Ok(line[1..line.len() - 1].to_str_lossy())
+  }
+  if l.opts.unescape_value_comment_symbols {
+    var s = line.to_str_lossy()
+    let syms = l.opts.comment_symbols.runes()
+    var i = syms.len() - 1
+    while i >= 0 {
+      let c = "${syms[i]}"
+      s = s.replace("\\" + c, c)
+      i -= 1
+    }
+    return Ok(s)
+  }
+  if l.opts.allow_python_multiline_values && ends_line {
+    return Ok(l.read_python_multilines(line))
+  }
+  Ok(line.to_str_lossy())
+}
+
+fn (var l: Lexer) read_quoted(line: Bytes, q: Bytes) -> Str ! ParseErrKind {
+  let rest = line[q.len()..]
+  if let Some(i) = rest.rfind(q) {
+    let body = rest[0..i]
+    if q == b"\"" {
+      return Ok(body.replace(b"\\\"", b"\"").to_str_lossy())
+    }
+    return Ok(body.to_str_lossy())
+  }
+
+  var b = BytesBuilder.new()
+  b.write(rest)
+  while {
+    let next = l.read_line()
+    match next.rfind(q) {
+      None => {
+        b.write(next)
+        if l.eof {
+          return Err(ParseErrKind.MissingClosingValueQuote(from: line.to_str_lossy(), to: next.to_str_lossy()))
+        }
+      }
+      Some(i) => {
+        if !l.opts.ignore_continuation && trim_space_bytes(next[i + q.len()..]).ends_with(b"\\") {
+          b.write(next)
+          continue
+        }
+        b.write(next[0..i])
+        let j = l.comment_set.index(next[i..])
+        if j > -1 {
+          l.comments.push(trim_space_bytes(next[i + j..]))
+        }
+        return Ok(b.freeze().to_str_lossy())
+      }
+    }
+  }
+}
+
+fn (var l: Lexer) cut_inline_comment(line: Bytes) -> Bytes {
+  if !line.is_empty() && (line[0] == '\'' || line[0] == '"') {
+    let q = line[0..1]
+    if let Some(j) = line[1..].find(q) {
+      let end = j + 2
+      let rest = line[end..]
+      if trim_space_bytes(rest).is_empty() {
+        return line
+      }
+      let ci = l.inline_comment_index(rest)
+      if ci > -1 && trim_space_bytes(rest[0..ci]).is_empty() {
+        l.comments.push(rest[ci..])
+        return line[0..end]
+      }
+    }
+  }
+  let idx = l.inline_comment_index(line)
+  if idx == -1 {
+    return line
+  }
+  l.comments.push(line[idx..])
+  trim_space_bytes(line[0..idx])
+}
+
+fn (l: Lexer) inline_comment_index(s: Bytes) -> Int {
+  if !l.opts.space_before_inline_comment {
+    return l.comment_set.index(s)
+  }
+  for i in 0..s.len() {
+    if s[i] == ' ' && l.comment_set.has_prefix(s[i + 1..]) {
+      return i
+    }
+  }
+  -1
+}
+
+fn (var l: Lexer) read_continuation_lines(val: Bytes) -> Str {
+  var b = BytesBuilder.new()
+  b.write(val)
+  while {
+    let next = trim_space_bytes(l.read_line())
+    if next.is_empty() {
+      return b.freeze().to_str_lossy()
+    }
+    if !next.ends_with(b"\\") {
+      b.write(next)
+      return b.freeze().to_str_lossy()
+    }
+    b.write(next[0..next.len() - 1])
+  }
+}
+
+fn (var l: Lexer) read_python_multilines(line: Bytes) -> Str {
+  var b = BytesBuilder.new()
+  b.write(line)
+  while {
+    let rest = l.src[l.pos..]
+    var empty = 0
+    while empty < rest.len() && (rest[empty] == '\r' || rest[empty] == '\n') {
+      empty += 1
+    }
+    if empty == rest.len() {
+      return b.freeze().to_str_lossy()
+    }
+    let ch = rest[empty]
+    if ch != ' ' && ch != '\t' && ch != '\x0c' {
+      return b.freeze().to_str_lossy()
+    }
+    if empty > 0 && rest[empty - 1] != '\n' {
+      return b.freeze().to_str_lossy()
+    }
+    for _ in 0..empty {
+      if l.src[l.pos] == '\n' {
+        l.line += 1
+        b.write_byte('\n')
+      }
+      l.pos += 1
+    }
+    let next = l.read_line().trim_suffix(b"\n")
+    b.write_byte('\n')
+    b.write(next)
+  }
+}
+
+fn has_surrounded_quote(in_bytes: Bytes, quote: UInt8) -> Bool {
+  if in_bytes.len() < 2 || in_bytes[0] != quote || in_bytes[in_bytes.len() - 1] != quote {
+    return false
+  }
+  match in_bytes[1..].find(in_bytes[0..1]) {
+    Some(idx) => idx == in_bytes.len() - 2
+    None => false
+  }
+}

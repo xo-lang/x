@@ -1,0 +1,44 @@
+// Composable middleware chains matching go-chi/chi/v5's chain.go.
+
+use github.com/xo-lang/x/chi/routectx
+
+/// Ordered list of HTTP middlewares supporting chain composition.
+pub struct Middlewares {
+  pub items: List[routectx.Middleware]
+}
+
+/// Creates a `Middlewares` chain from an ordered list of middlewares.
+pub fn chain(mws: List[routectx.Middleware]) -> Middlewares {
+  Middlewares{items: mws}
+}
+
+/// Builds a `ChainHandler` wrapping endpoint `h` with `mws`.
+pub fn (mws: Middlewares) handler(h: routectx.Handler) -> routectx.ChainHandler {
+  routectx.ChainHandler{
+    endpoint: h,
+    chain_fn: compose_chain(mws.items, h),
+    middlewares: mws.items.clone(),
+  }
+}
+
+/// Builds and returns a `Handler` wrapping endpoint `h` with `mws`.
+pub fn (mws: Middlewares) handler_func(h: routectx.Handler) -> routectx.Handler {
+  compose_chain(mws.items, h)
+}
+
+/// Composes `middlewares` around `endpoint` in outer-to-inner registration order.
+pub fn compose_chain(middlewares: List[routectx.Middleware], endpoint: routectx.Handler) -> routectx.Handler {
+  if middlewares.is_empty() {
+    return endpoint
+  }
+  var i = middlewares.len() - 1
+  let last_mw = middlewares[i]
+  var h = last_mw(endpoint)
+  i -= 1
+  while i >= 0 {
+    let mw = middlewares[i]
+    h = mw(h)
+    i -= 1
+  }
+  h
+}

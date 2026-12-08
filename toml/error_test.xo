@@ -1,0 +1,144 @@
+// Ported from BurntSushi/toml error_test.go and lex_test.go Position tests.
+
+test "Position.display formatting" {
+  expect(Position{}.display()) == "at line 0; start 0; length 0"
+  expect(Position{line: 1, col: 1, len: 1, start: 1}.display()) == "at line 1; start 1; length 1"
+}
+
+test "TomlErr.display formatting" {
+  let e1 = TomlErr.Decode(msg: "bad type")
+  expect(e1.display()) == "bad type"
+  let e2 = TomlErr.Encode(msg: "bad encode")
+  expect(e2.display()) == "bad encode"
+  let e3 = TomlErr.Io(FsErr.NotFound(path: "missing.toml"))
+  expect(e3.display()) == "missing.toml: no such file or directory"
+}
+
+test "error positions and carets match BurntSushi/toml" {
+  let cases: List[(Str, Str)] = [
+    (
+      "wrong = [ 1 2 3 ]\n",
+      "toml: error: expected a comma (',') or array terminator (']'), but got '2'\n\nAt line 1, column 13:\n\n      1 | wrong = [ 1 2 3 ]\n                      ^\n",
+    ),
+    (
+      "no-close-01 = [ 1, 2, 3\n",
+      "toml: error: expected a comma (',') or array terminator (']'), but got end of file\n\nAt line 1, column 24:\n\n      1 | no-close-01 = [ 1, 2, 3\n                                 ^\n",
+    ),
+    (
+      "# INVALID TOML DOC\n[[fruit]]\n  name = \"apple\"\n\n  [[fruit.variety]]\n    name = \"red delicious\"\n\n  # This table conflicts with the previous table\n  [fruit.variety]\n    name = \"granny smith\"\n",
+      "toml: error: Key 'fruit.variety' has already been defined.\n\nAt line 9, column 4-8:\n\n      7 | \n      8 |   # This table conflicts with the previous table\n      9 |   [fruit.variety]\n             ^^^^^\n",
+    ),
+    (
+      "# Date cannot end with trailing T\nd = 2006-01-30T\n",
+      "toml: error: invalid datetime: \"2006-01-30T\"\n\nAt line 2, column 5-15:\n\n      1 | # Date cannot end with trailing T\n      2 | d = 2006-01-30T\n              ^^^^^^^^^^^\n",
+    ),
+    (
+      "key\n",
+      "toml: error: expected '.' or '=', but got '\\n' instead\n\nAt line 1, column 4:\n\n      1 | key\n             ^\n",
+    ),
+    (
+      "key = \n",
+      "toml: error: expected value but found '\\n' instead\n\nAt line 1, column 7:\n\n      1 | key = \n                ^\n",
+    ),
+  ]
+  for (input, want) in cases {
+    match decode(input) {
+      Ok(_) => fault("expected parse error for ${input.quote()}")
+      Err(TomlErr.Parse(pe)) => {
+        let have = pe.error_with_usage()
+        if !have.contains(want) {
+          fault("mismatch:\nhave:\n${have}\nwant:\n${want}")
+        }
+      }
+      Err(other) => fault("expected Parse error, got ${other}")
+    }
+  }
+}
+
+test "parse errors with usage guidance blocks" {
+  let int_over = match decode("Int = 9223372036854775808") {
+    Ok(_) => fault("expected int overflow")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(int_over.contains("toml: error: 9223372036854775808 is out of range for int64")) == true
+  expect(int_over.contains("At line 1, column 7-25:")) == true
+  expect(int_over.contains("Error help:")) == true
+  expect(int_over.contains("    The maximum and minimum values are:")) == true
+
+  let bad_dt = match decode("D = 2006-01-99") {
+    Ok(_) => fault("expected datetime error")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(bad_dt.contains("toml: error: invalid datetime: \"2006-01-99\"")) == true
+  expect(bad_dt.contains("At line 1, column 5-14:")) == true
+  expect(bad_dt.contains("    A TOML datetime must be in one of the following formats:")) == true
+
+  let unclosed = match decode("string = \"test") {
+    Ok(_) => fault("expected unclosed string error")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(unclosed) == "toml: error: unexpected EOF; expected '\"'\n\nAt line 1, column 14:\n\n      1 | string = \"test\n                       ^\n"
+
+  let esc_eof = match decode("key = \"\\") {
+    Ok(_) => fault("expected escape error")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(esc_eof.contains("toml: error: unexpected end of line after '\\'")) == true
+  expect(esc_eof.contains("At line 1, column 8:")) == true
+  expect(esc_eof.contains("    The following escape sequences are supported:")) == true
+
+  let esc_line2 = match decode("a = 123\nkey = \"\\") {
+    Ok(_) => fault("expected line 2 escape error")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(esc_line2.contains("At line 2, column 8:\n\n      1 | a = 123\n      2 | key = \"\\\n                 ^\n")) == true
+
+  let inline_nl = match decode("x = [{ key = 42 #\n") {
+    Ok(_) => fault("expected inline table newline error")
+    Err(TomlErr.Parse(pe)) => pe.error_with_usage()
+    Err(e) => fault("unexpected ${e}")
+  }
+  expect(inline_nl.contains("toml: error: newlines not allowed within inline tables")) == true
+  expect(inline_nl.contains("    Inline tables must always be on a single line:")) == true
+}
+
+test "error indent expands tabs cleanly" {
+  let get_pe = fn(tml: Str) -> ParseError {
+    match decode(tml) {
+      Ok(_) => fault("expected error for ${tml.quote()}")
+      Err(TomlErr.Parse(pe)) => pe
+      Err(e) => fault("unexpected ${e}")
+    }
+  }
+
+  let pe1 = get_pe("\tspaces = xxx")
+  expect(pe1.error_with_usage()) == "toml: error: expected value but found \"xxx\" instead\n\nAt line 1, column 11-13:\n\n      1 |         spaces = xxx\n                           ^^^\n"
+
+  let pe2 = get_pe("\tspaces\t=\txxx")
+  expect(pe2.error_with_usage()) == "toml: error: expected value but found \"xxx\" instead\n\nAt line 1, column 11-13:\n\n      1 |         spaces  =       xxx\n                                  ^^^\n"
+
+  let pe3 = get_pe("\txxx \t = \t 1\n\tspaces\t=\txxx")
+  expect(pe3.error_with_usage()) == "toml: error: expected value but found \"xxx\" instead\n\nAt line 2, column 11-13:\n\n      1 |         xxx      =       1\n      2 |         spaces  =       xxx\n                                  ^^^\n"
+}
+
+struct TypedDecodeTarget {
+  int_val as "Int": Int8
+} derive Json
+
+test "decode_as type mismatch retains position in ParseError" {
+  match decode_as[TypedDecodeTarget]("Int = 200") {
+    Ok(_) => fault("expected decode_as overflow")
+    Err(TomlErr.Parse(pe)) => {
+      expect(pe.position.line) == 1
+      expect(pe.position.col) == 7
+      expect(pe.last_key) == "Int"
+      expect(pe.display().contains("toml: line 1 (last key \"Int\"):")) == true
+    }
+    Err(other) => fault("expected Parse error, got ${other}")
+  }
+}

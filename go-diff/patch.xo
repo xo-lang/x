@@ -1,0 +1,512 @@
+// GNU-diff patch generation, formatting, parsing, and fuzzy application.
+
+use std/regexp
+
+/// Patch represents one GNU-diff-style patch hunk.
+pub struct Patch {
+  pub diffs: List[Diff] = []
+  pub start1: Int = 0
+  pub start2: Int = 0
+  pub length1: Int = 0
+  pub length2: Int = 0
+}
+
+/// Formats a patch hunk in GNU diff format (`@@ -start1,len1 +start2,len2 @@`).
+pub fn (p: Patch) display() -> Str {
+  let coords1 = if p.length1 == 0 {
+    "${p.start1},0"
+  } else if p.length1 == 1 {
+    "${p.start1 + 1}"
+  } else {
+    "${p.start1 + 1},${p.length1}"
+  }
+  let coords2 = if p.length2 == 0 {
+    "${p.start2},0"
+  } else if p.length2 == 1 {
+    "${p.start2 + 1}"
+  } else {
+    "${p.start2 + 1},${p.length2}"
+  }
+  var sb = StrBuilder.new()
+  sb.write("@@ -${coords1} +${coords2} @@\n")
+  for d in p.diffs {
+    match d.kind {
+      Operation.Insert => sb.write("+")
+      Operation.Delete => sb.write("-")
+      Operation.Equal => sb.write(" ")
+    }
+    sb.write(dmp_escape(d.text))
+    sb.write("\n")
+  }
+  sb.freeze()
+}
+
+/// Increases the leading and trailing context of `patch` until the pattern is unique in `text`,
+/// bounded by `match_max_bits`.
+pub fn (dmp: DiffMatchPatch) patch_add_context(patch_in: Patch, text: Str) -> Patch {
+  if text.is_empty() {
+    return patch_in
+  }
+  var patch = patch_in
+  let tb = text.bytes()
+  var pat = tb[patch.start2..patch.start2 + patch.length1]
+  var padding = 0
+
+  while index_of_bytes(tb, pat, 0) != last_index_of_bytes(tb, pat, tb.len()) && pat.len() < dmp.match_max_bits - 2 * dmp.patch_margin {
+    padding += dmp.patch_margin
+    let max_start = 0.max(patch.start2 - padding)
+    let min_end = tb.len().min(patch.start2 + patch.length1 + padding)
+    pat = tb[max_start..min_end]
+  }
+  padding += dmp.patch_margin
+
+  let prefix_start = align_rune_start(text, 0.max(patch.start2 - padding))
+  let prefix = text[prefix_start..patch.start2]
+  if !prefix.is_empty() {
+    patch.diffs.insert(0, Diff{kind: Operation.Equal, text: prefix})
+  }
+
+  let suffix_end = align_rune_end(text, text.len().min(patch.start2 + patch.length1 + padding))
+  let suffix = text[patch.start2 + patch.length1..suffix_end]
+  if !suffix.is_empty() {
+    patch.diffs.push(Diff{kind: Operation.Equal, text: suffix})
+  }
+
+  patch.start1 -= prefix.len()
+  patch.start2 -= prefix.len()
+  patch.length1 += prefix.len() + suffix.len()
+  patch.length2 += prefix.len() + suffix.len()
+  patch
+}
+
+/// Computes a list of patches to transform `text1` into `text2`.
+pub fn (dmp: DiffMatchPatch) patch_make(text1: Str, text2: Str) -> List[Patch] {
+  var diffs = dmp.diff_main(text1, text2, true)
+  if diffs.len() > 2 {
+    diffs = dmp.diff_cleanup_semantic(diffs)
+    diffs = dmp.diff_cleanup_efficiency(diffs)
+  }
+  dmp.patch_make_from_diffs(text1, diffs)
+}
+
+/// Computes a list of patches from a list of diffs (deriving `text1` via `diff_text1`).
+pub fn (dmp: DiffMatchPatch) patch_make_diffs(diffs: List[Diff]) -> List[Patch] {
+  let text1 = dmp.diff_text1(diffs)
+  dmp.patch_make_from_diffs(text1, diffs)
+}
+
+/// Computes a list of patches given `text1` and precomputed `diffs`.
+pub fn (dmp: DiffMatchPatch) patch_make_from_diffs(text1_in: Str, diffs: List[Diff]) -> List[Patch] {
+  var patches: List[Patch] = []
+  if diffs.is_empty() {
+    return patches
+  }
+  let text1 = text1_in
+  var patch = Patch{}
+  var char_count1 = 0
+  var char_count2 = 0
+  var prepatch_text = text1
+  var postpatch_text = text1
+
+  for (i, a_diff) in diffs.indexed() {
+    if patch.diffs.is_empty() && a_diff.kind != Operation.Equal {
+      patch.start1 = char_count1
+      patch.start2 = char_count2
+    }
+    match a_diff.kind {
+      Operation.Insert => {
+        patch.diffs.push(a_diff)
+        patch.length2 += a_diff.text.len()
+        postpatch_text = "${postpatch_text[0..char_count2]}${a_diff.text}${postpatch_text[char_count2..]}"
+      }
+      Operation.Delete => {
+        patch.length1 += a_diff.text.len()
+        patch.diffs.push(a_diff)
+        postpatch_text = "${postpatch_text[0..char_count2]}${postpatch_text[char_count2 + a_diff.text.len()..]}"
+      }
+      Operation.Equal => {
+        if a_diff.text.len() <= 2 * dmp.patch_margin && !patch.diffs.is_empty() && i != diffs.len() - 1 {
+          patch.diffs.push(a_diff)
+          patch.length1 += a_diff.text.len()
+          patch.length2 += a_diff.text.len()
+        }
+        if a_diff.text.len() >= 2 * dmp.patch_margin && !patch.diffs.is_empty() {
+          let finished = dmp.patch_add_context(patch, prepatch_text)
+          patches.push(finished)
+          patch = Patch{}
+          prepatch_text = postpatch_text
+          char_count1 = char_count2
+        }
+      }
+    }
+    if a_diff.kind != Operation.Insert {
+      char_count1 += a_diff.text.len()
+    }
+    if a_diff.kind != Operation.Delete {
+      char_count2 += a_diff.text.len()
+    }
+  }
+  if !patch.diffs.is_empty() {
+    patches.push(dmp.patch_add_context(patch, prepatch_text))
+  }
+  patches
+}
+
+/// Returns a deep copy of `patches`.
+pub fn (dmp: DiffMatchPatch) patch_deep_copy(patches: List[Patch]) -> List[Patch] {
+  var out: List[Patch] = List.with_capacity(patches.len())
+  for p in patches {
+    var diffs_copy: List[Diff] = List.with_capacity(p.diffs.len())
+    for d in p.diffs {
+      diffs_copy.push(Diff{kind: d.kind, text: d.text})
+    }
+    out.push(Patch{
+      diffs: diffs_copy,
+      start1: p.start1,
+      start2: p.start2,
+      length1: p.length1,
+      length2: p.length2,
+    })
+  }
+  out
+}
+
+/// Merges `patches` onto `text`, returning `(patched_text, applied_flags)`.
+pub fn (dmp: DiffMatchPatch) patch_apply(patches_in: List[Patch], text_in: Str) -> (Str, List[Bool]) {
+  if patches_in.is_empty() {
+    return (text_in, [])
+  }
+  var patches = dmp.patch_deep_copy(patches_in)
+  let null_padding = dmp.patch_add_padding(patches)
+  var text = "${null_padding}${text_in}${null_padding}"
+  patches = dmp.patch_split_max(patches)
+
+  var x = 0
+  var delta = 0
+  var results = List[Bool].filled(patches.len(), false)
+
+  for a_patch in patches {
+    let expected_loc = a_patch.start2 + delta
+    let text1 = dmp.diff_text1(a_patch.diffs)
+    let b1 = text1.bytes()
+    var start_loc = -1
+    var end_loc = -1
+    if b1.len() > dmp.match_max_bits {
+      start_loc = dmp.match_main_bytes(text.bytes(), b1[0..dmp.match_max_bits], expected_loc)
+      if start_loc != -1 {
+        end_loc = dmp.match_main_bytes(text.bytes(), b1[b1.len() - dmp.match_max_bits..], expected_loc + b1.len() - dmp.match_max_bits)
+        if end_loc == -1 || start_loc >= end_loc {
+          start_loc = -1
+        }
+      }
+    } else {
+      start_loc = dmp.match_main_bytes(text.bytes(), b1, expected_loc)
+    }
+    if start_loc != -1 {
+      start_loc = align_rune_start(text, start_loc)
+    }
+    if start_loc == -1 {
+      results.set(x, false)
+      delta -= a_patch.length2 - a_patch.length1
+    } else {
+      results.set(x, true)
+      delta = start_loc - expected_loc
+      let text2_end = if end_loc == -1 {
+        align_rune_end(text, (start_loc + text1.len()).min(text.len()))
+      } else {
+        align_rune_end(text, (end_loc + dmp.match_max_bits).min(text.len()))
+      }
+      let text2 = text[start_loc..text2_end]
+      if text1 == text2 {
+        let replace_end = align_rune_start(text, start_loc + text1.len())
+        text = "${text[0..start_loc]}${dmp.diff_text2(a_patch.diffs)}${text[replace_end..]}"
+      } else {
+        var diffs = dmp.diff_main(text1, text2, false)
+        if text1.len() > dmp.match_max_bits && Float(dmp.diff_levenshtein(diffs)) / Float(text1.len()) > dmp.patch_delete_threshold {
+          results.set(x, false)
+        } else {
+          diffs = dmp.diff_cleanup_semantic_lossless(diffs)
+          var index1 = 0
+          for a_diff in a_patch.diffs {
+            if a_diff.kind != Operation.Equal {
+              let index2 = dmp.diff_xindex(diffs, index1)
+              if a_diff.kind == Operation.Insert {
+                let insert_at = align_rune_start(text, (start_loc + index2).min(text.len()))
+                text = "${text[0..insert_at]}${a_diff.text}${text[insert_at..]}"
+              } else if a_diff.kind == Operation.Delete {
+                let start_idx = align_rune_start(text, (start_loc + index2).min(text.len()))
+                var end_idx = align_rune_start(text, (start_loc + dmp.diff_xindex(diffs, index1 + a_diff.text.len())).min(text.len()))
+                if end_idx < start_idx {
+                  end_idx = start_idx
+                }
+                text = "${text[0..start_idx]}${text[end_idx..]}"
+              }
+            }
+            if a_diff.kind != Operation.Delete {
+              index1 += a_diff.text.len()
+            }
+          }
+        }
+      }
+    }
+    x += 1
+  }
+
+  let start = align_rune_end(text, null_padding.len().min(text.len()))
+  let end = start.max(align_rune_start(text, text.len() - null_padding.len()))
+  (text[start..end], results)
+}
+
+/// Adds control-character padding on the edges of `patches` in place and returns the padding string.
+pub fn (dmp: DiffMatchPatch) patch_add_padding(var patches: List[Patch]) -> Str {
+  let padding_len = dmp.patch_margin
+  var pad_sb = StrBuilder.new()
+  var x = 1
+  while x <= padding_len {
+    pad_sb.write("${Rune(x)}")
+    x += 1
+  }
+  let null_padding = pad_sb.freeze()
+
+  for i in 0..patches.len() {
+    patches[i].start1 += padding_len
+    patches[i].start2 += padding_len
+  }
+
+  if patches[0].diffs.is_empty() || patches[0].diffs[0].kind != Operation.Equal {
+    patches[0].diffs.insert(0, Diff{kind: Operation.Equal, text: null_padding})
+    patches[0].start1 -= padding_len
+    patches[0].start2 -= padding_len
+    patches[0].length1 += padding_len
+    patches[0].length2 += padding_len
+  } else if padding_len > patches[0].diffs[0].text.len() {
+    let first_len = patches[0].diffs[0].text.len()
+    let extra_len = padding_len - first_len
+    patches[0].diffs[0].text = "${null_padding[first_len..]}${patches[0].diffs[0].text}"
+    patches[0].start1 -= extra_len
+    patches[0].start2 -= extra_len
+    patches[0].length1 += extra_len
+    patches[0].length2 += extra_len
+  }
+
+  let last = patches.len() - 1
+  let last_diffs_len = patches[last].diffs.len()
+  if last_diffs_len == 0 || patches[last].diffs[last_diffs_len - 1].kind != Operation.Equal {
+    patches[last].diffs.push(Diff{kind: Operation.Equal, text: null_padding})
+    patches[last].length1 += padding_len
+    patches[last].length2 += padding_len
+  } else if padding_len > patches[last].diffs[last_diffs_len - 1].text.len() {
+    let last_diff_len = patches[last].diffs[last_diffs_len - 1].text.len()
+    let extra_len = padding_len - last_diff_len
+    patches[last].diffs[last_diffs_len - 1].text += null_padding[0..extra_len]
+    patches[last].length1 += extra_len
+    patches[last].length2 += extra_len
+  }
+  null_padding
+}
+
+/// Breaks up patches longer than `match_max_bits` into smaller chunks.
+pub fn (dmp: DiffMatchPatch) patch_split_max(patches_in: List[Patch]) -> List[Patch] {
+  var patches = patches_in.clone()
+  let patch_size = dmp.match_max_bits
+  var x = 0
+  while x < patches.len() {
+    if patches[x].length1 <= patch_size {
+      x += 1
+      continue
+    }
+    let removed = patches.remove_at(x)
+    var bigpatch = removed
+    x -= 1
+
+    var start1 = bigpatch.start1
+    var start2 = bigpatch.start2
+    var precontext = ""
+
+    while !bigpatch.diffs.is_empty() {
+      var patch = Patch{}
+      var empty = true
+      patch.start1 = start1 - precontext.len()
+      patch.start2 = start2 - precontext.len()
+      if !precontext.is_empty() {
+        patch.length1 = precontext.len()
+        patch.length2 = precontext.len()
+        patch.diffs.push(Diff{kind: Operation.Equal, text: precontext})
+      }
+      while !bigpatch.diffs.is_empty() && patch.length1 < patch_size - dmp.patch_margin {
+        let diff_type = bigpatch.diffs[0].kind
+        var diff_text = bigpatch.diffs[0].text
+        if diff_type == Operation.Insert {
+          patch.length2 += diff_text.len()
+          start2 += diff_text.len()
+          patch.diffs.push(bigpatch.diffs[0])
+          let _ = bigpatch.diffs.remove_at(0)
+          empty = false
+        } else if diff_type == Operation.Delete && patch.diffs.len() == 1 && patch.diffs[0].kind == Operation.Equal && diff_text.len() > 2 * patch_size {
+          patch.length1 += diff_text.len()
+          start1 += diff_text.len()
+          empty = false
+          patch.diffs.push(Diff{kind: diff_type, text: diff_text})
+          let _ = bigpatch.diffs.remove_at(0)
+        } else {
+          var cut_at = diff_text.len().min(patch_size - patch.length1 - dmp.patch_margin)
+          cut_at = align_rune_start(diff_text, cut_at)
+          if cut_at == 0 && !diff_text.is_empty() {
+            let (_, sz) = diff_text.bytes().decode_rune(0)
+            cut_at = sz
+          }
+          diff_text = diff_text[0..cut_at]
+          patch.length1 += diff_text.len()
+          start1 += diff_text.len()
+          if diff_type == Operation.Equal {
+            patch.length2 += diff_text.len()
+            start2 += diff_text.len()
+          } else {
+            empty = false
+          }
+          patch.diffs.push(Diff{kind: diff_type, text: diff_text})
+          if diff_text == bigpatch.diffs[0].text {
+            let _ = bigpatch.diffs.remove_at(0)
+          } else {
+            let rem_start = align_rune_start(bigpatch.diffs[0].text, diff_text.len())
+            bigpatch.diffs[0].text = bigpatch.diffs[0].text[rem_start..]
+          }
+        }
+      }
+      precontext = dmp.diff_text2(patch.diffs)
+      precontext = precontext[align_rune_start(precontext, 0.max(precontext.len() - dmp.patch_margin))..]
+
+      let postcontext = diff_text1_prefix(bigpatch.diffs, dmp.patch_margin)
+      if !postcontext.is_empty() {
+        patch.length1 += postcontext.len()
+        patch.length2 += postcontext.len()
+        if !patch.diffs.is_empty() && patch.diffs[patch.diffs.len() - 1].kind == Operation.Equal {
+          let idx = patch.diffs.len() - 1
+          patch.diffs[idx].text += postcontext
+        } else {
+          patch.diffs.push(Diff{kind: Operation.Equal, text: postcontext})
+        }
+      }
+      if !empty {
+        x += 1
+        patches.insert(x, patch)
+      }
+    }
+    x += 1
+  }
+  patches
+}
+
+fn diff_text1_prefix(diffs: List[Diff], n: Int) -> Str {
+  var sb = StrBuilder.new()
+  for a_diff in diffs {
+    if a_diff.kind == Operation.Insert {
+      continue
+    }
+    let remaining = n - sb.len()
+    if remaining <= 0 {
+      break
+    }
+    if a_diff.text.len() >= remaining {
+      let cut = align_rune_start(a_diff.text, remaining)
+      if sb.len() == 0 {
+        let _unused = sb.freeze()
+        return a_diff.text[0..cut]
+      }
+      sb.write(a_diff.text[0..cut])
+      break
+    }
+    sb.write(a_diff.text)
+  }
+  sb.freeze()
+}
+
+/// Converts a list of patches to their textual GNU-diff representation.
+pub fn (dmp: DiffMatchPatch) patch_to_text(patches: List[Patch]) -> Str {
+  var sb = StrBuilder.new()
+  for p in patches {
+    sb.write(p.display())
+  }
+  sb.freeze()
+}
+
+const PATCH_HEADER_REGEX: regexp.Regex = regexp.must("^@@ -(\\d+),?(\\d*) \\+(\\d+),?(\\d*) @@$")
+
+fn parse_i32(s: Str) -> Int? {
+  let n = Int.parse(s)?
+  let _ = Int32.try(n)?
+  Some(n)
+}
+
+/// Parses a textual GNU-diff representation into a list of `Patch` values.
+pub fn (dmp: DiffMatchPatch) patch_from_text(textline: Str) -> List[Patch] ! DiffErr {
+  var patches: List[Patch] = []
+  if textline.is_empty() {
+    return Ok(patches)
+  }
+  let lines = textline.split("\n")
+  var ptr = 0
+
+  while ptr < lines.len() {
+    let header_line = lines[ptr]
+    let m = PATCH_HEADER_REGEX.captures(header_line) ?? return Err(DiffErr.InvalidPatch(line: header_line))
+    let g1 = m[1] ?? ""
+    let g2 = m[2] ?? ""
+    let g3 = m[3] ?? ""
+    let g4 = m[4] ?? ""
+
+    var patch = Patch{}
+    let s1 = parse_i32(g1) ?? return Err(DiffErr.InvalidPatch(line: header_line))
+    patch.start1 = s1
+    if g2.is_empty() {
+      patch.start1 -= 1
+      patch.length1 = 1
+    } else if g2 == "0" {
+      patch.length1 = 0
+    } else {
+      let l1 = parse_i32(g2) ?? return Err(DiffErr.InvalidPatch(line: header_line))
+      patch.start1 -= 1
+      patch.length1 = l1
+    }
+
+    let s2 = parse_i32(g3) ?? return Err(DiffErr.InvalidPatch(line: header_line))
+    patch.start2 = s2
+    if g4.is_empty() {
+      patch.start2 -= 1
+      patch.length2 = 1
+    } else if g4 == "0" {
+      patch.length2 = 0
+    } else {
+      let l2 = parse_i32(g4) ?? return Err(DiffErr.InvalidPatch(line: header_line))
+      patch.start2 -= 1
+      patch.length2 = l2
+    }
+    ptr += 1
+
+    while ptr < lines.len() {
+      let cur = lines[ptr]
+      if cur.is_empty() {
+        ptr += 1
+        continue
+      }
+      let sign = cur.bytes()[0]
+      if sign == 64 {
+        // '@' starts next patch
+        break
+      }
+      if sign != 45 && sign != 43 && sign != 32 {
+        let mode_str = runes_to_str([cur.runes()[0]])
+        return Err(DiffErr.InvalidPatchMode(mode: mode_str, line: cur[mode_str.len()..]))
+      }
+      let line = dmp_unescape(cur[1..])?
+      match sign {
+        45 => patch.diffs.push(Diff{kind: Operation.Delete, text: line})
+        43 => patch.diffs.push(Diff{kind: Operation.Insert, text: line})
+        _ => patch.diffs.push(Diff{kind: Operation.Equal, text: line})
+      }
+      ptr += 1
+    }
+    patches.push(patch)
+  }
+  Ok(patches)
+}

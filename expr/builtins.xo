@@ -1,0 +1,1522 @@
+// Built-in function type validation and runtime execution for expr.
+
+use std/json
+use std/time
+use std/timego
+
+/// Extracts numeric `Float` value from `Int` or `Float`, or errors.
+pub fn val_to_float(v: Value, op_name: Str) -> Float ! Str {
+  match v {
+    Value.Int(v: n) => Float(n)
+    Value.Float(v: f) => f
+    _ => Err("invalid operation: ${op_name}(${v.type_name()})")
+  }
+}
+
+/// Extracts `Int` value from `Int` or `Float` (truncated), or errors.
+pub fn val_to_int(v: Value, op_name: Str) -> Int ! Str {
+  match v {
+    Value.Int(v: n) => n
+    Value.Float(v: f) => Int(f)
+    _ => Err("invalid operation: ${op_name}(${v.type_name()})")
+  }
+}
+
+/// Compares two `Value`s with numeric promotion and `Ordering` result.
+pub fn val_cmp(a: Value, b: Value) -> Ordering ! Str {
+  match (a, b) {
+    (Value.Int(v: x), Value.Int(v: y)) => x.cmp(y)
+    (Value.Int(v: x), Value.Float(v: y)) => Float(x).cmp(y)
+    (Value.Float(v: x), Value.Int(v: y)) => x.cmp(Float(y))
+    (Value.Float(v: x), Value.Float(v: y)) => x.cmp(y)
+    (Value.Str(v: x), Value.Str(v: y)) => x.cmp(y)
+    (Value.Time(t: x, ..), Value.Time(t: y, ..)) => x.cmp(y)
+    (Value.Duration(v: x), Value.Duration(v: y)) => x.cmp(y)
+    (Value.Bool(v: x), Value.Bool(v: y)) => {
+      if x == y { Ordering.Equal } else if !x && y { Ordering.Less } else { Ordering.Greater }
+    }
+    _ => Err("invalid operation: cannot compare ${a.type_name()} and ${b.type_name()}")
+  }
+}
+
+/// Validates a non-predicate builtin call and returns its inferred result `ExprType`.
+pub fn check_builtin_call(name: Str, args: List[ExprType]) -> ExprType ! Str {
+  let argc = args.len()
+  match name {
+    "len" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_array() || t.is_map() || t.is_str() || t.is_bytes() {
+        return ExprType.Int
+      }
+      Err("invalid argument for len (type ${t.display()})")
+    }
+    "type" => {
+      if argc != 1 {
+        return Err(arg_count_msg("type", argc, 1, 1))
+      }
+      ExprType.Str
+    }
+    "abs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_number() {
+        return t
+      }
+      Err("invalid argument for abs (type ${t.display()})")
+    }
+    "log2" | "ceil" | "floor" | "round" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_number() {
+        return ExprType.Float
+      }
+      Err("invalid argument for ${name} (type ${t.display()})")
+    }
+    "int" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_number() || t.is_str() {
+        return ExprType.Int
+      }
+      Err("invalid argument for int (type ${t.display()})")
+    }
+    "float" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_number() || t.is_str() {
+        return ExprType.Float
+      }
+      Err("invalid argument for float (type ${t.display()})")
+    }
+    "string" => {
+      if argc != 1 {
+        return Err(arg_count_msg("string", argc, 1, 1))
+      }
+      ExprType.Str
+    }
+    "trim" => {
+      if argc < 1 || argc > 2 {
+        return Err(arg_count_msg("trim", argc, 1, 2))
+      }
+      for a in args {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call trim")
+        }
+      }
+      ExprType.Str
+    }
+    "trimPrefix" | "trimSuffix" => {
+      if argc < 1 || argc > 2 {
+        return Err(arg_count_msg(name, argc, 1, 2))
+      }
+      for a in args {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call ${name}")
+        }
+      }
+      ExprType.Str
+    }
+    "upper" | "lower" => {
+      if argc != 1 {
+        return Err(arg_count_msg(name, argc, 1, 1))
+      }
+      let d = args[0].deref()
+      if !d.is_unknown() && !d.is_str() {
+        return Err("cannot use ${d.display()} as argument (type string) to call ${name}")
+      }
+      ExprType.Str
+    }
+    "split" | "splitAfter" => {
+      if argc < 2 || argc > 3 {
+        return Err(arg_count_msg(name, argc, 2, 3))
+      }
+      for i in 0..2 {
+        let d = args[i].deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call ${name}")
+        }
+      }
+      if argc == 3 {
+        let d = args[2].deref()
+        if !d.is_unknown() && !d.is_int() {
+          return Err("cannot use ${d.display()} as argument (type int) to call ${name}")
+        }
+      }
+      ExprType.Array(elem: ExprType.Str)
+    }
+    "replace" => {
+      if argc < 3 || argc > 4 {
+        return Err(arg_count_msg("replace", argc, 3, 4))
+      }
+      for i in 0..3 {
+        let d = args[i].deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call replace")
+        }
+      }
+      if argc == 4 {
+        let d = args[3].deref()
+        if !d.is_unknown() && !d.is_int() {
+          return Err("cannot use ${d.display()} as argument (type int) to call replace")
+        }
+      }
+      ExprType.Str
+    }
+    "repeat" => {
+      if argc != 2 {
+        return Err(arg_count_msg("repeat", argc, 2, 2))
+      }
+      let d0 = args[0].deref()
+      let d1 = args[1].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call repeat")
+      }
+      if !d1.is_unknown() && !d1.is_int() {
+        return Err("cannot use ${d1.display()} as argument (type int) to call repeat")
+      }
+      ExprType.Str
+    }
+    "join" => {
+      if argc < 1 || argc > 2 {
+        return Err(arg_count_msg("join", argc, 1, 2))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_array() {
+        return Err("cannot use ${d0.display()} as argument (type []string) to call join")
+      }
+      if d0.is_array() {
+        let el = d0.elem().deref()
+        if !el.is_unknown() && !el.is_str() {
+          return Err("cannot use ${d0.display()} as argument (type []string) to call join")
+        }
+      }
+      if argc == 2 {
+        let d1 = args[1].deref()
+        if !d1.is_unknown() && !d1.is_str() {
+          return Err("cannot use ${d1.display()} as argument (type string) to call join")
+        }
+      }
+      ExprType.Str
+    }
+    "indexOf" | "lastIndexOf" => {
+      if argc != 2 {
+        return Err(arg_count_msg(name, argc, 2, 2))
+      }
+      for a in args {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call ${name}")
+        }
+      }
+      ExprType.Int
+    }
+    "hasPrefix" | "hasSuffix" => {
+      if argc != 2 {
+        return Err(arg_count_msg(name, argc, 2, 2))
+      }
+      for a in args {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call ${name}")
+        }
+      }
+      ExprType.Bool
+    }
+    "sprintf" => {
+      if argc < 1 {
+        return Err("not enough arguments to call sprintf")
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call sprintf")
+      }
+      ExprType.Str
+    }
+    "min" | "max" => check_aggregate_type(name, args, false)
+    "mean" | "median" => check_aggregate_type(name, args, true)
+    "toJSON" => {
+      if argc != 1 {
+        return Err(arg_count_msg("toJSON", argc, 1, 1))
+      }
+      ExprType.Str
+    }
+    "fromJSON" => {
+      if argc != 1 {
+        return Err(arg_count_msg("fromJSON", argc, 1, 1))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call fromJSON")
+      }
+      ExprType.Any
+    }
+    "toBase64" | "fromBase64" => {
+      if argc != 1 {
+        return Err(arg_count_msg(name, argc, 1, 1))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call ${name}")
+      }
+      ExprType.Str
+    }
+    "now" => {
+      if argc == 0 {
+        return ExprType.Time
+      }
+      if argc == 1 {
+        let d0 = args[0]
+        if d0.is_unknown() || d0.is_timezone() {
+          return ExprType.Time
+        }
+      }
+      Err("invalid number of arguments (expected 0, got ${argc})")
+    }
+    "duration" => {
+      if argc != 1 {
+        return Err(arg_count_msg("duration", argc, 1, 1))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call duration")
+      }
+      ExprType.Duration
+    }
+    "timezone" => {
+      if argc != 1 {
+        return Err(arg_count_msg("timezone", argc, 1, 1))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_str() {
+        return Err("cannot use ${d0.display()} as argument (type string) to call timezone")
+      }
+      ExprType.Timezone
+    }
+    "date" => {
+      if argc < 1 {
+        return Err("invalid number of arguments (expected at least 1, got 0)")
+      }
+      var rest = args
+      if args[0].is_timezone() {
+        rest = args[1..]
+        if rest.is_empty() {
+          return Err("invalid number of arguments (expected at least 2, got 1)")
+        }
+      }
+      if rest.len() > 3 {
+        return Err("invalid number of arguments (expected at most 3, got ${rest.len()})")
+      }
+      for a in rest {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_str() {
+          return Err("cannot use ${d.display()} as argument (type string) to call date")
+        }
+      }
+      ExprType.Time
+    }
+    "first" | "last" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() {
+        return ExprType.Any
+      }
+      if t.is_array() {
+        return t.elem()
+      }
+      Err("cannot get ${name} element from ${t.display()}")
+    }
+    "take" => {
+      if argc != 2 {
+        return Err("invalid number of arguments (expected 2, got ${argc})")
+      }
+      let t0 = args[0].deref()
+      let t1 = args[1].deref()
+      if !t0.is_unknown() && !t0.is_array() {
+        return Err("cannot take from ${t0.display()}")
+      }
+      if !t1.is_unknown() && !t1.is_int() {
+        return Err("cannot take ${t1.display()} elements")
+      }
+      t0
+    }
+    "keys" | "values" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() {
+        return ExprType.Array(elem: ExprType.Any)
+      }
+      if t.is_map() {
+        let el = if name == "keys" { t.map_key() } else { t.elem() }
+        return ExprType.Array(elem: el)
+      }
+      Err("cannot get ${name} from ${t.display()}")
+    }
+    "toPairs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_map() {
+        return ExprType.Array(elem: ExprType.Array(elem: ExprType.Any))
+      }
+      Err("cannot transform ${t.display()} to pairs")
+    }
+    "fromPairs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() || t.is_array() {
+        return ExprType.Map(key: ExprType.Str, val: ExprType.Any, fields: {}, strict: false)
+      }
+      Err("cannot transform ${t.display()} from pairs")
+    }
+    "merge" => {
+      if argc < 2 {
+        return Err("invalid number of arguments (expected at least 2, got ${argc})")
+      }
+      for a in args {
+        let t = a.deref()
+        if !t.is_unknown() && !t.is_map() {
+          return Err("cannot merge ${t.display()}")
+        }
+      }
+      ExprType.Map(key: ExprType.Str, val: ExprType.Any, fields: {}, strict: false)
+    }
+    "reverse" | "uniq" | "flatten" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let t = args[0].deref()
+      if t.is_unknown() {
+        return ExprType.Array(elem: ExprType.Any)
+      }
+      if t.is_array() {
+        if name == "flatten" {
+          return ExprType.Array(elem: ExprType.Any)
+        }
+        return t
+      }
+      Err("cannot ${name} ${t.display()}")
+    }
+    "concat" => {
+      if argc == 0 {
+        return Err("invalid number of arguments (expected at least 1, got 0)")
+      }
+      for a in args {
+        let t = a.deref()
+        if !t.is_unknown() && !t.is_array() {
+          return Err("cannot concat ${t.display()}")
+        }
+      }
+      ExprType.Array(elem: ExprType.Any)
+    }
+    "sort" => {
+      if argc < 1 || argc > 2 {
+        return Err(arg_count_msg("sort", argc, 1, 2))
+      }
+      let t0 = args[0].deref()
+      if !t0.is_unknown() && !t0.is_array() {
+        return Err("cannot use ${t0.display()} as argument (type []any) to call sort")
+      }
+      if argc == 2 {
+        let t1 = args[1].deref()
+        if !t1.is_unknown() && !t1.is_str() {
+          return Err("cannot use ${t1.display()} as argument (type string) to call sort")
+        }
+      }
+      t0
+    }
+    "bitand" | "bitor" | "bitxor" | "bitnand" | "bitshl" | "bitshr" | "bitushr" => {
+      if argc != 2 {
+        return Err(arg_count_msg(name, argc, 2, 2))
+      }
+      for a in args {
+        let d = a.deref()
+        if !d.is_unknown() && !d.is_int() {
+          return Err("cannot use ${d.display()} as argument (type int) to call ${name}")
+        }
+      }
+      ExprType.Int
+    }
+    "bitnot" => {
+      if argc != 1 {
+        return Err(arg_count_msg("bitnot", argc, 1, 1))
+      }
+      let d0 = args[0].deref()
+      if !d0.is_unknown() && !d0.is_int() {
+        return Err("cannot use ${d0.display()} as argument (type int) to call bitnot")
+      }
+      ExprType.Int
+    }
+    _ => Err("unknown builtin ${name}")
+  }
+}
+
+fn arg_count_msg(name: Str, got: Int, min_args: Int, max_args: Int) -> Str {
+  if got < min_args {
+    return "not enough arguments to call ${name}"
+  }
+  if got > max_args {
+    return "too many arguments to call ${name}"
+  }
+  "invalid number of arguments for ${name}"
+}
+
+fn check_aggregate_type(name: Str, args: List[ExprType], always_float: Bool) -> ExprType ! Str {
+  if args.is_empty() {
+    return Err("not enough arguments to call ${name}")
+  }
+  var has_float = always_float
+  var has_int = false
+  var has_unknown = false
+  for a in args {
+    let t = a.deref()
+    if t.is_unknown() {
+      has_unknown = true
+    } else if t.is_int() {
+      has_int = true
+    } else if t.is_float() {
+      has_float = true
+    } else if t.is_array() {
+      let el = t.elem().deref()
+      if el.is_unknown() {
+        has_unknown = true
+      } else if el.is_int() {
+        has_int = true
+      } else if el.is_float() {
+        has_float = true
+      } else if el.is_array() {
+        has_unknown = true
+      } else {
+        return Err("invalid argument for ${name} (type ${el.display()})")
+      }
+    } else {
+      return Err("invalid argument for ${name} (type ${t.display()})")
+    }
+  }
+  if always_float {
+    return ExprType.Float
+  }
+  if has_unknown || (has_int && has_float) {
+    return ExprType.Any
+  }
+  if has_float {
+    return ExprType.Float
+  }
+  if has_int {
+    return ExprType.Int
+  }
+  ExprType.Any
+}
+
+/// Evaluates a non-predicate builtin at runtime.
+pub fn eval_builtin(name: Str, args: List[Value], now_time: Time) -> Value ! Str {
+  let argc = args.len()
+  match name {
+    "len" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.Str(v: s) => Value.Int(v: s.rune_count())
+        Value.Bytes(v: bs) => Value.Int(v: bs.len())
+        Value.List(items: xs) => Value.Int(v: xs.len())
+        Value.Map(entries: m) => Value.Int(v: m.len())
+        _ => Err("invalid argument for len (type ${args[0].type_name()})")
+      }
+    }
+    "type" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      Value.Str(v: args[0].type_name())
+    }
+    "abs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.Int(v: n) => Value.Int(v: n.abs())
+        Value.Float(v: f) => Value.Float(v: f.abs())
+        _ => Err("invalid argument for abs (type ${args[0].type_name()})")
+      }
+    }
+    "log2" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let f = val_to_float(args[0], "log2")?
+      Value.Float(v: f.log2())
+    }
+    "ceil" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let f = val_to_float(args[0], "ceil")?
+      Value.Float(v: f.ceil())
+    }
+    "floor" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let f = val_to_float(args[0], "floor")?
+      Value.Float(v: f.floor())
+    }
+    "round" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let f = val_to_float(args[0], "round")?
+      Value.Float(v: f.round())
+    }
+    "int" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.Int(v: n) => Value.Int(v: n)
+        Value.Float(v: f) => Value.Int(v: Int(f))
+        Value.Str(v: s) => {
+          let n = Int.parse(s).or_err("invalid operation: int(${s})")?
+          Value.Int(v: n)
+        }
+        _ => Err("invalid operation: int(${args[0].type_name()})")
+      }
+    }
+    "float" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.Float(v: f) => Value.Float(v: f)
+        Value.Int(v: n) => Value.Float(v: Float(n))
+        Value.Str(v: s) => {
+          let f = Float.parse(s).or_err("invalid operation: float(${s})")?
+          Value.Float(v: f)
+        }
+        _ => Err("invalid operation: float(${args[0].type_name()})")
+      }
+    }
+    "string" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      Value.Str(v: args[0].display())
+    }
+    "trim" => {
+      if argc == 1 {
+        let s = expect_str_arg(args[0], "trim")?
+        return Value.Str(v: s.trim())
+      }
+      if argc == 2 {
+        let s = expect_str_arg(args[0], "trim")?
+        let cutset = expect_str_arg(args[1], "trim")?
+        return Value.Str(v: s.trim_chars(cutset))
+      }
+      Err("invalid number of arguments for trim (expected 1 or 2, got ${argc})")
+    }
+    "trimPrefix" => {
+      if argc < 1 || argc > 2 {
+        return Err("invalid number of arguments for trimPrefix (expected 1 or 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "trimPrefix")?
+      let p = if argc == 2 { expect_str_arg(args[1], "trimPrefix")? } else { " " }
+      Value.Str(v: s.trim_prefix(p))
+    }
+    "trimSuffix" => {
+      if argc < 1 || argc > 2 {
+        return Err("invalid number of arguments for trimSuffix (expected 1 or 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "trimSuffix")?
+      let p = if argc == 2 { expect_str_arg(args[1], "trimSuffix")? } else { " " }
+      Value.Str(v: s.trim_suffix(p))
+    }
+    "upper" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for upper (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "upper")?
+      Value.Str(v: s.to_upper())
+    }
+    "lower" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for lower (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "lower")?
+      Value.Str(v: s.to_lower())
+    }
+    "split" => {
+      if argc < 2 || argc > 3 {
+        return Err("invalid number of arguments for split (expected 2 or 3, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "split")?
+      let sep = expect_str_arg(args[1], "split")?
+      let parts = if argc == 3 {
+        let n = val_to_int(args[2], "split")?
+        s.split_n(sep, n)
+      } else {
+        s.split(sep)
+      }
+      Value.List(items: parts.map(fn(p) { Value.Str(v: p) }))
+    }
+    "splitAfter" => {
+      if argc < 2 || argc > 3 {
+        return Err("invalid number of arguments for splitAfter (expected 2 or 3, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "splitAfter")?
+      let sep = expect_str_arg(args[1], "splitAfter")?
+      let parts = if argc == 3 {
+        let n = val_to_int(args[2], "splitAfter")?
+        s.split_after_n(sep, n)
+      } else {
+        s.split_after(sep)
+      }
+      Value.List(items: parts.map(fn(p) { Value.Str(v: p) }))
+    }
+    "replace" => {
+      if argc < 3 || argc > 4 {
+        return Err("invalid number of arguments for replace (expected 3 or 4, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "replace")?
+      let old = expect_str_arg(args[1], "replace")?
+      let repl = expect_str_arg(args[2], "replace")?
+      if argc == 4 {
+        let n = val_to_int(args[3], "replace")?
+        return Value.Str(v: s.replace_n(old, repl, n))
+      }
+      Value.Str(v: s.replace(old, repl))
+    }
+    "repeat" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for repeat (expected 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "repeat")?
+      let n = val_to_int(args[1], "repeat")?
+      if n < 0 {
+        return Err("invalid argument for repeat (expected positive integer, got ${n})")
+      }
+      Value.Str(v: s.repeat(n))
+    }
+    "join" => {
+      if argc < 1 || argc > 2 {
+        return Err("invalid number of arguments for join (expected 1 or 2, got ${argc})")
+      }
+      let glue = if argc == 2 { expect_str_arg(args[1], "join")? } else { "" }
+      let xs = match args[0] {
+        Value.List(items: arr) => arr
+        _ => return Err("invalid argument for join (type ${args[0].type_name()})")
+      }
+      var strs: List[Str] = []
+      for item in xs {
+        match item {
+          Value.Str(v: s) => strs.push(s)
+          _ => return Err("invalid argument for join (type ${item.type_name()})")
+        }
+      }
+      Value.Str(v: strs.join(glue))
+    }
+    "indexOf" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for indexOf (expected 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "indexOf")?
+      let sub = expect_str_arg(args[1], "indexOf")?
+      Value.Int(v: s.find(sub) ?? -1)
+    }
+    "lastIndexOf" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for lastIndexOf (expected 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "lastIndexOf")?
+      let sub = expect_str_arg(args[1], "lastIndexOf")?
+      Value.Int(v: s.rfind(sub) ?? -1)
+    }
+    "hasPrefix" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for hasPrefix (expected 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "hasPrefix")?
+      let p = expect_str_arg(args[1], "hasPrefix")?
+      Value.Bool(v: s.starts_with(p))
+    }
+    "hasSuffix" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for hasSuffix (expected 2, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "hasSuffix")?
+      let p = expect_str_arg(args[1], "hasSuffix")?
+      Value.Bool(v: s.ends_with(p))
+    }
+    "sprintf" => {
+      if argc < 1 {
+        return Err("invalid number of arguments for sprintf (expected at least 1, got 0)")
+      }
+      let fmt = expect_str_arg(args[0], "sprintf")?
+      Value.Str(v: eval_sprintf(fmt, args[1..])?)
+    }
+    "min" => eval_minmax("min", true, args)
+    "max" => eval_minmax("max", false, args)
+    "sum" => eval_sum_flat(args)
+    "count" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for count (expected 1, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "count")?
+      var n = 0
+      for x in xs {
+        match x {
+          Value.Bool(v: b) => if b { n += 1 }
+          _ => return Err("predicate should return boolean (got ${x.type_name()})")
+        }
+      }
+      Value.Int(v: n)
+    }
+    "mean" => {
+      if argc == 0 {
+        return Err("invalid number of arguments for mean (expected at least 1, got 0)")
+      }
+      let (cnt, tot) = collect_mean(0, args)?
+      if cnt == 0 {
+        return Value.Float(v: 0.0)
+      }
+      Value.Float(v: tot / Float(cnt))
+    }
+    "median" => {
+      if argc == 0 {
+        return Err("invalid number of arguments for median (expected at least 1, got 0)")
+      }
+      var vals = collect_median(0, args)?
+      if vals.is_empty() {
+        return Value.Float(v: 0.0)
+      }
+      vals.sort_in_place()
+      let n = vals.len()
+      if n % 2 == 1 {
+        return Value.Float(v: vals[n / 2])
+      }
+      Value.Float(v: (vals[n / 2 - 1] + vals[n / 2]) / 2.0)
+    }
+    "toJSON" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for toJSON (expected 1, got ${argc})")
+      }
+      let jv = value_to_json(args[0])
+      let indented = json.indent(jv.encode()).map_err(fn(e) { "${e}" })?
+      Value.Str(v: indented)
+    }
+    "fromJSON" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for fromJSON (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "fromJSON")?
+      let jv = json.parse_value(s).map_err(fn(e) { "${e}" })?
+      json_to_value(jv)
+    }
+    "toBase64" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for toBase64 (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "toBase64")?
+      Value.Str(v: s.bytes().to_base64())
+    }
+    "fromBase64" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for fromBase64 (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "fromBase64")?
+      let bs = Bytes.from_base64(s).or_err("illegal base64 data")?
+      Value.Str(v: bs.to_str_lossy())
+    }
+    "now" => {
+      if argc == 0 {
+        return Value.Time(t: now_time, tz: "UTC")
+      }
+      if argc == 1 {
+        if let Value.Timezone(name: zn) = args[0] {
+          return Value.Time(t: now_time, tz: zn)
+        }
+      }
+      Err("invalid number of arguments (expected 0, got ${argc})")
+    }
+    "duration" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for duration (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "duration")?
+      let d = Duration.parse(s).map_err(fn(e) { e.display() })?
+      Value.Duration(v: d)
+    }
+    "timezone" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for timezone (expected 1, got ${argc})")
+      }
+      let s = expect_str_arg(args[0], "timezone")?
+      let _ = load_tz(s)?
+      Value.Timezone(name: s)
+    }
+    "date" => eval_date(args)
+    "first" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for first (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.List(items: xs) => if xs.is_empty() { Value.Nil } else { xs[0] }
+        Value.Bytes(v: bs) => if bs.is_empty() { Value.Nil } else { Value.Int(v: Int(bs[0])) }
+        _ => Value.Nil
+      }
+    }
+    "last" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for last (expected 1, got ${argc})")
+      }
+      match args[0] {
+        Value.List(items: xs) => if xs.is_empty() { Value.Nil } else { xs[xs.len() - 1] }
+        Value.Bytes(v: bs) => if bs.is_empty() { Value.Nil } else { Value.Int(v: Int(bs[bs.len() - 1])) }
+        _ => Value.Nil
+      }
+    }
+    "take" => {
+      if argc != 2 {
+        return Err("invalid number of arguments (expected 2, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "take")?
+      let n = val_to_int(args[1], "take")?
+      if n < 0 {
+        return Err("cannot take negative number of elements (got ${n})")
+      }
+      let to = if n > xs.len() { xs.len() } else { n }
+      Value.List(items: xs[0..to])
+    }
+    "keys" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let m = expect_map_arg(args[0], "keys")?
+      Value.List(items: m.keys().map(fn(k) { Value.Str(v: k) }))
+    }
+    "values" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let m = expect_map_arg(args[0], "values")?
+      Value.List(items: m.values())
+    }
+    "toPairs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let m = expect_map_arg(args[0], "toPairs")?
+      var out: List[Value] = []
+      for (k, v) in m {
+        out.push(Value.List(items: [Value.Str(v: k), v]))
+      }
+      Value.List(items: out)
+    }
+    "fromPairs" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "fromPairs")?
+      var m: Map[Str, Value] = {}
+      for pair in xs {
+        match pair {
+          Value.List(items: ps) if ps.len() == 2 => {
+            let k = match ps[0] {
+              Value.Str(v: s) => s
+              _ => ps[0].display()
+            }
+            m.put(k, ps[1])
+          }
+          _ => return Err("invalid pair ${pair.display()}")
+        }
+      }
+      Value.Map(entries: m)
+    }
+    "merge" => {
+      if argc < 2 {
+        return Err("invalid number of arguments (expected at least 2, got ${argc})")
+      }
+      var out: Map[Str, Value] = {}
+      for a in args {
+        let m = expect_map_arg(a, "merge")?
+        out.extend(m)
+      }
+      Value.Map(entries: out)
+    }
+    "reverse" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "reverse")?
+      Value.List(items: xs.reverse())
+    }
+    "uniq" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "uniq")?
+      var out: List[Value] = []
+      for x in xs {
+        var found = false
+        for y in out {
+          if runtime_equal(x, y) {
+            found = true
+            break
+          }
+        }
+        if !found {
+          out.push(x)
+        }
+      }
+      Value.List(items: out)
+    }
+    "concat" => {
+      if argc == 0 {
+        return Err("invalid number of arguments (expected at least 1, got 0)")
+      }
+      var out: List[Value] = []
+      for a in args {
+        let xs = expect_list_arg(a, "concat")?
+        for x in xs {
+          out.push(x)
+        }
+      }
+      Value.List(items: out)
+    }
+    "flatten" => {
+      if argc != 1 {
+        return Err("invalid number of arguments (expected 1, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "flatten")?
+      Value.List(items: flatten_list(xs, 0)?)
+    }
+    "sort" => {
+      if argc < 1 || argc > 2 {
+        return Err("invalid number of arguments (expected 1 or 2, got ${argc})")
+      }
+      let xs = expect_list_arg(args[0], "sort")?
+      var desc = false
+      if argc == 2 {
+        let ord = expect_str_arg(args[1], "sort")?
+        if ord == "asc" {
+          desc = false
+        } else if ord == "desc" {
+          desc = true
+        } else {
+          return Err("invalid order ${ord}, expected asc or desc")
+        }
+      }
+      let sorted = xs.sort_with(fn(a, b) -> Ordering ! Str {
+        let o = val_cmp(a, b)?
+        if desc { o.reverse() } else { o }
+      })?
+      Value.List(items: sorted)
+    }
+    "get" => {
+      if argc < 2 {
+        return Err("invalid number of arguments (expected 2, got ${argc})")
+      }
+      eval_safe_get(args[0], args[1])
+    }
+    "bitand" | "bitor" | "bitxor" | "bitnand" | "bitshl" | "bitshr" | "bitushr" => {
+      if argc != 2 {
+        return Err("invalid number of arguments for ${name} (expected 2, got ${argc})")
+      }
+      let x = val_to_int(args[0], name)?
+      let y = val_to_int(args[1], name)?
+      match name {
+        "bitand" => Value.Int(v: x & y)
+        "bitor" => Value.Int(v: x | y)
+        "bitxor" => Value.Int(v: x ^ y)
+        "bitnand" => Value.Int(v: x & (-1 ^ y))
+        "bitshl" => {
+          if y < 0 {
+            return Err("invalid operation: negative shift count ${y} (type int)")
+          }
+          Value.Int(v: x.wrapping_shl(y))
+        }
+        "bitshr" => {
+          if y < 0 {
+            return Err("invalid operation: negative shift count ${y} (type int)")
+          }
+          Value.Int(v: x >> y)
+        }
+        "bitushr" => {
+          if y < 0 {
+            return Err("invalid operation: negative shift count ${y} (type int)")
+          }
+          Value.Int(v: x.shr_logical(y))
+        }
+        _ => Value.Int(v: 0)
+      }
+    }
+    "bitnot" => {
+      if argc != 1 {
+        return Err("invalid number of arguments for bitnot (expected 1, got ${argc})")
+      }
+      let x = val_to_int(args[0], "bitnot")?
+      Value.Int(v: -1 ^ x)
+    }
+    _ => Err("unknown builtin ${name}")
+  }
+}
+
+fn expect_str_arg(v: Value, name: Str) -> Str ! Str {
+  match v {
+    Value.Str(v: s) => s
+    _ => Err("invalid argument for ${name} (type ${v.type_name()})")
+  }
+}
+
+fn expect_list_arg(v: Value, name: Str) -> List[Value] ! Str {
+  match v {
+    Value.List(items: xs) => xs
+    _ => Err("cannot ${name} ${v.type_name()}")
+  }
+}
+
+fn expect_map_arg(v: Value, name: Str) -> Map[Str, Value] ! Str {
+  match v {
+    Value.Map(entries: m) => m
+    _ => Err("cannot ${name} ${v.type_name()}")
+  }
+}
+
+fn eval_sum_flat(args: List[Value]) -> Value ! Str {
+  if args.is_empty() {
+    return Err("invalid number of arguments for sum (expected at least 1, got 0)")
+  }
+  let xs = expect_list_arg(args[0], "sum")?
+  var acc: Value = Value.Int(v: 0)
+  for x in xs {
+    acc = runtime_add(acc, x)?
+  }
+  acc
+}
+
+/// Adds two `Value`s with expr's numeric, string, and time/duration semantics.
+pub fn runtime_add(a: Value, b: Value) -> Value ! Str {
+  match (a, b) {
+    (Value.Int(v: x), Value.Int(v: y)) => Value.Int(v: x + y)
+    (Value.Int(v: x), Value.Float(v: y)) => Value.Float(v: Float(x) + y)
+    (Value.Float(v: x), Value.Int(v: y)) => Value.Float(v: x + Float(y))
+    (Value.Float(v: x), Value.Float(v: y)) => Value.Float(v: x + y)
+    (Value.Str(v: x), Value.Str(v: y)) => Value.Str(v: x + y)
+    (Value.Time(t: t, tz: z), Value.Duration(v: d)) => Value.Time(t: t + d, tz: z)
+    (Value.Duration(v: d), Value.Time(t: t, tz: z)) => Value.Time(t: t + d, tz: z)
+    (Value.Duration(v: d1), Value.Duration(v: d2)) => Value.Duration(v: d1 + d2)
+    _ => Err("invalid operation: ${a.type_name()} + ${b.type_name()}")
+  }
+}
+
+fn eval_minmax(name: Str, is_min: Bool, args: List[Value]) -> Value ! Str {
+  if args.is_empty() {
+    return Err("invalid number of arguments for ${name} (expected at least 1, got 0)")
+  }
+  let best = minmax_rec(name, is_min, 0, args)?
+  best ?? Value.Nil
+}
+
+fn minmax_rec(name: Str, is_min: Bool, depth: Int, args: List[Value]) -> Value? ! Str {
+  if depth > 10000 {
+    return Err("recursion depth exceeded")
+  }
+  var best: Value? = None
+  for arg in args {
+    match arg {
+      Value.Int(..) | Value.Float(..) => {
+        best = match best {
+          None => Some(arg)
+          Some(b) => {
+            let cmp = val_cmp(b, arg)?
+            let better = if is_min { cmp == Ordering.Greater } else { cmp == Ordering.Less }
+            if better { Some(arg) } else { Some(b) }
+          }
+        }
+      }
+      Value.List(items: xs) => {
+        if let Some(sub) = minmax_rec(name, is_min, depth + 1, xs)? {
+          best = match best {
+            None => Some(sub)
+            Some(b) => {
+              let cmp = val_cmp(b, sub)?
+              let better = if is_min { cmp == Ordering.Greater } else { cmp == Ordering.Less }
+              if better { Some(sub) } else { Some(b) }
+            }
+          }
+        }
+      }
+      _ => return Err("invalid argument for ${name} (type ${arg.type_name()})")
+    }
+  }
+  best
+}
+
+fn collect_mean(depth: Int, args: List[Value]) -> (Int, Float) ! Str {
+  if depth > 10000 {
+    return Err("recursion depth exceeded")
+  }
+  var cnt = 0
+  var total = 0.0
+  for arg in args {
+    match arg {
+      Value.Int(v: n) => {
+        total += Float(n)
+        cnt += 1
+      }
+      Value.Float(v: f) => {
+        total += f
+        cnt += 1
+      }
+      Value.List(items: xs) => {
+        let (sc, st) = collect_mean(depth + 1, xs)?
+        cnt += sc
+        total += st
+      }
+      _ => return Err("invalid argument for mean (type ${arg.type_name()})")
+    }
+  }
+  (cnt, total)
+}
+
+fn collect_median(depth: Int, args: List[Value]) -> List[Float] ! Str {
+  if depth > 10000 {
+    return Err("recursion depth exceeded")
+  }
+  var out: List[Float] = []
+  for arg in args {
+    match arg {
+      Value.Int(v: n) => out.push(Float(n))
+      Value.Float(v: f) => out.push(f)
+      Value.List(items: xs) => {
+        let sub = collect_median(depth + 1, xs)?
+        for v in sub {
+          out.push(v)
+        }
+      }
+      _ => return Err("invalid argument for median (type ${arg.type_name()})")
+    }
+  }
+  out
+}
+
+fn flatten_list(xs: List[Value], depth: Int) -> List[Value] ! Str {
+  if depth > 10000 {
+    return Err("recursion depth exceeded")
+  }
+  var out: List[Value] = []
+  for x in xs {
+    match x {
+      Value.List(items: sub) => {
+        let flat = flatten_list(sub, depth + 1)?
+        for item in flat {
+          out.push(item)
+        }
+      }
+      _ => out.push(x)
+    }
+  }
+  out
+}
+
+fn eval_safe_get(base: Value, key: Value) -> Value {
+  match base {
+    Value.Nil => Value.Nil
+    Value.List(items: xs) => {
+      let idx = match key {
+        Value.Int(v: n) => n
+        _ => return Value.Nil
+      }
+      let real = if idx < 0 { xs.len() + idx } else { idx }
+      if real >= 0 && real < xs.len() { xs[real] } else { Value.Nil }
+    }
+    Value.Bytes(v: bs) => {
+      let idx = match key {
+        Value.Int(v: n) => n
+        _ => return Value.Nil
+      }
+      let real = if idx < 0 { bs.len() + idx } else { idx }
+      if real >= 0 && real < bs.len() { Value.Int(v: Int(bs[real])) } else { Value.Nil }
+    }
+    Value.Map(entries: m) => {
+      let k = match key {
+        Value.Str(v: s) => s
+        _ => key.display()
+      }
+      m.get(k) ?? Value.Nil
+    }
+    Value.Struct(fields: fs, ..) => {
+      let k = match key {
+        Value.Str(v: s) => s
+        _ => return Value.Nil
+      }
+      fs.get(k) ?? Value.Nil
+    }
+    _ => Value.Nil
+  }
+}
+
+fn load_tz(name: Str) -> time.Zone ! Str {
+  if name == "UTC" || name == "" {
+    return time.utc()
+  }
+  time.zone(name).map_err(fn(_) { "unknown time zone ${name}" })
+}
+
+fn eval_date(args: List[Value]) -> Value ! Str {
+  if args.is_empty() {
+    return Err("invalid number of arguments for date (expected at least 1, got 0)")
+  }
+  var zname = "UTC"
+  var has_tz = false
+  var rest = args
+  if let Value.Timezone(name: zn) = args[0] {
+    zname = zn
+    has_tz = true
+    rest = args[1..]
+    if rest.is_empty() {
+      return Err("invalid number of arguments for date (expected at least 2, got 1)")
+    }
+  }
+  let date_str = expect_str_arg(rest[0], "date")?
+  if rest.len() == 2 {
+    let layout = expect_str_arg(rest[1], "date")?
+    let z = load_tz(zname)?
+    let t = timego.parse(date_str, layout, z).map_err(fn(e) { e.display() })?
+    return Value.Time(t: t, tz: zname)
+  }
+  if rest.len() == 3 {
+    let layout = expect_str_arg(rest[1], "date")?
+    let tz_arg = expect_str_arg(rest[2], "date")?
+    let z = load_tz(tz_arg)?
+    let t = timego.parse(date_str, layout, z).map_err(fn(e) { e.display() })?
+    return Value.Time(t: t, tz: tz_arg)
+  }
+  if rest.len() > 3 {
+    return Err("invalid number of arguments for date (expected at most 3, got ${rest.len()})")
+  }
+  let z = if has_tz { load_tz(zname)? } else { time.utc() }
+  let layouts = [
+    timego.DATE_ONLY,
+    timego.TIME_ONLY,
+    timego.DATE_TIME,
+    timego.RFC3339,
+    timego.RFC822,
+    timego.RFC850,
+    timego.RFC1123,
+  ]
+  for layout in layouts {
+    if let Ok(t) = timego.parse(date_str, layout, z) {
+      return Value.Time(t: t, tz: zname)
+    }
+  }
+  Err("invalid date ${date_str}")
+}
+
+fn value_to_json(v: Value) -> json.Value {
+  match v {
+    Value.Nil => json.Value.Null
+    Value.Bool(v: b) => json.Value.Bool(b: b)
+    Value.Int(v: n) => json.Value.Int(n: n)
+    Value.Float(v: f) => json.Value.Num(n: f)
+    Value.Str(v: s) => json.Value.Str(s: s)
+    Value.Bytes(v: bs) => json.Value.Str(s: bs.to_base64())
+    Value.Duration(v: d) => json.Value.Int(n: d.nanos())
+    Value.Time(t: tm, ..) => json.Value.Str(s: tm.format_rfc3339())
+    Value.Timezone(name: n) => json.Value.Str(s: n)
+    Value.List(items: xs) => json.Value.List(items: xs.map(value_to_json))
+    Value.Map(entries: m) => {
+      var keys = m.keys()
+      keys.sort_in_place()
+      var fields: List[(Str, json.Value)] = []
+      for k in keys {
+        fields.push((k, value_to_json(m.get(k) ?? Value.Nil)))
+      }
+      json.Value.Object(fields: fields)
+    }
+    Value.Struct(fields: fs, ..) => {
+      var keys = fs.keys()
+      keys.sort_in_place()
+      var fields: List[(Str, json.Value)] = []
+      for k in keys {
+        fields.push((k, value_to_json(fs.get(k) ?? Value.Nil)))
+      }
+      json.Value.Object(fields: fields)
+    }
+    Value.FuncRef(name: n) => json.Value.Str(s: "func(${n})")
+    Value.MethodRef(name: n, ..) => json.Value.Str(s: "method(${n})")
+  }
+}
+
+fn json_to_value(jv: json.Value) -> Value {
+  match jv {
+    json.Value.Null => Value.Nil
+    json.Value.Bool(b: b) => Value.Bool(v: b)
+    json.Value.Int(n: n) => Value.Int(v: n)
+    json.Value.Num(n: f) => Value.Float(v: f)
+    json.Value.Str(s: s) | json.Value.Trusted(s: s, ..) => Value.Str(v: s)
+    json.Value.List(items: xs) => Value.List(items: xs.map(json_to_value))
+    json.Value.Object(fields: fs) => {
+      var m: Map[Str, Value] = {}
+      for (k, v) in fs {
+        m.put(k, json_to_value(v))
+      }
+      Value.Map(entries: m)
+    }
+  }
+}
+
+fn eval_sprintf(fmt: Str, args: List[Value]) -> Str ! Str {
+  let b = fmt.bytes()
+  var out = StrBuilder.new()
+  var i = 0
+  var arg_idx = 0
+  while i < b.len() {
+    if b[i] != '%' {
+      let (r, sz) = b.decode_rune(i)
+      out.write("${r}")
+      i += sz
+      continue
+    }
+    i += 1
+    if i >= b.len() {
+      out.write("%!(NOVERB)")
+      break
+    }
+    if b[i] == '%' {
+      out.write("%")
+      i += 1
+      continue
+    }
+    var left_align = false
+    var plus_sign = false
+    var zero_pad = false
+    while i < b.len() {
+      if b[i] == '-' {
+        left_align = true
+        i += 1
+      } else if b[i] == '+' {
+        plus_sign = true
+        i += 1
+      } else if b[i] == '0' {
+        zero_pad = true
+        i += 1
+      } else {
+        break
+      }
+    }
+    var width = 0
+    var has_width = false
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+      has_width = true
+      width = width * 10 + Int(b[i] - '0')
+      i += 1
+    }
+    var prec = -1
+    if i < b.len() && b[i] == '.' {
+      i += 1
+      prec = 0
+      while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        prec = prec * 10 + Int(b[i] - '0')
+        i += 1
+      }
+    }
+    if i >= b.len() {
+      out.write("%!(NOVERB)")
+      break
+    }
+    let verb = b[i]
+    i += 1
+    if arg_idx >= args.len() {
+      out.write("%!MISSING")
+      continue
+    }
+    let arg = args[arg_idx]
+    arg_idx += 1
+    let eff_width = if has_width && left_align { -width } else { width }
+    out.write(format_verb(verb, arg, eff_width, prec, zero_pad, plus_sign)?)
+  }
+  out.freeze()
+}
+
+fn format_verb(verb: UInt8, arg: Value, width: Int, prec: Int, zero: Bool, plus: Bool) -> Str ! Str {
+  match verb {
+    'v' => pad_str(arg.display(), width)
+    's' => match arg {
+      Value.Str(v: s) => pad_str(s, width)
+      _ => pad_str(arg.display(), width)
+    }
+    'q' => match arg {
+      Value.Str(v: s) => pad_str(s.quote(), width)
+      Value.Bytes(v: bs) => pad_str(bs.quote(), width)
+      _ => pad_str(arg.display().quote(), width)
+    }
+    't' => match arg {
+      Value.Bool(v: b) => pad_str(if b { "true" } else { "false" }, width)
+      _ => "%!t(${arg.type_name()}=${arg.display()})"
+    }
+    'd' | 'i' => {
+      let n = val_to_int(arg, "sprintf")?
+      n.to_str_width(width, base: 10, zero: zero, plus: plus)
+    }
+    'b' => {
+      let n = val_to_int(arg, "sprintf")?
+      n.to_str_width(width, base: 2, zero: zero, plus: plus)
+    }
+    'o' => {
+      let n = val_to_int(arg, "sprintf")?
+      n.to_str_width(width, base: 8, zero: zero, plus: plus)
+    }
+    'x' => {
+      let n = val_to_int(arg, "sprintf")?
+      n.to_str_width(width, base: 16, zero: zero, plus: plus)
+    }
+    'X' => {
+      let n = val_to_int(arg, "sprintf")?
+      n.to_str_width(width, base: 16, zero: zero, plus: plus).to_upper()
+    }
+    'f' => {
+      let f = val_to_float(arg, "sprintf")?
+      let p = if prec < 0 { 6 } else { prec }
+      f.to_fixed(p, width: width, zero: zero, plus: plus)
+    }
+    'e' => {
+      let f = val_to_float(arg, "sprintf")?
+      let p = if prec < 0 { 6 } else { prec }
+      f.to_exp(p, width: width, zero: zero, plus: plus)
+    }
+    'g' => {
+      let f = val_to_float(arg, "sprintf")?
+      f.to_general(prec, width: width, zero: zero, plus: plus)
+    }
+    _ => "%!${Rune(Int(verb))}(${arg.display()})"
+  }
+}
+
+fn pad_str(s: Str, width: Int) -> Str {
+  if width == 0 {
+    return s
+  }
+  if width < 0 {
+    return s.pad_right(-width)
+  }
+  s.pad_left(width)
+}

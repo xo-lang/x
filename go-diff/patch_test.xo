@@ -1,0 +1,221 @@
+// Tests for patch generation, formatting, parsing, padding, splitting, and application
+// ported from sergi/go-diff/diffmatchpatch/patch_test.go.
+
+test "Patch display formats GNU diff headers and bodies" {
+  let p = Patch{
+    start1: 20,
+    start2: 21,
+    length1: 18,
+    length2: 17,
+    diffs: [
+      Diff{kind: Operation.Equal, text: "jump"},
+      Diff{kind: Operation.Delete, text: "s"},
+      Diff{kind: Operation.Insert, text: "ed"},
+      Diff{kind: Operation.Equal, text: " over "},
+      Diff{kind: Operation.Delete, text: "the"},
+      Diff{kind: Operation.Insert, text: "a"},
+      Diff{kind: Operation.Equal, text: "\nlaz"},
+    ],
+  }
+  expect(p.display()) == "@@ -21,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n %0Alaz\n"
+}
+
+test "patch_from_text parses valid patches and rejects malformed headers, escapes, and 32-bit overflows" {
+  let dmp = new()
+  let cases: List[(Str, Str)] = [
+    ("", ""),
+    ("@@ -21,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n %0Alaz\n", ""),
+    ("@@ -1 +1 @@\n-a\n+b\n", ""),
+    ("@@ -1,3 +0,0 @@\n-abc\n", ""),
+    ("@@ -0,0 +1,3 @@\n+abc\n", ""),
+    ("@@ _0,0 +0,0 @@\n+abc\n", "Invalid patch string: @@ _0,0 +0,0 @@"),
+    ("Bad\nPatch\n", "Invalid patch string"),
+    ("@@ -1 +1 @@\n-%zz\n", "invalid URL escape"),
+    ("@@ -99999999999999999999,1 +1,1 @@\n+abc\n", "Invalid patch string"),
+    ("@@ -1,99999999999999999999 +1,1 @@\n+abc\n", "Invalid patch string"),
+    ("@@ -9223372036854775807,1 +1,1 @@\n+abc\n", "Invalid patch string"),
+    ("@@ -2147483648,1 +1,1 @@\n+abc\n", "Invalid patch string"),
+    ("@@ -2147483647,2147483647 +2147483647,2147483647 @@\n+abc\n", ""),
+  ]
+  for (patch_str, err_prefix) in cases {
+    match dmp.patch_from_text(patch_str) {
+      Ok(patches) => {
+        expect(err_prefix) == ""
+        if patch_str.is_empty() {
+          expect(patches) == []
+        } else {
+          expect(patches[0].display()) == patch_str
+        }
+      }
+      Err(e) => {
+        expect(err_prefix.is_empty()) == false
+        expect(e.display().starts_with(err_prefix)) == true
+      }
+    }
+  }
+
+  let diffs = [
+    Diff{kind: Operation.Delete, text: "`1234567890-=[]\\;',./"},
+    Diff{kind: Operation.Insert, text: "~!@#$%^&*()_+{}|:\"<>?"},
+  ]
+  let patches = dmp.patch_from_text("@@ -1,21 +1,21 @@\n-%601234567890-=%5B%5D%5C;',./\n+~!@#$%25%5E&*()_+%7B%7D%7C:%22%3C%3E?\n")?
+  expect(patches.len()) == 1
+  expect(patches[0].diffs) == diffs
+}
+
+test "patch_to_text roundtrips parsed patches" {
+  let dmp = new()
+  let cases = [
+    "@@ -21,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n  laz\n",
+    "@@ -1,9 +1,9 @@\n-f\n+F\n oo+fooba\n@@ -7,9 +7,9 @@\n obar\n-,\n+.\n  tes\n",
+  ]
+  for patch_str in cases {
+    let patches = dmp.patch_from_text(patch_str)?
+    expect(dmp.patch_to_text(patches)) == patch_str
+  }
+}
+
+test "patch_add_context expands context until unique" {
+  var dmp = new()
+  dmp.patch_margin = 4
+  let cases: List[(Str, Str, Str)] = [
+    ("@@ -21,4 +21,10 @@\n-jump\n+somersault\n", "The quick brown fox jumps over the lazy dog.", "@@ -17,12 +17,18 @@\n fox \n-jump\n+somersault\n s ov\n"),
+    ("@@ -21,4 +21,10 @@\n-jump\n+somersault\n", "The quick brown fox jumps.", "@@ -17,10 +17,16 @@\n fox \n-jump\n+somersault\n s.\n"),
+    ("@@ -3 +3,2 @@\n-e\n+at\n", "The quick brown fox jumps.", "@@ -1,7 +1,8 @@\n Th\n-e\n+at\n  qui\n"),
+    ("@@ -3 +3,2 @@\n-e\n+at\n", "The quick brown fox jumps.  The quick brown fox crashes.", "@@ -1,27 +1,28 @@\n Th\n-e\n+at\n  quick brown fox jumps. \n"),
+  ]
+  for (patch_str, text, expected) in cases {
+    let patches = dmp.patch_from_text(patch_str)?
+    let actual = dmp.patch_add_context(patches[0], text)
+    expect(actual.display()) == expected
+  }
+}
+
+test "patch_make and patch_to_text handle strings, diffs, special chars, and timeout 0" {
+  var dmp = new()
+  let text1 = "The quick brown fox jumps over the lazy dog."
+  let text2 = "That quick brown fox jumped over a lazy dog."
+
+  expect(dmp.patch_to_text(dmp.patch_make("", ""))) == ""
+  expect(dmp.patch_to_text(dmp.patch_make(text2, text1))) == "@@ -1,8 +1,7 @@\n Th\n-at\n+e\n  qui\n@@ -21,17 +21,18 @@\n jump\n-ed\n+s\n  over \n-a\n+the\n  laz\n"
+  expect(dmp.patch_to_text(dmp.patch_make(text1, text2))) == "@@ -1,11 +1,12 @@\n Th\n-e\n+at\n  quick b\n@@ -22,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n  laz\n"
+
+  let d12 = dmp.diff_main(text1, text2, false)
+  let want12 = "@@ -1,11 +1,12 @@\n Th\n-e\n+at\n  quick b\n@@ -22,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n  laz\n"
+  expect(dmp.patch_to_text(dmp.patch_make_diffs(d12))) == want12
+  expect(dmp.patch_to_text(dmp.patch_make_from_diffs(text1, d12))) == want12
+
+  expect(dmp.patch_to_text(dmp.patch_make("`1234567890-=[]\\;',./", "~!@#$%^&*()_+{}|:\"<>?"))) == "@@ -1,21 +1,21 @@\n-%601234567890-=%5B%5D%5C;',./\n+~!@#$%25%5E&*()_+%7B%7D%7C:%22%3C%3E?\n"
+  expect(dmp.patch_to_text(dmp.patch_make("abcdef".repeat(100), "abcdef".repeat(100) + "123"))) == "@@ -573,28 +573,31 @@\n cdefabcdefabcdefabcdefabcdef\n+123\n"
+  expect(dmp.patch_to_text(dmp.patch_make("2016-09-01T03:07:14.807830741Z", "2016-09-01T03:07:15.154800781Z"))) == "@@ -15,16 +15,16 @@\n 07:1\n+5.15\n 4\n-.\n 80\n+0\n 78\n-3074\n 1Z\n"
+
+  dmp.diff_timeout = 0s
+  let l1 = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Vivamus ut risus et enim consectetur convallis a non ipsum. Sed nec nibh cursus, interdum libero vel."
+  let l2 = "Lorem a ipsum dolor sit amet, consectetur adipiscing elit. Vivamus ut risus et enim consectetur convallis a non ipsum. Sed nec nibh cursus, interdum liberovel."
+  let diffs = dmp.diff_main(l1, l2, true)
+  expect(dmp.diff_text1(diffs)) == l1
+  expect(dmp.diff_text2(diffs)) == l2
+  expect(dmp.patch_to_text(dmp.patch_make_from_diffs(l1, diffs))) == "@@ -1,14 +1,16 @@\n Lorem \n+a \n ipsum do\n@@ -148,13 +148,12 @@\n m libero\n- \n vel.\n"
+
+  expect(dmp.patch_make_diffs([])) == []
+}
+
+test "patch_split_max breaks oversized patches cleanly" {
+  let dmp = new()
+  let cases: List[(Str, Str, Str)] = [
+    ("abcdefghijklmnopqrstuvwxyz01234567890", "XabXcdXefXghXijXklXmnXopXqrXstXuvXwxXyzX01X23X45X67X89X0", "@@ -1,32 +1,46 @@\n+X\n ab\n+X\n cd\n+X\n ef\n+X\n gh\n+X\n ij\n+X\n kl\n+X\n mn\n+X\n op\n+X\n qr\n+X\n st\n+X\n uv\n+X\n wx\n+X\n yz\n+X\n 012345\n@@ -25,13 +39,18 @@\n zX01\n+X\n 23\n+X\n 45\n+X\n 67\n+X\n 89\n+X\n 0\n"),
+    ("abcdef1234567890123456789012345678901234567890123456789012345678901234567890uvwxyz", "abcdefuvwxyz", "@@ -3,78 +3,8 @@\n cdef\n-1234567890123456789012345678901234567890123456789012345678901234567890\n uvwx\n"),
+    ("1234567890123456789012345678901234567890123456789012345678901234567890", "abc", "@@ -1,32 +1,4 @@\n-1234567890123456789012345678\n 9012\n@@ -29,32 +1,4 @@\n-9012345678901234567890123456\n 7890\n@@ -57,14 +1,3 @@\n-78901234567890\n+abc\n"),
+    ("abcdefghij , h : 0 , t : 1 abcdefghij , h : 0 , t : 1 abcdefghij , h : 0 , t : 1", "abcdefghij , h : 1 , t : 1 abcdefghij , h : 1 , t : 1 abcdefghij , h : 0 , t : 1", "@@ -2,32 +2,32 @@\n bcdefghij , h : \n-0\n+1\n  , t : 1 abcdef\n@@ -29,32 +29,32 @@\n bcdefghij , h : \n-0\n+1\n  , t : 1 abcdef\n"),
+  ]
+  for (t1, t2, expected) in cases {
+    var patches = dmp.patch_make(t1, t2)
+    patches = dmp.patch_split_max(patches)
+    expect(dmp.patch_to_text(patches)) == expected
+  }
+}
+
+test "patch_add_padding adds control bytes on edges" {
+  let dmp = new()
+  let cases: List[(Str, Str, Str, Str)] = [
+    ("", "test", "@@ -0,0 +1,4 @@\n+test\n", "@@ -1,8 +1,12 @@\n %01%02%03%04\n+test\n %01%02%03%04\n"),
+    ("XY", "XtestY", "@@ -1,2 +1,6 @@\n X\n+test\n Y\n", "@@ -2,8 +2,12 @@\n %02%03%04X\n+test\n Y%01%02%03\n"),
+    ("XXXXYYYY", "XXXXtestYYYY", "@@ -1,8 +1,12 @@\n XXXX\n+test\n YYYY\n", "@@ -5,8 +5,12 @@\n XXXX\n+test\n YYYY\n"),
+  ]
+  for (t1, t2, expected, expected_pad) in cases {
+    var patches = dmp.patch_make(t1, t2)
+    expect(dmp.patch_to_text(patches)) == expected
+    let _ = dmp.patch_add_padding(patches)
+    expect(dmp.patch_to_text(patches)) == expected_pad
+  }
+}
+
+test "patch_apply applies exact, fuzzy, failed, large-delete, and edge patches" {
+  var dmp = new()
+  dmp.match_distance = 1000
+  dmp.match_threshold = 0.5
+  dmp.patch_delete_threshold = 0.5
+
+  let cases1: List[(Str, Str, Str, Str, List[Bool])] = [
+    ("", "", "Hello world.", "Hello world.", []),
+    ("The quick brown fox jumps over the lazy dog.", "That quick brown fox jumped over a lazy dog.", "The quick brown fox jumps over the lazy dog.", "That quick brown fox jumped over a lazy dog.", [true, true]),
+    ("The quick brown fox jumps over the lazy dog.", "That quick brown fox jumped over a lazy dog.", "The quick red rabbit jumps over the tired tiger.", "That quick red rabbit jumped over a tired tiger.", [true, true]),
+    ("The quick brown fox jumps over the lazy dog.", "That quick brown fox jumped over a lazy dog.", "I am the very model of a modern major general.", "I am the very model of a modern major general.", [false, false]),
+    ("x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy", "x123456789012345678901234567890-----++++++++++-----123456789012345678901234567890y", "xabcy", [true, true]),
+    ("x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy", "x12345678901234567890---------------++++++++++---------------12345678901234567890y", "xabc12345678901234567890---------------++++++++++---------------12345678901234567890y", [false, true]),
+  ]
+  for (t1, t2, base, expected, exp_applies) in cases1 {
+    let patches = dmp.patch_make(t1, t2)
+    let (actual, applies) = dmp.patch_apply(patches, base)
+    expect(actual) == expected
+    expect(applies) == exp_applies
+  }
+
+  dmp.patch_delete_threshold = 0.6
+  let p_big = dmp.patch_make("x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy")
+  let (act_big, app_big) = dmp.patch_apply(p_big, "x12345678901234567890---------------++++++++++---------------12345678901234567890y")
+  expect(act_big) == "xabcy"
+  expect(app_big) == [true, true]
+
+  dmp.match_distance = 0
+  dmp.match_threshold = 0.0
+  dmp.patch_delete_threshold = 0.5
+  let p_comp = dmp.patch_make("abcdefghijklmnopqrstuvwxyz--------------------1234567890", "abcXXXXXXXXXXdefghijklmnopqrstuvwxyz--------------------1234567YYYYYYYYYY890")
+  let (act_comp, app_comp) = dmp.patch_apply(p_comp, "ABCDEFGHIJKLMNOPQRSTUVWXYZ--------------------1234567890")
+  expect(act_comp) == "ABCDEFGHIJKLMNOPQRSTUVWXYZ--------------------1234567YYYYYYYYYY890"
+  expect(app_comp) == [false, true]
+
+  dmp.match_threshold = 0.5
+  dmp.match_distance = 1000
+  let cases2: List[(Str, Str, Str, Str, List[Bool])] = [
+    ("", "test", "", "test", [true]),
+    ("The quick brown fox jumps over the lazy dog.", "Woof", "The quick brown fox jumps over the lazy dog.", "Woof", [true, true]),
+    ("XY", "XtestY", "XY", "XtestY", [true]),
+    ("y", "y123", "x", "x123", [true]),
+  ]
+  for (t1, t2, base, expected, exp_applies) in cases2 {
+    let patches = dmp.patch_make(t1, t2)
+    let (actual, applies) = dmp.patch_apply(patches, base)
+    expect(actual) == expected
+    expect(applies) == exp_applies
+  }
+}
+
+test "patch_make handles multi-line out-of-range regression without panic" {
+  let text1 = "\n  1111111111111 000000\n  ------------- ------\n  xxxxxxxxxxxxx ------\n  xxxxxxxxxxxxx ------\n  xxxxxxxxxxxxx xxxxxx\n  xxxxxxxxxxxxx ......\n  xxxxxxxxxxxxx 111111\n  xxxxxxxxxxxxx ??????\n  xxxxxxxxxxxxx 333333\n  xxxxxxxxxxxxx 555555\n  xxxxxxxxxx xxxxx\n  xxxxxxxxxx xxxxx\n  xxxxxxxxxx xxxxx\n  xxxxxxxxxx xxxxx\n"
+  let text2 = "\n  2222222222222 000000\n  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let dmp = new()
+  let patches = dmp.patch_make(text1, text2)
+  expect(patches.len()) == 6
+}
+
+test "patch_make and patch_apply handle lossy UTF-8 replacement strings" {
+  let normalized = b"\xe0".to_str_lossy()
+  let dmp = new()
+  let diffs = dmp.diff_main(normalized, "", true)
+  for patches in [dmp.patch_make(normalized, ""), dmp.patch_make_from_diffs(normalized, diffs)] {
+    let (actual, applied) = dmp.patch_apply(patches, normalized)
+    expect(actual) == ""
+    expect(applied) == [true]
+  }
+}

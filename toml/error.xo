@@ -1,0 +1,250 @@
+// Error types, source positions, and diagnostic formatting for TOML 1.0.
+
+/// Source location of a TOML token or error.
+pub struct Position {
+  pub line: Int = 0
+  pub col: Int = 0
+  pub start: Int = 0
+  pub len: Int = 0
+} derive Debug, Eq, Hash
+
+/// Returns `"at line L; start S; length N"`.
+pub fn (p: Position) display() -> Str {
+  "at line ${p.line}; start ${p.start}; length ${p.len}"
+}
+
+/// Computes the 1-based column from the byte offset `start` in `input`.
+pub fn (p: Position) with_col(input: Str) -> Position {
+  if input == "" {
+    return p with {col: (p.start + 1).max(1)}
+  }
+  let lines = input.split("\n")
+  var pos = 0
+  var col = p.col
+  for line_text in lines {
+    let ll = line_text.len() + 1
+    if pos + ll > p.start {
+      col = (p.start - pos + 1).max(1)
+      break
+    }
+    pos += ll
+  }
+  if col <= 0 {
+    col = 1
+  }
+  p with {col: col}
+}
+
+/// Classification of TOML parse and decode errors.
+pub enum ParseErrorKind {
+  LexControl
+  LexEscape
+  LexUtf8
+  LexStringNewline
+  LexInlineTableNewline
+  ParseDate
+  ParseRange
+  UnsafeFloat
+  ParseDuration
+  Syntax
+  DuplicateKey
+  TypeMismatch
+  DepthExceeded
+  Other
+} derive Debug, Eq
+
+/// Detailed error returned when lexing, parsing, or decoding TOML fails.
+pub struct ParseError {
+  pub message: Str
+  pub usage: Str = ""
+  pub position: Position = Position{}
+  pub last_key: Str = ""
+  pub line: Int = 0
+  pub line_snippet: Str = ""
+  pub input: Str = ""
+  pub kind: ParseErrorKind = ParseErrorKind.Other
+} derive Debug, Eq
+
+/// Formats the short single-line error message (`toml: line N: ...`).
+pub fn (pe: ParseError) display() -> Str {
+  if pe.last_key == "" {
+    return "toml: line ${pe.position.line}: ${pe.message}"
+  }
+  "toml: line ${pe.position.line} (last key ${pe.last_key.quote()}): ${pe.message}"
+}
+
+/// Formats the error with line context and `^^^^^` underline markers.
+pub fn (pe: ParseError) error_with_position() -> Str {
+  if pe.input == "" || pe.position.line < 1 {
+    return pe.display()
+  }
+  let header = if pe.position.len <= 1 {
+    "toml: error: ${pe.message}\n\nAt line ${pe.position.line}, column ${pe.position.col}:\n\n"
+  } else {
+    let end_col = pe.position.col + pe.position.len - 1
+    "toml: error: ${pe.message}\n\nAt line ${pe.position.line}, column ${pe.position.col}-${end_col}:\n\n"
+  }
+  let snippet = if pe.line_snippet != "" {
+    pe.line_snippet
+  } else {
+    build_line_snippet(pe.input, pe.position)
+  }
+  header + snippet
+}
+
+/// Formats the error with line context, underline markers, and usage help.
+pub fn (pe: ParseError) error_with_usage() -> Str {
+  let base = pe.error_with_position()
+  let trimmed = pe.usage.trim()
+  if trimmed == "" {
+    return base
+  }
+  let lines = trimmed.split("\n")
+  var indented: List[Str] = List.with_capacity(lines.len())
+  for line_text in lines {
+    if line_text == "" {
+      indented.push("")
+    } else {
+      indented.push("    " + line_text)
+    }
+  }
+  base + "Error help:\n\n" + indented.join("\n") + "\n"
+}
+
+/// Builds the 1-3 line snippet and `^^^^` marker for `pos` in `input`.
+pub fn build_line_snippet(input: Str, pos: Position) -> Str {
+  if input == "" || pos.line < 1 {
+    return ""
+  }
+  let lines = input.split("\n")
+  if pos.line > lines.len() {
+    return ""
+  }
+  var out = ""
+  if pos.line > 2 {
+    let lnum = pos.line - 2
+    out += "${lnum:>7} | ${expand_tab(lines[pos.line - 3])}\n"
+  }
+  if pos.line > 1 {
+    let lnum = pos.line - 1
+    out += "${lnum:>7} | ${expand_tab(lines[pos.line - 2])}\n"
+  }
+  let raw_line = lines[pos.line - 1]
+  let expanded = expand_tab(raw_line)
+  let diff = tab_diff_before_col(raw_line, pos.col)
+  let pad_len = (pos.col - 1 + diff).max(0)
+  let caret_len = pos.len.max(1)
+  out += "${pos.line:>7} | ${expanded}\n"
+  out += "          " + " ".repeat(pad_len) + "^".repeat(caret_len) + "\n"
+  out
+}
+
+/// Expands horizontal tabs to 8-column stops for aligned error snippets.
+pub fn expand_tab(s: Str) -> Str {
+  let bytes = s.bytes()
+  if !bytes.contains(b"\t") {
+    return s
+  }
+  var bb = BytesBuilder.with_capacity(bytes.len())
+  var col = 0
+  var copy_from = 0
+  var i = 0
+  while i < bytes.len() {
+    let b = bytes[i]
+    if b == 0x09 {
+      if i > copy_from {
+        bb.write(bytes[copy_from..i])
+      }
+      let tw = 8 - (col % 8)
+      for _ in 0..tw {
+        bb.write_byte(0x20)
+      }
+      col += tw
+      i += 1
+      copy_from = i
+    } else {
+      let (_, w) = bytes.decode_rune(i)
+      let step = if w > 0 { w } else { 1 }
+      col += 1
+      i += step
+    }
+  }
+  if copy_from < bytes.len() {
+    bb.write(bytes[copy_from..bytes.len()])
+  }
+  bb.freeze().to_str_lossy()
+}
+
+fn tab_diff_before_col(raw_line: Str, col_1based: Int) -> Int {
+  let bytes = raw_line.bytes()
+  let limit = (col_1based - 1).max(0).min(bytes.len())
+  var visual = 0
+  var rune_count = 0
+  var i = 0
+  while i < limit {
+    if bytes[i] == 0x09 {
+      let tw = 8 - (visual % 8)
+      visual += tw
+      rune_count += 1
+      i += 1
+    } else {
+      let (_, w) = bytes.decode_rune(i)
+      let step = if w > 0 { w } else { 1 }
+      visual += 1
+      rune_count += 1
+      i += step
+    }
+  }
+  visual - rune_count
+}
+
+/// Finalizes a `ParseError` with source input, resolved column, and snippet.
+pub fn finalize_parse_error(pe: ParseError, input: Str) -> ParseError {
+  let pos = pe.position.with_col(input)
+  let snippet = build_line_snippet(input, pos)
+  pe with {
+    position: pos,
+    line: pos.line,
+    input: input,
+    line_snippet: snippet,
+  }
+}
+
+/// Top-level error enum returned by TOML decode, decode_file, and encode APIs.
+pub enum TomlErr {
+  Parse(from ParseError)
+  Decode(msg: Str)
+  Encode(msg: Str)
+  Io(from FsErr)
+} derive Debug, Eq
+
+/// Formats a `TomlErr` as human-readable text.
+pub fn (e: TomlErr) display() -> Str {
+  match e {
+    Parse(pe) => pe.display()
+    Decode(msg) => msg
+    Encode(msg) => msg
+    Io(fe) => fe.display()
+  }
+}
+
+/// Help text for invalid string escape sequences.
+pub const USAGE_ESCAPE: Str = "A '\\' inside a \"-delimited string is interpreted as an escape character.\n\nThe following escape sequences are supported:\n\\b, \\t, \\n, \\f, \\r, \\\", \\\\, \\uXXXX, and \\UXXXXXXXX\n\nTo prevent a '\\' from being recognized as an escape character, use either:\n\n- a ' or '''-delimited string; escape characters aren't processed in them; or\n- write two backslashes to get a single backslash: '\\\\'.\n\nIf you're trying to add a Windows path (e.g. \"C:\\Users\\martin\") then using '/'\ninstead of '\\' will usually also work: \"C:/Users/martin\"."
+
+/// Help text for unescaped newlines inside single-line strings.
+pub const USAGE_STRING_NEWLINE: Str = "Strings must always be on a single line, and cannot span more than one line:\n\n    # INVALID\n    string = \"Hello,\n    world!\"\n\nInstead use \"\"\" or ''' to split strings over multiple lines:\n\n    string = \"\"\"Hello,\n    world!\"\"\""
+
+/// Help text for integer or float range overflows.
+pub const USAGE_INT_OVERFLOW: Str = "This number is too large; this may be an error in the TOML, but it can also be a\nbug in the program that uses too small of an integer.\n\nThe maximum and minimum values are:\n\n    size   │ lowest         │ highest\n    ───────┼────────────────┼──────────────\n    int8   │ -128           │ 127\n    int16  │ -32,768        │ 32,767\n    int32  │ -2,147,483,648 │ 2,147,483,647\n    int64  │ -9.2 × 10¹⁷    │ 9.2 × 10¹⁷\n    uint8  │ 0              │ 255\n    uint16 │ 0              │ 65,535\n    uint32 │ 0              │ 4,294,967,295\n    uint64 │ 0              │ 1.8 × 10¹⁸\n\nint refers to int32 on 32-bit systems and int64 on 64-bit systems."
+
+/// Help text for integers outside exact float significand precision.
+pub const USAGE_UNSAFE_FLOAT: Str = "This number is outside of the \"safe\" range for floating point numbers; whole\n(non-fractional) numbers outside the below range can not always be represented\naccurately in a float, leading to some loss of accuracy.\n\nExplicitly mark a number as a fractional unit by adding \".0\", which will incur\nsome loss of accuracy; for example:\n\n\tf = 2_000_000_000.0\n\nAccuracy ranges:\n\n\tfloat32 =            16,777,215\n\tfloat64 = 9,007,199,254,740,991"
+
+/// Help text for invalid duration strings.
+pub const USAGE_DURATION: Str = "A duration must be as \"number<unit>\", without any spaces. Valid units are:\n\n    ns         nanoseconds (billionth of a second)\n    us, µs     microseconds (millionth of a second)\n    ms         milliseconds (thousands of a second)\n    s          seconds\n    m          minutes\n    h          hours\n\nYou can combine multiple units; for example \"5m10s\" for 5 minutes and 10\nseconds."
+
+/// Help text for invalid TOML date/time literals.
+pub const USAGE_DATE: Str = "A TOML datetime must be in one of the following formats:\n\n    2006-01-02T15:04:05Z07:00   Date and time, with timezone.\n    2006-01-02T15:04:05         Date and time, but without timezone.\n    2006-01-02                  Date without a time or timezone.\n    15:04:05                    Just a time, without any timezone.\n\nSeconds may optionally have a fraction, up to nanosecond precision:\n\n    15:04:05.123\n    15:04:05.856018510"
+
+/// Help text for newlines inside TOML 1.0 inline tables.
+pub const USAGE_INLINE_TABLE_NEWLINE: Str = "Inline tables must always be on a single line:\n\n    table = {key = 42, second = 43}\n\nIt is invalid to split them over multiple lines like so:\n\n    # INVALID\n    table = {\n        key    = 42,\n        second = 43\n    }\n\nUse regular for this:\n\n    [table]\n    key    = 42\n    second = 43"

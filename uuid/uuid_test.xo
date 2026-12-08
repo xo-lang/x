@@ -1,0 +1,493 @@
+// Tests for RFC 4122 and RFC 9562 UUID reproduction (ported from google/uuid tests).
+
+use std/crypto
+use std/json
+use std/time
+
+struct ParseCase {
+  input: Str
+  version: Int
+  variant: UuidVariant
+  valid: Bool
+}
+
+const PARSE_CASES: List[ParseCase] = [
+  ParseCase{input: "f47ac10b-58cc-0372-8567-0e02b2c3d479", version: 0, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-1372-8567-0e02b2c3d479", version: 1, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-2372-8567-0e02b2c3d479", version: 2, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-3372-8567-0e02b2c3d479", version: 3, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-8567-0e02b2c3d479", version: 4, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-5372-8567-0e02b2c3d479", version: 5, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-6372-8567-0e02b2c3d479", version: 6, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-7372-8567-0e02b2c3d479", version: 7, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-8372-8567-0e02b2c3d479", version: 8, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-9372-8567-0e02b2c3d479", version: 9, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-a372-8567-0e02b2c3d479", version: 10, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-b372-8567-0e02b2c3d479", version: 11, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-c372-8567-0e02b2c3d479", version: 12, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-d372-8567-0e02b2c3d479", version: 13, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-e372-8567-0e02b2c3d479", version: 14, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-f372-8567-0e02b2c3d479", version: 15, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "urn:uuid:f47ac10b-58cc-4372-0567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "URN:UUID:f47ac10b-58cc-4372-0567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-0567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-1567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-2567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-3567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-4567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-5567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-6567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-7567-0e02b2c3d479", version: 4, variant: UuidVariant.Reserved, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-8567-0e02b2c3d479", version: 4, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-9567-0e02b2c3d479", version: 4, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-a567-0e02b2c3d479", version: 4, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-b567-0e02b2c3d479", version: 4, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-c567-0e02b2c3d479", version: 4, variant: UuidVariant.Microsoft, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-d567-0e02b2c3d479", version: 4, variant: UuidVariant.Microsoft, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-e567-0e02b2c3d479", version: 4, variant: UuidVariant.Future, valid: true},
+  ParseCase{input: "f47ac10b-58cc-4372-f567-0e02b2c3d479", version: 4, variant: UuidVariant.Future, valid: true},
+  ParseCase{input: "f47ac10b158cc-5372-a567-0e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b-58cc25372-a567-0e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b-58cc-53723a567-0e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b-58cc-5372-a56740e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b-58cc-5372-a567-0e02-2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "g47ac10b-58cc-4372-a567-0e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "{f47ac10b-58cc-0372-8567-0e02b2c3d479}", version: 0, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "{f47ac10b-58cc-0372-8567-0e02b2c3d479", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b-58cc-0372-8567-0e02b2c3d479}", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b58cc037285670e02b2c3d479", version: 0, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "f47ac10b58cc037285670e02b2c3d4790", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "f47ac10b58cc037285670e02b2c3d47", version: 0, variant: UuidVariant.Invalid, valid: false},
+  ParseCase{input: "01ee836c-e7c9-619d-929a-525400475911", version: 6, variant: UuidVariant.Rfc4122, valid: true},
+  ParseCase{input: "018bd12c-58b0-7683-8a5b-8752d0e86651", version: 7, variant: UuidVariant.Rfc4122, valid: true},
+]
+
+// Pure deterministic Rand implementations for testing.
+struct IndexRand {}
+
+fn (r: IndexRand) int(lo: Int, _hi: Int) -> Int {
+  lo
+}
+
+fn (r: IndexRand) float() -> Float {
+  0.0
+}
+
+fn (r: IndexRand) bool() -> Bool {
+  false
+}
+
+fn (r: IndexRand) bytes(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for i in 0..n {
+    b.write_byte(UInt8(i & 0xff))
+  }
+  b.freeze()
+}
+
+fn (r: IndexRand) shuffle[T](xs: List[T]) -> List[T] {
+  xs
+}
+
+struct FillRand {
+  fill: UInt8
+}
+
+fn (r: FillRand) int(lo: Int, _hi: Int) -> Int {
+  lo
+}
+
+fn (r: FillRand) float() -> Float {
+  0.0
+}
+
+fn (r: FillRand) bool() -> Bool {
+  false
+}
+
+fn (r: FillRand) bytes(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for _ in 0..n {
+    b.write_byte(r.fill)
+  }
+  b.freeze()
+}
+
+fn (r: FillRand) shuffle[T](xs: List[T]) -> List[T] {
+  xs
+}
+
+test "parse and parse_bytes variants and versions" {
+  for tc in PARSE_CASES {
+    for candidate in [tc.input, tc.input.to_upper()] {
+      let r1 = parse(candidate)
+      expect(r1.is_ok()) == tc.valid
+      let r2 = parse_bytes(candidate.bytes())
+      expect(r2.is_ok()) == tc.valid
+      if let Ok(u) = r1 {
+        expect(Int(u.version().0)) == tc.version
+        expect(u.variant()) == tc.variant
+        if let Ok(ub) = r2 {
+          expect(u) == ub
+        }
+      }
+    }
+  }
+}
+
+test "from_bytes and marshal binary and text" {
+  let b = b"\x7d\x44\x48\x40\x9d\xc0\x11\xd1\xb2\x45\x5f\xfd\xce\x74\xfa\xd2"
+  let u = from_bytes(b)?
+  expect(u.to_bytes()) == b
+  expect(u.marshal_binary()) == b
+  expect(u.string()) == "7d444840-9dc0-11d1-b245-5ffdce74fad2"
+  expect(u.urn()) == "urn:uuid:7d444840-9dc0-11d1-b245-5ffdce74fad2"
+  expect(u.marshal_text()) == b"7d444840-9dc0-11d1-b245-5ffdce74fad2"
+  expect(unmarshal_binary(b)?) == u
+  expect(unmarshal_text(u.marshal_text())?) == u
+  expect(unmarshal_binary(b"short") is Err(UuidErr.InvalidBinaryLength(5))) == true
+  expect("${unmarshal_binary(b"short").err()?}") == "invalid UUID (got 5 bytes)"
+}
+
+test "constants and display strings" {
+  expect("${PERSON}") == "Person"
+  expect("${GROUP}") == "Group"
+  expect("${ORG}") == "Org"
+  expect("${UuidDomain(17)}") == "Domain17"
+  expect("${UuidVariant.Invalid}") == "Invalid"
+  expect("${UuidVariant.Rfc4122}") == "RFC4122"
+  expect("${UuidVariant.Reserved}") == "Reserved"
+  expect("${UuidVariant.Microsoft}") == "Microsoft"
+  expect("${UuidVariant.Future}") == "Future"
+  expect("${STANDARD}") == "RFC4122"
+  expect("${UuidVersion(4)}") == "VERSION_4"
+  expect("${UuidVersion(16)}") == "BAD_VERSION_16"
+  expect(NIL.string()) == "00000000-0000-0000-0000-000000000000"
+  expect(MAX.string()) == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+  expect(compare(NIL, MAX)) == -1
+  expect(compare(MAX, NIL)) == 1
+  expect(compare(NIL, NIL)) == 0
+  expect(NIL < MAX) == true
+  let u1 = must_parse("f47ac10b-58cc-0372-8567-0e02b2c3d479")
+  let u2 = must_parse("7d444840-9dc0-11d1-b245-5ffdce74fad2")
+  expect(strings([u1, u2])) == ["f47ac10b-58cc-0372-8567-0e02b2c3d479", "7d444840-9dc0-11d1-b245-5ffdce74fad2"]
+}
+
+test "validate formats and errors" {
+  expect(validate("123e4567-e89b-12d3-a456-426655440000").is_ok()) == true
+  expect(validate("urn:uuid:123e4567-e89b-12d3-a456-426655440000").is_ok()) == true
+  expect(validate("{123e4567-e89b-12d3-a456-426655440000}").is_ok()) == true
+  expect(validate("123e4567e89b12d3a456426655440000").is_ok()) == true
+
+  let e1 = validate("invalid-uuid").err()?
+  expect("${e1}") == "invalid UUID length: 12"
+  let e2 = validate("123").err()?
+  expect("${e2}") == "invalid UUID length: 3"
+  let e3 = validate("urn:test:123e4567-e89b-12d3-a456-426655440000").err()?
+  expect("${e3}") == "invalid urn prefix: \"urn:test:\""
+  let e4 = validate("[123e4567-e89b-12d3-a456-426655440000]").err()?
+  expect("${e4}") == "invalid bracketed UUID format"
+  let e5 = validate("12345678gabc1234abcd1234abcd1234").err()?
+  expect("${e5}") == "invalid UUID format"
+  expect(parse("12345") is Err(UuidErr.InvalidLength(5))) == true
+}
+
+test "random v4 unpooled and pooled" {
+  var seen: Set[Str] = #{}
+  for _ in 0..32 {
+    let u = new_random(os.rand)
+    let s = u.string()
+    expect(seen.contains(s)) == false
+    seen.add(s)
+    expect(Int(u.version().0)) == 4
+    expect(u.variant()) == UuidVariant.Rfc4122
+    let reparsed = parse(s)?
+    expect(reparsed) == u
+  }
+
+  let g = generator(os.rand)
+  g.enable_rand_pool()
+  var pooled_seen: Set[Str] = #{}
+  for _ in 0..128 {
+    let u = g.new_random()
+    let s = u.string()
+    expect(pooled_seen.contains(s)) == false
+    pooled_seen.add(s)
+    expect(Int(u.version().0)) == 4
+    expect(u.variant()) == UuidVariant.Rfc4122
+  }
+  g.disable_rand_pool()
+}
+
+test "random from deterministic sources and bytes" {
+  let g = generator(IndexRand{})
+  let u1 = g.new_random()
+  let u2 = g.new_random()
+  expect(u1) == u2
+
+  let raw = b"8059ddhdle77cb52"
+  let ub1 = new_random_from_bytes(raw)?
+  let ub2 = new_random_from_bytes(raw)?
+  expect(ub1) == ub2
+  expect(Int(ub1.version().0)) == 4
+  expect(ub1.variant()) == UuidVariant.Rfc4122
+  expect(new_random_from_bytes(b"short") is Err(UuidErr.InvalidBinaryLength(5))) == true
+}
+
+test "md5 v3 and sha1 v5 and new_hash" {
+  expect(new_md5(NAMESPACE_DNS, b"python.org").string()) == "6fa459ea-ee8a-3ca4-894e-db77e160355e"
+  expect(new_sha1(NAMESPACE_DNS, b"python.org").string()) == "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+  expect(new_hash(crypto.Hash.Sha256, NAMESPACE_URL, b"example", 8).variant()) == UuidVariant.Rfc4122
+  expect(Int(new_hash(crypto.Hash.Sha256, NAMESPACE_URL, b"example", 8).version().0)) == 8
+}
+
+test "node id and node interface" {
+  let g = generator(os.rand)
+  expect(g.node_interface()) == ""
+  expect(g.set_node_interface(os.net, "xyzzy")) == false
+  expect(g.set_node_interface(os.net, "")) == true
+  expect(g.node_interface() != "") == true
+
+  let ni = g.node_id()
+  expect(ni.len()) == 6
+  var non_zero = false
+  for b in ni {
+    if b != 0 {
+      non_zero = true
+    }
+  }
+  expect(non_zero) == true
+
+  let custom = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+  expect(g.set_node_id(b"\x01\x02")) == false
+  expect(g.set_node_id(custom)) == true
+  expect(g.node_id()) == b"\x01\x02\x03\x04\x05\x06"
+  expect(g.node_interface()) == "user"
+}
+
+test "node and time decoding" {
+  let u = parse("7d444840-9dc0-11d1-b245-5ffdce74fad2")?
+  let (sec, nsec) = u.time().unix_time()
+  let want = Time.parse_rfc3339("1998-02-05T00:30:23.136364800Z")?
+  expect(sec) == want.unix()
+  expect(nsec) == want.nanosecond()
+  expect(u.time().to_time()) == want
+  expect(u.node_id()) == b"\x5f\xfd\xce\x74\xfa\xd2"
+}
+
+test "clock sequence and v1 monotonicity" {
+  let start = Time.parse_rfc3339("2024-10-15T09:32:23Z")?
+  let vclock = time.virtual(start)
+  let g = generator(os.rand)
+  g.set_clock_sequence(0x1234)
+  let u1 = g.new_v1(vclock)
+  expect(u1.clock_sequence()) == 0x1234
+  vclock.advance(1s)
+  let u2 = g.new_v1(vclock)
+  expect(u2.clock_sequence()) == 0x1234
+  expect(u1.time() < u2.time()) == true
+  expect(Int(u1.version().0)) == 1
+  expect(u1.variant()) == UuidVariant.Rfc4122
+
+  // Clock regression bumps clock sequence.
+  let u3 = g.new_v1(vclock)
+  expect(u3.clock_sequence()) == 0x1235
+}
+
+test "dce security v2" {
+  let g = generator(os.rand)
+  let u1 = g.new_dce_security(os.clock, UuidDomain(42), UInt32(12345678))
+  expect(Int(u1.version().0)) == 2
+  expect(u1.domain()) == UuidDomain(42)
+  expect(u1.id()) == UInt32(12345678)
+
+  let u2 = g.new_dce_security(os.clock, PERSON, UInt32(1000))
+  expect(Int(u2.version().0)) == 2
+  expect(u2.domain()) == PERSON
+  expect(u2.id()) == UInt32(1000)
+
+  let u3 = g.new_dce_security(os.clock, GROUP, UInt32(2000))
+  expect(u3.domain()) == GROUP
+  expect(u3.id()) == UInt32(2000)
+}
+
+test "version 6 and new_v6_with_time" {
+  let g = generator(os.rand)
+  let u1 = g.new_v6(os.clock)
+  let u2 = g.new_v6(os.clock)
+  expect(u1 != u2) == true
+  expect(Int(u1.version().0)) == 6
+  expect(Int(u2.version().0)) == 6
+  expect(u1.node_id()) == u2.node_id()
+
+  let cases = [
+    "2021-09-01T12:00:00+04:00",
+    "2021-09-01T12:00:00-12:00",
+    "2124-09-23T12:43:30+09:00",
+  ]
+  for s in cases {
+    let custom = Time.parse_rfc3339(s)?
+    let id = g.new_v6_with_time(Some(custom), os.clock)
+    expect(Int(id.version().0)) == 6
+    let (sec, _) = id.time().unix_time()
+    expect(sec) == custom.unix()
+  }
+
+  // Unique across 17000 increments (> 16384 seq wrap).
+  var t = Time.parse_rfc3339("2024-10-15T09:32:23Z")?
+  var ids: Set[Str] = #{}
+  for _ in 0..17000 {
+    t = t + Duration.from_nanos(100)
+    let id = g.new_v6_with_time(Some(t), os.clock)
+    ids.add(id.string())
+  }
+  expect(ids.len()) == 17000
+}
+
+test "version 7 and strict monotonicity" {
+  let g = generator(os.rand)
+  var seen: Set[Str] = #{}
+  for _ in 0..128 {
+    let u = g.new_v7(os.clock)
+    expect(Int(u.version().0)) == 7
+    expect(u.variant()) == UuidVariant.Rfc4122
+    expect(seen.contains(u.string())) == false
+    seen.add(u.string())
+  }
+
+  // Pooled v7.
+  g.enable_rand_pool()
+  var pooled_seen: Set[Str] = #{}
+  for _ in 0..128 {
+    let u = g.new_v7(os.clock)
+    expect(Int(u.version().0)) == 7
+    expect(pooled_seen.contains(u.string())) == false
+    pooled_seen.add(u.string())
+  }
+  g.disable_rand_pool()
+
+  // Monotonicity with advancing / same clock.
+  let vclock = time.virtual(Time.parse_rfc3339("2008-08-08T08:08:08Z")?)
+  let gm = generator(FillRand{fill: 0x88})
+  var prev = gm.new_v7(vclock)
+  for _ in 0..10000 {
+    let next = gm.new_v7(vclock)
+    expect(compare(prev, next) < 0) == true
+    expect(prev < next) == true
+    prev = next
+  }
+
+  // new_v7_from_bytes
+  let vb = gm.new_v7_from_bytes(b"8059ddhdle77cb52", vclock)?
+  expect(Int(vb.version().0)) == 7
+  expect(gm.new_v7_from_bytes(b"short", vclock) is Err(UuidErr.InvalidBinaryLength(5))) == true
+}
+
+struct JsonPair {
+  id1: Uuid = NIL
+  id2: Uuid = NIL
+} derive Json
+
+struct JsonNullWrap {
+  id1: NullUuid = NullUuid{}
+  id2: NullUuid = NullUuid{}
+} derive Json
+
+test "json roundtrip for Uuid and NullUuid" {
+  let test_uuid = must_parse("f47ac10b-58cc-0372-8567-0e02b2c3d479")
+  let s1 = JsonPair{id1: test_uuid}
+  let encoded = json.encode_str(s1)
+  let s2 = json.decode_str[JsonPair](encoded)?
+  expect(s2.id1) == test_uuid
+  expect(s2.id2) == NIL
+
+  expect(json.decode_str[JsonPair]("{\"id1\":\"00000000-0000-0000-0000-000000000000\"}")?.id1) == NIL
+  expect(json.decode_str[JsonPair]("{\"id1\":\"\"}").is_err()) == true
+
+  let w1 = JsonNullWrap{id1: null_uuid(test_uuid)}
+  let wenc = json.encode_str(w1)
+  expect(wenc) == "{\"id1\":\"f47ac10b-58cc-0372-8567-0e02b2c3d479\",\"id2\":null}"
+  let w2 = json.decode_str[JsonNullWrap](wenc)?
+  expect(w2.id1.valid) == true
+  expect(w2.id1.uuid) == test_uuid
+  expect(w2.id2.valid) == false
+  expect(w2.id2.uuid) == NIL
+}
+
+test "NullUuid binary text and sql scan" {
+  let empty = NullUuid{}
+  let valid_u = must_parse("12345678-abcd-1234-abcd-0123456789ab")
+  let full = null_uuid(valid_u)
+
+  expect(empty.marshal_binary()) == b""
+  expect(full.marshal_binary()) == valid_u.marshal_binary()
+  expect(unmarshal_null_binary(valid_u.marshal_binary())?) == full
+  expect(unmarshal_null_binary(b"bad").is_err()) == true
+
+  expect(empty.marshal_text()) == b"null"
+  expect(full.marshal_text()) == valid_u.marshal_text()
+  expect(unmarshal_null_text(valid_u.marshal_text())?) == full
+  expect(unmarshal_null_text(b"null").is_err()) == true
+
+  expect(scan_null_str(None)?) == empty
+  expect(scan_null_str(Some(""))?) == empty
+  expect(scan_null_str(Some("12345678-abcd-1234-abcd-0123456789ab"))?) == full
+  expect(scan_null_str(Some("bad")).is_err()) == true
+
+  expect(scan_null_bytes(None)?) == empty
+  expect(scan_null_bytes(Some(b""))?) == empty
+  expect(scan_null_bytes(Some(valid_u.to_bytes()))?) == full
+  expect(scan_null_bytes(Some(b"12345678-abcd-1234-abcd-0123456789ab"))?) == full
+  expect(scan_null_bytes(Some(b"bad")).is_err()) == true
+
+  expect(empty.sql_value()) == None
+  expect(full.sql_value()) == Some("12345678-abcd-1234-abcd-0123456789ab")
+  expect("${empty}") == "null"
+  expect("${full}") == "12345678-abcd-1234-abcd-0123456789ab"
+}
+
+test "stateless helpers and concurrent generator" {
+  let u4 = new_v4(os.rand)
+  expect(Int(u4.version().0)) == 4
+  expect(parse(new_random_str(os.rand))?.version()) == UuidVersion(4)
+
+  let t = Time.parse_rfc3339("2025-05-01T12:00:00Z")?
+  let node = b"\xaa\xbb\xcc\xdd\xee\xff"
+  let v1 = new_v1_at(t, 0x123, node)?
+  expect(v1.version()) == UuidVersion(1)
+  expect(v1.clock_sequence()) == 0x123
+  expect(v1.node_id()) == node
+  expect(v1.time().to_time()) == t
+
+  let v6 = new_v6_at(t, 0x456, node)?
+  expect(v6.version()) == UuidVersion(6)
+  expect(v6.clock_sequence()) == 0x456
+  expect(v6.node_id()) == node
+  expect(v6.time().to_time()) == t
+
+  expect(new_v1_at(t, 1, b"bad").is_err()) == true
+  expect(new_v6_at(t, 1, b"bad").is_err()) == true
+
+  let v7 = new_v7(os.rand, os.clock)
+  expect(v7.version()) == UuidVersion(7)
+  let v7a = new_v7_at(os.rand, t)
+  expect(v7a.version()) == UuidVersion(7)
+
+  let g = generator(os.rand)
+  expect(g.new_v4().version()) == UuidVersion(4)
+  expect(parse(g.new_random_str())?.version()) == UuidVersion(4)
+  expect(g.new_uuid(os.clock).version()) == UuidVersion(1)
+  let cs = g.clock_sequence()
+  expect(cs >= 0 && cs <= 0x3fff) == true
+  g.set_clock_sequence(-1)
+  let cs2 = g.clock_sequence()
+  expect(cs2 >= 0 && cs2 <= 0x3fff) == true
+
+  let seen = scope s {
+    let t1 = s.spawn(fn() { g.new_v7(os.clock) })
+    let t2 = s.spawn(fn() { g.new_v7(os.clock) })
+    let t3 = s.spawn(fn() { g.new_v7(os.clock) })
+    [t1.await.string(), t2.await.string(), t3.await.string()]
+  }
+  expect(seen.to_set().len()) == 3
+}

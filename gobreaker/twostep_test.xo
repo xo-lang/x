@@ -1,0 +1,163 @@
+// Tests for TwoStepCircuitBreaker ported from sony/gobreaker and sony/gobreaker/v2.
+
+fn succeed_bool_step(tscb: TwoStepCircuitBreaker) -> () ! AllowErr {
+  let done = tscb.allow()?
+  done(true)
+}
+
+fn fail_bool_step(tscb: TwoStepCircuitBreaker) -> () ! AllowErr {
+  let done = tscb.allow()?
+  done(false)
+}
+
+fn succeed_err_step(tscb: TwoStepCircuitBreaker) -> () ! AllowErr {
+  let done = tscb.allow_err()?
+  done(None)
+}
+
+fn fail_err_step(tscb: TwoStepCircuitBreaker) -> () ! AllowErr {
+  let done = tscb.allow_err()?
+  done(Some(TestErr.Failed))
+}
+
+fn exclude_err_step(tscb: TwoStepCircuitBreaker) -> () ! AllowErr {
+  let done = tscb.allow_err()?
+  done(Some(TestErr.Excluded))
+}
+
+test "AllowErr display messages" {
+  expect(AllowErr.OpenStateErr.display()) == "circuit breaker is open"
+  expect(AllowErr.TooManyRequestsErr.display()) == "too many requests"
+}
+
+test "TwoStepCircuitBreaker bool mode transitions Closed -> Open -> HalfOpen -> Closed" {
+  let tscb = new_two_step_circuit_breaker(Settings{name: "tscb-bool"}, os.clock)
+  expect(tscb.name()) == "tscb-bool"
+
+  for _ in 0..5 {
+    fail_bool_step(tscb)?
+  }
+  expect(tscb.state()) == State.Closed
+  expect(tscb.counts()) == Counts{requests: 5, total_failures: 5, consecutive_failures: 5}
+
+  succeed_bool_step(tscb)?
+  expect(tscb.counts()) == Counts{
+    requests: 6,
+    total_successes: 1,
+    total_failures: 5,
+    consecutive_successes: 1,
+  }
+
+  fail_bool_step(tscb)?
+  expect(tscb.counts()) == Counts{
+    requests: 7,
+    total_successes: 1,
+    total_failures: 6,
+    consecutive_failures: 1,
+  }
+
+  for _ in 0..5 {
+    fail_bool_step(tscb)?
+  }
+  expect(tscb.state()) == State.Open
+  expect(tscb.counts()) == Counts{}
+
+  expect(succeed_bool_step(tscb)) == Err(AllowErr.OpenStateErr)
+  expect(fail_bool_step(tscb)) == Err(AllowErr.OpenStateErr)
+
+  os.clock.advance(tscb.cb.cfg.timeout - 1ms)
+  expect(tscb.state()) == State.Open
+
+  os.clock.advance(1s)
+  expect(tscb.state()) == State.HalfOpen
+
+  fail_bool_step(tscb)?
+  expect(tscb.state()) == State.Open
+
+  os.clock.advance(tscb.cb.cfg.timeout + 1ns)
+  expect(tscb.state()) == State.HalfOpen
+
+  succeed_bool_step(tscb)?
+  expect(tscb.state()) == State.Closed
+  expect(tscb.counts()) == Counts{}
+}
+
+test "TwoStepCircuitBreaker error mode with exclusions and in-flight HalfOpen limit" {
+  let tscb = new_two_step_circuit_breaker(Settings{
+    name: "tscb",
+    max_requests: 2,
+    is_excluded: Some(fn(err: Error?) -> Bool {
+      match err {
+        Some(e) => e.display() == "excluded"
+        None => false
+      }
+    }),
+  }, os.clock)
+  expect(tscb.name()) == "tscb"
+
+  for _ in 0..5 {
+    fail_err_step(tscb)?
+  }
+  expect(tscb.state()) == State.Closed
+  expect(tscb.counts()) == Counts{requests: 5, total_failures: 5, consecutive_failures: 5}
+
+  succeed_err_step(tscb)?
+  expect(tscb.counts()) == Counts{
+    requests: 6,
+    total_successes: 1,
+    total_failures: 5,
+    consecutive_successes: 1,
+  }
+
+  fail_err_step(tscb)?
+  expect(tscb.counts()) == Counts{
+    requests: 7,
+    total_successes: 1,
+    total_failures: 6,
+    consecutive_failures: 1,
+  }
+
+  for _ in 0..5 {
+    fail_err_step(tscb)?
+  }
+  expect(tscb.state()) == State.Open
+  expect(tscb.counts()) == Counts{}
+
+  expect(succeed_err_step(tscb)) == Err(AllowErr.OpenStateErr)
+  expect(fail_err_step(tscb)) == Err(AllowErr.OpenStateErr)
+  expect(exclude_err_step(tscb)) == Err(AllowErr.OpenStateErr)
+  expect(tscb.counts()) == Counts{}
+
+  os.clock.advance(tscb.cb.cfg.timeout - 1ms)
+  expect(tscb.state()) == State.Open
+
+  os.clock.advance(1s)
+  expect(tscb.state()) == State.HalfOpen
+
+  // When max_requests are in flight in HalfOpen, additional attempts get TooManyRequestsErr,
+  // and when those in-flight attempts finish as excluded, capacity is freed again.
+  let done1 = tscb.allow_err()?
+  let done2 = tscb.allow_err()?
+  expect(succeed_err_step(tscb)) == Err(AllowErr.TooManyRequestsErr)
+  expect(fail_err_step(tscb)) == Err(AllowErr.TooManyRequestsErr)
+
+  done1(Some(TestErr.Excluded))
+  done2(Some(TestErr.Excluded))
+
+  succeed_err_step(tscb)?
+
+  // First failure in HalfOpen re-opens
+  fail_err_step(tscb)?
+  expect(tscb.state()) == State.Open
+  expect(tscb.counts()) == Counts{}
+
+  os.clock.advance(tscb.cb.cfg.timeout + 1ns)
+  expect(tscb.state()) == State.HalfOpen
+
+  // Need max_requests (2) consecutive successes in HalfOpen -> Closed
+  succeed_err_step(tscb)?
+  expect(tscb.state()) == State.HalfOpen
+  succeed_err_step(tscb)?
+  expect(tscb.state()) == State.Closed
+  expect(tscb.counts()) == Counts{}
+}

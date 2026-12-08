@@ -1,0 +1,103 @@
+// StatementBuilder and top-level query entry points.
+
+/// Parent builder holding default `PlaceholderFormat` and shared `WHERE` parts
+/// inherited by child `SelectBuilder`, `InsertBuilder`, `UpdateBuilder`, and
+/// `DeleteBuilder` instances.
+pub struct StatementBuilderType {
+  placeholder_fmt: PlaceholderFormat = QUESTION
+  where_parts: List[Part] = []
+}
+
+/// Returns a fresh `StatementBuilderType` configured with `QUESTION` format.
+pub fn statement_builder() -> StatementBuilderType {
+  StatementBuilderType{}
+}
+
+/// Sets the default `PlaceholderFormat` for child builders created from this builder.
+pub fn (b: StatementBuilderType) placeholder_format(f: PlaceholderFormat) -> StatementBuilderType {
+  b with {placeholder_fmt: f}
+}
+
+/// Appends a shared `WHERE` predicate string inherited by child `Select`, `Update`, and `Delete` builders.
+pub fn (b: StatementBuilderType) where(pred: Str, args: List[SqlVal] = []) -> StatementBuilderType {
+  if pred.is_empty() {
+    return b
+  }
+  var next = b.where_parts
+  next.push(raw_part(pred, args))
+  b with {where_parts: next}
+}
+
+/// Appends a shared `Sqlizer` `WHERE` predicate inherited by child builders.
+pub fn (b: StatementBuilderType) where_expr(e: Sqlizer) -> StatementBuilderType {
+  var next = b.where_parts
+  next.push(Part.Sql(e))
+  b with {where_parts: next}
+}
+
+/// Appends a shared `Eq` `WHERE` predicate inherited by child builders.
+pub fn (b: StatementBuilderType) where_eq(m: Map[Str, SqlVal]) -> StatementBuilderType {
+  b.where_expr(eq(m))
+}
+
+/// Creates a `SelectBuilder` inheriting this builder's format and `WHERE` parts.
+pub fn (b: StatementBuilderType) select_stmt(columns: List[Str] = []) -> SelectBuilder {
+  SelectBuilder{
+    placeholder_fmt: b.placeholder_fmt,
+    where_parts: b.where_parts,
+  }.columns(columns)
+}
+
+/// Creates an `InsertBuilder` inheriting this builder's placeholder format.
+pub fn (b: StatementBuilderType) insert(into_table: Str) -> InsertBuilder {
+  InsertBuilder{placeholder_fmt: b.placeholder_fmt}.into(into_table)
+}
+
+/// Creates a `REPLACE` `InsertBuilder` inheriting this builder's placeholder format.
+pub fn (b: StatementBuilderType) replace(into_table: Str) -> InsertBuilder {
+  InsertBuilder{
+    placeholder_fmt: b.placeholder_fmt,
+    statement_keyword: "REPLACE",
+  }.into(into_table)
+}
+
+/// Creates an `UpdateBuilder` inheriting this builder's format and `WHERE` parts.
+pub fn (b: StatementBuilderType) update(table_name: Str) -> UpdateBuilder {
+  UpdateBuilder{
+    placeholder_fmt: b.placeholder_fmt,
+    where_parts: b.where_parts,
+  }.table(table_name)
+}
+
+/// Creates a `DeleteBuilder` inheriting this builder's format and `WHERE` parts.
+pub fn (b: StatementBuilderType) delete(from_table: Str) -> DeleteBuilder {
+  DeleteBuilder{
+    placeholder_fmt: b.placeholder_fmt,
+    where_parts: b.where_parts,
+  }.from(from_table)
+}
+
+/// Creates a `SelectBuilder` with optional result columns.
+pub fn select_stmt(columns: List[Str] = []) -> SelectBuilder {
+  statement_builder().select_stmt(columns)
+}
+
+/// Creates an `InsertBuilder` targeting `into_table`.
+pub fn insert(into_table: Str) -> InsertBuilder {
+  statement_builder().insert(into_table)
+}
+
+/// Creates a `REPLACE` `InsertBuilder` targeting `into_table`.
+pub fn replace(into_table: Str) -> InsertBuilder {
+  statement_builder().replace(into_table)
+}
+
+/// Creates an `UpdateBuilder` targeting `table_name`.
+pub fn update(table_name: Str) -> UpdateBuilder {
+  statement_builder().update(table_name)
+}
+
+/// Creates a `DeleteBuilder` targeting `from_table`.
+pub fn delete(from_table: Str) -> DeleteBuilder {
+  statement_builder().delete(from_table)
+}

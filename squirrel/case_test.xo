@@ -1,0 +1,74 @@
+// Tests for CaseBuilder ported from case_test.go.
+use std/task
+
+test "case with value" {
+  let cs = case_val("number")
+    .when("1", "one")
+    .when("2", "two")
+    .else_expr(expr("?", [sql_str("big number")]))
+  let qb = select_stmt().column_expr(cs).from("table")
+  let (query, args) = qb.to_sql()?
+  expect(query) == "SELECT CASE number WHEN 1 THEN one WHEN 2 THEN two ELSE ? END FROM table"
+  expect(args) == [sql_str("big number")]
+}
+
+test "case with complex value and alias" {
+  let cs = case_val("? > ?", [sql_int(10), sql_int(5)]).when("true", "'T'")
+  let qb = select_stmt().column_expr(alias(cs, "complexCase")).from("table")
+  let (query, args) = qb.to_sql()?
+  expect(query) == "SELECT (CASE ? > ? WHEN true THEN 'T' END) AS complexCase FROM table"
+  expect(args) == [sql_int(10), sql_int(5)]
+}
+
+test "case with no value" {
+  let cs = case_builder()
+    .when_val(eq({"x": sql_int(0)}), "x is zero")
+    .when_expr(expr("x > ?", [sql_int(1)]), expr("CONCAT('x is greater than ', ?)", [sql_int(2)]))
+  let qb = select_stmt().column_expr(cs).from("table")
+  let (query, args) = qb.to_sql()?
+  expect(query) == "SELECT CASE WHEN x = ? THEN x is zero WHEN x > ? THEN CONCAT('x is greater than ', ?) END FROM table"
+  expect(args) == [sql_int(0), sql_int(1), sql_int(2)]
+}
+
+test "case with expr" {
+  let cs = case_expr(expr("x = ?", [sql_bool(true)]))
+    .when_then("true", expr("?", [sql_str("it's true!")]))
+    .else_val("42")
+  let qb = select_stmt().column_expr(cs).from("table")
+  let (query, args) = qb.to_sql()?
+  expect(query) == "SELECT CASE x = ? WHEN true THEN ? ELSE 42 END FROM table"
+  expect(args) == [sql_bool(true), sql_str("it's true!")]
+}
+
+test "multiple case columns with aliases" {
+  let case_noval = case_expr(expr("x = ?", [sql_bool(true)]))
+    .when_then("true", expr("?", [sql_str("it's true!")]))
+    .else_val("42")
+  let case_e = case_builder()
+    .when_val(eq({"x": sql_int(0)}), "'x is zero'")
+    .when_expr(expr("x > ?", [sql_int(1)]), expr("CONCAT('x is greater than ', ?)", [sql_int(2)]))
+
+  let qb = select_stmt()
+    .column_expr(alias(case_noval, "case_noval"))
+    .column_expr(alias(case_e, "case_expr"))
+    .from("table")
+  let (query, args) = qb.to_sql()?
+  expect(query) == "SELECT (CASE x = ? WHEN true THEN ? ELSE 42 END) AS case_noval, (CASE WHEN x = ? THEN 'x is zero' WHEN x > ? THEN CONCAT('x is greater than ', ?) END) AS case_expr FROM table"
+  expect(args) == [sql_bool(true), sql_str("it's true!"), sql_int(0), sql_int(1), sql_int(2)]
+}
+
+test "case without when clauses returns error" {
+  let cs = case_val("something").else_val("42")
+  let qb = select_stmt().column_expr(cs).from("table")
+  match qb.to_sql() {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.display()) == "case expression must contain at least one WHEN clause"
+  }
+}
+
+test "case_builder must_sql faults on missing when clause" {
+  let res = task.isolate(fn() -> (Str, List[SqlVal]) {
+    case_builder().must_sql()
+  })
+  expect(res is Err(_))
+}

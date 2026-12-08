@@ -1,0 +1,258 @@
+// UpdateBuilder for fluent SQL UPDATE statements.
+
+struct SetClause {
+  column: Str
+  value: SqlVal
+}
+
+/// Fluent builder for SQL `UPDATE` statements.
+pub struct UpdateBuilder {
+  placeholder_fmt: PlaceholderFormat = QUESTION
+  prefixes: List[Part] = []
+  table_name: Str = ""
+  set_clauses: List[SetClause] = []
+  from_part: Part = Part.Empty
+  where_parts: List[Part] = []
+  order_bys: List[Str] = []
+  limit_val: Str = ""
+  offset_val: Str = ""
+  suffixes: List[Part] = []
+}
+
+/// Sets the `PlaceholderFormat` used by `to_sql()`.
+pub fn (b: UpdateBuilder) placeholder_format(f: PlaceholderFormat) -> UpdateBuilder {
+  b with {placeholder_fmt: f}
+}
+
+/// Adds a prefix SQL expression to the beginning of the query.
+pub fn (b: UpdateBuilder) prefix(sql: Str, args: List[SqlVal] = []) -> UpdateBuilder {
+  b.prefix_expr(expr(sql, args))
+}
+
+/// Adds a `Sqlizer` prefix expression to the beginning of the query.
+pub fn (b: UpdateBuilder) prefix_expr(e: Sqlizer) -> UpdateBuilder {
+  var next = b.prefixes
+  next.push(Part.Sql(e))
+  b with {prefixes: next}
+}
+
+/// Adds a `RawSqlizer` prefix expression.
+pub fn (b: UpdateBuilder) prefix_raw(e: RawSqlizer) -> UpdateBuilder {
+  var next = b.prefixes
+  next.push(Part.RawSql(e))
+  b with {prefixes: next}
+}
+
+/// Sets the target table name to update.
+pub fn (b: UpdateBuilder) table(table: Str) -> UpdateBuilder {
+  b with {table_name: table}
+}
+
+/// Adds a `SET <column> = <value>` clause. If `value` is `SqlVal.Sql`, its SQL is
+/// inlined; if `SqlVal.Subquery`, it is wrapped in parentheses.
+pub fn (b: UpdateBuilder) set(column: Str, value: SqlVal) -> UpdateBuilder {
+  var next = b.set_clauses
+  next.push(SetClause{column: column, value: value})
+  b with {set_clauses: next}
+}
+
+/// Adds a `SET <column> = (<select>)` clause using a `SelectBuilder` subquery.
+pub fn (b: UpdateBuilder) set_select(column: Str, sb: SelectBuilder) -> UpdateBuilder {
+  let clean = sb.placeholder_format(QUESTION)
+  b.set(column, SqlVal.Subquery(clean))
+}
+
+/// Calls `set(col, val)` for each entry in `clauses` sorted alphabetically by key.
+pub fn (b: UpdateBuilder) set_map(clauses: Map[Str, SqlVal]) -> UpdateBuilder {
+  var keys = clauses.keys()
+  keys.sort_in_place()
+  var cur = b
+  for key in keys {
+    let val = clauses.get_or_fault(key, "key from map.keys() must exist")
+    cur = cur.set(key, val)
+  }
+  cur
+}
+
+/// Sets the `FROM` clause (PostgreSQL `UPDATE ... FROM ...`).
+pub fn (b: UpdateBuilder) from(table: Str) -> UpdateBuilder {
+  b with {from_part: raw_part(table)}
+}
+
+/// Sets a subquery as the `FROM` clause: `FROM (<subquery>) AS <alias_name>`.
+pub fn (b: UpdateBuilder) from_select(sub: SelectBuilder, alias_name: Str) -> UpdateBuilder {
+  let clean = sub.placeholder_format(QUESTION)
+  b with {from_part: Part.Sql(alias(clean, alias_name))}
+}
+
+/// Appends a SQL `WHERE` predicate string (empty string is ignored).
+pub fn (b: UpdateBuilder) where(pred: Str, args: List[SqlVal] = []) -> UpdateBuilder {
+  if pred.is_empty() {
+    return b
+  }
+  var next = b.where_parts
+  next.push(raw_part(pred, args))
+  b with {where_parts: next}
+}
+
+/// Appends a `Sqlizer` predicate to the `WHERE` clause.
+pub fn (b: UpdateBuilder) where_expr(e: Sqlizer) -> UpdateBuilder {
+  var next = b.where_parts
+  next.push(Part.Sql(e))
+  b with {where_parts: next}
+}
+
+/// Appends a `RawSqlizer` predicate to the `WHERE` clause.
+pub fn (b: UpdateBuilder) where_raw(e: RawSqlizer) -> UpdateBuilder {
+  var next = b.where_parts
+  next.push(Part.RawSql(e))
+  b with {where_parts: next}
+}
+
+/// Shorthand for `.where_expr(eq(m))`.
+pub fn (b: UpdateBuilder) where_eq(m: Map[Str, SqlVal]) -> UpdateBuilder {
+  b.where_expr(eq(m))
+}
+
+/// Appends `ORDER BY` expressions.
+pub fn (b: UpdateBuilder) order_by(order_bys: List[Str]) -> UpdateBuilder {
+  var next = b.order_bys
+  for o in order_bys {
+    next.push(o)
+  }
+  b with {order_bys: next}
+}
+
+/// Sets the `LIMIT` clause (requires `limit >= 0`).
+pub fn (b: UpdateBuilder) limit(limit: Int) -> UpdateBuilder {
+  if limit < 0 {
+    fault("squirrel.limit: negative limit ${limit}")
+  }
+  b with {limit_val: "${limit}"}
+}
+
+/// Removes the `LIMIT` clause.
+pub fn (b: UpdateBuilder) remove_limit() -> UpdateBuilder {
+  b with {limit_val: ""}
+}
+
+/// Sets the `OFFSET` clause (requires `offset >= 0`).
+pub fn (b: UpdateBuilder) offset(offset: Int) -> UpdateBuilder {
+  if offset < 0 {
+    fault("squirrel.offset: negative offset ${offset}")
+  }
+  b with {offset_val: "${offset}"}
+}
+
+/// Removes the `OFFSET` clause.
+pub fn (b: UpdateBuilder) remove_offset() -> UpdateBuilder {
+  b with {offset_val: ""}
+}
+
+/// Appends a suffix SQL expression (e.g. `RETURNING ...`).
+pub fn (b: UpdateBuilder) suffix(sql: Str, args: List[SqlVal] = []) -> UpdateBuilder {
+  b.suffix_expr(expr(sql, args))
+}
+
+/// Appends a `Sqlizer` suffix expression.
+pub fn (b: UpdateBuilder) suffix_expr(e: Sqlizer) -> UpdateBuilder {
+  var next = b.suffixes
+  next.push(Part.Sql(e))
+  b with {suffixes: next}
+}
+
+/// Builds the raw SQL string (retaining `?` placeholders) and bound arguments.
+pub fn (b: UpdateBuilder) to_sql_raw() -> (Str, List[SqlVal]) ! BuilderErr {
+  if b.table_name.is_empty() {
+    return Err(BuilderErr.MissingTable("update"))
+  }
+  if b.set_clauses.is_empty() {
+    return Err(BuilderErr.MissingSetClauses)
+  }
+
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+
+  if !b.prefixes.is_empty() {
+    append_parts_to_sql(b.prefixes, buf, " ", args)?
+    buf.write(" ")
+  }
+
+  buf.write("UPDATE ")
+  buf.write(b.table_name)
+  buf.write(" SET ")
+
+  var set_sqls: List[Str] = List[Str].with_capacity(b.set_clauses.len())
+  for sc in b.set_clauses {
+    var val_sql = ""
+    match sc.value {
+      Sql(sub) => {
+        let (vsql, vargs) = sub.to_sql()?
+        val_sql = vsql
+        for a in vargs {
+          args.push(a)
+        }
+      }
+      Subquery(sub) => {
+        let (vsql, vargs) = sub.to_sql()?
+        val_sql = "(${vsql})"
+        for a in vargs {
+          args.push(a)
+        }
+      }
+      Null | Bool(_) | Int(_) | Float(_) | Str(_) | Bytes(_) | Time(_) | Duration(_) | List(_) => {
+        val_sql = "?"
+        args.push(sc.value)
+      }
+    }
+    set_sqls.push("${sc.column} = ${val_sql}")
+  }
+  buf.write(set_sqls.join(", "))
+
+  match b.from_part {
+    Empty => ()
+    Raw(_, _) | Sql(_) | RawSql(_) => {
+      buf.write(" FROM ")
+      append_parts_to_sql([b.from_part], buf, "", args)?
+    }
+  }
+
+  append_clause_if_nonempty(" WHERE ", b.where_parts, " AND ", buf, args)?
+
+  if !b.order_bys.is_empty() {
+    buf.write(" ORDER BY ")
+    buf.write(b.order_bys.join(", "))
+  }
+
+  if !b.limit_val.is_empty() {
+    buf.write(" LIMIT ")
+    buf.write(b.limit_val)
+  }
+
+  if !b.offset_val.is_empty() {
+    buf.write(" OFFSET ")
+    buf.write(b.offset_val)
+  }
+
+  if !b.suffixes.is_empty() {
+    buf.write(" ")
+    append_parts_to_sql(b.suffixes, buf, " ", args)?
+  }
+
+  Ok((buf.freeze(), args))
+}
+
+/// Builds the `UPDATE` SQL statement with placeholders formatted via `placeholder_fmt`.
+pub fn (b: UpdateBuilder) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  let (raw_sql, args) = b.to_sql_raw()?
+  let final_sql = b.placeholder_fmt.replace_placeholders(raw_sql)?
+  Ok((final_sql, args))
+}
+
+/// Builds the `UPDATE` SQL statement or faults on error.
+pub fn (b: UpdateBuilder) must_sql() -> (Str, List[SqlVal]) {
+  match b.to_sql() {
+    Ok(res) => res
+    Err(e) => fault(e.display())
+  }
+}

@@ -1,0 +1,62 @@
+// Tests for UpdateBuilder ported from update_test.go.
+use std/task
+
+test "update builder full query to_sql" {
+  let b = update("")
+    .prefix("WITH prefix AS ?", [sql_int(0)])
+    .table("a")
+    .set("b", sql_expr(expr("? + 1", [sql_int(1)])))
+    .set_map({"c": sql_int(2)})
+    .set("c1", sql_expr(case_val("status").when("1", "2").when("2", "1")))
+    .set("c2", sql_expr(case_builder().when_then("a = 2", expr("?", [sql_str("foo")])).when_then("a = 3", expr("?", [sql_str("bar")]))))
+    .set_select("c3", select_stmt(["a"]).from("b"))
+    .where("d = ?", [sql_int(3)])
+    .order_by(["e"])
+    .limit(4)
+    .offset(5)
+    .suffix("RETURNING ?", [sql_int(6)])
+
+  let (query, args) = b.to_sql()?
+  let expected_sql = "WITH prefix AS ? UPDATE a SET b = ? + 1, c = ?, c1 = CASE status WHEN 1 THEN 2 WHEN 2 THEN 1 END, c2 = CASE WHEN a = 2 THEN ? WHEN a = 3 THEN ? END, c3 = (SELECT a FROM b) WHERE d = ? ORDER BY e LIMIT 4 OFFSET 5 RETURNING ?"
+  expect(query) == expected_sql
+  expect(args) == [
+    sql_int(0),
+    sql_int(1),
+    sql_int(2),
+    sql_str("foo"),
+    sql_str("bar"),
+    sql_int(3),
+    sql_int(6),
+  ]
+}
+
+test "update builder error cases and must_sql fault" {
+  expect(update("").set("x", sql_int(1)).to_sql() is Err(_))
+  expect(update("x").to_sql() is Err(_))
+  let iso = task.isolate(fn() -> (Str, List[SqlVal]) {
+    update("").must_sql()
+  })
+  expect(iso is Err(_))
+}
+
+test "update builder placeholders, from, and from_select" {
+  let b = update("test").set_map({"y": sql_int(2), "x": sql_int(1)})
+  let (s1, _) = b.placeholder_format(QUESTION).to_sql()?
+  expect(s1) == "UPDATE test SET x = ?, y = ?"
+  let (s2, _) = b.placeholder_format(DOLLAR).to_sql()?
+  expect(s2) == "UPDATE test SET x = $1, y = $2"
+
+  let (s3, _) = update("employees")
+    .set("sales_count", sql_int(100))
+    .from("accounts")
+    .where("accounts.name = ?", [sql_str("ACME")])
+    .to_sql()?
+  expect(s3) == "UPDATE employees SET sales_count = ? FROM accounts WHERE accounts.name = ?"
+
+  let (s4, _) = update("employees")
+    .set("sales_count", sql_int(100))
+    .from_select(select_stmt(["id"]).from("accounts").where("accounts.name = ?", [sql_str("ACME")]), "subquery")
+    .where("employees.account_id = subquery.id")
+    .to_sql()?
+  expect(s4) == "UPDATE employees SET sales_count = ? FROM (SELECT id FROM accounts WHERE accounts.name = ?) AS subquery WHERE employees.account_id = subquery.id"
+}

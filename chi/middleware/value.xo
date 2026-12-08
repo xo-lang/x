@@ -1,0 +1,26 @@
+// Context value injection and conditional middleware combinators matching value.go and maybe.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Injects `key -> val` into every incoming `http.Request` context before calling `next`.
+pub fn with_value[T](key: http.Key[T], val: T) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      next(req.with_value(key, val))
+    }
+  }
+}
+
+/// Conditionally applies middleware `mw` when `maybe_fn(req)` returns `true`, bypassing it otherwise.
+pub fn maybe(mw: routectx.Middleware, maybe_fn: fn(http.Request) -> Bool uses sync) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    let wrapped = mw(next)
+    fn(req: http.Request) -> http.Response uses sync {
+      if maybe_fn(req) {
+        return wrapped(req)
+      }
+      next(req)
+    }
+  }
+}

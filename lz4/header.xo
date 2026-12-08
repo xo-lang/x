@@ -1,0 +1,569 @@
+// LZ4 frame header, descriptor flags, streaming I/O adapters, and options,
+// ported faithfully from pierrec/lz4/v4/internal/lz4stream and pierrec/lz4/v4/options.go.
+
+/// Standard LZ4 frame magic number (`0x184D2204`, little endian).
+pub const FRAME_MAGIC: Int = 0x184d2204
+/// Base magic number for LZ4 skippable frames (`0x184D2A50..=0x184D2A5F`).
+pub const FRAME_SKIP_MAGIC_BASE: Int = 0x184d2a50
+/// Legacy LZ4 frame magic number (`0x184C2102`, little endian).
+pub const FRAME_MAGIC_LEGACY: Int = 0x184c2102
+
+const LEGACY_BLOCK_BOUND: Int = 8388608 + 8388608 / 255 + 16
+const DESCRIPTOR_RESERVED_MASK: Int = 0x8f02
+const DESCRIPTOR_DICT_ID_MASK: Int = 1
+
+/// Source of bytes for streaming LZ4 decompression or `Writer.read_from`.
+///
+/// Implementations return `Ok(Some(chunk))` with `0 <= chunk.len() <= max` bytes,
+/// or `Ok(None)` at EOF.
+pub interface ByteReader {
+  fn read(var self, max: Int) -> Bytes? ! Lz4Err
+}
+
+/// Sink of bytes for streaming LZ4 compression or `Reader.write_to`.
+///
+/// Implementations write bytes and return the number of bytes written.
+pub interface ByteWriter {
+  fn write(var self, data: Bytes) -> Int ! Lz4Err
+}
+
+/// In-memory `ByteReader` backed by an immutable `Bytes` slice.
+pub struct BytesReader {
+  data: Bytes
+  pos: Int
+}
+
+/// Creates a new `BytesReader` positioned at the start of `data`.
+pub fn new_bytes_reader(data: Bytes) -> BytesReader {
+  BytesReader{data: data, pos: 0}
+}
+
+/// Reads up to `max` bytes from `r`, returning `None` at EOF.
+pub fn (var r: BytesReader) read(max: Int) -> Bytes? ! Lz4Err {
+  if max <= 0 {
+    return Ok(Some(b""))
+  }
+  if r.pos >= r.data.len() {
+    return Ok(None)
+  }
+  let avail = r.data.len() - r.pos
+  let n = if max < avail { max } else { avail }
+  let chunk = r.data[r.pos..r.pos + n]
+  r.pos += n
+  Ok(Some(chunk))
+}
+
+/// Resets `r` to read from `data`.
+pub fn (var r: BytesReader) reset(data: Bytes) {
+  r.data = data
+  r.pos = 0
+}
+
+/// Returns the number of unread bytes remaining in `r`.
+pub fn (r: BytesReader) remaining() -> Int {
+  r.data.len() - r.pos
+}
+
+/// In-memory `ByteWriter` accumulating written bytes into a `Bytes` buffer.
+pub struct BytesWriter {
+  data: Bytes
+}
+
+/// Creates an empty `BytesWriter`.
+pub fn new_bytes_writer() -> BytesWriter {
+  BytesWriter{data: b""}
+}
+
+/// Appends `chunk` to `w` and returns `chunk.len()`.
+pub fn (var w: BytesWriter) write(chunk: Bytes) -> Int ! Lz4Err {
+  if chunk.is_empty() {
+    return Ok(0)
+  }
+  let prev = w.data
+  w.data = b""
+  var b = prev.into_builder()
+  b.write(chunk)
+  w.data = b.freeze()
+  Ok(chunk.len())
+}
+
+/// Returns the accumulated bytes written to `w`.
+pub fn (w: BytesWriter) bytes() -> Bytes {
+  w.data
+}
+
+/// Returns the number of bytes written to `w`.
+pub fn (w: BytesWriter) len() -> Int {
+  w.data.len()
+}
+
+/// Clears all accumulated bytes in `w`.
+pub fn (var w: BytesWriter) reset() {
+  w.data = b""
+}
+
+// Buffered wrapper around a `ByteReader` handling partial reads, zero-length reads,
+// and short leftovers cleanly without dropping bytes.
+struct StreamSource {
+  inner: ByteReader
+  buf: Bytes
+  pos: Int
+}
+
+fn new_stream_source(inner: ByteReader) -> StreamSource {
+  StreamSource{inner: inner, buf: b"", pos: 0}
+}
+
+fn (var s: StreamSource) reset(inner: ByteReader) {
+  s.inner = inner
+  s.buf = b""
+  s.pos = 0
+}
+
+fn (var s: StreamSource) fill_more(need: Int) -> Bool ! Lz4Err {
+  var stalls = 0
+  while s.buf.len() - s.pos == 0 {
+    let chunk_opt = s.inner.read(need)?
+    match chunk_opt {
+      None => return Ok(false)
+      Some(chunk) => {
+        if chunk.is_empty() {
+          stalls += 1
+          if stalls > 1024 {
+            return Err(Lz4Err.Io("lz4: reader made no progress"))
+          }
+          continue
+        }
+        s.buf = chunk
+        s.pos = 0
+        return Ok(true)
+      }
+    }
+  }
+  Ok(true)
+}
+
+fn (var s: StreamSource) read_up_to(max: Int) -> Bytes? ! Lz4Err {
+  if max <= 0 {
+    return Ok(Some(b""))
+  }
+  if s.pos >= s.buf.len() {
+    if !s.fill_more(max)? {
+      return Ok(None)
+    }
+  }
+  let avail = s.buf.len() - s.pos
+  let n = if max < avail { max } else { avail }
+  let out = s.buf[s.pos..s.pos + n]
+  s.pos += n
+  if s.pos >= s.buf.len() {
+    s.buf = b""
+    s.pos = 0
+  }
+  Ok(Some(out))
+}
+
+// Reads up to `n` bytes, returning `Ok(None)` only if EOF occurs immediately at byte 0.
+fn (var s: StreamSource) read_exact_or_clean_eof(n: Int) -> Bytes? ! Lz4Err {
+  if n <= 0 {
+    return Ok(Some(b""))
+  }
+  if s.pos >= s.buf.len() {
+    if !s.fill_more(n)? {
+      return Ok(None)
+    }
+  }
+  let avail = s.buf.len() - s.pos
+  if avail >= n {
+    let out = s.buf[s.pos..s.pos + n]
+    s.pos += n
+    if s.pos >= s.buf.len() {
+      s.buf = b""
+      s.pos = 0
+    }
+    return Ok(Some(out))
+  }
+  var b = BytesBuilder.with_capacity(n)
+  b.write(s.buf[s.pos..])
+  s.buf = b""
+  s.pos = 0
+  while b.len() < n {
+    let rem = n - b.len()
+    match s.read_up_to(rem)? {
+      None => return Err(Lz4Err.UnexpectedEof)
+      Some(piece) => b.write(piece)
+    }
+  }
+  Ok(Some(b.freeze()))
+}
+
+fn (var s: StreamSource) read_exact(n: Int) -> Bytes ! Lz4Err {
+  match s.read_exact_or_clean_eof(n)? {
+    Some(b) => Ok(b)
+    None => Err(Lz4Err.UnexpectedEof)
+  }
+}
+
+fn (var s: StreamSource) read_u32_le() -> Int ! Lz4Err {
+  let b = s.read_exact(4)?
+  Ok(load32_le(b, 0))
+}
+
+fn (var s: StreamSource) read_u32_le_or_eof() -> Int? ! Lz4Err {
+  match s.read_exact_or_clean_eof(4)? {
+    Some(b) => Ok(Some(load32_le(b, 0)))
+    None => Ok(None)
+  }
+}
+
+fn (var s: StreamSource) discard_exact(n0: Int) -> () ! Lz4Err {
+  var rem = n0
+  while rem > 0 {
+    let want = if rem > 65536 { 65536 } else { rem }
+    match s.read_up_to(want)? {
+      None => return Err(Lz4Err.UnexpectedEof)
+      Some(chunk) => rem -= chunk.len()
+    }
+  }
+  Ok(())
+}
+
+fn write_all_to(var dst: ByteWriter, data: Bytes) -> () ! Lz4Err {
+  var off = 0
+  while off < data.len() {
+    let n = dst.write(data[off..])?
+    if n <= 0 {
+      return Err(Lz4Err.Io("lz4: short write"))
+    }
+    off += n
+  }
+  Ok(())
+}
+
+/// 16-bit LZ4 frame descriptor flags (`FLG` in low byte, `BD` in high byte).
+pub struct DescriptorFlags {
+  /// Raw 16-bit little-endian descriptor flags (`FLG | (BD << 8)`).
+  pub raw: Int
+} derive Debug, Eq
+
+/// Creates `DescriptorFlags` from a raw 16-bit flags integer.
+pub fn descriptor_flags(raw: Int) -> DescriptorFlags {
+  DescriptorFlags{raw: raw & 0xffff}
+}
+
+/// Reports whether the descriptor specifies a 32-bit dictionary ID.
+pub fn (x: DescriptorFlags) dict_id() -> Bool {
+  (x.raw & DESCRIPTOR_DICT_ID_MASK) != 0
+}
+
+/// Sets or clears the dictionary ID presence bit.
+pub fn (var x: DescriptorFlags) set_dict_id(v: Bool) {
+  if v {
+    x.raw = x.raw | DESCRIPTOR_DICT_ID_MASK
+  } else {
+    x.raw = x.raw & (0xffff ^ DESCRIPTOR_DICT_ID_MASK)
+  }
+}
+
+/// Reports whether the frame carries a 4-byte content XXH32 checksum.
+pub fn (x: DescriptorFlags) content_checksum() -> Bool {
+  ((x.raw >> 2) & 1) != 0
+}
+
+/// Sets or clears the content checksum bit.
+pub fn (var x: DescriptorFlags) set_content_checksum(v: Bool) {
+  if v {
+    x.raw = x.raw | (1 << 2)
+  } else {
+    x.raw = x.raw & (0xffff ^ (1 << 2))
+  }
+}
+
+/// Reports whether the descriptor contains an 8-byte content size field.
+pub fn (x: DescriptorFlags) size() -> Bool {
+  ((x.raw >> 3) & 1) != 0
+}
+
+/// Sets or clears the content size presence bit.
+pub fn (var x: DescriptorFlags) set_size(v: Bool) {
+  if v {
+    x.raw = x.raw | (1 << 3)
+  } else {
+    x.raw = x.raw & (0xffff ^ (1 << 3))
+  }
+}
+
+/// Reports whether each data block is followed by a 4-byte block XXH32 checksum.
+pub fn (x: DescriptorFlags) block_checksum() -> Bool {
+  ((x.raw >> 4) & 1) != 0
+}
+
+/// Sets or clears the per-block checksum bit.
+pub fn (var x: DescriptorFlags) set_block_checksum(v: Bool) {
+  if v {
+    x.raw = x.raw | (1 << 4)
+  } else {
+    x.raw = x.raw & (0xffff ^ (1 << 4))
+  }
+}
+
+/// Reports whether blocks are independent (`true`) or linked/dependent (`false`).
+pub fn (x: DescriptorFlags) block_independence() -> Bool {
+  ((x.raw >> 5) & 1) != 0
+}
+
+/// Sets or clears the block independence bit.
+pub fn (var x: DescriptorFlags) set_block_independence(v: Bool) {
+  if v {
+    x.raw = x.raw | (1 << 5)
+  } else {
+    x.raw = x.raw & (0xffff ^ (1 << 5))
+  }
+}
+
+/// Returns the 2-bit LZ4 frame format version (`1` for the standard format).
+pub fn (x: DescriptorFlags) version() -> Int {
+  (x.raw >> 6) & 0x3
+}
+
+/// Sets the 2-bit frame format version.
+pub fn (var x: DescriptorFlags) set_version(v: Int) {
+  x.raw = (x.raw & (0xffff ^ (0x3 << 6))) | ((v & 0x3) << 6)
+}
+
+/// Returns the 3-bit block maximum size index from the BD byte.
+pub fn (x: DescriptorFlags) block_size_index() -> BlockSizeIndex {
+  block_size_index((x.raw >> 12) & 0x7)
+}
+
+/// Sets the 3-bit block maximum size index in the BD byte.
+pub fn (var x: DescriptorFlags) set_block_size_index(idx: BlockSizeIndex) {
+  x.raw = (x.raw & (0xffff ^ (0x7 << 12))) | ((idx.raw & 0x7) << 12)
+}
+
+/// Parsed or configured LZ4 frame descriptor fields.
+pub struct FrameDescriptor {
+  /// Descriptor flags (`FLG` + `BD`).
+  pub flags: DescriptorFlags
+  /// Uncompressed content size (`0` if omitted or unknown).
+  pub content_size: Int
+  /// Dictionary ID (`0` if omitted).
+  pub dict_id: Int
+  /// 1-byte header checksum `(xxh32(descriptor_fields) >> 8) & 0xff`.
+  pub checksum: Int
+} derive Debug, Eq
+
+/// Creates a default `FrameDescriptor` (version `1`, independent blocks, `Block4Mb`, content checksum on).
+pub fn new_frame_descriptor() -> FrameDescriptor {
+  var flags = descriptor_flags(0)
+  flags.set_version(1)
+  flags.set_block_independence(true)
+  flags.set_content_checksum(true)
+  flags.set_block_size_index(BlockSize.Block4Mb.index())
+  FrameDescriptor{
+    flags: flags,
+    content_size: 0,
+    dict_id: 0,
+    checksum: 0,
+  }
+}
+
+/// Computes the 1-byte LZ4 frame header checksum for `desc_bytes`.
+pub fn descriptor_checksum(desc_bytes: Bytes) -> Int {
+  (checksum_zero(desc_bytes) >> 8) & 0xff
+}
+
+/// Encodes the frame magic number and (unless legacy) frame descriptor + header checksum.
+pub fn (fd: FrameDescriptor) encode(magic: Int) -> Bytes {
+  var out = BytesBuilder.with_capacity(19)
+  out.write_le(magic, 4)
+  if magic == FRAME_MAGIC_LEGACY {
+    return out.freeze()
+  }
+  var desc = BytesBuilder.with_capacity(14)
+  desc.write_le(fd.flags.raw, 2)
+  if fd.flags.size() {
+    desc.write_le(fd.content_size, 8)
+  }
+  if fd.flags.dict_id() {
+    desc.write_le(fd.dict_id, 4)
+  }
+  let desc_bytes = desc.freeze()
+  let hc = descriptor_checksum(desc_bytes)
+  out.write(desc_bytes)
+  out.write_byte(UInt8(hc))
+  out.freeze()
+}
+
+/// Parsed LZ4 frame header returned by `parse_frame_header`.
+pub struct ParsedFrameHeader {
+  /// Frame magic number (`FRAME_MAGIC` or `FRAME_MAGIC_LEGACY`).
+  pub magic: Int
+  /// True when the frame uses the legacy LZ4 format (`0x184C2102`).
+  pub is_legacy: Bool
+  /// Parsed frame descriptor (zeroed flags for legacy frames).
+  pub descriptor: FrameDescriptor
+} derive Debug, Eq
+
+fn parse_frame_header_from_source(var src: StreamSource) -> ParsedFrameHeader? ! Lz4Err {
+  while true {
+    let magic_opt = src.read_u32_le_or_eof()?
+    match magic_opt {
+      None => return Ok(None)
+      Some(magic) => {
+        if magic == FRAME_MAGIC_LEGACY {
+          return Ok(Some(ParsedFrameHeader{
+            magic: magic,
+            is_legacy: true,
+            descriptor: FrameDescriptor{
+              flags: descriptor_flags(0),
+              content_size: 0,
+              dict_id: 0,
+              checksum: 0,
+            },
+          }))
+        }
+        if (magic >> 8) == (FRAME_SKIP_MAGIC_BASE >> 8) {
+          let skip = src.read_u32_le()?
+          src.discard_exact(skip)?
+          continue
+        }
+        if magic != FRAME_MAGIC {
+          return Err(Lz4Err.InvalidFrame)
+        }
+
+        let base = src.read_exact(3)?
+        let flags = descriptor_flags(load16_le(base, 0))
+        var extra = 0
+        if flags.size() {
+          extra += 8
+        }
+        if flags.dict_id() {
+          extra += 4
+        }
+        var hdr_buf = BytesBuilder.with_capacity(3 + extra)
+        hdr_buf.write(base)
+        if extra > 0 {
+          hdr_buf.write(src.read_exact(extra)?)
+        }
+        let full = hdr_buf.freeze()
+        let hc = Int(full[full.len() - 1])
+        let fields = full[0..full.len() - 1]
+        let computed = descriptor_checksum(fields)
+        if hc != computed {
+          return Err(Lz4Err.InvalidHeaderChecksum)
+        }
+        if flags.version() != 1 {
+          return Err(Lz4Err.InvalidFrameDescriptor)
+        }
+        if (flags.raw & DESCRIPTOR_RESERVED_MASK) != 0 {
+          return Err(Lz4Err.InvalidFrameDescriptor)
+        }
+        var content_size = 0
+        if flags.size() {
+          content_size = load64_le(fields, 2)
+        }
+        var dict_id = 0
+        if flags.dict_id() {
+          dict_id = load32_le(fields, fields.len() - 4)
+        }
+        if !flags.block_size_index().is_valid() {
+          return Err(Lz4Err.OptionInvalidBlockSize)
+        }
+        return Ok(Some(ParsedFrameHeader{
+          magic: magic,
+          is_legacy: false,
+          descriptor: FrameDescriptor{
+            flags: flags,
+            content_size: content_size,
+            dict_id: dict_id,
+            checksum: hc,
+          },
+        }))
+      }
+    }
+  }
+  Ok(None)
+}
+
+/// Reports whether `in_bytes` begins with a valid LZ4 frame header.
+///
+/// Returns `Ok(false)` when the magic number does not match an LZ4 frame,
+/// or `Err(...)` if the header is truncated or invalid.
+pub fn valid_frame_header(in_bytes: Bytes) -> Bool ! Lz4Err {
+  var src = new_stream_source(new_bytes_reader(in_bytes))
+  match parse_frame_header_from_source(src) {
+    Ok(Some(_)) => Ok(true)
+    Ok(None) => Ok(false)
+    Err(Lz4Err.InvalidFrame) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+/// Configuration options for `Writer`, `Reader`, and `CompressingReader`.
+pub enum Lz4Option {
+  /// Maximum uncompressed block size (`Block64Kb`..`Block4Mb`, or `Block8Mb` for legacy frames).
+  BlockSize(size: BlockSize)
+  /// Enable per-block XXH32 checksums (default `false`).
+  BlockChecksum(enabled: Bool)
+  /// Enable frame content XXH32 checksum (default `true`).
+  Checksum(enabled: Bool)
+  /// Declare exact uncompressed content size in the header (`0` omits it).
+  Size(content_size: Int)
+  /// Concurrency hint (`<= 0` selects default; pure Xo execution runs sequentially).
+  Concurrency(n: Int)
+  /// Compression level (`Fast`, `Level1..Level9`, `CCompatFast`, `CCompatLevel2..CCompatLevel12`).
+  CompressionLevel(level: CompressionLevel)
+  /// Callback invoked as blocks are processed (`compressed_len` on write, `read_len` on read).
+  OnBlockDone(handler: fn(Int) uses sync)
+  /// Write legacy LZ4 frames (`0x184C2102`, `Writer` only).
+  Legacy(enabled: Bool)
+  /// Dictionary identifier recorded in frame header or expected by `Reader` (`0` means none).
+  DictionaryID(id: Int)
+  /// Preset dictionary bytes (last 64 KiB used).
+  Dictionary(dict: Bytes)
+}
+
+/// Returns a human-readable representation of `opt` matching `pierrec/lz4/v4`.
+pub fn (opt: Lz4Option) display() -> Str {
+  match opt {
+    BlockSize(size) => "BlockSizeOption(${size})"
+    BlockChecksum(enabled) => "BlockChecksumOption(${enabled})"
+    Checksum(enabled) => "ChecksumOption(${enabled})"
+    Size(content_size) => "SizeOption(${content_size})"
+    Concurrency(n) => "ConcurrencyOption(${n})"
+    CompressionLevel(level) => "CompressionLevelOption(${level})"
+    OnBlockDone(_) => "OnBlockDoneOption(fn(Int))"
+    Legacy(enabled) => "LegacyOption(${enabled})"
+    DictionaryID(id) => "DictionaryIDOption(0x${(id & MASK32).to_str_base(16)})"
+    Dictionary(dict) => "DictionaryOption(${dict.len()} bytes)"
+  }
+}
+
+/// Internal lifecycle state shared by streaming `Writer` and `Reader`.
+pub enum StreamState {
+  /// Uninitialized stream.
+  NoState
+  /// Sticky error state until `reset`.
+  ErrorState
+  /// Fresh or reset stream ready for `apply` options or first I/O.
+  NewState
+  /// Actively reading decompressed blocks.
+  ReadState
+  /// Actively buffering and writing compressed blocks.
+  WriteState
+  /// Stream finished cleanly (`close` or EOF).
+  ClosedState
+} derive Debug, Eq
+
+/// Returns the string name of `st` matching `pierrec/lz4/v4`.
+pub fn (st: StreamState) display() -> Str {
+  match st {
+    NoState => "noState"
+    ErrorState => "errorState"
+    NewState => "newState"
+    ReadState => "readState"
+    WriteState => "writeState"
+    ClosedState => "closedState"
+  }
+}

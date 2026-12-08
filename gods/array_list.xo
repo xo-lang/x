@@ -1,0 +1,310 @@
+// Resizable slice-backed `ArrayList[T]`, stateful bidirectional iterator,
+// functional enumerable operations, and JSON serialization.
+
+use std/json
+
+/// Resizable sequential list backed by `List[T]`.
+pub struct ArrayList[T: Eq] {
+  elements: List[T]
+}
+
+/// Stateful bidirectional iterator over an `ArrayList[T]`.
+pub struct ArrayListIterator[T: Eq] {
+  elements: List[T]
+  idx: Int
+}
+
+/// Creates a new empty `ArrayList[T]`.
+pub fn array_list[T: Eq]() -> ArrayList[T] {
+  ArrayList[T]{elements: []}
+}
+
+/// Creates a new `ArrayList[T]` pre-populated with `values`.
+pub fn array_list_from[T: Eq](values: List[T]) -> ArrayList[T] {
+  ArrayList[T]{elements: values[0..values.len()]}
+}
+
+/// Returns `true` if `xs` contains no elements.
+pub fn (self: ArrayList[T]) empty() -> Bool { self.elements.is_empty() }
+
+/// Returns the number of elements in `self`.
+pub fn (self: ArrayList[T]) size() -> Int { self.elements.len() }
+
+/// Removes all elements from `self`.
+pub fn (var self: ArrayList[T]) clear() { self.elements = [] }
+
+/// Appends one or more elements to the end of `self`.
+pub fn (var self: ArrayList[T]) add(values: List[T]) {
+  for v in values {
+    self.elements.push(v)
+  }
+}
+
+/// Appends a single element to the end of `self`.
+pub fn (var self: ArrayList[T]) push(value: T) {
+  self.elements.push(value)
+}
+
+/// Returns the element at `index`, or `None` if out of bounds.
+pub fn (self: ArrayList[T]) get(index: Int) -> T? {
+  if index < 0 || index >= self.elements.len() {
+    return None
+  }
+  Some(self.elements[index])
+}
+
+/// Removes the element at `index` (no-op if out of bounds).
+pub fn (var self: ArrayList[T]) remove(index: Int) {
+  if index < 0 || index >= self.elements.len() {
+    return ()
+  }
+  let _ = self.elements.remove_at(index)
+}
+
+/// Returns `true` if every element in `values` is present in `self`.
+pub fn (self: ArrayList[T]) contains(values: List[T]) -> Bool {
+  for needle in values {
+    if !self.elements.contains(needle) {
+      return false
+    }
+  }
+  true
+}
+
+/// Returns the index of the first occurrence of `value`, or `-1` if absent.
+pub fn (self: ArrayList[T]) index_of(value: T) -> Int {
+  var i = 0
+  while i < self.elements.len() {
+    if self.elements[i] == value {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+/// Returns a shallow copy of all elements in order.
+pub fn (self: ArrayList[T]) values() -> List[T] {
+  self.elements[0..self.elements.len()]
+}
+
+/// Sorts elements in-place using `cmp`.
+pub fn (var self: ArrayList[T]) sort(cmp: fn(T, T) -> Ordering) {
+  if self.elements.len() < 2 {
+    return ()
+  }
+  self.elements = self.elements.sort_with(cmp)
+}
+
+/// Swaps elements at positions `i` and `j` if both are within bounds.
+pub fn (var self: ArrayList[T]) swap(i: Int, j: Int) {
+  let n = self.elements.len()
+  if i >= 0 && i < n && j >= 0 && j < n {
+    let tmp = self.elements[i]
+    self.elements[i] = self.elements[j]
+    self.elements[j] = tmp
+  }
+}
+
+/// Inserts `values` at `index` (or appends when `index == size()`; no-op if out of bounds).
+pub fn (var self: ArrayList[T]) insert(index: Int, values: List[T]) {
+  let n = self.elements.len()
+  if index < 0 || index > n {
+    return ()
+  }
+  if index == n {
+    self.add(values)
+    return ()
+  }
+  var next = List[T].with_capacity(n + values.len())
+  var i = 0
+  while i < index {
+    next.push(self.elements[i])
+    i += 1
+  }
+  for v in values {
+    next.push(v)
+  }
+  while i < n {
+    next.push(self.elements[i])
+    i += 1
+  }
+  self.elements = next
+}
+
+/// Overwrites element at `index`, or appends when `index == size()` (no-op otherwise).
+pub fn (var self: ArrayList[T]) set(index: Int, value: T) {
+  let n = self.elements.len()
+  if index < 0 || index > n {
+    return ()
+  }
+  if index == n {
+    self.elements.push(value)
+    return ()
+  }
+  self.elements[index] = value
+}
+
+/// Returns string representation matching `gods` formatting.
+pub fn (self: ArrayList[T]) display() -> Str {
+  "ArrayList\n" + join_display_values(self.elements)
+}
+
+/// Encodes `self` as a JSON array of elements.
+pub fn array_list_to_json[T: Json](list: ArrayList[T]) -> Bytes {
+  json.encode(list.elements)
+}
+
+/// Decodes a JSON array into a new `ArrayList[T]`.
+pub fn array_list_from_json[T: Json](data: Bytes) -> ArrayList[T] ! GodsErr {
+  let items = json.decode[List[T]](data) ?? e => return Err(GodsErr.InvalidJson(msg: e.display()))
+  ArrayList[T]{elements: items}
+}
+
+// --- EnumerableWithIndex ---
+
+/// Calls `f(index, value)` once for each element.
+pub fn (self: ArrayList[T]) each[fx: Effects](f: fn(Int, T) uses fx) uses fx {
+  var i = 0
+  while i < self.elements.len() {
+    f(i, self.elements[i])
+    i += 1
+  }
+}
+
+/// Returns a new `ArrayList[U]` containing `f(index, value)` for each element.
+pub fn (self: ArrayList[T]) map[U: Eq, fx: Effects](f: fn(Int, T) -> U uses fx) -> ArrayList[U] uses fx {
+  var out = List[U].with_capacity(self.elements.len())
+  var i = 0
+  while i < self.elements.len() {
+    out.push(f(i, self.elements[i]))
+    i += 1
+  }
+  ArrayList[U]{elements: out}
+}
+
+/// Returns a new `ArrayList[T]` with elements where `f(index, value)` is `true`.
+pub fn (self: ArrayList[T]) filter[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> ArrayList[T] uses fx {
+  var out = List[T].with_capacity(self.elements.len())
+  var i = 0
+  while i < self.elements.len() {
+    let v = self.elements[i]
+    if f(i, v) {
+      out.push(v)
+    }
+    i += 1
+  }
+  ArrayList[T]{elements: out}
+}
+
+/// Returns `true` if `f(index, value)` returns `true` for at least one element.
+pub fn (self: ArrayList[T]) any[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var i = 0
+  while i < self.elements.len() {
+    if f(i, self.elements[i]) {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+/// Returns `true` if `f(index, value)` returns `true` for all elements.
+pub fn (self: ArrayList[T]) all[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> Bool uses fx {
+  var i = 0
+  while i < self.elements.len() {
+    if !f(i, self.elements[i]) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+/// Returns `Some((index, value))` for the first matching element, or `None`.
+pub fn (self: ArrayList[T]) find[fx: Effects](f: fn(Int, T) -> Bool uses fx) -> (Int, T)? uses fx {
+  var i = 0
+  while i < self.elements.len() {
+    let v = self.elements[i]
+    if f(i, v) {
+      return Some((i, v))
+    }
+    i += 1
+  }
+  None
+}
+
+// --- Iterator ---
+
+/// Returns a stateful bidirectional iterator starting before the first element.
+pub fn (self: ArrayList[T]) iterator() -> ArrayListIterator[T] {
+  ArrayListIterator[T]{elements: self.elements[0..self.elements.len()], idx: -1}
+}
+
+/// Advances to the next element and returns `true` if valid.
+pub fn (var it: ArrayListIterator[T]) next() -> Bool {
+  if it.idx < it.elements.len() {
+    it.idx += 1
+  }
+  it.idx >= 0 && it.idx < it.elements.len()
+}
+
+/// Moves to the previous element and returns `true` if valid.
+pub fn (var it: ArrayListIterator[T]) prev() -> Bool {
+  if it.idx >= 0 {
+    it.idx -= 1
+  }
+  it.idx >= 0 && it.idx < it.elements.len()
+}
+
+/// Returns the current element (faults if iterator is out of bounds).
+pub fn (it: ArrayListIterator[T]) value() -> T {
+  it.elements[it.idx]
+}
+
+/// Returns the current zero-based index.
+pub fn (it: ArrayListIterator[T]) index() -> Int {
+  it.idx
+}
+
+/// Resets iterator to one-before-first.
+pub fn (var it: ArrayListIterator[T]) begin() {
+  it.idx = -1
+}
+
+/// Moves iterator to one-past-the-end.
+pub fn (var it: ArrayListIterator[T]) end() {
+  it.idx = it.elements.len()
+}
+
+/// Moves iterator to the first element; returns `true` if container is non-empty.
+pub fn (var it: ArrayListIterator[T]) first() -> Bool {
+  it.begin()
+  it.next()
+}
+
+/// Moves iterator to the last element; returns `true` if container is non-empty.
+pub fn (var it: ArrayListIterator[T]) last() -> Bool {
+  it.end()
+  it.prev()
+}
+
+/// Advances until `f(index, value)` is `true`.
+pub fn (var it: ArrayListIterator[T]) next_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.next() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}
+
+/// Moves backward until `f(index, value)` is `true`.
+pub fn (var it: ArrayListIterator[T]) prev_to(f: fn(Int, T) -> Bool) -> Bool {
+  while it.prev() {
+    if f(it.index(), it.value()) {
+      return true
+    }
+  }
+  false
+}

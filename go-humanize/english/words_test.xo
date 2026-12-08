@@ -1,0 +1,39 @@
+// Unit tests for english/words.xo ported from english/words_test.go.
+
+test "plural_word" {
+  expect(plural_word(0, "object")) == "objects"
+  expect(plural_word(1, "object")) == "object"
+  expect(plural_word(-1, "object")) == "objects"
+  expect(plural_word(42, "object")) == "objects"
+  expect(plural_word(2, "vax", "vaxen")) == "vaxen"
+  expect(plural_word(2, "index")) == "indices"
+  expect(plural_word(2, "bus")) == "buses"
+  expect(plural_word(2, "bush")) == "bushes"
+  expect(plural_word(2, "watch")) == "watches"
+  expect(plural_word(2, "box")) == "boxes"
+  expect(plural_word(2, "hero")) == "heroes"
+  expect(plural_word(2, "lady")) == "ladies"
+  expect(plural_word(2, "day")) == "days"
+}
+
+test "plural" {
+  expect(plural(1, "object")) == "1 object"
+  expect(plural(42, "object")) == "42 objects"
+  expect(plural(1234567, "object")) == "1,234,567 objects"
+}
+
+test "word_series" {
+  expect(word_series([], "and")) == ""
+  expect(word_series(["foo"], "and")) == "foo"
+  expect(word_series(["foo", "bar"], "and")) == "foo and bar"
+  expect(word_series(["foo", "bar", "baz"], "and")) == "foo, bar and baz"
+  expect(word_series(["foo", "bar", "baz"], "or")) == "foo, bar or baz"
+}
+
+test "oxford_word_series" {
+  expect(oxford_word_series([], "and")) == ""
+  expect(oxford_word_series(["foo"], "and")) == "foo"
+  expect(oxford_word_series(["foo", "bar"], "and")) == "foo and bar"
+  expect(oxford_word_series(["foo", "bar", "baz"], "and")) == "foo, bar, and baz"
+  expect(oxford_word_series(["foo", "bar", "baz"], "or")) == "foo, bar, or baz"
+}

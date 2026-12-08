@@ -1,0 +1,40 @@
+// Property tests ported from lithammer/fuzzysearch/fuzzy/fuzz_test.go.
+
+test "fuzz find and rank_find" for n: Str, h: Bytes {
+  var s = List[Str].with_capacity(h.len())
+  for b in h {
+    s.push("${Rune(Int(b))}")
+  }
+  let _ = find(n, s)
+  let _ = find_fold(n, s)
+  let _ = find_normalized(n, s)
+  let _ = find_normalized_fold(n, s)
+  let r = rank_find(n, s)
+  let _ = sort_ranks(r)
+  let _ = rank_find_fold(n, s)
+  let _ = rank_find_normalized(n, s)
+  let _ = rank_find_normalized_fold(n, s)
+  if s.len() > 0 {
+    let x = s[0]
+    let _ = levenshtein_distance(n, x)
+    let _ = is_match(n, x)
+    let _ = match_fold(n, x)
+    let _ = match_normalized(n, x)
+    let _ = match_normalized_fold(n, x)
+  }
+}
+
+test "fuzz match and rank" for source: Str, target: Str {
+  let source_runes = source.runes()
+  let target_runes = target.runes()
+  var matched = 0
+  for r in target_runes {
+    if matched < source_runes.len() && r == source_runes[matched] {
+      matched += 1
+    }
+  }
+  let want_match = matched == source_runes.len()
+  let want_rank = if want_match { target_runes.len() - source_runes.len() } else { -1 }
+  expect(is_match(source, target)) == want_match
+  expect(rank_match(source, target)) == want_rank
+}

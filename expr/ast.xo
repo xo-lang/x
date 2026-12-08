@@ -1,0 +1,189 @@
+// Abstract syntax tree nodes, operator precedence/associativity tables,
+// and AST formatting for the Xo port of expr-lang/expr.
+
+/// Operator associativity.
+pub enum Associativity {
+  Left
+  Right
+} derive Debug, Eq
+
+/// Precedence and associativity metadata for an operator.
+pub struct OpInfo {
+  pub precedence: Int
+  pub assoc: Associativity
+} derive Debug, Eq
+
+/// Returns precedence/associativity for unary operator `op`, or `None`.
+pub fn unary_op_info(op: Str) -> OpInfo? {
+  match op {
+    "not" | "!" => Some(OpInfo{precedence: 50, assoc: Associativity.Left})
+    "-" | "+" => Some(OpInfo{precedence: 90, assoc: Associativity.Left})
+    _ => None
+  }
+}
+
+/// Returns precedence/associativity for binary operator `op`, or `None`.
+pub fn binary_op_info(op: Str) -> OpInfo? {
+  match op {
+    "|" => Some(OpInfo{precedence: 0, assoc: Associativity.Left})
+    "or" | "||" => Some(OpInfo{precedence: 10, assoc: Associativity.Left})
+    "and" | "&&" => Some(OpInfo{precedence: 15, assoc: Associativity.Left})
+    "==" | "!=" | "<" | ">" | ">=" | "<=" | "in" | "matches" | "contains" | "startsWith" | "endsWith" => {
+      Some(OpInfo{precedence: 20, assoc: Associativity.Left})
+    }
+    ".." => Some(OpInfo{precedence: 25, assoc: Associativity.Left})
+    "+" | "-" => Some(OpInfo{precedence: 30, assoc: Associativity.Left})
+    "*" | "/" | "%" => Some(OpInfo{precedence: 60, assoc: Associativity.Left})
+    "**" | "^" => Some(OpInfo{precedence: 100, assoc: Associativity.Right})
+    "??" => Some(OpInfo{precedence: 500, assoc: Associativity.Left})
+    _ => None
+  }
+}
+
+/// Reports whether `op` is an ordering comparison that supports chaining (`a < b < c`).
+pub fn is_comparison_op(op: Str) -> Bool {
+  op == "<" || op == ">" || op == ">=" || op == "<="
+}
+
+/// Reports whether `op` is valid after `not` (`not in`, `not matches`, etc.).
+pub fn allowed_negate_suffix(op: Str) -> Bool {
+  match op {
+    "contains" | "matches" | "startsWith" | "endsWith" | "in" => true
+    _ => false
+  }
+}
+
+/// Key-value entry inside a `MapNode` literal.
+pub struct PairNode {
+  pub loc: Location = Location{}
+  pub key: Node
+  pub value: Node
+} derive Debug, Eq
+
+/// Concrete AST node wrapped with source location and inferred type.
+pub struct Node {
+  pub kind: NodeKind
+  pub loc: Location = Location{}
+  pub typ: ExprType = ExprType.Any
+} derive Debug, Eq
+
+/// All expr AST node variants.
+pub enum NodeKind {
+  NilNode
+  BoolNode(value: Bool)
+  IntegerNode(value: Int)
+  FloatNode(value: Float)
+  StringNode(value: Str)
+  BytesNode(value: Bytes)
+  IdentifierNode(value: Str)
+  UnaryNode(op: Str, node: Node)
+  BinaryNode(op: Str, left: Node, right: Node)
+  ConditionalNode(ternary: Bool, cond: Node, exp1: Node, exp2: Node)
+  ArrayNode(nodes: List[Node])
+  MapNode(pairs: List[PairNode])
+  ChainNode(node: Node)
+  MemberNode(node: Node, property: Node, optional: Bool, method: Bool)
+  SliceNode(node: Node, from: Node?, to: Node?, optional: Bool)
+  CallNode(callee: Node, arguments: List[Node])
+  BuiltinNode(
+    name: Str,
+    arguments: List[Node],
+    throws: Bool,
+    map_body: Node?,
+    threshold: Int?,
+  )
+  ClosureNode(body: Node)
+  PointerNode(name: Str)
+  PipeNode(left: Node, name: Str, arguments: List[Node], is_builtin: Bool)
+  SequenceNode(nodes: List[Node])
+  VariableDeclaratorNode(name: Str, value: Node, expr: Node)
+} derive Debug, Eq
+
+/// Parsed AST tree paired with its original `Source`.
+pub struct Tree {
+  pub node: Node
+  pub source: Source
+} derive Debug, Eq
+
+/// Formats `node` back into a readable expression representation.
+pub fn (n: Node) display() -> Str {
+  match n.kind {
+    NodeKind.NilNode => "nil"
+    NodeKind.BoolNode(value: v) => if v { "true" } else { "false" }
+    NodeKind.IntegerNode(value: v) => "${v}"
+    NodeKind.FloatNode(value: v) => "${v}"
+    NodeKind.StringNode(value: v) => v.quote()
+    NodeKind.BytesNode(value: b) => "b${b.quote()}"
+    NodeKind.IdentifierNode(value: v) => v
+    NodeKind.UnaryNode(op: op, node: inner) => {
+      if op == "not" {
+        return "not (${inner.display()})"
+      }
+      "${op}${inner.display()}"
+    }
+    NodeKind.BinaryNode(op: op, left: l, right: r) => "(${l.display()} ${op} ${r.display()})"
+    NodeKind.ConditionalNode(ternary: t, cond: c, exp1: e1, exp2: e2) => {
+      if t {
+        return "(${c.display()} ? ${e1.display()} : ${e2.display()})"
+      }
+      "if ${c.display()} { ${e1.display()} } else { ${e2.display()} }"
+    }
+    NodeKind.ArrayNode(nodes: xs) => {
+      let ps = xs.map(fn(x) { x.display() })
+      "[${ps.join(", ")}]"
+    }
+    NodeKind.MapNode(pairs: ps) => {
+      let s = ps.map(fn(p) { "${p.key.display()}: ${p.value.display()}" })
+      "{${s.join(", ")}}"
+    }
+    NodeKind.ChainNode(node: inner) => inner.display()
+    NodeKind.MemberNode(node: base, property: prop, optional: opt, ..) => {
+      let q = if opt { "?" } else { "" }
+      match prop.kind {
+        NodeKind.StringNode(value: s) if is_valid_identifier(s) => "${base.display()}${q}.${s}"
+        _ => "${base.display()}${q}[${prop.display()}]"
+      }
+    }
+    NodeKind.SliceNode(node: base, from: f, to: t, optional: opt) => {
+      let q = if opt { "?." } else { "" }
+      let fs = match f {
+        Some(fn_n) => fn_n.display()
+        None => ""
+      }
+      let ts = match t {
+        Some(tn_n) => tn_n.display()
+        None => ""
+      }
+      "${base.display()}${q}[${fs}:${ts}]"
+    }
+    NodeKind.CallNode(callee: c, arguments: args) => {
+      let ps = args.map(fn(a) { a.display() })
+      "${c.display()}(${ps.join(", ")})"
+    }
+    NodeKind.BuiltinNode(name: nm, arguments: args, ..) => {
+      let ps = args.map(fn(a) { a.display() })
+      "${nm}(${ps.join(", ")})"
+    }
+    NodeKind.ClosureNode(body: b) => "{${b.display()}}"
+    NodeKind.PointerNode(name: nm) => "#${nm}"
+    NodeKind.PipeNode(left: l, name: nm, arguments: args, ..) => {
+      let ps = args.map(fn(a) { a.display() })
+      "(${l.display()} | ${nm}(${ps.join(", ")}))"
+    }
+    NodeKind.SequenceNode(nodes: ns) => {
+      let ps = ns.map(fn(x) { x.display() })
+      ps.join("; ")
+    }
+    NodeKind.VariableDeclaratorNode(name: nm, value: v, expr: e) => "let ${nm} = ${v.display()}; ${e.display()}"
+  }
+}
+
+/// Returns a copy of `n` with `loc` updated.
+pub fn (n: Node) with_loc(loc: Location) -> Node {
+  n with {loc: loc}
+}
+
+/// Returns a copy of `n` with `typ` updated.
+pub fn (n: Node) with_typ(typ: ExprType) -> Node {
+  n with {typ: typ}
+}

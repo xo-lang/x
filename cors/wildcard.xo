@@ -1,0 +1,24 @@
+// Wildcard origin matching for CORS patterns (`*`, `prefix*suffix`).
+
+/// A single-wildcard (`*`) origin pattern split into fixed `prefix` and `suffix` parts.
+pub struct Wildcard {
+  /// The literal text required at the start of a candidate string.
+  pub prefix: Str
+  /// The literal text required at the end of a candidate string.
+  pub suffix: Str
+} derive Debug, Eq
+
+/// Splits `pattern` on its first `*` into a `Wildcard`, or returns `None` when
+/// `pattern` contains no `*`.
+pub fn parse_wildcard(pattern: Str) -> Wildcard? {
+  let (prefix, suffix) = pattern.cut("*")?
+  Some(Wildcard{prefix: prefix, suffix: suffix})
+}
+
+/// Reports whether `s` matches `w.prefix + "*" + w.suffix` with no overlap
+/// between `prefix` and `suffix`.
+pub fn (w: Wildcard) is_match(s: Str) -> Bool {
+  s.len() >= w.prefix.len() + w.suffix.len() &&
+    s.starts_with(w.prefix) &&
+    s.ends_with(w.suffix)
+}

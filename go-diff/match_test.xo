@@ -1,0 +1,66 @@
+// Tests for Bitap fuzzy matching ported from sergi/go-diff/diffmatchpatch/match_test.go.
+
+test "match_alphabet builds expected bitmasks" {
+  let dmp = new()
+  expect(dmp.match_alphabet("abc")) == {UInt8('a'): 4, UInt8('b'): 2, UInt8('c'): 1}
+  expect(dmp.match_alphabet("abcaba")) == {UInt8('a'): 37, UInt8('b'): 18, UInt8('c'): 8}
+}
+
+test "match_bitap finds exact, fuzzy, thresholded, and distance-constrained matches" {
+  var dmp = new()
+  dmp.match_distance = 100
+  dmp.match_threshold = 0.5
+
+  let cases1: List[(Str, Str, Int, Int)] = [
+    ("abcdefghijk", "fgh", 5, 5),
+    ("abcdefghijk", "fgh", 0, 5),
+    ("abcdefghijk", "efxhi", 0, 4),
+    ("abcdefghijk", "cdefxyhijk", 5, 2),
+    ("abcdefghijk", "bxy", 1, -1),
+    ("123456789xx0", "3456789x0", 2, 2),
+    ("abcdef", "xxabc", 4, 0),
+    ("abcdef", "defyy", 4, 3),
+    ("abcdef", "xabcdefy", 0, 0),
+  ]
+  for (text, pat, loc, expected) in cases1 {
+    expect(dmp.match_bitap(text, pat, loc)) == expected
+  }
+
+  dmp.match_threshold = 0.4
+  expect(dmp.match_bitap("abcdefghijk", "efxyhi", 1)) == 4
+
+  dmp.match_threshold = 0.3
+  expect(dmp.match_bitap("abcdefghijk", "efxyhi", 1)) == -1
+
+  dmp.match_threshold = 0.0
+  expect(dmp.match_bitap("abcdefghijk", "bcdef", 1)) == 1
+
+  dmp.match_threshold = 0.5
+  expect(dmp.match_bitap("abcdexyzabcde", "abccde", 3)) == 0
+  expect(dmp.match_bitap("abcdexyzabcde", "abccde", 5)) == 8
+
+  dmp.match_distance = 10
+  expect(dmp.match_bitap("abcdefghijklmnopqrstuvwxyz", "abcdefg", 24)) == -1
+  expect(dmp.match_bitap("abcdefghijklmnopqrstuvwxyz", "abcdxxefg", 1)) == 0
+
+  dmp.match_distance = 1000
+  expect(dmp.match_bitap("abcdefghijklmnopqrstuvwxyz", "abcdefg", 24)) == 0
+}
+
+test "match_main handles equality, empty inputs, exact shortcuts, and fuzzy match" {
+  var dmp = new()
+  let cases: List[(Str, Str, Int, Int)] = [
+    ("abcdef", "abcdef", 1000, 0),
+    ("", "abcdef", 1, -1),
+    ("abcdef", "", 3, 3),
+    ("abcdef", "de", 3, 3),
+    ("abcdef", "defy", 4, 3),
+    ("abcdef", "abcdefy", 0, 0),
+  ]
+  for (t1, t2, loc, expected) in cases {
+    expect(dmp.match_main(t1, t2, loc)) == expected
+  }
+
+  dmp.match_threshold = 0.7
+  expect(dmp.match_main("I am the very model of a modern major general.", " that berry ", 5)) == 4
+}

@@ -1,0 +1,440 @@
+// Validation, Must/Try fault-isolating helpers, retry loops, Transaction saga,
+// and Clock-driven Duration measurement helpers.
+
+use std/task
+
+/// Returns `Err(LoErr.Validation(msg))` when `ok` is false, `Ok(())` otherwise.
+pub fn validate(ok: Bool, msg: Str) -> () ! LoErr {
+  if !ok {
+    return Err(LoErr.Validation(msg))
+  }
+  Ok(())
+}
+
+/// Faults with `msg` when `condition` is false.
+pub fn assert_cond(condition: Bool, msg: Str = "assertion failed") {
+  if !condition {
+    let _: () = fail_with(msg)
+  }
+}
+
+/// Unwraps `res`, or faults with `msg` (and error text when `E` displays? Use `msg`).
+pub fn must[T, E](res: Result[T, E], msg: Str = "lo.must: unexpected error") -> T {
+  res.or_fault(msg)
+}
+
+/// Faults with `msg` when `res` is an `Err` (`Must0`).
+pub fn must0[E](res: Result[(), E], msg: Str = "lo.must0: unexpected error") {
+  let _ = res.or_fault(msg)
+}
+
+/// Alias for `must`.
+pub fn must1[T, E](res: Result[T, E], msg: Str = "lo.must1: unexpected error") -> T {
+  must(res, msg)
+}
+
+/// Unwraps a 2-tuple Result or faults.
+pub fn must2[T1, T2, E](res: Result[(T1, T2), E], msg: Str = "lo.must2: unexpected error") -> (T1, T2) {
+  res.or_fault(msg)
+}
+
+/// Unwraps a 3-tuple Result or faults.
+pub fn must3[T1, T2, T3, E](
+  res: Result[(T1, T2, T3), E],
+  msg: Str = "lo.must3: unexpected error",
+) -> (T1, T2, T3) {
+  res.or_fault(msg)
+}
+
+/// Unwraps a 4-tuple Result or faults.
+pub fn must4[T1, T2, T3, T4, E](
+  res: Result[(T1, T2, T3, T4), E],
+  msg: Str = "lo.must4: unexpected error",
+) -> (T1, T2, T3, T4) {
+  res.or_fault(msg)
+}
+
+/// Unwraps a 5-tuple Result or faults.
+pub fn must5[T1, T2, T3, T4, T5, E](
+  res: Result[(T1, T2, T3, T4, T5), E],
+  msg: Str = "lo.must5: unexpected error",
+) -> (T1, T2, T3, T4, T5) {
+  res.or_fault(msg)
+}
+
+/// Unwraps a 6-tuple Result or faults.
+pub fn must6[T1, T2, T3, T4, T5, T6, E](
+  res: Result[(T1, T2, T3, T4, T5, T6), E],
+  msg: Str = "lo.must6: unexpected error",
+) -> (T1, T2, T3, T4, T5, T6) {
+  res.or_fault(msg)
+}
+
+/// Runs `callback` inside `task.isolate`, returning `false` if a fault occurs.
+pub fn try0[fx: Effects](callback: fn() uses fx) -> Bool uses fx {
+  let res = task.isolate(fn() -> () ! () uses fx {
+    callback()
+    Ok(())
+  })
+  res.is_ok()
+}
+
+/// Runs fallible `callback` inside `task.isolate`, returning `true` iff it succeeds
+/// without error or fault.
+pub fn try1[E, fx: Effects](callback: fn() -> () ! E uses fx) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback() -> T ! E` in `task.isolate`, returning `true` iff it succeeds.
+pub fn try2[T, E, fx: Effects](callback: fn() -> T ! E uses fx) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback() -> (T1, T2) ! E` in `task.isolate`, returning `true` iff it succeeds.
+pub fn try3[T1, T2, E, fx: Effects](callback: fn() -> (T1, T2) ! E uses fx) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback() -> (T1, T2, T3) ! E` in `task.isolate`, returning `true` iff it succeeds.
+pub fn try4[T1, T2, T3, E, fx: Effects](
+  callback: fn() -> (T1, T2, T3) ! E uses fx,
+) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback() -> (T1, T2, T3, T4) ! E` in `task.isolate`, returning `true` iff it succeeds.
+pub fn try5[T1, T2, T3, T4, E, fx: Effects](
+  callback: fn() -> (T1, T2, T3, T4) ! E uses fx,
+) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback() -> (T1, T2, T3, T4, T5) ! E` in `task.isolate`, returning `true` iff it succeeds.
+pub fn try6[T1, T2, T3, T4, T5, E, fx: Effects](
+  callback: fn() -> (T1, T2, T3, T4, T5) ! E uses fx,
+) -> Bool uses fx {
+  let res = task.isolate(callback)
+  res.is_ok()
+}
+
+/// Runs `callback` inside `task.isolate`, returning `(value, true)` on success or
+/// `(fallback, false)` on error/fault.
+pub fn try_or[A, E, fx: Effects](callback: fn() -> A ! E uses fx, fallback: A) -> (A, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok(v) => (v, true)
+    Err(_) => (fallback, false)
+  }
+}
+
+/// Alias for `try_or`.
+pub fn try_or1[A, E, fx: Effects](
+  callback: fn() -> A ! E uses fx,
+  fallback: A,
+) -> (A, Bool) uses fx {
+  try_or(callback, fallback)
+}
+
+/// Like `try_or` for a 2-tuple Result.
+pub fn try_or2[A, B, E, fx: Effects](
+  callback: fn() -> (A, B) ! E uses fx,
+  fallback_a: A,
+  fallback_b: B,
+) -> (A, B, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok((a, b)) => (a, b, true)
+    Err(_) => (fallback_a, fallback_b, false)
+  }
+}
+
+/// Like `try_or` for a 3-tuple Result.
+pub fn try_or3[A, B, C, E, fx: Effects](
+  callback: fn() -> (A, B, C) ! E uses fx,
+  fallback_a: A,
+  fallback_b: B,
+  fallback_c: C,
+) -> (A, B, C, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok((a, b, c)) => (a, b, c, true)
+    Err(_) => (fallback_a, fallback_b, fallback_c, false)
+  }
+}
+
+/// Like `try_or` for a 4-tuple Result.
+pub fn try_or4[A, B, C, D, E, fx: Effects](
+  callback: fn() -> (A, B, C, D) ! E uses fx,
+  fallback_a: A,
+  fallback_b: B,
+  fallback_c: C,
+  fallback_d: D,
+) -> (A, B, C, D, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok((a, b, c, d)) => (a, b, c, d, true)
+    Err(_) => (fallback_a, fallback_b, fallback_c, fallback_d, false)
+  }
+}
+
+/// Like `try_or` for a 5-tuple Result.
+pub fn try_or5[A, B, C, D, G, E, fx: Effects](
+  callback: fn() -> (A, B, C, D, G) ! E uses fx,
+  fallback_a: A,
+  fallback_b: B,
+  fallback_c: C,
+  fallback_d: D,
+  fallback_g: G,
+) -> (A, B, C, D, G, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok((a, b, c, d, g)) => (a, b, c, d, g, true)
+    Err(_) => (fallback_a, fallback_b, fallback_c, fallback_d, fallback_g, false)
+  }
+}
+
+/// Like `try_or` for a 6-tuple Result.
+pub fn try_or6[A, B, C, D, G, H, E, fx: Effects](
+  callback: fn() -> (A, B, C, D, G, H) ! E uses fx,
+  fallback_a: A,
+  fallback_b: B,
+  fallback_c: C,
+  fallback_d: D,
+  fallback_g: G,
+  fallback_h: H,
+) -> (A, B, C, D, G, H, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok((a, b, c, d, g, h)) => (a, b, c, d, g, h, true)
+    Err(_) => (fallback_a, fallback_b, fallback_c, fallback_d, fallback_g, fallback_h, false)
+  }
+}
+
+/// Runs `callback` inside `task.isolate`, returning `None` error and `true` on
+/// success, or `Some(task.Isolated[E])` and `false` on error/fault.
+pub fn try_with_error_value[E, fx: Effects](
+  callback: fn() -> () ! E uses fx,
+) -> (task.Isolated[E]?, Bool) uses fx {
+  match task.isolate(callback) {
+    Ok(_) => (None, true)
+    Err(err) => (Some(err), false)
+  }
+}
+
+/// Calls `catch` if `callback` errors or faults.
+pub fn try_catch[E, fx: Effects, gx: Effects](
+  callback: fn() -> () ! E uses fx,
+  catch_fn: fn() uses gx,
+) uses (fx, gx) {
+  if !try1(callback) {
+    catch_fn()
+  }
+}
+
+/// Calls `catch_fn` with the captured `task.Isolated[E]` error if `callback` fails.
+pub fn try_catch_with_error_value[E, fx: Effects, gx: Effects](
+  callback: fn() -> () ! E uses fx,
+  catch_fn: fn(task.Isolated[E]) uses gx,
+) uses (fx, gx) {
+  let (err_opt, ok) = try_with_error_value(callback)
+  if !ok {
+    if let Some(err) = err_opt {
+      catch_fn(err)
+    }
+  }
+}
+
+/// Invokes `f(index)` up to `max_iteration` times (unbounded when `<= 0`) until
+/// it returns `Ok(())`. Returns `(attempts, last_err)`.
+pub fn attempt[E, fx: Effects](
+  max_iteration: Int,
+  f: fn(Int) -> () ! E uses fx,
+) -> (Int, E?) uses fx {
+  var last_err: E? = None
+  var i = 0
+  while max_iteration <= 0 || i < max_iteration {
+    match f(i) {
+      Ok(_) => return (i + 1, None)
+      Err(e) => {
+        last_err = Some(e)
+      }
+    }
+    i += 1
+  }
+  (max_iteration, last_err)
+}
+
+/// Like `attempt`, sleeping `delay` on `clock` between failed iterations and
+/// passing elapsed time `clock.since(start)` to `f`.
+pub fn attempt_with_delay[E, fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  max_iteration: Int,
+  delay: Duration,
+  f: fn(Int, Duration) -> () ! E uses fx,
+) -> (Int, Duration, E?) uses (fx, cx) {
+  var last_err: E? = None
+  let start = clock.now()
+  var i = 0
+  while max_iteration <= 0 || i < max_iteration {
+    match f(i, clock.since(start)) {
+      Ok(_) => return (i + 1, clock.since(start), None)
+      Err(e) => {
+        last_err = Some(e)
+      }
+    }
+    if max_iteration <= 0 || i + 1 < max_iteration {
+      clock.sleep(delay)
+    }
+    i += 1
+  }
+  (max_iteration, clock.since(start), last_err)
+}
+
+/// Invokes `f(index)` until `Ok(())` or `f` returns `should_continue == false`.
+pub fn attempt_while[E, fx: Effects](
+  max_iteration: Int,
+  f: fn(Int) -> (E?, Bool) uses fx,
+) -> (Int, E?) uses fx {
+  var last_err: E? = None
+  var i = 0
+  while max_iteration <= 0 || i < max_iteration {
+    let (err_opt, should_continue) = f(i)
+    last_err = err_opt
+    if !should_continue {
+      return (i + 1, last_err)
+    }
+    if last_err.is_none() {
+      return (i + 1, None)
+    }
+    i += 1
+  }
+  (max_iteration, last_err)
+}
+
+/// Like `attempt_while`, waiting `delay` on `clock` between iterations.
+pub fn attempt_while_with_delay[E, fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  max_iteration: Int,
+  delay: Duration,
+  f: fn(Int, Duration) -> (E?, Bool) uses fx,
+) -> (Int, Duration, E?) uses (fx, cx) {
+  var last_err: E? = None
+  let start = clock.now()
+  var i = 0
+  while max_iteration <= 0 || i < max_iteration {
+    let (err_opt, should_continue) = f(i, clock.since(start))
+    last_err = err_opt
+    if !should_continue {
+      return (i + 1, clock.since(start), last_err)
+    }
+    if last_err.is_none() {
+      return (i + 1, clock.since(start), None)
+    }
+    if max_iteration <= 0 || i + 1 < max_iteration {
+      clock.sleep(delay)
+    }
+    i += 1
+  }
+  (max_iteration, clock.since(start), last_err)
+}
+
+struct TransactionStep[T, E, fx: Effects] {
+  exec: fn(T) -> T ! E uses fx
+  on_rollback: fn(T) -> T uses fx
+}
+
+/// Saga-style transaction executing ordered steps with reverse rollback on error.
+pub struct Transaction[T, E, fx: Effects] {
+  steps: List[TransactionStep[T, E, fx]]
+}
+
+/// Creates a new empty `Transaction`.
+pub fn new_transaction[T, E, fx: Effects]() -> Transaction[T, E, fx] {
+  Transaction{steps: []}
+}
+
+/// Appends a forward step and rollback handler to the transaction.
+pub fn (t: Transaction[T, E, fx]) then(
+  exec: fn(T) -> T ! E uses fx,
+  on_rollback: fn(T) -> T uses fx,
+) -> Transaction[T, E, fx] {
+  var next = t.steps.clone()
+  next.push(TransactionStep{exec: exec, on_rollback: on_rollback})
+  Transaction{steps: next}
+}
+
+/// Runs transaction steps in order; on error, runs rollback handlers in reverse
+/// for all previously completed steps.
+pub fn (t: Transaction[T, E, fx]) process(initial_state: T) -> (T, E?) uses fx {
+  var state = initial_state
+  var i = 0
+  let n = t.steps.len()
+  var failed_err: E? = None
+  while i < n {
+    match (t.steps[i].exec)(state) {
+      Ok(s) => {
+        state = s
+        i += 1
+      }
+      Err(e) => {
+        failed_err = Some(e)
+        break
+      }
+    }
+  }
+  if failed_err.is_none() {
+    return (state, None)
+  }
+  while i > 0 {
+    i -= 1
+    state = (t.steps[i].on_rollback)(state)
+  }
+  (state, failed_err)
+}
+
+/// Measures execution duration of `callback` using `clock`.
+pub fn duration0[fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  callback: fn() uses fx,
+) -> Duration uses (fx, cx) {
+  let start = clock.now()
+  callback()
+  clock.since(start)
+}
+
+/// Alias for `duration0`.
+pub fn duration[fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  callback: fn() uses fx,
+) -> Duration uses (fx, cx) {
+  duration0(clock, callback)
+}
+
+/// Measures execution duration of `callback() -> A`.
+pub fn duration1[A, fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  callback: fn() -> A uses fx,
+) -> (A, Duration) uses (fx, cx) {
+  let start = clock.now()
+  let a = callback()
+  (a, clock.since(start))
+}
+
+/// Measures execution duration of `callback() -> (A, B)`.
+pub fn duration2[A, B, fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  callback: fn() -> (A, B) uses fx,
+) -> (A, B, Duration) uses (fx, cx) {
+  let start = clock.now()
+  let (a, b) = callback()
+  (a, b, clock.since(start))
+}
+
+/// Measures execution duration of `callback() -> (A, B, C)`.
+pub fn duration3[A, B, C, fx: Effects, cx: Effects](
+  clock: Clock[cx],
+  callback: fn() -> (A, B, C) uses fx,
+) -> (A, B, C, Duration) uses (fx, cx) {
+  let start = clock.now()
+  let (a, b, c) = callback()
+  (a, b, c, clock.since(start))
+}

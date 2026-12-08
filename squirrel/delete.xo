@@ -1,0 +1,175 @@
+// DeleteBuilder for fluent SQL DELETE statements.
+
+/// Fluent builder for SQL `DELETE` statements.
+pub struct DeleteBuilder {
+  placeholder_fmt: PlaceholderFormat = QUESTION
+  prefixes: List[Part] = []
+  from_table: Str = ""
+  where_parts: List[Part] = []
+  order_bys: List[Str] = []
+  limit_val: Str = ""
+  offset_val: Str = ""
+  suffixes: List[Part] = []
+}
+
+/// Sets the `PlaceholderFormat` used by `to_sql()`.
+pub fn (b: DeleteBuilder) placeholder_format(f: PlaceholderFormat) -> DeleteBuilder {
+  b with {placeholder_fmt: f}
+}
+
+/// Adds a prefix SQL expression to the beginning of the query.
+pub fn (b: DeleteBuilder) prefix(sql: Str, args: List[SqlVal] = []) -> DeleteBuilder {
+  b.prefix_expr(expr(sql, args))
+}
+
+/// Adds a `Sqlizer` prefix expression to the beginning of the query.
+pub fn (b: DeleteBuilder) prefix_expr(e: Sqlizer) -> DeleteBuilder {
+  var next = b.prefixes
+  next.push(Part.Sql(e))
+  b with {prefixes: next}
+}
+
+/// Adds a `RawSqlizer` prefix expression.
+pub fn (b: DeleteBuilder) prefix_raw(e: RawSqlizer) -> DeleteBuilder {
+  var next = b.prefixes
+  next.push(Part.RawSql(e))
+  b with {prefixes: next}
+}
+
+/// Sets the target table name for `DELETE FROM <table>`.
+pub fn (b: DeleteBuilder) from(table: Str) -> DeleteBuilder {
+  b with {from_table: table}
+}
+
+/// Appends a SQL `WHERE` predicate string (empty string is ignored).
+pub fn (b: DeleteBuilder) where(pred: Str, args: List[SqlVal] = []) -> DeleteBuilder {
+  if pred.is_empty() {
+    return b
+  }
+  var next = b.where_parts
+  next.push(raw_part(pred, args))
+  b with {where_parts: next}
+}
+
+/// Appends a `Sqlizer` predicate to the `WHERE` clause.
+pub fn (b: DeleteBuilder) where_expr(e: Sqlizer) -> DeleteBuilder {
+  var next = b.where_parts
+  next.push(Part.Sql(e))
+  b with {where_parts: next}
+}
+
+/// Appends a `RawSqlizer` predicate to the `WHERE` clause.
+pub fn (b: DeleteBuilder) where_raw(e: RawSqlizer) -> DeleteBuilder {
+  var next = b.where_parts
+  next.push(Part.RawSql(e))
+  b with {where_parts: next}
+}
+
+/// Shorthand for `.where_expr(eq(m))`.
+pub fn (b: DeleteBuilder) where_eq(m: Map[Str, SqlVal]) -> DeleteBuilder {
+  b.where_expr(eq(m))
+}
+
+/// Appends `ORDER BY` expressions.
+pub fn (b: DeleteBuilder) order_by(order_bys: List[Str]) -> DeleteBuilder {
+  var next = b.order_bys
+  for o in order_bys {
+    next.push(o)
+  }
+  b with {order_bys: next}
+}
+
+/// Sets the `LIMIT` clause (requires `limit >= 0`).
+pub fn (b: DeleteBuilder) limit(limit: Int) -> DeleteBuilder {
+  if limit < 0 {
+    fault("squirrel.limit: negative limit ${limit}")
+  }
+  b with {limit_val: "${limit}"}
+}
+
+/// Removes the `LIMIT` clause.
+pub fn (b: DeleteBuilder) remove_limit() -> DeleteBuilder {
+  b with {limit_val: ""}
+}
+
+/// Sets the `OFFSET` clause (requires `offset >= 0`).
+pub fn (b: DeleteBuilder) offset(offset: Int) -> DeleteBuilder {
+  if offset < 0 {
+    fault("squirrel.offset: negative offset ${offset}")
+  }
+  b with {offset_val: "${offset}"}
+}
+
+/// Removes the `OFFSET` clause.
+pub fn (b: DeleteBuilder) remove_offset() -> DeleteBuilder {
+  b with {offset_val: ""}
+}
+
+/// Appends a suffix SQL expression (e.g. `RETURNING ...`).
+pub fn (b: DeleteBuilder) suffix(sql: Str, args: List[SqlVal] = []) -> DeleteBuilder {
+  b.suffix_expr(expr(sql, args))
+}
+
+/// Appends a `Sqlizer` suffix expression.
+pub fn (b: DeleteBuilder) suffix_expr(e: Sqlizer) -> DeleteBuilder {
+  var next = b.suffixes
+  next.push(Part.Sql(e))
+  b with {suffixes: next}
+}
+
+/// Builds the raw SQL string (retaining `?` placeholders) and bound arguments.
+pub fn (b: DeleteBuilder) to_sql_raw() -> (Str, List[SqlVal]) ! BuilderErr {
+  if b.from_table.is_empty() {
+    return Err(BuilderErr.MissingTable("delete"))
+  }
+
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+
+  if !b.prefixes.is_empty() {
+    append_parts_to_sql(b.prefixes, buf, " ", args)?
+    buf.write(" ")
+  }
+
+  buf.write("DELETE FROM ")
+  buf.write(b.from_table)
+
+  append_clause_if_nonempty(" WHERE ", b.where_parts, " AND ", buf, args)?
+
+  if !b.order_bys.is_empty() {
+    buf.write(" ORDER BY ")
+    buf.write(b.order_bys.join(", "))
+  }
+
+  if !b.limit_val.is_empty() {
+    buf.write(" LIMIT ")
+    buf.write(b.limit_val)
+  }
+
+  if !b.offset_val.is_empty() {
+    buf.write(" OFFSET ")
+    buf.write(b.offset_val)
+  }
+
+  if !b.suffixes.is_empty() {
+    buf.write(" ")
+    append_parts_to_sql(b.suffixes, buf, " ", args)?
+  }
+
+  Ok((buf.freeze(), args))
+}
+
+/// Builds the `DELETE` SQL statement with placeholders formatted via `placeholder_fmt`.
+pub fn (b: DeleteBuilder) to_sql() -> (Str, List[SqlVal]) ! BuilderErr {
+  let (raw_sql, args) = b.to_sql_raw()?
+  let final_sql = b.placeholder_fmt.replace_placeholders(raw_sql)?
+  Ok((final_sql, args))
+}
+
+/// Builds the `DELETE` SQL statement or faults on error.
+pub fn (b: DeleteBuilder) must_sql() -> (Str, List[SqlVal]) {
+  match b.to_sql() {
+    Ok(res) => res
+    Err(e) => fault(e.display())
+  }
+}

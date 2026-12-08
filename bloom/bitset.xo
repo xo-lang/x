@@ -1,0 +1,331 @@
+// BitSet implementation supporting BloomFilter, faithfully ported from
+// github.com/bits-and-blooms/bitset.
+
+use std/base64
+use std/binary
+use std/json
+
+const WORD_SIZE: Int = 64
+const WORD_BYTES: Int = 8
+const WORD_MASK: Int = 63
+const LOG2_WORD_SIZE: Int = 6
+
+/// Error returned when decoding a binary or JSON `BitSet`.
+pub enum BitSetErr {
+  UnexpectedEof
+  InvalidBinary(msg: Str)
+  InvalidJson(msg: Str)
+} derive Eq, Debug
+
+/// Returns the human-readable error message.
+pub fn (e: BitSetErr) display() -> Str {
+  match e {
+    UnexpectedEof => "unexpected EOF"
+    InvalidBinary(msg) => msg
+    InvalidJson(msg) => msg
+  }
+}
+
+/// A set of bits backed by 64-bit unsigned words, with binary and base64-URL
+/// JSON encodings matching `github.com/bits-and-blooms/bitset`.
+pub struct BitSet {
+  bit_len: Int = 0
+  word_buf: List[UInt64] = []
+} derive Eq, Debug, Json(via: Str, to: bitset_encode_json, from: bitset_decode_json)
+
+/// Creates a new `BitSet` sized for `length` bits.
+pub fn bitset_new(length: Int) -> BitSet {
+  let n = length.max(0)
+  BitSet{
+    bit_len: n,
+    word_buf: List[UInt64].filled(words_needed(n), UInt64(0)),
+  }
+}
+
+/// Creates a `BitSet` from an existing list of 64-bit words (`buf.len() * 64` bits).
+pub fn bitset_from(buf: List[UInt64]) -> BitSet {
+  BitSet{
+    bit_len: buf.len() * WORD_SIZE,
+    word_buf: buf.clone(),
+  }
+}
+
+/// Creates a `BitSet` of `length` bits backed by `buf`.
+/// Faults when `buf` has fewer words than `words_needed(length)`.
+pub fn bitset_from_with_length(length: Int, buf: List[UInt64]) -> BitSet {
+  if length < 0 {
+    fault("BitSet.from_with_length: negative length ${length}")
+  }
+  if buf.len() < words_needed(length) {
+    fault("BitSet.from_with_length: slice is too short")
+  }
+  BitSet{
+    bit_len: length,
+    word_buf: buf.clone(),
+  }
+}
+
+/// Returns the number of bits in the `BitSet`.
+pub fn (b: BitSet) len() -> Int {
+  b.bit_len
+}
+
+/// Returns a copy of the underlying 64-bit words.
+pub fn (b: BitSet) words() -> List[UInt64] {
+  b.word_buf.clone()
+}
+
+/// Alias for `words()`, matching `bits-and-blooms/bitset`'s `Bytes()`.
+pub fn (b: BitSet) bytes() -> List[UInt64] {
+  b.word_buf.clone()
+}
+
+/// Returns the number of 64-bit words required for the bitset's bit length.
+pub fn (b: BitSet) word_count() -> Int {
+  words_needed(b.bit_len)
+}
+
+/// Returns the binary serialized size in bytes (`8 + 8 * word_count()`).
+pub fn (b: BitSet) binary_storage_size() -> Int {
+  WORD_BYTES + WORD_BYTES * b.word_count()
+}
+
+// `test` is a reserved keyword in Xo, so `contains` / `test_bit` replace Go's `Test`.
+
+/// Reports whether bit `i` is set. Out-of-range indices return `false`.
+pub fn (b: BitSet) contains(i: Int) -> Bool {
+  if i < 0 || i >= b.bit_len {
+    return false
+  }
+  let word = b.word_buf[i >> LOG2_WORD_SIZE].to_bits()
+  (word & (1).wrapping_shl(i & WORD_MASK)) != 0
+}
+
+/// Reports whether bit `i` is set (alias of `contains`, matching `bitset.Test`).
+pub fn (b: BitSet) test_bit(i: Int) -> Bool {
+  b.contains(i)
+}
+
+/// Sets bit `i` to 1, extending the bitset automatically if `i >= len()`.
+pub fn (var b: BitSet) set(i: Int) {
+  if i < 0 {
+    fault("bitset: negative bit index ${i}")
+  }
+  if i >= b.bit_len {
+    b.extend_set(i)
+  }
+  let idx = i >> LOG2_WORD_SIZE
+  let word = b.word_buf[idx].to_bits() | (1).wrapping_shl(i & WORD_MASK)
+  b.word_buf.set(idx, UInt64.from_bits(word))
+}
+
+/// Clears bit `i` to 0. Out-of-range indices are a no-op.
+pub fn (var b: BitSet) clear(i: Int) {
+  if i < 0 || i >= b.bit_len {
+    return
+  }
+  let idx = i >> LOG2_WORD_SIZE
+  let word = b.word_buf[idx].to_bits() & ~((1).wrapping_shl(i & WORD_MASK))
+  b.word_buf.set(idx, UInt64.from_bits(word))
+}
+
+/// Sets bit `i` to `value`.
+pub fn (var b: BitSet) set_to(i: Int, value: Bool) {
+  if value {
+    b.set(i)
+  } else {
+    b.clear(i)
+  }
+}
+
+/// Clears all bits to 0 without shrinking capacity.
+pub fn (var b: BitSet) clear_all() {
+  for i in 0..b.word_buf.len() {
+    b.word_buf.set(i, UInt64(0))
+  }
+}
+
+/// Sets all bits up to `len()` to 1.
+pub fn (var b: BitSet) set_all() {
+  for i in 0..b.word_buf.len() {
+    b.word_buf.set(i, UInt64.max)
+  }
+  b.clean_last_word()
+}
+
+/// Returns the number of set bits (population count).
+pub fn (b: BitSet) count() -> Int {
+  var total = 0
+  let wn = b.word_count().min(b.word_buf.len())
+  for i in 0..wn {
+    total += b.word_buf[i].to_bits().ones_count()
+  }
+  total
+}
+
+/// Returns an independent copy of `b`.
+pub fn (b: BitSet) clone() -> BitSet {
+  BitSet{
+    bit_len: b.bit_len,
+    word_buf: b.word_buf.clone(),
+  }
+}
+
+/// Returns the local complement of `b` (bits `0..len()` flipped).
+pub fn (b: BitSet) complement() -> BitSet {
+  var res = bitset_new(b.bit_len)
+  let wn = b.word_count().min(b.word_buf.len())
+  for i in 0..wn {
+    res.word_buf.set(i, UInt64.from_bits(~b.word_buf[i].to_bits()))
+  }
+  res.clean_last_word()
+  res
+}
+
+/// Updates `b` in place to the bitwise OR with `other`.
+pub fn (var b: BitSet) in_place_union(other: BitSet) {
+  var l = other.word_count()
+  if l > b.word_count() {
+    l = b.word_count()
+  }
+  if other.bit_len > 0 && other.bit_len - 1 >= b.bit_len {
+    b.extend_set(other.bit_len - 1)
+  }
+  for i in 0..l {
+    let merged = b.word_buf[i].to_bits() | other.word_buf[i].to_bits()
+    b.word_buf.set(i, UInt64.from_bits(merged))
+  }
+  let other_wc = other.word_count().min(other.word_buf.len())
+  if other_wc > l {
+    for i in l..other_wc {
+      b.word_buf.set(i, other.word_buf[i])
+    }
+  }
+}
+
+/// Reports whether `b` and `other` have the same length and identical set bits.
+pub fn (b: BitSet) equal(other: BitSet) -> Bool {
+  if b.bit_len != other.bit_len {
+    return false
+  }
+  if b.bit_len == 0 {
+    return true
+  }
+  let wn = b.word_count()
+  for i in 0..wn {
+    if b.word_buf[i] != other.word_buf[i] {
+      return false
+    }
+  }
+  true
+}
+
+/// Writes the big-endian binary representation of `b` into `w` and returns the
+/// number of bytes written.
+pub fn (b: BitSet) write_to(var w: BytesBuilder) -> Int {
+  w.write_be(b.bit_len, WORD_BYTES)
+  let wn = b.word_count()
+  for i in 0..wn {
+    let word = if i < b.word_buf.len() { b.word_buf[i].to_bits() } else { 0 }
+    w.write_be(word, WORD_BYTES)
+  }
+  WORD_BYTES + WORD_BYTES * wn
+}
+
+/// Reads a binary `BitSet` from `data` starting at byte offset `at`, returning
+/// `(bytes_read, bitset)`.
+pub fn bitset_read_from(data: Bytes, at: Int = 0) -> (Int, BitSet) ! BitSetErr {
+  if at < 0 || at > data.len() {
+    return Err(BitSetErr.UnexpectedEof)
+  }
+  if data.len() - at < WORD_BYTES {
+    return Err(BitSetErr.UnexpectedEof)
+  }
+  let len_bits = binary.get_u64_be(data, at)
+  if len_bits < 0 {
+    return Err(BitSetErr.InvalidBinary(msg: "bitset: unmarshalling error: length exceeds signed 64-bit integer"))
+  }
+  let wn = words_needed(len_bits)
+  let word_bytes = wn.checked_mul(WORD_BYTES).or_err(BitSetErr.InvalidBinary(msg: "bitset: size overflow"))?
+  let total = WORD_BYTES.checked_add(word_bytes).or_err(BitSetErr.InvalidBinary(msg: "bitset: size overflow"))?
+  if total > data.len() - at {
+    return Err(BitSetErr.UnexpectedEof)
+  }
+  var words = List[UInt64].with_capacity(wn)
+  var pos = at + WORD_BYTES
+  for _ in 0..wn {
+    words.push(UInt64.from_bits(binary.get_u64_be(data, pos)))
+    pos += WORD_BYTES
+  }
+  Ok((total, BitSet{bit_len: len_bits, word_buf: words}))
+}
+
+/// Encodes `b` into its big-endian binary format.
+pub fn (b: BitSet) marshal_binary() -> Bytes {
+  var w = BytesBuilder.with_capacity(b.binary_storage_size())
+  let _ = b.write_to(w)
+  w.freeze()
+}
+
+/// Replaces `b` by decoding the big-endian binary format in `data`.
+pub fn (var b: BitSet) unmarshal_binary(data: Bytes) -> () ! BitSetErr {
+  let (_, decoded) = bitset_read_from(data, at: 0)?
+  b.bit_len = decoded.bit_len
+  b.word_buf = decoded.word_buf
+  Ok(())
+}
+
+/// Decodes a `BitSet` from its big-endian binary format.
+pub fn bitset_from_binary(data: Bytes) -> BitSet ! BitSetErr {
+  let (_, decoded) = bitset_read_from(data, at: 0)?
+  Ok(decoded)
+}
+
+/// Serializes `b` as a JSON string (URL base64 of its binary encoding).
+pub fn (b: BitSet) to_json() -> Str {
+  json.encode_str(b)
+}
+
+/// Parses a `BitSet` from its JSON string representation.
+pub fn bitset_from_json(s: Str) -> BitSet ! BitSetErr {
+  json.decode_str[BitSet](s).map_err(fn(e) { BitSetErr.InvalidJson(msg: e.display()) })
+}
+
+fn bitset_encode_json(b: BitSet) -> Str {
+  base64.encode(b.marshal_binary(), base64.Base64.Url)
+}
+
+fn bitset_decode_json(s: Str) -> BitSet ! BitSetErr {
+  let raw = base64.decode(s, base64.Base64.Url).map_err(fn(e) { BitSetErr.InvalidJson(msg: e.display()) })?
+  bitset_from_binary(raw)
+}
+
+fn words_needed(i: Int) -> Int {
+  if i <= 0 {
+    return 0
+  }
+  ((i - 1).shr_logical(LOG2_WORD_SIZE)) + 1
+}
+
+fn (var b: BitSet) extend_set(i: Int) {
+  if i == Int.max {
+    fault("bitset: index exceeds capacity")
+  }
+  let nsize = words_needed(i + 1)
+  while b.word_buf.len() < nsize {
+    b.word_buf.push(UInt64(0))
+  }
+  b.bit_len = i + 1
+}
+
+fn (var b: BitSet) clean_last_word() {
+  let rem = b.bit_len & WORD_MASK
+  if rem != 0 && b.word_count() > 0 {
+    let idx = b.word_count() - 1
+    if idx < b.word_buf.len() {
+      let mask = (-1).shr_logical(WORD_SIZE - rem)
+      let cleaned = b.word_buf[idx].to_bits() & mask
+      b.word_buf.set(idx, UInt64.from_bits(cleaned))
+    }
+  }
+}

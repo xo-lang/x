@@ -1,0 +1,631 @@
+// Static environment schema, type representation, and runtime Value model
+// for the Xo port of expr-lang/expr.
+
+use std/time
+use std/timego
+
+/// Function signature used for type-checking environment functions, methods,
+/// and custom functions.
+pub struct FuncSig {
+  pub params: List[ExprType] = []
+  pub ret: ExprType = ExprType.Any
+  pub variadic: Bool = false
+  pub overloads: List[FuncOverload] = []
+} derive Debug, Eq
+
+/// A single overload signature for an overloaded function.
+pub struct FuncOverload {
+  pub params: List[ExprType] = []
+  pub ret: ExprType = ExprType.Any
+  pub variadic: Bool = false
+} derive Debug, Eq
+
+/// Static type representation for expr type-checking and inference.
+pub enum ExprType {
+  Any
+  Nil
+  Bool
+  Int
+  Float
+  Str
+  Bytes
+  Duration
+  Time
+  Timezone
+  Array(elem: ExprType)
+  Map(key: ExprType, val: ExprType, fields: Map[Str, ExprType], strict: Bool)
+  Struct(name: Str, fields: Map[Str, ExprType], methods: Map[Str, FuncSig])
+  Func(sig: FuncSig)
+  Optional(inner: ExprType)
+} derive Debug, Eq
+
+/// Alias representing an environment or variable schema type.
+pub type EnvType = ExprType
+
+/// Expected return type constraint passed to `compile`.
+pub enum ExpectType {
+  Any
+  Bool
+  Int
+  Float
+  Str
+  Array
+  Map
+} derive Debug, Eq
+
+/// Returns `EnvType` for `any`.
+pub fn env_any() -> EnvType { ExprType.Any }
+/// Returns `EnvType` for `nil`.
+pub fn env_nil() -> EnvType { ExprType.Nil }
+/// Returns `EnvType` for `bool`.
+pub fn env_bool() -> EnvType { ExprType.Bool }
+/// Returns `EnvType` for `int`.
+pub fn env_int() -> EnvType { ExprType.Int }
+/// Returns `EnvType` for `float64`.
+pub fn env_float() -> EnvType { ExprType.Float }
+/// Returns `EnvType` for `string`.
+pub fn env_str() -> EnvType { ExprType.Str }
+/// Returns `EnvType` for `[]byte`.
+pub fn env_bytes() -> EnvType { ExprType.Bytes }
+/// Returns `EnvType` for `time.Duration`.
+pub fn env_duration() -> EnvType { ExprType.Duration }
+/// Returns `EnvType` for `time.Time`.
+pub fn env_time() -> EnvType { ExprType.Time }
+/// Returns `EnvType` for `*time.Location`.
+pub fn env_timezone() -> EnvType { ExprType.Timezone }
+/// Returns `EnvType` for an array of `elem`.
+pub fn env_array(elem: ExprType) -> EnvType { ExprType.Array(elem: elem) }
+
+/// Returns `EnvType` for a map with optional static field definitions.
+pub fn env_map(
+  fields: Map[Str, ExprType] = {},
+  strict: Bool = false,
+  key: ExprType = ExprType.Str,
+  val: ExprType = ExprType.Any,
+) -> EnvType {
+  ExprType.Map(key: key, val: val, fields: fields, strict: strict)
+}
+
+/// Returns `EnvType` for a struct with named fields and methods.
+pub fn env_struct(
+  name: Str,
+  fields: Map[Str, ExprType],
+  methods: Map[Str, FuncSig] = {},
+) -> EnvType {
+  ExprType.Struct(name: name, fields: fields, methods: methods)
+}
+
+/// Returns `EnvType` for a function signature.
+pub fn env_func(params: List[ExprType], ret: ExprType, variadic: Bool = false) -> EnvType {
+  ExprType.Func(sig: FuncSig{params: params, ret: ret, variadic: variadic})
+}
+
+/// Returns `EnvType` for an optional/nullable wrapper around `inner`.
+pub fn env_optional(inner: ExprType) -> EnvType {
+  ExprType.Optional(inner: inner)
+}
+
+/// Returns a human-readable type name matching Go expr diagnostics.
+pub fn (t: ExprType) display() -> Str {
+  match t {
+    ExprType.Any => "any"
+    ExprType.Nil => "nil"
+    ExprType.Bool => "bool"
+    ExprType.Int => "int"
+    ExprType.Float => "float64"
+    ExprType.Str => "string"
+    ExprType.Bytes => "[]byte"
+    ExprType.Duration => "time.Duration"
+    ExprType.Time => "time.Time"
+    ExprType.Timezone => "*time.Location"
+    ExprType.Array(elem: e) => "[]${e.display()}"
+    ExprType.Map(key: k, val: v, fields: fs, strict: s) => {
+      if s && !fs.is_empty() {
+        var parts: List[Str] = []
+        for (fk, fv) in fs {
+          parts.push("${fk}: ${fv.display()}")
+        }
+        return "Map{${parts.join(", ")}}"
+      }
+      "map[${k.display()}]${v.display()}"
+    }
+    ExprType.Struct(name: n, ..) => n
+    ExprType.Func(sig: s) => {
+      let ps = s.params.map(fn(p) { p.display() })
+      "func(${ps.join(", ")}) ${s.ret.display()}"
+    }
+    ExprType.Optional(inner: i) => "*${i.display()}"
+  }
+}
+
+/// Unwraps `ExprType.Optional` layers recursively.
+pub fn (t: ExprType) deref() -> ExprType {
+  match t {
+    ExprType.Optional(inner: i) => i.deref()
+    _ => t
+  }
+}
+
+/// Reports whether `t` is `Any` or `Optional(Any)`.
+pub fn (t: ExprType) is_unknown() -> Bool {
+  match t.deref() {
+    ExprType.Any => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Nil`.
+pub fn (t: ExprType) is_nil() -> Bool {
+  match t {
+    ExprType.Nil => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Bool`.
+pub fn (t: ExprType) is_bool() -> Bool {
+  match t {
+    ExprType.Bool => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Int`.
+pub fn (t: ExprType) is_int() -> Bool {
+  match t {
+    ExprType.Int => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Float`.
+pub fn (t: ExprType) is_float() -> Bool {
+  match t {
+    ExprType.Float => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Int` or `Float`.
+pub fn (t: ExprType) is_number() -> Bool {
+  t.is_int() || t.is_float()
+}
+
+/// Reports whether `t` is `Str`.
+pub fn (t: ExprType) is_str() -> Bool {
+  match t {
+    ExprType.Str => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Bytes`.
+pub fn (t: ExprType) is_bytes() -> Bool {
+  match t {
+    ExprType.Bytes => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Duration`.
+pub fn (t: ExprType) is_duration() -> Bool {
+  match t {
+    ExprType.Duration => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Time`.
+pub fn (t: ExprType) is_time() -> Bool {
+  match t {
+    ExprType.Time => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Timezone`.
+pub fn (t: ExprType) is_timezone() -> Bool {
+  match t {
+    ExprType.Timezone => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Array`.
+pub fn (t: ExprType) is_array() -> Bool {
+  match t {
+    ExprType.Array(..) => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Map`.
+pub fn (t: ExprType) is_map() -> Bool {
+  match t {
+    ExprType.Map(..) => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Struct`.
+pub fn (t: ExprType) is_struct() -> Bool {
+  match t {
+    ExprType.Struct(..) => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Func`.
+pub fn (t: ExprType) is_func() -> Bool {
+  match t {
+    ExprType.Func(..) => true
+    _ => false
+  }
+}
+
+/// Reports whether `t` is `Optional`.
+pub fn (t: ExprType) is_optional() -> Bool {
+  match t {
+    ExprType.Optional(..) => true
+    _ => false
+  }
+}
+
+/// Returns the element type of an array or map value type.
+pub fn (t: ExprType) elem() -> ExprType {
+  match t {
+    ExprType.Array(elem: e) => e
+    ExprType.Map(val: v, ..) => v
+    _ => ExprType.Any
+  }
+}
+
+/// Returns the key type of a map, or `Any`.
+pub fn (t: ExprType) map_key() -> ExprType {
+  match t {
+    ExprType.Map(key: k, ..) => k
+    _ => ExprType.Any
+  }
+}
+
+/// Promotes two numeric types (`Int` + `Float` -> `Float`, `Int` + `Int` -> `Int`).
+pub fn (t: ExprType) promote_numeric(other: ExprType) -> ExprType {
+  if t.is_float() || other.is_float() {
+    return ExprType.Float
+  }
+  ExprType.Int
+}
+
+/// Reports whether `t` is assignable to `target`.
+pub fn (t: ExprType) assignable_to(target: ExprType) -> Bool {
+  if target.is_unknown() || t.is_unknown() {
+    return true
+  }
+  if t.is_nil() {
+    return target.is_optional() || target.is_nil() || target.is_map() || target.is_array() || target.is_bytes()
+  }
+  if let ExprType.Optional(inner: ti) = t {
+    if let ExprType.Optional(inner: oi) = target {
+      return ti.assignable_to(oi)
+    }
+    return false
+  }
+  match (t, target) {
+    (ExprType.Array(elem: e1), ExprType.Array(elem: e2)) => {
+      if e2.is_unknown() {
+        return true
+      }
+      e1.assignable_to(e2)
+    }
+    (ExprType.Map(key: k1, val: v1, ..), ExprType.Map(key: k2, val: v2, ..)) => {
+      k1.assignable_to(k2) && v1.assignable_to(v2)
+    }
+    _ => t == target
+  }
+}
+
+/// Reports whether `t` and `other` can be compared using `==` / `!=`.
+pub fn (t: ExprType) comparable_to(other: ExprType) -> Bool {
+  if t.is_unknown() || other.is_unknown() {
+    return true
+  }
+  if t.is_nil() || other.is_nil() {
+    return true
+  }
+  if t.is_number() && other.is_number() {
+    return true
+  }
+  let td = t.deref()
+  let od = other.deref()
+  if td.is_number() && od.is_number() {
+    return true
+  }
+  if td.is_array() && od.is_array() {
+    let e1 = td.elem()
+    let e2 = od.elem()
+    if e1.is_unknown() || e2.is_unknown() {
+      return true
+    }
+    return e1.comparable_to(e2)
+  }
+  if td.is_map() && od.is_map() {
+    return td.map_key().comparable_to(od.map_key())
+  }
+  td == od
+}
+
+/// Looks up a field or method by name on `EnvType` (used for environment root lookup).
+pub fn (t: ExprType) env_get(name: Str) -> ExprType? {
+  match t.deref() {
+    ExprType.Map(key: _, val: v, fields: fs, strict: s) => {
+      if let Some(ft) = fs.get(name) {
+        return Some(ft)
+      }
+      if !s && !fs.is_empty() {
+        return Some(v)
+      }
+      if !s && fs.is_empty() {
+        return None
+      }
+      None
+    }
+    ExprType.Struct(fields: fs, methods: ms, ..) => {
+      if let Some(ft) = fs.get(name) {
+        return Some(ft)
+      }
+      if let Some(msig) = ms.get(name) {
+        return Some(ExprType.Func(sig: msig))
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// Looks up a built-in method signature on primitive/stdlib expr types (`Time`, `Timezone`, `Duration`).
+pub fn builtin_type_method(t: ExprType, name: Str) -> FuncSig? {
+  match t.deref() {
+    ExprType.Time => match name {
+      "Format" => Some(FuncSig{params: [ExprType.Str], ret: ExprType.Str})
+      "Unix" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Year" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Month" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Day" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Hour" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Minute" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Second" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "String" => Some(FuncSig{params: [], ret: ExprType.Str})
+      "Sub" => Some(FuncSig{params: [ExprType.Time], ret: ExprType.Duration})
+      "Add" => Some(FuncSig{params: [ExprType.Duration], ret: ExprType.Time})
+      "Before" => Some(FuncSig{params: [ExprType.Time], ret: ExprType.Bool})
+      "After" => Some(FuncSig{params: [ExprType.Time], ret: ExprType.Bool})
+      "Equal" => Some(FuncSig{params: [ExprType.Time], ret: ExprType.Bool})
+      "In" => Some(FuncSig{params: [ExprType.Timezone], ret: ExprType.Time})
+      _ => None
+    }
+    ExprType.Timezone => match name {
+      "String" => Some(FuncSig{params: [], ret: ExprType.Str})
+      _ => None
+    }
+    ExprType.Duration => match name {
+      "Seconds" => Some(FuncSig{params: [], ret: ExprType.Float})
+      "Milliseconds" => Some(FuncSig{params: [], ret: ExprType.Int})
+      "Minutes" => Some(FuncSig{params: [], ret: ExprType.Float})
+      "Hours" => Some(FuncSig{params: [], ret: ExprType.Float})
+      "String" => Some(FuncSig{params: [], ret: ExprType.Str})
+      _ => None
+    }
+    _ => None
+  }
+}
+
+/// Runtime value representation evaluated by the expr VM.
+pub enum Value {
+  Nil
+  Bool(v: Bool)
+  Int(v: Int)
+  Float(v: Float)
+  Str(v: Str)
+  Bytes(v: Bytes)
+  Duration(v: Duration)
+  Time(t: Time, tz: Str)
+  Timezone(name: Str)
+  List(items: List[Value])
+  Map(entries: Map[Str, Value])
+  Struct(type_name: Str, fields: Map[Str, Value])
+  FuncRef(name: Str)
+  MethodRef(receiver: Value, name: Str)
+} derive Debug, Eq
+
+/// Returns Go-style type name for the `type(v)` builtin.
+pub fn (v: Value) type_name() -> Str {
+  match v {
+    Value.Nil => "nil"
+    Value.Bool(..) => "bool"
+    Value.Int(..) => "int"
+    Value.Float(..) => "float"
+    Value.Str(..) => "string"
+    Value.Bytes(..) => "array"
+    Value.Duration(..) => "time.Duration"
+    Value.Time(..) => "time.Time"
+    Value.Timezone(..) => "*time.Location"
+    Value.List(..) => "array"
+    Value.Map(..) => "map"
+    Value.Struct(type_name: n, ..) => n
+    Value.FuncRef(..) | Value.MethodRef(..) => "func"
+  }
+}
+
+/// Formats `v` as human-readable text (used by `string(v)` and `sprintf`).
+pub fn (v: Value) display() -> Str {
+  match v {
+    Value.Nil => "<nil>"
+    Value.Bool(v: b) => if b { "true" } else { "false" }
+    Value.Int(v: n) => "${n}"
+    Value.Float(v: f) => "${f}"
+    Value.Str(v: s) => s
+    Value.Bytes(v: bs) => {
+      var parts: List[Str] = []
+      for b in bs {
+        parts.push("${Int(b)}")
+      }
+      "[${parts.join(" ")}]"
+    }
+    Value.Duration(v: d) => "${d}"
+    Value.Time(t: tm, tz: zname) => {
+      let z = time.zone(zname).ok() ?? time.utc()
+      timego.format(tm, z, timego.RFC3339)
+    }
+    Value.Timezone(name: n) => n
+    Value.List(items: xs) => {
+      let parts = xs.map(fn(x) { x.display() })
+      "[${parts.join(" ")}]"
+    }
+    Value.Map(entries: m) => {
+      var keys = m.keys()
+      keys.sort_in_place()
+      var parts: List[Str] = []
+      for k in keys {
+        let mv = m.get(k) ?? Value.Nil
+        parts.push("${k}:${mv.display()}")
+      }
+      "map[${parts.join(" ")}]"
+    }
+    Value.Struct(fields: fs, ..) => {
+      var keys = fs.keys()
+      var parts: List[Str] = []
+      for k in keys {
+        let fv = fs.get(k) ?? Value.Nil
+        parts.push("${k}:${fv.display()}")
+      }
+      "{${parts.join(" ")}}"
+    }
+    Value.FuncRef(name: n) => "func(${n})"
+    Value.MethodRef(name: n, ..) => "method(${n})"
+  }
+}
+
+/// Infers a static `EnvType` schema from a runtime `Value`.
+pub fn env_from_value(v: Value) -> EnvType {
+  match v {
+    Value.Nil => ExprType.Nil
+    Value.Bool(..) => ExprType.Bool
+    Value.Int(..) => ExprType.Int
+    Value.Float(..) => ExprType.Float
+    Value.Str(..) => ExprType.Str
+    Value.Bytes(..) => ExprType.Bytes
+    Value.Duration(..) => ExprType.Duration
+    Value.Time(..) => ExprType.Time
+    Value.Timezone(..) => ExprType.Timezone
+    Value.List(items: xs) => {
+      if xs.is_empty() {
+        return ExprType.Array(elem: ExprType.Any)
+      }
+      let first_t = env_from_value(xs[0])
+      var all_same = true
+      for x in xs {
+        if env_from_value(x) != first_t {
+          all_same = false
+          break
+        }
+      }
+      if all_same {
+        return ExprType.Array(elem: first_t)
+      }
+      ExprType.Array(elem: ExprType.Any)
+    }
+    Value.Map(entries: m) => {
+      var fs: Map[Str, ExprType] = {}
+      for (k, mv) in m {
+        fs.put(k, env_from_value(mv))
+      }
+      ExprType.Map(key: ExprType.Str, val: ExprType.Any, fields: fs, strict: false)
+    }
+    Value.Struct(type_name: n, fields: fs) => {
+      var fts: Map[Str, ExprType] = {}
+      for (k, fv) in fs {
+        fts.put(k, env_from_value(fv))
+      }
+      ExprType.Struct(name: n, fields: fts, methods: {})
+    }
+    Value.FuncRef(..) | Value.MethodRef(..) => ExprType.Func(sig: FuncSig{})
+  }
+}
+
+/// Callable custom function type for expr environments and options.
+pub type ExprFn = fn(List[Value]) -> Value ! Str
+
+/// Callable method type bound to a receiver `Value`.
+pub type ExprMethod = fn(Value, List[Value]) -> Value ! Str
+
+/// Runtime evaluation environment holding root data, functions, struct methods,
+/// and current time for `now()`.
+pub struct RunEnv {
+  pub root: Value = Value.Nil
+  pub funcs: Map[Str, ExprFn] = {}
+  pub methods: Map[Str, Map[Str, ExprMethod]] = {}
+  pub current_time: Time = Time.UNIX_EPOCH
+}
+
+/// Helper creating a `RunEnv` from a `Value.Map` or `Value.Struct` root.
+pub fn run_env(
+  root: Value = Value.Nil,
+  funcs: Map[Str, ExprFn] = {},
+  methods: Map[Str, Map[Str, ExprMethod]] = {},
+  current_time: Time = Time.UNIX_EPOCH,
+) -> RunEnv {
+  RunEnv{root: root, funcs: funcs, methods: methods, current_time: current_time}
+}
+
+/// Compares two `Value`s with expr's numeric promotion and structural equality rules.
+pub fn runtime_equal(a: Value, b: Value) -> Bool {
+  match (a, b) {
+    (Value.Nil, Value.Nil) => true
+    (Value.Bool(v: x), Value.Bool(v: y)) => x == y
+    (Value.Int(v: x), Value.Int(v: y)) => x == y
+    (Value.Int(v: x), Value.Float(v: y)) => Float(x) == y
+    (Value.Float(v: x), Value.Int(v: y)) => x == Float(y)
+    (Value.Float(v: x), Value.Float(v: y)) => x == y
+    (Value.Str(v: x), Value.Str(v: y)) => x == y
+    (Value.Bytes(v: x), Value.Bytes(v: y)) => x == y
+    (Value.Duration(v: x), Value.Duration(v: y)) => x == y
+    (Value.Time(t: x, ..), Value.Time(t: y, ..)) => x == y
+    (Value.Timezone(name: x), Value.Timezone(name: y)) => x == y
+    (Value.List(items: xs), Value.List(items: ys)) => {
+      if xs.len() != ys.len() {
+        return false
+      }
+      for (i, x) in xs.indexed() {
+        if !runtime_equal(x, ys[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Value.Map(entries: m1), Value.Map(entries: m2)) => {
+      if m1.len() != m2.len() {
+        return false
+      }
+      for (k, v1) in m1 {
+        let v2 = m2.get(k) ?? return false
+        if !runtime_equal(v1, v2) {
+          return false
+        }
+      }
+      true
+    }
+    (Value.Struct(type_name: n1, fields: f1), Value.Struct(type_name: n2, fields: f2)) => {
+      if n1 != n2 || f1.len() != f2.len() {
+        return false
+      }
+      for (k, v1) in f1 {
+        let v2 = f2.get(k) ?? return false
+        if !runtime_equal(v1, v2) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}

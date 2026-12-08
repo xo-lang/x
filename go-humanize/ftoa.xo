@@ -1,0 +1,46 @@
+// Float-to-string conversion stripping trailing fractional zeros.
+
+/// Removes trailing zeros after a decimal point (and the point itself if none remain).
+fn strip_trailing_zeros(s: Str) -> Str {
+  if !s.contains(".") {
+    return s
+  }
+  let bs = s.bytes()
+  var offset = bs.len() - 1
+  while offset > 0 {
+    if bs[offset] == '.' {
+      offset -= 1
+      break
+    }
+    if bs[offset] != '0' {
+      break
+    }
+    offset -= 1
+  }
+  s[0..offset + 1]
+}
+
+/// Truncates a decimal string to at most `digits` places after the decimal point.
+fn strip_trailing_digits(s: Str, digits: Int) -> Str {
+  if let Some(dot) = s.find(".") {
+    if digits <= 0 {
+      return s[0..dot]
+    }
+    let start = dot + 1
+    if digits >= s.len() - start {
+      return s
+    }
+    return s[0..start + digits]
+  }
+  s
+}
+
+/// Converts a Float to a string with up to 6 fractional digits and no trailing zeros.
+pub fn ftoa(num: Float) -> Str {
+  strip_trailing_zeros(num.to_fixed(6))
+}
+
+/// Converts a Float to a string limited to `digits` decimal places, with no trailing zeros.
+pub fn ftoa_with_digits(num: Float, digits: Int) -> Str {
+  strip_trailing_zeros(strip_trailing_digits(num.to_fixed(6), digits))
+}

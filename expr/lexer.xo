@@ -1,0 +1,699 @@
+// Lexical scanner for expr expressions: numbers (0x/0b/0o/underscores/floats/exponents),
+// strings (double, single, raw backtick with `` escaping), bytes literals,
+// comments, identifiers, and all operators.
+
+struct Cursor {
+  byte: Int = 0
+  rune: Int = 0
+}
+
+struct LexState {
+  source: Source
+  bytes: Bytes
+  start: Cursor = Cursor{}
+  end: Cursor = Cursor{}
+  eof: Bool = false
+  disable_if_operator: Bool = false
+  tokens: Buf[Token] = Buf[Token].new()
+  err: ExprError? = None
+}
+
+/// Tokenizes `source` into a list of tokens ending with `TokenKind.Eof`.
+pub fn lex(source: Source, disable_if_operator: Bool = false) -> List[Token] ! ExprError {
+  var st = LexState{
+    source: source,
+    bytes: source.raw.bytes(),
+    disable_if_operator: disable_if_operator,
+  }
+  st.scan_all()
+  if let Some(e) = st.err {
+    return Err(e)
+  }
+  st.tokens.freeze()
+}
+
+fn (var l: LexState) commit() {
+  l.start = l.end
+}
+
+fn (var l: LexState) skip() {
+  l.commit()
+}
+
+fn (var l: LexState) next() -> Rune? {
+  if l.end.byte >= l.bytes.len() {
+    l.eof = true
+    return None
+  }
+  let (r, sz) = l.bytes.decode_rune(l.end.byte)
+  if sz == 0 {
+    l.eof = true
+    return None
+  }
+  l.end.rune += 1
+  l.end.byte += sz
+  Some(r)
+}
+
+fn (l: LexState) peek() -> Rune? {
+  if l.end.byte < l.bytes.len() {
+    let (r, sz) = l.bytes.decode_rune(l.end.byte)
+    if sz > 0 {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn (var l: LexState) backup() {
+  if l.eof {
+    l.eof = false
+    return
+  }
+  if l.end.rune > 0 && l.end.byte > 0 {
+    var i = l.end.byte - 1
+    while i > 0 && (Int(l.bytes[i]) & 0xC0) == 0x80 {
+      i -= 1
+    }
+    l.end.byte = i
+    l.end.rune -= 1
+  }
+}
+
+fn (l: LexState) word() -> Str {
+  l.source.raw[l.start.byte..l.end.byte]
+}
+
+fn (var l: LexState) emit(kind: TokenKind) {
+  let w = l.word()
+  l.emit_value(kind, w)
+}
+
+fn (var l: LexState) emit_value(kind: TokenKind, value: Str) {
+  l.tokens.push(Token{
+    loc: Location{from: l.start.rune, to: l.end.rune},
+    kind: kind,
+    value: value,
+  })
+  l.commit()
+}
+
+fn (var l: LexState) emit_bytes(value: Bytes) {
+  l.tokens.push(Token{
+    loc: Location{from: l.start.rune, to: l.end.rune},
+    kind: TokenKind.Bytes,
+    raw_bytes: value,
+  })
+  l.commit()
+}
+
+fn (var l: LexState) emit_eof() {
+  var from = l.end.rune - 1
+  if from < 0 {
+    from = 0
+  }
+  var to = l.end.rune
+  if to < 0 {
+    to = 0
+  }
+  l.tokens.push(Token{
+    loc: Location{from: from, to: to},
+    kind: TokenKind.Eof,
+  })
+  l.commit()
+}
+
+fn (var l: LexState) set_error(msg: Str) {
+  if l.err is None {
+    var end_r = l.end.rune
+    if l.eof {
+      end_r += 1
+    }
+    var from_r = end_r - 1
+    if from_r < 0 {
+      from_r = 0
+    }
+    l.err = Some(lex_error(Location{from: from_r, to: end_r}, msg, l.source))
+  }
+}
+
+fn (var l: LexState) accept(valid: Str) -> Bool {
+  if let Some(r) = l.peek() {
+    if valid.contains_rune(r) {
+      let _ = l.next()
+      return true
+    }
+  }
+  false
+}
+
+fn (var l: LexState) accept_run(valid: Str) {
+  while l.accept(valid) {
+  }
+}
+
+fn (var l: LexState) skip_spaces() {
+  l.accept_run(" ")
+  l.skip()
+}
+
+/// Reports whether `r` is an ASCII/Unicode alphabetic character, `_`, or `$`.
+pub fn is_alphabetic(r: Rune) -> Bool {
+  r == '_' || r == '$' || r.is_letter()
+}
+
+/// Reports whether `r` is valid inside an identifier.
+pub fn is_alphanumeric(r: Rune) -> Bool {
+  is_alphabetic(r) || r.is_digit()
+}
+
+/// Reports whether `s` is a valid expr identifier.
+pub fn is_valid_identifier(s: Str) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  let rs = s.runes()
+  if !is_alphabetic(rs[0]) {
+    return false
+  }
+  var i = 1
+  while i < rs.len() {
+    if !is_alphanumeric(rs[i]) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn (var l: LexState) scan_all() {
+  while l.err is None {
+    let r = match l.next() {
+      Some(ch) => ch
+      None => {
+        l.emit_eof()
+        return
+      }
+    }
+    if r.is_space() {
+      l.skip()
+    } else if r == '\'' || r == '"' {
+      l.scan_string(r)
+      if l.err is Some(_) {
+        return
+      }
+      match unescape_str(l.word()) {
+        Ok(s) => l.emit_value(TokenKind.String, s)
+        Err(msg) => l.set_error(msg)
+      }
+    } else if r == '`' {
+      l.scan_raw_string(r)
+    } else if (r == 'b' || r == 'B') && (l.peek() == Some('\'') || l.peek() == Some('"')) {
+      let quote = l.next() ?? '"'
+      l.scan_string(quote)
+      if l.err is Some(_) {
+        return
+      }
+      let w = l.word()
+      match unescape_bytes(w[1..]) {
+        Ok(bs) => l.emit_bytes(bs)
+        Err(msg) => l.set_error(msg)
+      }
+    } else if r >= '0' && r <= '9' {
+      l.backup()
+      l.scan_number_token()
+    } else if r == '?' {
+      let _ = l.accept(".?")
+      l.emit(TokenKind.Operator)
+    } else if r == '/' {
+      if l.accept("/") {
+        l.scan_single_line_comment()
+      } else if l.accept("*") {
+        l.scan_multi_line_comment()
+      } else {
+        l.emit(TokenKind.Operator)
+      }
+    } else if r == '#' {
+      l.scan_pointer()
+    } else if r == '|' {
+      let _ = l.accept("|")
+      l.emit(TokenKind.Operator)
+    } else if r == ':' {
+      let _ = l.accept(":")
+      l.emit(TokenKind.Operator)
+    } else if r == '(' || r == '[' || r == '{' || r == ')' || r == ']' || r == '}' {
+      l.emit(TokenKind.Bracket)
+    } else if r == ',' || r == ';' || r == '%' || r == '+' || r == '-' || r == '^' {
+      l.emit(TokenKind.Operator)
+    } else if r == '&' || r == '!' || r == '=' || r == '*' || r == '<' || r == '>' {
+      let _ = l.accept("&=*")
+      l.emit(TokenKind.Operator)
+    } else if r == '.' {
+      l.backup()
+      l.scan_dot()
+    } else if is_alphanumeric(r) {
+      l.backup()
+      l.scan_identifier()
+    } else {
+      l.set_error("unrecognized character: U+${Int(r).to_str_width(4, base: 16, zero: true).to_upper()} ${r.quote()}")
+      return
+    }
+  }
+}
+
+fn (var l: LexState) scan_single_line_comment() {
+  while true {
+    match l.next() {
+      None => break
+      Some(r) => if r == '\n' { break }
+    }
+  }
+  l.skip()
+}
+
+fn (var l: LexState) scan_multi_line_comment() {
+  while true {
+    match l.next() {
+      None => {
+        l.set_error("unclosed comment")
+        return
+      }
+      Some(r) => if r == '*' && l.accept("/") { break }
+    }
+  }
+  l.skip()
+}
+
+fn (var l: LexState) scan_dot() {
+  let _ = l.next()
+  if l.accept("0123456789") {
+    l.backup()
+    l.scan_number_token()
+    return
+  }
+  let _ = l.accept(".")
+  l.emit(TokenKind.Operator)
+}
+
+fn (var l: LexState) scan_number_token() {
+  if !l.scan_number() {
+    l.set_error("bad number syntax: ${l.word().quote()}")
+    return
+  }
+  l.emit(TokenKind.Number)
+}
+
+fn (var l: LexState) scan_number() -> Bool {
+  var digits = "0123456789_"
+  if l.accept("0") {
+    if l.accept("xX") {
+      digits = "0123456789abcdefABCDEF_"
+    } else if l.accept("oO") {
+      digits = "01234567_"
+    } else if l.accept("bB") {
+      digits = "01_"
+    }
+  }
+  l.accept_run(digits)
+  let saved_end = l.end
+  if l.accept(".") {
+    if l.peek() == Some('.') {
+      l.end = saved_end
+      return true
+    }
+    l.accept_run(digits)
+  }
+  if l.accept("eE") {
+    let _ = l.accept("+-")
+    l.accept_run(digits)
+  }
+  if let Some(p) = l.peek() {
+    if is_alphanumeric(p) {
+      let _ = l.next()
+      return false
+    }
+  }
+  true
+}
+
+fn (var l: LexState) scan_identifier() {
+  while true {
+    match l.next() {
+      Some(r) if is_alphanumeric(r) => ()
+      _ => {
+        l.backup()
+        break
+      }
+    }
+  }
+  let w = l.word()
+  match w {
+    "not" => {
+      l.emit(TokenKind.Operator)
+      l.skip_spaces()
+      let saved_end = l.end
+      while true {
+        match l.next() {
+          Some(r) if is_alphanumeric(r) => ()
+          _ => {
+            l.backup()
+            break
+          }
+        }
+      }
+      let next_w = l.word()
+      match next_w {
+        "in" | "matches" | "contains" | "startsWith" | "endsWith" => l.emit(TokenKind.Operator)
+        _ => l.end = saved_end
+      }
+    }
+    "in" | "or" | "and" | "matches" | "contains" | "startsWith" | "endsWith" | "let" => {
+      l.emit(TokenKind.Operator)
+    }
+    "if" | "else" => {
+      if !l.disable_if_operator {
+        l.emit(TokenKind.Operator)
+      } else {
+        l.emit(TokenKind.Identifier)
+      }
+    }
+    _ => l.emit(TokenKind.Identifier)
+  }
+}
+
+fn (var l: LexState) scan_pointer() {
+  let _ = l.accept("#")
+  l.emit(TokenKind.Operator)
+  while true {
+    match l.next() {
+      Some(r) if is_alphanumeric(r) => ()
+      _ => {
+        l.backup()
+        if !l.word().is_empty() {
+          l.emit(TokenKind.Identifier)
+        }
+        return
+      }
+    }
+  }
+}
+
+fn digit_val(ch: Rune) -> Int {
+  let n = Int(ch)
+  if n >= Int('0') && n <= Int('9') {
+    return n - Int('0')
+  }
+  let low = n | 32
+  if low >= Int('a') && low <= Int('f') {
+    return low - Int('a') + 10
+  }
+  16
+}
+
+fn (var l: LexState) scan_digits(first: Rune?, base: Int, count: Int) -> Rune? {
+  var ch = first
+  var n = count
+  while n > 0 {
+    match ch {
+      Some(r) if digit_val(r) < base => {
+        ch = l.next()
+        n -= 1
+      }
+      _ => break
+    }
+  }
+  if n > 0 {
+    l.set_error("invalid char escape")
+  }
+  ch
+}
+
+fn (var l: LexState) scan_escape(quote: Rune) -> Rune? {
+  let ch = match l.next() {
+    Some(r) => r
+    None => {
+      l.set_error("invalid char escape")
+      return None
+    }
+  }
+  if ch == 'a' || ch == 'b' || ch == 'f' || ch == 'n' || ch == 'r' || ch == 't' || ch == 'v' || ch == '\\' || ch == quote {
+    return l.next()
+  }
+  if ch >= '0' && ch <= '7' {
+    return l.scan_digits(Some(ch), 8, 3)
+  }
+  if ch == 'x' {
+    return l.scan_digits(l.next(), 16, 2)
+  }
+  if ch == 'u' {
+    if l.peek() == Some('{') {
+      let _ = l.next()
+      var digits = 0
+      while true {
+        match l.peek() {
+          Some('}') => break
+          Some(p) => {
+            if digit_val(p) >= 16 || digits >= 6 {
+              l.set_error("invalid char escape")
+              return None
+            }
+            let _ = l.next()
+            digits += 1
+          }
+          None => {
+            l.set_error("invalid char escape")
+            return None
+          }
+        }
+      }
+      if l.peek() != Some('}') || digits == 0 {
+        l.set_error("invalid char escape")
+        return None
+      }
+      let _ = l.next()
+      return l.next()
+    }
+    return l.scan_digits(l.next(), 16, 4)
+  }
+  if ch == 'U' {
+    return l.scan_digits(l.next(), 16, 8)
+  }
+  l.set_error("invalid char escape")
+  ch
+}
+
+fn (var l: LexState) scan_string(quote: Rune) {
+  var ch = l.next()
+  while true {
+    match ch {
+      None => {
+        l.set_error("literal not terminated")
+        return
+      }
+      Some(r) => {
+        if r == quote {
+          return
+        }
+        if r == '\n' {
+          l.set_error("literal not terminated")
+          return
+        }
+        if r == '\\' {
+          ch = l.scan_escape(quote)
+        } else {
+          ch = l.next()
+        }
+      }
+    }
+  }
+}
+
+fn (var l: LexState) scan_raw_string(quote: Rune) {
+  var escaped_quotes = 0
+  while true {
+    var ch = l.next()
+    while ch == Some(quote) && l.peek() == Some(quote) {
+      let _ = l.next()
+      ch = l.next()
+      escaped_quotes += 1
+    }
+    match ch {
+      Some(r) if r == quote => break
+      None => {
+        l.set_error("literal not terminated")
+        return
+      }
+      _ => ()
+    }
+  }
+  let inner = l.source.raw[l.start.byte + 1..l.end.byte - 1]
+  if escaped_quotes == 0 {
+    l.emit_value(TokenKind.String, inner)
+    return
+  }
+  var sb = StrBuilder.new()
+  var skipped = false
+  for r in inner.runes() {
+    if r == quote {
+      if !skipped {
+        skipped = true
+        continue
+      }
+      skipped = false
+    }
+    sb.write("${r}")
+  }
+  l.emit_value(TokenKind.String, sb.freeze())
+}
+
+fn unhex_byte(b: UInt8) -> Int? {
+  if b >= '0' && b <= '9' {
+    return Some(Int(b - '0'))
+  }
+  if b >= 'a' && b <= 'f' {
+    return Some(Int(b - 'a') + 10)
+  }
+  if b >= 'A' && b <= 'F' {
+    return Some(Int(b - 'A') + 10)
+  }
+  None
+}
+
+fn unescape_simple_byte(esc: UInt8) -> UInt8? {
+  match esc {
+    'a' => Some(7)
+    'b' => Some(8)
+    'f' => Some(12)
+    'n' => Some('\n')
+    'r' => Some('\r')
+    't' => Some('\t')
+    'v' => Some(11)
+    '\\' => Some('\\')
+    '\'' => Some('\'')
+    '"' => Some('"')
+    '`' => Some('`')
+    '?' => Some('?')
+    _ => None
+  }
+}
+
+fn unescape_impl(raw: Str, is_bytes: Bool) -> Bytes ! Str {
+  let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+  let b = norm.bytes()
+  let n = b.len()
+  if n < 2 || b[0] != b[n - 1] || (b[0] != '"' && b[0] != '\'') {
+    return Err("unable to unescape string")
+  }
+  var out = BytesBuilder.with_capacity(n)
+  var i = 1
+  let end = n - 1
+  while i < end {
+    let c = b[i]
+    if c >= 0x80 {
+      let (r, sz) = b.decode_rune(i)
+      out.write_rune(r)
+      i += sz
+      continue
+    }
+    if c != '\\' {
+      out.write_byte(c)
+      i += 1
+      continue
+    }
+    if i + 1 >= end {
+      return Err("unable to unescape string, found '\\' as last character")
+    }
+    let esc = b[i + 1]
+    i += 2
+    if let Some(simple) = unescape_simple_byte(esc) {
+      out.write_byte(simple)
+      continue
+    }
+    match esc {
+      'x' | 'X' => {
+        if i + 2 > end {
+          return Err("unable to unescape string")
+        }
+        let hi = unhex_byte(b[i]).or_err("unable to unescape string")?
+        let lo = unhex_byte(b[i + 1]).or_err("unable to unescape string")?
+        i += 2
+        let code = (hi << 4) | lo
+        if is_bytes {
+          out.write_byte(UInt8(code))
+        } else {
+          let r = Rune.try(code).or_err("unable to unescape string")?
+          out.write_rune(r)
+        }
+      }
+      'u' | 'U' if !is_bytes => {
+        if esc == 'u' && i < end && b[i] == '{' {
+          i += 1
+          var code = 0
+          var digits = 0
+          while i < end && b[i] != '}' {
+            let h = unhex_byte(b[i]).or_err("unable to unescape string")?
+            if digits >= 6 {
+              return Err("unable to unescape string")
+            }
+            code = (code << 4) | h
+            i += 1
+            digits += 1
+          }
+          if i >= end || b[i] != '}' || digits == 0 {
+            return Err("unable to unescape string")
+          }
+          i += 1
+          let r = Rune.try(code).or_err("unable to unescape string")?
+          out.write_rune(r)
+        } else {
+          let count = if esc == 'u' { 4 } else { 8 }
+          if i + count > end {
+            return Err("unable to unescape string")
+          }
+          var code = 0
+          var j = 0
+          while j < count {
+            let h = unhex_byte(b[i + j]).or_err("unable to unescape string")?
+            code = (code << 4) | h
+            j += 1
+          }
+          i += count
+          let r = Rune.try(code).or_err("unable to unescape string")?
+          out.write_rune(r)
+        }
+      }
+      '0' | '1' | '2' | '3' => {
+        if i + 2 > end {
+          return Err("unable to unescape octal sequence in string")
+        }
+        let d1 = b[i]
+        let d2 = b[i + 1]
+        if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' {
+          return Err("unable to unescape octal sequence in string")
+        }
+        let code = Int(esc - '0') * 64 + Int(d1 - '0') * 8 + Int(d2 - '0')
+        i += 2
+        if is_bytes {
+          if code > 255 {
+            return Err("unable to unescape string")
+          }
+          out.write_byte(UInt8(code))
+        } else {
+          let r = Rune.try(code).or_err("unable to unescape string")?
+          out.write_rune(r)
+        }
+      }
+      _ => return Err("unable to unescape string")
+    }
+  }
+  out.freeze()
+}
+
+fn unescape_str(raw: Str) -> Str ! Str {
+  let bs = unescape_impl(raw, false)?
+  bs.to_str().or_err("invalid utf-8 in string")
+}
+
+fn unescape_bytes(raw: Str) -> Bytes ! Str {
+  unescape_impl(raw, true)
+}

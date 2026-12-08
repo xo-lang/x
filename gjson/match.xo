@@ -1,0 +1,205 @@
+// Wildcard pattern matching ported from github.com/tidwall/match.
+// Supports `*` (zero or more runes), `?` (any single rune), and `\` escaping.
+
+const MATCH_NO: Int = 0
+const MATCH_YES: Int = 1
+const MATCH_STOP: Int = 2
+
+/// Reports whether `str` matches wildcard `pattern`, bounding backtracking
+/// complexity to `maxcomp * str.len()` (`(matched, stopped)`).
+///
+/// Named `match_limit` because `match` is a keyword in Xo.
+pub fn match_limit(text: Str, pattern: Str, maxcomp: Int = 10000) -> (Bool, Bool) {
+  if pattern == "*" {
+    return (true, false)
+  }
+  var counter = 0
+  let tb = text.bytes()
+  let pb = pattern.bytes()
+  let r = match_rec(tb, 0, tb.len(), pb, 0, pb.len(), tb.len(), counter, maxcomp, false)
+  if r == MATCH_STOP {
+    return (false, true)
+  }
+  (r == MATCH_YES, false)
+}
+
+/// Reports whether `text` matches wildcard `pattern` with GJSON's default limit (10000).
+pub fn match_pattern(text: Str, pattern: Str) -> Bool {
+  let (matched, _) = match_limit(text, pattern, 10000)
+  matched
+}
+
+fn tolower_rune(r: Rune) -> Rune {
+  if r >= 'A' && r <= 'Z' {
+    return Rune(Int(r) + 32)
+  }
+  r
+}
+
+fn decode_last_rune(b: Bytes, end: Int) -> (Rune, Int) {
+  if end <= 0 {
+    return ('\u{FFFD}', 0)
+  }
+  let last = b[end - 1]
+  if last < 0x80 {
+    return (Rune(last), 1)
+  }
+  var start = end - 1
+  var steps = 0
+  while start > 0 && steps < 2 && (b[start - 1] & 0xC0) == 0x80 {
+    start -= 1
+    steps += 1
+  }
+  if start > 0 && (b[start - 1] & 0xC0) == 0xC0 {
+    start -= 1
+  }
+  let (r, w) = b.decode_rune(start)
+  if start + w == end {
+    return (r, w)
+  }
+  ('\u{FFFD}', 1)
+}
+
+fn match_trim_suffix(
+  tb: Bytes,
+  ts: Int,
+  te0: Int,
+  pb: Bytes,
+  ps: Int,
+  pe0: Int,
+  nocase: Bool,
+) -> (Int, Int, Bool) {
+  var te = te0
+  var pe = pe0
+  var ok = true
+  while te > ts && pe > ps + 1 {
+    let (pc0, pw0) = decode_last_rune(pb, pe)
+    var pw = pw0
+    var esc = false
+    var i = 0
+    while pe - pw - i - 1 >= ps {
+      if pb[pe - pw - i - 1] != '\\' {
+        if (i & 1) == 1 {
+          esc = true
+          pw += 1
+        }
+        break
+      }
+      i += 1
+    }
+    if pc0 == '*' && !esc {
+      ok = true
+      break
+    }
+    let (sc0, sw) = decode_last_rune(tb, te)
+    let pc = if nocase { tolower_rune(pc0) } else { pc0 }
+    let sc = if nocase { tolower_rune(sc0) } else { sc0 }
+    if !((pc == '?' && !esc) || pc == sc) {
+      ok = false
+      break
+    }
+    te -= sw
+    pe -= pw
+  }
+  (te, pe, ok)
+}
+
+fn match_rec(
+  tb: Bytes,
+  ts0: Int,
+  te0: Int,
+  pb: Bytes,
+  ps0: Int,
+  pe0: Int,
+  slen: Int,
+  var counter: Int,
+  maxcomp: Int,
+  nocase: Bool,
+) -> Int {
+  if maxcomp > -1 {
+    if counter > slen * maxcomp {
+      return MATCH_STOP
+    }
+    counter += 1
+  }
+  var ts = ts0
+  var te = te0
+  var ps = ps0
+  var pe = pe0
+  while ps < pe {
+    var wild = false
+    var pc = Rune(pb[ps])
+    var pw = 1
+    if pb[ps] > 0x7F {
+      (pc, pw) = pb.decode_rune(ps)
+    }
+    var sc = '\0'
+    var sw = 0
+    if ts < te {
+      if tb[ts] <= 0x7F {
+        sc = Rune(tb[ts])
+        sw = 1
+      } else {
+        (sc, sw) = tb.decode_rune(ts)
+      }
+    }
+    if pc == '?' {
+      if sw == 0 {
+        return MATCH_NO
+      }
+    } else if pc == '*' {
+      while ps + 1 < pe && pb[ps + 1] == '*' {
+        ps += 1
+      }
+      if pe - ps == 1 {
+        return MATCH_YES
+      }
+      let (nte, npe, ok) = match_trim_suffix(tb, ts, te, pb, ps, pe, nocase)
+      te = nte
+      pe = npe
+      if !ok {
+        return MATCH_NO
+      }
+      if pe - ps == 1 {
+        return MATCH_YES
+      }
+      let r = match_rec(tb, ts, te, pb, ps + 1, pe, slen, counter, maxcomp, nocase)
+      if r != MATCH_NO {
+        return r
+      }
+      if ts >= te {
+        return MATCH_NO
+      }
+      wild = true
+    } else {
+      if sw == 0 {
+        return MATCH_NO
+      }
+      if pc == '\\' {
+        ps += pw
+        if ps >= pe {
+          return MATCH_NO
+        }
+        if pb[ps] <= 0x7F {
+          pc = Rune(pb[ps])
+          pw = 1
+        } else {
+          (pc, pw) = pb.decode_rune(ps)
+        }
+      }
+      let pc_cmp = if nocase { tolower_rune(pc) } else { pc }
+      let sc_cmp = if nocase { tolower_rune(sc) } else { sc }
+      if sc_cmp != pc_cmp {
+        return MATCH_NO
+      }
+    }
+    ts += sw
+    if !wild {
+      ps += pw
+    }
+  }
+  if ts >= te {
+    return MATCH_YES
+  }
+  MATCH_NO
+}

@@ -1,0 +1,39 @@
+// Tests for Part and append_parts_to_sql ported from where_test.go.
+
+test "append_parts_to_sql skips empty parts and joins with separator" {
+  let parts = [
+    raw_part("x = ?", [sql_int(1)]),
+    Part.Empty,
+    Part.Sql(eq({"y": sql_int(2)})),
+  ]
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+  append_parts_to_sql(parts, buf, " AND ", args)?
+  expect(buf.freeze()) == "x = ? AND y = ?"
+  expect(args) == [sql_int(1), sql_int(2)]
+}
+
+test "append_parts_to_sql handles leading empty part without leading separator" {
+  let parts = [
+    Part.Empty,
+    raw_part("x = ?", [sql_int(1)]),
+  ]
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+  append_parts_to_sql(parts, buf, " AND ", args)?
+  expect(buf.freeze()) == "x = ?"
+  expect(args) == [sql_int(1)]
+}
+
+test "empty part produces empty string and no args" {
+  let (s, args) = part_to_sql(Part.Empty)?
+  expect(s) == ""
+  expect(args) == []
+}
+
+test "append_parts_to_sql propagates inner Sqlizer error" {
+  let parts = [Part.Sql(lt({"x": sql_null()}))]
+  var buf = StrBuilder.new()
+  var args: List[SqlVal] = []
+  expect(append_parts_to_sql(parts, buf, " AND ", args) is Err(_))
+}

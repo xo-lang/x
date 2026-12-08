@@ -1,0 +1,131 @@
+// Tests for si.xo ported from si_test.go.
+
+test "si and parse_si roundtrip" {
+  let cases: List[(Float, Str)] = [
+    (1e-30, "1 qF"),
+    (1e-27, "1 rF"),
+    (1e-24, "1 yF"),
+    (1e-21, "1 zF"),
+    (1e-18, "1 aF"),
+    (1e-15, "1 fF"),
+    (1e-12, "1 pF"),
+    (2.2345e-12, "2.2345 pF"),
+    (2.23e-12, "2.23 pF"),
+    (2.23e-11, "22.3 pF"),
+    (2.2e-10, "220 pF"),
+    (2.2e-9, "2.2 nF"),
+    (2.2e-8, "22 nF"),
+    (2.2e-7, "220 nF"),
+    (2.2e-6, "2.2 µF"),
+    (1e-6, "1 µF"),
+    (2.2e-5, "22 µF"),
+    (2.2e-4, "220 µF"),
+    (2.2e-3, "2.2 mF"),
+    (2.2e-2, "22 mF"),
+    (2.2e-1, "220 mF"),
+    (2.2, "2.2 F"),
+    (22.0, "22 F"),
+    (0.0, "0 F"),
+    (220.0, "220 F"),
+    (2.2e3, "2.2 kF"),
+    (2200.0, "2.2 kF"),
+    (2.2e4, "22 kF"),
+    (22000.0, "22 kF"),
+    (2.2e5, "220 kF"),
+    (2.2e6, "2.2 MF"),
+    (1e6, "1 MF"),
+    (2.2e7, "22 MF"),
+    (2.2e8, "220 MF"),
+    (2.2e9, "2.2 GF"),
+    (2.2e10, "22 GF"),
+    (2.2e11, "220 GF"),
+    (2.2e12, "2.2 TF"),
+    (2.2e15, "2.2 PF"),
+    (2.2e18, "2.2 EF"),
+    (2.2e21, "2.2 ZF"),
+    (2.2e24, "2.2 YF"),
+    (2.2e27, "2.2 RF"),
+    (2.2e30, "2.2 QF"),
+    (1000.0 * 1000.0, "1 MF"),
+    (-100.0, "-100 F"),
+  ]
+  for (num, want) in cases {
+    let got = si(num, "F")
+    expect(got) == want
+    let (got_f, got_u) = parse_si(want)?
+    if num == 0.0 {
+      expect(got_f) == 0.0
+    } else {
+      expect((1.0 - got_f / num).abs() <= 0.01)
+    }
+    expect(got_u) == "F"
+  }
+  expect(parse_si("x1.21JW").is_err())
+}
+
+test "si_with_digits" {
+  expect(si_with_digits(2.234e-12, 0, "F")) == "2 pF"
+  expect(si_with_digits(2.234e-12, 1, "F")) == "2.2 pF"
+  expect(si_with_digits(2.234e-12, 2, "F")) == "2.23 pF"
+  expect(si_with_digits(2.234e-12, 3, "F")) == "2.234 pF"
+  expect(si_with_digits(2.234e-12, 4, "F")) == "2.234 pF"
+  expect(si_with_digits(20.0, 0, "U")) == "20 U"
+  expect(si_with_digits(200.0, 0, "U")) == "200 U"
+}
+
+test "parse_si greek mu" {
+  let (got, unit) = parse_si("2.2 μF")?
+  expect(unit) == "F"
+  expect((1.0 - got / 2.2e-6).abs() <= 0.01)
+}
+
+test "compute_si outside prefix table" {
+  let cases: List[(Float, Float, Str)] = [
+    (9.1093837015e-31, 0.91093837015, "q"),
+    (6.62607015e-34, 0.000662607015, "q"),
+    (1e-33, 0.001, "q"),
+    (1e-45, 1e-15, "q"),
+    (1e34, 10000.0, "Q"),
+    (1e60, 1e30, "Q"),
+    (Float.max, Float.max / 1e30, "Q"),
+    (-9.1093837015e-31, -0.91093837015, "q"),
+    (1e-30, 1.0, "q"),
+  ]
+  for (input, want, want_pfx) in cases {
+    let (got, pfx) = compute_si(input)
+    expect(pfx) == want_pfx
+    expect((got / want - 1.0).abs() <= 1e-9)
+  }
+}
+
+test "compute_si preserves magnitude across exponents" {
+  for exp in -320..=308 {
+    let input = (10.0).pow(Float(exp))
+    if input == 0.0 || input.is_inf() {
+      continue
+    }
+    let (val, pfx) = compute_si(input)
+    let mult = REV_SI_PREFIX_TABLE.get(pfx)?
+    expect((val * mult / input - 1.0).abs() <= 1e-9)
+  }
+}
+
+test "compute_si non-finite" {
+  let (v1, p1) = compute_si(Float.inf)
+  expect(p1) == ""
+  expect(v1) == Float.inf
+  expect(si(Float.inf, "x")) == "+Inf x"
+  expect(si_with_digits(Float.inf, 2, "x")) == "+Inf x"
+
+  let (v2, p2) = compute_si(-Float.inf)
+  expect(p2) == ""
+  expect(v2) == -Float.inf
+  expect(si(-Float.inf, "x")) == "-Inf x"
+  expect(si_with_digits(-Float.inf, 2, "x")) == "-Inf x"
+
+  let (v3, p3) = compute_si(Float.nan)
+  expect(p3) == ""
+  expect(v3.is_nan())
+  expect(si(Float.nan, "x")) == "NaN x"
+  expect(si_with_digits(Float.nan, 2, "x")) == "NaN x"
+}

@@ -1,0 +1,511 @@
+struct RequestCheck {
+  path: Str
+  nil_handler: Bool
+  route: Str
+  ps: List[Param]
+}
+
+struct ConflictRoute {
+  path: Str
+  conflict: Bool
+}
+
+struct CaseInsensitiveCase {
+  input: Str
+  out: Str
+  found: Bool
+  slash: Bool
+}
+
+fn check_requests(tree: Tree[Str], reqs: List[RequestCheck]) {
+  for r in reqs {
+    let res = tree.get_value(r.path)
+    match res.handle {
+      None => expect(r.nil_handler) == true
+      Some(val) => {
+        expect(r.nil_handler) == false
+        expect(val) == r.route
+      }
+    }
+    expect(res.params.items) == r.ps
+  }
+}
+
+fn check_priorities(t: Tree[Str], idx: Int) -> Int {
+  let n = t.nodes[idx]
+  var prio = 0
+  for c in n.children {
+    prio += check_priorities(t, c)
+  }
+  if n.handle != None {
+    prio += 1
+  }
+  expect(n.priority) == prio
+  prio
+}
+
+fn test_conflict_routes(routes: List[ConflictRoute]) {
+  var tree = new_tree[Str]()
+  for r in routes {
+    let res = tree.try_add_route(r.path, r.path)
+    if r.conflict {
+      expect(res.is_err()) == true
+    } else {
+      expect(res.is_ok()) == true
+    }
+  }
+}
+
+test "count_params" {
+  expect(count_params("/path/:param1/static/*catch-all")) == 2
+  expect(count_params("/:param".repeat(256))) == 256
+}
+
+test "tree add and get static routes" {
+  var tree = new_tree[Str]()
+  let routes = [
+    "/hi",
+    "/contact",
+    "/co",
+    "/c",
+    "/a",
+    "/ab",
+    "/doc/",
+    "/doc/go_faq.html",
+    "/doc/go1.html",
+    "/α",
+    "/β",
+  ]
+  for route in routes {
+    tree.add_route(route, route)
+  }
+
+  check_requests(tree, [
+    RequestCheck{path: "/a", nil_handler: false, route: "/a", ps: []},
+    RequestCheck{path: "/", nil_handler: true, route: "", ps: []},
+    RequestCheck{path: "/hi", nil_handler: false, route: "/hi", ps: []},
+    RequestCheck{path: "/contact", nil_handler: false, route: "/contact", ps: []},
+    RequestCheck{path: "/co", nil_handler: false, route: "/co", ps: []},
+    RequestCheck{path: "/con", nil_handler: true, route: "", ps: []},
+    RequestCheck{path: "/cona", nil_handler: true, route: "", ps: []},
+    RequestCheck{path: "/no", nil_handler: true, route: "", ps: []},
+    RequestCheck{path: "/ab", nil_handler: false, route: "/ab", ps: []},
+    RequestCheck{path: "/α", nil_handler: false, route: "/α", ps: []},
+    RequestCheck{path: "/β", nil_handler: false, route: "/β", ps: []},
+  ])
+
+  let _ = check_priorities(tree, 0)
+}
+
+test "tree wildcards" {
+  var tree = new_tree[Str]()
+  let routes = [
+    "/",
+    "/cmd/:tool/:sub",
+    "/cmd/:tool/",
+    "/src/*filepath",
+    "/search/",
+    "/search/:query",
+    "/user_:name",
+    "/user_:name/about",
+    "/files/:dir/*filepath",
+    "/doc/",
+    "/doc/go_faq.html",
+    "/doc/go1.html",
+    "/info/:user/public",
+    "/info/:user/project/:project",
+  ]
+  for route in routes {
+    tree.add_route(route, route)
+  }
+
+  check_requests(tree, [
+    RequestCheck{path: "/", nil_handler: false, route: "/", ps: []},
+    RequestCheck{path: "/cmd/test/", nil_handler: false, route: "/cmd/:tool/", ps: [Param{key: "tool", value: "test"}]},
+    RequestCheck{path: "/cmd/test", nil_handler: true, route: "", ps: [Param{key: "tool", value: "test"}]},
+    RequestCheck{
+      path: "/cmd/test/3",
+      nil_handler: false,
+      route: "/cmd/:tool/:sub",
+      ps: [Param{key: "tool", value: "test"}, Param{key: "sub", value: "3"}],
+    },
+    RequestCheck{path: "/src/", nil_handler: false, route: "/src/*filepath", ps: [Param{key: "filepath", value: "/"}]},
+    RequestCheck{
+      path: "/src/some/file.png",
+      nil_handler: false,
+      route: "/src/*filepath",
+      ps: [Param{key: "filepath", value: "/some/file.png"}],
+    },
+    RequestCheck{path: "/search/", nil_handler: false, route: "/search/", ps: []},
+    RequestCheck{
+      path: "/search/someth!ng+in+ünìcodé",
+      nil_handler: false,
+      route: "/search/:query",
+      ps: [Param{key: "query", value: "someth!ng+in+ünìcodé"}],
+    },
+    RequestCheck{
+      path: "/search/someth!ng+in+ünìcodé/",
+      nil_handler: true,
+      route: "",
+      ps: [Param{key: "query", value: "someth!ng+in+ünìcodé"}],
+    },
+    RequestCheck{path: "/user_gopher", nil_handler: false, route: "/user_:name", ps: [Param{key: "name", value: "gopher"}]},
+    RequestCheck{
+      path: "/user_gopher/about",
+      nil_handler: false,
+      route: "/user_:name/about",
+      ps: [Param{key: "name", value: "gopher"}],
+    },
+    RequestCheck{
+      path: "/files/js/inc/framework.js",
+      nil_handler: false,
+      route: "/files/:dir/*filepath",
+      ps: [Param{key: "dir", value: "js"}, Param{key: "filepath", value: "/inc/framework.js"}],
+    },
+    RequestCheck{
+      path: "/info/gordon/public",
+      nil_handler: false,
+      route: "/info/:user/public",
+      ps: [Param{key: "user", value: "gordon"}],
+    },
+    RequestCheck{
+      path: "/info/gordon/project/go",
+      nil_handler: false,
+      route: "/info/:user/project/:project",
+      ps: [Param{key: "user", value: "gordon"}, Param{key: "project", value: "go"}],
+    },
+  ])
+
+  let _ = check_priorities(tree, 0)
+}
+
+test "tree wildcard conflicts" {
+  test_conflict_routes([
+    ConflictRoute{path: "/cmd/:tool/:sub", conflict: false},
+    ConflictRoute{path: "/cmd/vet", conflict: true},
+    ConflictRoute{path: "/src/*filepath", conflict: false},
+    ConflictRoute{path: "/src/*filepathx", conflict: true},
+    ConflictRoute{path: "/src/", conflict: true},
+    ConflictRoute{path: "/src1/", conflict: false},
+    ConflictRoute{path: "/src1/*filepath", conflict: true},
+    ConflictRoute{path: "/src2*filepath", conflict: true},
+    ConflictRoute{path: "/search/:query", conflict: false},
+    ConflictRoute{path: "/search/invalid", conflict: true},
+    ConflictRoute{path: "/user_:name", conflict: false},
+    ConflictRoute{path: "/user_x", conflict: true},
+    ConflictRoute{path: "/user_:name", conflict: true},
+    ConflictRoute{path: "/id:id", conflict: false},
+    ConflictRoute{path: "/id/:id", conflict: true},
+  ])
+}
+
+test "tree child conflicts" {
+  test_conflict_routes([
+    ConflictRoute{path: "/cmd/vet", conflict: false},
+    ConflictRoute{path: "/cmd/:tool/:sub", conflict: true},
+    ConflictRoute{path: "/src/AUTHORS", conflict: false},
+    ConflictRoute{path: "/src/*filepath", conflict: true},
+    ConflictRoute{path: "/user_x", conflict: false},
+    ConflictRoute{path: "/user_:name", conflict: true},
+    ConflictRoute{path: "/id/:id", conflict: false},
+    ConflictRoute{path: "/id:id", conflict: true},
+    ConflictRoute{path: "/:id", conflict: true},
+    ConflictRoute{path: "/*filepath", conflict: true},
+  ])
+}
+
+test "tree duplicate path" {
+  var tree = new_tree[Str]()
+  let routes = ["/", "/doc/", "/src/*filepath", "/search/:query", "/user_:name"]
+  for route in routes {
+    tree.try_add_route(route, route)?
+    let dup = tree.try_add_route(route, "dup")
+    expect(dup.is_err()) == true
+  }
+
+  check_requests(tree, [
+    RequestCheck{path: "/", nil_handler: false, route: "/", ps: []},
+    RequestCheck{path: "/doc/", nil_handler: false, route: "/doc/", ps: []},
+    RequestCheck{
+      path: "/src/some/file.png",
+      nil_handler: false,
+      route: "/src/*filepath",
+      ps: [Param{key: "filepath", value: "/some/file.png"}],
+    },
+    RequestCheck{
+      path: "/search/someth!ng+in+ünìcodé",
+      nil_handler: false,
+      route: "/search/:query",
+      ps: [Param{key: "query", value: "someth!ng+in+ünìcodé"}],
+    },
+    RequestCheck{path: "/user_gopher", nil_handler: false, route: "/user_:name", ps: [Param{key: "name", value: "gopher"}]},
+  ])
+}
+
+test "empty wildcard name" {
+  for route in ["/user:", "/user:/", "/cmd/:/", "/src/*"] {
+    var tree = new_tree[Str]()
+    let res = tree.try_add_route(route, route)
+    expect(res.is_err()) == true
+  }
+}
+
+test "catch-all conflicts" {
+  test_conflict_routes([
+    ConflictRoute{path: "/src/*filepath/x", conflict: true},
+    ConflictRoute{path: "/src2/", conflict: false},
+    ConflictRoute{path: "/src2/*filepath/x", conflict: true},
+    ConflictRoute{path: "/src3/*filepath", conflict: false},
+    ConflictRoute{path: "/src3/*filepath/x", conflict: true},
+  ])
+
+  test_conflict_routes([
+    ConflictRoute{path: "/", conflict: false},
+    ConflictRoute{path: "/*filepath", conflict: true},
+  ])
+}
+
+test "double wildcard" {
+  let prefix = "only one wildcard per path segment is allowed"
+  for route in ["/:foo:bar", "/:foo:bar/", "/:foo*bar"] {
+    var tree = new_tree[Str]()
+    let res = tree.try_add_route(route, route)
+    expect(res.is_err()) == true
+    expect(res.err()?.display().starts_with(prefix)) == true
+  }
+}
+
+test "trailing slash redirect" {
+  var tree = new_tree[Str]()
+  let routes = [
+    "/hi",
+    "/b/",
+    "/search/:query",
+    "/cmd/:tool/",
+    "/src/*filepath",
+    "/x",
+    "/x/y",
+    "/y/",
+    "/y/z",
+    "/0/:id",
+    "/0/:id/1",
+    "/1/:id/",
+    "/1/:id/2",
+    "/aa",
+    "/a/",
+    "/admin",
+    "/admin/:category",
+    "/admin/:category/:page",
+    "/doc",
+    "/doc/go_faq.html",
+    "/doc/go1.html",
+    "/no/a",
+    "/no/b",
+    "/api/hello/:name",
+    "/vendor/:x/*y",
+  ]
+  for route in routes {
+    tree.try_add_route(route, route)?
+  }
+
+  let tsr_routes = [
+    "/hi/",
+    "/b",
+    "/search/gopher/",
+    "/cmd/vet",
+    "/src",
+    "/x/",
+    "/y",
+    "/0/go/",
+    "/1/go",
+    "/a",
+    "/admin/",
+    "/admin/config/",
+    "/admin/config/permissions/",
+    "/doc/",
+    "/vendor/x",
+  ]
+  for route in tsr_routes {
+    let res = tree.get_value(route, false)
+    expect(res.handle) == None
+    expect(res.tsr) == true
+  }
+
+  let no_tsr_routes = ["/", "/no", "/no/", "/_", "/_/", "/api/world/abc"]
+  for route in no_tsr_routes {
+    let res = tree.get_value(route, false)
+    expect(res.handle) == None
+    expect(res.tsr) == false
+  }
+}
+
+test "root trailing slash redirect" {
+  var tree = new_tree[Str]()
+  tree.try_add_route("/:test", "/:test")?
+  let res = tree.get_value("/", false)
+  expect(res.handle) == None
+  expect(res.tsr) == false
+}
+
+test "redirect trailing slash on multi-level param" {
+  var tree = new_tree[Str]()
+  for route in ["/hello/:name", "/hello/:name/123", "/hello/:name/234"] {
+    tree.add_route(route, "test")
+  }
+  let res = tree.get_value("/hello/abx/", false)
+  expect(res.tsr) == true
+}
+
+struct ExConflict {
+  route: Str
+  seg_path: Str
+  exist_path: Str
+  exist_seg_path: Str
+}
+
+test "wildcard conflict error messages" {
+  let conflicts = [
+    ExConflict{route: "/who/are/foo", seg_path: "/foo", exist_path: "/who/are/*you", exist_seg_path: "/*you"},
+    ExConflict{route: "/who/are/foo/", seg_path: "/foo/", exist_path: "/who/are/*you", exist_seg_path: "/*you"},
+    ExConflict{route: "/who/are/foo/bar", seg_path: "/foo/bar", exist_path: "/who/are/*you", exist_seg_path: "/*you"},
+    ExConflict{route: "/conxxx", seg_path: "xxx", exist_path: "/con:tact", exist_seg_path: ":tact"},
+    ExConflict{route: "/conooo/xxx", seg_path: "ooo", exist_path: "/con:tact", exist_seg_path: ":tact"},
+  ]
+  for c in conflicts {
+    var tree = new_tree[Str]()
+    for route in ["/con:tact", "/who/are/*you", "/who/foo/hello"] {
+      tree.add_route(route, route)
+    }
+    let res = tree.try_add_route(c.route, c.route)
+    expect(res.is_err()) == true
+    let msg = res.err()?.display()
+    expect(msg.contains("'${c.seg_path}' in new path '${c.route}' conflicts with existing wildcard '${c.exist_seg_path}' in existing prefix '${c.exist_path}'")) == true
+  }
+}
+
+test "find case-insensitive path" {
+  var tree = new_tree[Str]()
+  let long_path = "/l" + "o".repeat(128) + "ng"
+  let l_ong_path = "/l" + "O".repeat(128) + "ng/"
+
+  let routes = [
+    "/hi",
+    "/b/",
+    "/ABC/",
+    "/search/:query",
+    "/cmd/:tool/",
+    "/src/*filepath",
+    "/x",
+    "/x/y",
+    "/y/",
+    "/y/z",
+    "/0/:id",
+    "/0/:id/1",
+    "/1/:id/",
+    "/1/:id/2",
+    "/aa",
+    "/a/",
+    "/doc",
+    "/doc/go_faq.html",
+    "/doc/go1.html",
+    "/doc/go/away",
+    "/no/a",
+    "/no/b",
+    "/Π",
+    "/u/apfêl/",
+    "/u/äpfêl/",
+    "/u/öpfêl",
+    "/v/Äpfêl/",
+    "/v/Öpfêl",
+    "/w/♬",
+    "/w/♭/",
+    "/w/𠜎",
+    "/w/𠜏/",
+    long_path,
+  ]
+  for route in routes {
+    tree.try_add_route(route, route)?
+  }
+
+  for route in routes {
+    expect(tree.find_case_insensitive_path(route, true)) == Some(route)
+    expect(tree.find_case_insensitive_path(route, false)) == Some(route)
+  }
+
+  let tests = [
+    CaseInsensitiveCase{input: "/HI", out: "/hi", found: true, slash: false},
+    CaseInsensitiveCase{input: "/HI/", out: "/hi", found: true, slash: true},
+    CaseInsensitiveCase{input: "/B", out: "/b/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/B/", out: "/b/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/abc", out: "/ABC/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/abc/", out: "/ABC/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/aBc", out: "/ABC/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/aBc/", out: "/ABC/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/abC", out: "/ABC/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/abC/", out: "/ABC/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/SEARCH/QUERY", out: "/search/QUERY", found: true, slash: false},
+    CaseInsensitiveCase{input: "/SEARCH/QUERY/", out: "/search/QUERY", found: true, slash: true},
+    CaseInsensitiveCase{input: "/CMD/TOOL/", out: "/cmd/TOOL/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/CMD/TOOL", out: "/cmd/TOOL/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/SRC/FILE/PATH", out: "/src/FILE/PATH", found: true, slash: false},
+    CaseInsensitiveCase{input: "/x/Y", out: "/x/y", found: true, slash: false},
+    CaseInsensitiveCase{input: "/x/Y/", out: "/x/y", found: true, slash: true},
+    CaseInsensitiveCase{input: "/X/y", out: "/x/y", found: true, slash: false},
+    CaseInsensitiveCase{input: "/X/y/", out: "/x/y", found: true, slash: true},
+    CaseInsensitiveCase{input: "/X/Y", out: "/x/y", found: true, slash: false},
+    CaseInsensitiveCase{input: "/X/Y/", out: "/x/y", found: true, slash: true},
+    CaseInsensitiveCase{input: "/Y/", out: "/y/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/Y", out: "/y/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/Y/z", out: "/y/z", found: true, slash: false},
+    CaseInsensitiveCase{input: "/Y/z/", out: "/y/z", found: true, slash: true},
+    CaseInsensitiveCase{input: "/Y/Z", out: "/y/z", found: true, slash: false},
+    CaseInsensitiveCase{input: "/Y/Z/", out: "/y/z", found: true, slash: true},
+    CaseInsensitiveCase{input: "/y/Z", out: "/y/z", found: true, slash: false},
+    CaseInsensitiveCase{input: "/y/Z/", out: "/y/z", found: true, slash: true},
+    CaseInsensitiveCase{input: "/Aa", out: "/aa", found: true, slash: false},
+    CaseInsensitiveCase{input: "/Aa/", out: "/aa", found: true, slash: true},
+    CaseInsensitiveCase{input: "/AA", out: "/aa", found: true, slash: false},
+    CaseInsensitiveCase{input: "/AA/", out: "/aa", found: true, slash: true},
+    CaseInsensitiveCase{input: "/aA", out: "/aa", found: true, slash: false},
+    CaseInsensitiveCase{input: "/aA/", out: "/aa", found: true, slash: true},
+    CaseInsensitiveCase{input: "/A/", out: "/a/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/A", out: "/a/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/DOC", out: "/doc", found: true, slash: false},
+    CaseInsensitiveCase{input: "/DOC/", out: "/doc", found: true, slash: true},
+    CaseInsensitiveCase{input: "/NO", out: "", found: false, slash: true},
+    CaseInsensitiveCase{input: "/DOC/GO", out: "", found: false, slash: true},
+    CaseInsensitiveCase{input: "/π", out: "/Π", found: true, slash: false},
+    CaseInsensitiveCase{input: "/π/", out: "/Π", found: true, slash: true},
+    CaseInsensitiveCase{input: "/u/ÄPFÊL/", out: "/u/äpfêl/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/u/ÄPFÊL", out: "/u/äpfêl/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/u/ÖPFÊL/", out: "/u/öpfêl", found: true, slash: true},
+    CaseInsensitiveCase{input: "/u/ÖPFÊL", out: "/u/öpfêl", found: true, slash: false},
+    CaseInsensitiveCase{input: "/v/äpfêL/", out: "/v/Äpfêl/", found: true, slash: false},
+    CaseInsensitiveCase{input: "/v/äpfêL", out: "/v/Äpfêl/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/v/öpfêL/", out: "/v/Öpfêl", found: true, slash: true},
+    CaseInsensitiveCase{input: "/v/öpfêL", out: "/v/Öpfêl", found: true, slash: false},
+    CaseInsensitiveCase{input: "/w/♬/", out: "/w/♬", found: true, slash: true},
+    CaseInsensitiveCase{input: "/w/♭", out: "/w/♭/", found: true, slash: true},
+    CaseInsensitiveCase{input: "/w/𠜎/", out: "/w/𠜎", found: true, slash: true},
+    CaseInsensitiveCase{input: "/w/𠜏", out: "/w/𠜏/", found: true, slash: true},
+    CaseInsensitiveCase{input: l_ong_path, out: long_path, found: true, slash: true},
+  ]
+
+  for tc in tests {
+    let got_true = tree.find_case_insensitive_path(tc.input, true)
+    if tc.found {
+      expect(got_true) == Some(tc.out)
+    } else {
+      expect(got_true) == None
+    }
+
+    let got_false = tree.find_case_insensitive_path(tc.input, false)
+    if tc.slash {
+      expect(got_false) == None
+    } else if tc.found {
+      expect(got_false) == Some(tc.out)
+    } else {
+      expect(got_false) == None
+    }
+  }
+}

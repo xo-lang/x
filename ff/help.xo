@@ -1,0 +1,465 @@
+/// Help and usage rendering modeled after `peterbourgon/ff/v4/ffhelp`.
+
+/// Default line indentation prefix used by help `Section` constructors.
+pub const DEFAULT_LINE_PREFIX: Str = "  "
+
+/// Default terminal wrap width used by `rewrap`.
+pub const DEFAULT_COLUMNS: Int = 120
+
+/// Formats `f` according to Go `ffhelp.Flag` verbs:
+/// `%s`, `%+s`, `%#+s`, `%v`, `%+v`, `%#+v`, `%n`, `%+n`, `%l`, `%+l`, `%u`, `%k`, `%d`.
+pub fn format_flag(f: Flag, format: Str) -> Str {
+  match format {
+    "%s" => format_flag_pair(f, add_hyphens: false, add_padding: false, add_placeholder: false)
+    "%+s" => format_flag_pair(f, add_hyphens: true, add_padding: false, add_placeholder: false)
+    "%#+s" => format_flag_pair(f, add_hyphens: true, add_padding: true, add_placeholder: false)
+    "%v" => format_flag_pair(f, add_hyphens: false, add_padding: false, add_placeholder: true)
+    "%+v" => format_flag_pair(f, add_hyphens: true, add_padding: false, add_placeholder: true)
+    "%#+v" => format_flag_pair(f, add_hyphens: true, add_padding: true, add_placeholder: true)
+    "%n" => match f.get_short_name() {
+      Some(s) => "${s}"
+      None => ""
+    }
+    "%+n" => match f.get_short_name() {
+      Some(s) => "-${s}"
+      None => ""
+    }
+    "%l" => match f.get_long_name() {
+      Some(l) => l
+      None => ""
+    }
+    "%+l" => match f.get_long_name() {
+      Some(l) => "--${l}"
+      None => ""
+    }
+    "%d" => f.get_default()
+    "%u" => f.get_usage()
+    "%k" => f.get_placeholder()
+    _ => ""
+  }
+}
+
+fn format_flag_pair(f: Flag, add_hyphens: Bool, add_padding: Bool, add_placeholder: Bool) -> Str {
+  let short_opt = f.get_short_name()
+  let long_opt = f.get_long_name()
+
+  var short_str = ""
+  if let Some(s) = short_opt {
+    short_str = if add_hyphens { "-${s}" } else { "${s}" }
+  }
+
+  var long_str = ""
+  if let Some(l) = long_opt {
+    long_str = if add_hyphens { "--${l}" } else { l }
+  }
+
+  var out = StrBuilder.new()
+  match (short_opt, long_opt) {
+    (Some(_), Some(_)) => out.write("${short_str}, ${long_str}")
+    (Some(_), None) => out.write(short_str)
+    (None, Some(_)) => {
+      if add_hyphens && add_padding {
+        out.write("    ${long_str}")
+      } else {
+        out.write(long_str)
+      }
+    }
+    (None, None) => ()
+  }
+
+  if add_placeholder {
+    let p = f.get_placeholder()
+    if p != "" {
+      out.write(" ${p}")
+    }
+  }
+  out.freeze()
+}
+
+/// Formatted single-line flag help representation splitting left flag spec and right usage/default.
+pub struct FlagSpec {
+  pub flag: Flag
+  pub spec: Str
+  pub usage: Str
+}
+
+/// Builds a `FlagSpec` for `f`, normalizing std-adapted flags (`-foo` without extra padding).
+pub fn make_flag_spec(f: Flag) -> FlagSpec {
+  var spec = format_flag(f, "%#+v")
+  if f.is_std_flag() {
+    spec = spec.replace_n("--", "-", 1).trim()
+  }
+  var usage = f.get_usage()
+  let def = f.get_default()
+  if def != "" {
+    usage = "${usage} (default: ${def})"
+  }
+  FlagSpec{
+    flag: f,
+    spec: spec,
+    usage: usage,
+  }
+}
+
+/// Formats `fs` as a tab-delimited line terminated by `\n`.
+pub fn (fs: FlagSpec) to_str() -> Str {
+  "${fs.spec}\t${fs.usage}\n"
+}
+
+/// Formats a list of tab-delimited lines into space-aligned columns (equivalent to Go `text/tabwriter` with padding 3).
+pub fn tab_align(raw_lines: List[Str], padding: Int = 3) -> List[Str] {
+  var rows: List[List[Str]] = []
+  for raw in raw_lines {
+    let line = raw.trim_suffix("\n")
+    rows.push(line.split("\t"))
+  }
+
+  var max_widths: List[Int] = []
+  for row in rows {
+    if row.len() <= 1 {
+      continue
+    }
+    var col = 0
+    // Align all columns except the trailing column (tabwriter only pads before a tab).
+    while col < row.len() - 1 {
+      let w = row[col].rune_count()
+      while max_widths.len() <= col {
+        max_widths.push(0)
+      }
+      if w > max_widths[col] {
+        max_widths[col] = w
+      }
+      col += 1
+    }
+  }
+
+  var aligned: List[Str] = []
+  for row in rows {
+    var b = StrBuilder.new()
+    var col = 0
+    while col < row.len() {
+      let cell = row[col]
+      b.write(cell)
+      if col < row.len() - 1 {
+        let target = max_widths[col] + padding
+        let pad = target - cell.rune_count()
+        if pad > 0 {
+          b.write(" ".repeat(pad))
+        }
+      }
+      col += 1
+    }
+    aligned.push(b.freeze())
+  }
+  aligned
+}
+
+/// Single help block consisting of an optional uppercase title and indented lines.
+pub struct Section {
+  pub title: Str
+  pub lines: List[Str]
+  pub line_prefix: Str
+  pub line_columns: Bool
+}
+
+fn ensure_newline(s: Str) -> Str {
+  s.trim_suffix("\n") + "\n"
+}
+
+/// Renders the section as a newline-terminated string.
+pub fn (s: Section) to_str() -> Str {
+  var b = StrBuilder.new()
+  if s.title != "" {
+    b.write(ensure_newline(s.title))
+  }
+  var body_lines: List[Str] = []
+  for line in s.lines {
+    body_lines.push("${s.line_prefix}${line}")
+  }
+  let rendered = if s.line_columns {
+    tab_align(body_lines, 3)
+  } else {
+    body_lines
+  }
+  for line in rendered {
+    b.write(ensure_newline(line))
+  }
+  b.freeze()
+}
+
+/// Creates a titled section using `DEFAULT_LINE_PREFIX`.
+pub fn new_section(title: Str, lines: List[Str]) -> Section {
+  Section{
+    title: title,
+    lines: lines,
+    line_prefix: DEFAULT_LINE_PREFIX,
+    line_columns: false,
+  }
+}
+
+/// Creates an untitled section with no line prefix.
+pub fn new_untitled_section(lines: List[Str]) -> Section {
+  Section{
+    title: "",
+    lines: lines,
+    line_prefix: "",
+    line_columns: false,
+  }
+}
+
+/// Creates a SUBCOMMANDS section listing each subcommand's name and short help in aligned columns.
+pub fn new_subcommands_section[fx: Effects](subcommands: List[Command[fx]]) -> Section {
+  var lines: List[Str] = []
+  for sc in subcommands {
+    lines.push("${sc.name}\t${sc.short_help}\n")
+  }
+  if lines.is_empty() {
+    lines.push("(no subcommands)")
+  }
+  Section{
+    title: "SUBCOMMANDS",
+    lines: lines,
+    line_prefix: DEFAULT_LINE_PREFIX,
+    line_columns: true,
+  }
+}
+
+/// Creates a single `FLAGS` section containing every flag visible in `fs`.
+pub fn new_flags_section(fs: Flags) -> Section {
+  let sections = build_flag_sections(fs, single_section: true, always_subtitle: false, shared_alignment: false)
+  if sections.len() == 1 {
+    sections[0]
+  } else {
+    new_section("FLAGS", [])
+  }
+}
+
+/// Creates `FLAGS` sections grouped by owning flag set, sharing column alignment across sections.
+pub fn new_flags_sections(fs: Flags) -> List[Section] {
+  build_flag_sections(fs, single_section: false, always_subtitle: false, shared_alignment: true)
+}
+
+fn count_leading_spaces(s: Str) -> Int {
+  var count = 0
+  for r in s.runes() {
+    if r == ' ' {
+      count += 1
+    } else {
+      break
+    }
+  }
+  count
+}
+
+fn strip_leading_spaces(s: Str, n: Int) -> Str {
+  if n <= 0 {
+    return s
+  }
+  if n >= s.len() {
+    return ""
+  }
+  s[n..s.len()]
+}
+
+fn compute_min_indent(lines: List[Str]) -> Int {
+  var min_indent: Int? = None
+  for l in lines {
+    let ind = count_leading_spaces(l)
+    min_indent = match min_indent {
+      Some(prev) => Some(if ind < prev { ind } else { prev })
+      None => Some(ind)
+    }
+  }
+  min_indent ?? 0
+}
+
+fn finish_flag_section(name: Str, aligned: List[Str], trim_n: Int, always_subtitle: Bool, num_sections: Int) -> Section {
+  var lines: List[Str] = []
+  for l in aligned {
+    lines.push(strip_leading_spaces(l, trim_n))
+  }
+  let title = if always_subtitle || num_sections > 1 {
+    "FLAGS (${name})"
+  } else {
+    "FLAGS"
+  }
+  Section{
+    title: title,
+    lines: lines,
+    line_prefix: DEFAULT_LINE_PREFIX,
+    line_columns: false,
+  }
+}
+
+fn build_flag_sections(fs: Flags, single_section: Bool, always_subtitle: Bool, shared_alignment: Bool) -> List[Section] {
+  var groups: Map[Str, List[Flag]] = {}
+  var order: List[Str] = []
+
+  for f in fs.walk_flags_list() {
+    let parent = if single_section { fs.get_name() } else { f.get_flags_name() }
+    if !groups.contains(parent) {
+      order.push(parent)
+    }
+    groups.update(parent, [], fn(var xs) { xs.push(f) })
+  }
+
+  var non_empty_order: List[Str] = []
+  var raw_spec_lines: List[Str] = []
+  var per_section_lines: List[List[Str]] = []
+
+  for name in order {
+    let flags = groups.get(name) ?? []
+    if flags.is_empty() {
+      continue
+    }
+    non_empty_order.push(name)
+    var sec_raw: List[Str] = []
+    for f in flags {
+      let line = make_flag_spec(f).to_str()
+      raw_spec_lines.push(line)
+      sec_raw.push(line)
+    }
+    per_section_lines.push(sec_raw)
+  }
+
+  var sections: List[Section] = []
+  if shared_alignment {
+    let all_aligned = tab_align(raw_spec_lines, 3)
+    let trim_n = compute_min_indent(all_aligned)
+    var offset = 0
+    for i in 0..non_empty_order.len() {
+      let name = non_empty_order[i]
+      let flags = groups.get(name) ?? []
+      let n = flags.len()
+      let slice = all_aligned[offset..offset + n]
+      offset += n
+      sections.push(finish_flag_section(name, slice, trim_n, always_subtitle, non_empty_order.len()))
+    }
+  } else {
+    for i in 0..non_empty_order.len() {
+      let name = non_empty_order[i]
+      let sec_aligned = tab_align(per_section_lines[i], 3)
+      let trim_n = compute_min_indent(sec_aligned)
+      sections.push(finish_flag_section(name, sec_aligned, trim_n, always_subtitle, non_empty_order.len()))
+    }
+  }
+
+  sections
+}
+
+/// Full help document composed of ordered `Section` blocks.
+pub struct Help {
+  pub sections: List[Section]
+}
+
+/// Renders all sections separated by blank lines.
+pub fn (h: Help) to_str() -> Str {
+  if h.sections.is_empty() {
+    return ""
+  }
+  var b = StrBuilder.new()
+  var i = 0
+  while i < h.sections.len() {
+    if i > 0 {
+      b.write("\n")
+    }
+    b.write(h.sections[i].to_str())
+    i += 1
+  }
+  b.freeze()
+}
+
+/// Builds a default `Help` view for `fs` with optional `USAGE` lines.
+pub fn help_flags(fs: Flags, usage: List[Str] = []) -> Help {
+  var sections: List[Section] = [new_section("NAME", [fs.get_name()])]
+  if !usage.is_empty() {
+    sections.push(new_section("USAGE", usage))
+  }
+  for s in new_flags_sections(fs) {
+    sections.push(s)
+  }
+  Help{sections: sections}
+}
+
+/// Builds a default `Help` view for `cmd` (automatically descending to `get_selected()` if present).
+pub fn help_command[fx: Effects](cmd: Command[fx]) -> Help {
+  let target = cmd.get_selected() ?? cmd
+  var sections: List[Section] = []
+
+  let title = if target.short_help != "" {
+    "${target.name} -- ${target.short_help}"
+  } else {
+    target.name
+  }
+  sections.push(new_section("COMMAND", [title]))
+
+  if target.usage != "" {
+    sections.push(new_section("USAGE", [target.usage]))
+  }
+
+  if target.long_help != "" {
+    sections.push(new_untitled_section([target.long_help]))
+  }
+
+  if !target.subcommands.is_empty() {
+    sections.push(new_subcommands_section(target.subcommands))
+  }
+
+  if let Some(fl) = target.flags {
+    for s in new_flags_sections(fl) {
+      sections.push(s)
+    }
+  }
+
+  Help{sections: sections}
+}
+
+/// Rewraps `s` using `cols` clamped to `[40, 180 + 0.5*(cols-180)]`, defaulting to `DEFAULT_COLUMNS`.
+pub fn rewrap(s: Str, cols: Int = DEFAULT_COLUMNS) -> Str {
+  var max_cols = cols
+  if max_cols < 40 {
+    max_cols = 40
+  } else if max_cols > 180 {
+    max_cols = 180 + Int(0.5 * Float(max_cols - 180))
+  }
+  rewrap_at(s, max_cols)
+}
+
+/// Rewraps paragraphs of `s` at `max_cols`, collapsing single newlines and preserving double-newline paragraph breaks.
+pub fn rewrap_at(s: Str, max_cols: Int) -> Str {
+  var output_lines: List[Str] = []
+
+  for raw_para in s.split("\n\n") {
+    let para = raw_para.trim()
+    if para == "" {
+      continue
+    }
+
+    var pending = ""
+    for raw_line in para.split("\n") {
+      let line = raw_line.trim_chars("\t")
+      if line == "" {
+        continue
+      }
+      for field in line.fields() {
+        if pending.len() + 1 + field.len() > max_cols && pending != "" {
+          output_lines.push(pending)
+          pending = field
+        } else if pending != "" {
+          pending = "${pending} ${field}"
+        } else {
+          pending = field
+        }
+      }
+    }
+    if pending != "" {
+      output_lines.push(pending)
+    }
+    output_lines.push("")
+  }
+
+  while output_lines.len() > 0 && output_lines[output_lines.len() - 1] == "" {
+    let _ = output_lines.pop()
+  }
+  output_lines.join("\n")
+}

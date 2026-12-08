@@ -1,0 +1,229 @@
+// 32-bit xxHash (XXH32) checksum implementation, ported faithfully from
+// pierrec/lz4/v4/internal/xxh32.
+
+const XXH_PRIME1: Int = 2654435761
+const XXH_PRIME2: Int = 2246822519
+const XXH_PRIME3: Int = 3266489917
+const XXH_PRIME4: Int = 668265263
+const XXH_PRIME5: Int = 374761393
+const XXH_MASK32: Int = 0xffffffff
+const XXH_PRIME1_PLUS_2: Int = 606290984
+const XXH_PRIME1_MINUS: Int = 1640531535
+
+/// Streaming 32-bit xxHash (XXH32) state, defaulting to a zero seed.
+pub struct XXHZero {
+  v0: Int
+  v1: Int
+  v2: Int
+  v3: Int
+  total_len: Int
+  buf: List[UInt8]
+  buf_used: Int
+}
+
+/// Creates a new `XXHZero` streaming hash state initialized with seed `0`.
+pub fn new_xxh_zero() -> XXHZero { new_xxh_with_seed(0) }
+
+/// Creates a new `XXHZero` streaming hash state initialized with `seed` (low 32 bits).
+pub fn new_xxh_with_seed(seed: Int) -> XXHZero {
+  var h = XXHZero{
+    v0: 0,
+    v1: 0,
+    v2: 0,
+    v3: 0,
+    total_len: 0,
+    buf: List[UInt8].filled(16, UInt8(0)),
+    buf_used: 0,
+  }
+  h.reset_with_seed(seed)
+  h
+}
+
+/// Resets the hash state to its initial state with seed `0`.
+pub fn (var xxh: XXHZero) reset() { xxh.reset_with_seed(0) }
+
+/// Resets the hash state to its initial state with `seed` (low 32 bits).
+pub fn (var xxh: XXHZero) reset_with_seed(seed: Int) {
+  let s = seed & XXH_MASK32
+  xxh.v0 = s.wrapping_add(XXH_PRIME1_PLUS_2) & XXH_MASK32
+  xxh.v1 = s.wrapping_add(XXH_PRIME2) & XXH_MASK32
+  xxh.v2 = s
+  xxh.v3 = s.wrapping_sub(XXH_PRIME1) & XXH_MASK32
+  xxh.total_len = 0
+  xxh.buf_used = 0
+  if xxh.buf.len() != 16 {
+    xxh.buf = List[UInt8].filled(16, UInt8(0))
+  }
+}
+
+/// Returns the hash output size in bytes (always 4).
+pub fn (xxh: XXHZero) size() -> Int { 4 }
+
+/// Returns the minimum input block size accepted by `write` (always 1).
+pub fn (xxh: XXHZero) block_size() -> Int { 1 }
+
+/// Feeds `input` bytes into the digest and returns `input.len()`.
+pub fn (var xxh: XXHZero) write(input: Bytes) -> Int {
+  if xxh.buf.len() != 16 {
+    xxh.reset()
+  }
+  let orig_len = input.len()
+  if orig_len == 0 {
+    return 0
+  }
+  xxh.total_len = xxh.total_len.wrapping_add(orig_len)
+  let m = xxh.buf_used
+  let r = 16 - m
+  if orig_len < r {
+    for i in 0..orig_len {
+      xxh.buf.set(m + i, input[i])
+    }
+    xxh.buf_used = m + orig_len
+    return orig_len
+  }
+
+  var v0 = xxh.v0
+  var v1 = xxh.v1
+  var v2 = xxh.v2
+  var v3 = xxh.v3
+  var offset = 0
+
+  if m != 0 {
+    for i in 0..r {
+      xxh.buf.set(m + i, input[i])
+    }
+    v0 = xxh_round(v0, xxh_u32_list(xxh.buf, 0))
+    v1 = xxh_round(v1, xxh_u32_list(xxh.buf, 4))
+    v2 = xxh_round(v2, xxh_u32_list(xxh.buf, 8))
+    v3 = xxh_round(v3, xxh_u32_list(xxh.buf, 12))
+    offset = r
+  }
+
+  while offset + 16 <= orig_len {
+    v0 = xxh_round(v0, xxh_u32_bytes(input, offset))
+    v1 = xxh_round(v1, xxh_u32_bytes(input, offset + 4))
+    v2 = xxh_round(v2, xxh_u32_bytes(input, offset + 8))
+    v3 = xxh_round(v3, xxh_u32_bytes(input, offset + 12))
+    offset += 16
+  }
+
+  xxh.v0 = v0
+  xxh.v1 = v1
+  xxh.v2 = v2
+  xxh.v3 = v3
+
+  let rem = orig_len - offset
+  for i in 0..rem {
+    xxh.buf.set(i, input[offset + i])
+  }
+  xxh.buf_used = rem
+  orig_len
+}
+
+/// Alias for `write` that discards the byte count.
+pub fn (var xxh: XXHZero) update(input: Bytes) {
+  let _ = xxh.write(input)
+}
+
+/// Returns the current 32-bit XXH32 hash value (in `0..=0xffffffff`) without mutating `xxh`.
+pub fn (xxh: XXHZero) sum32() -> Int {
+  var h32 = xxh.total_len & XXH_MASK32
+  if !xxh.total_len.lt_unsigned(16) {
+    h32 = h32.wrapping_add(xxh_rol(xxh.v0, 1)).wrapping_add(xxh_rol(xxh.v1, 7)).wrapping_add(xxh_rol(xxh.v2, 12)).wrapping_add(xxh_rol(xxh.v3, 18)) & XXH_MASK32
+  } else {
+    h32 = h32.wrapping_add(xxh.v2.wrapping_add(XXH_PRIME5)) & XXH_MASK32
+  }
+
+  var p = 0
+  let n = xxh.buf_used
+  while p + 4 <= n {
+    h32 = h32.wrapping_add(xxh_u32_list(xxh.buf, p).wrapping_mul(XXH_PRIME3)) & XXH_MASK32
+    h32 = xxh_rol(h32, 17).wrapping_mul(XXH_PRIME4) & XXH_MASK32
+    p += 4
+  }
+  while p < n {
+    h32 = h32.wrapping_add(Int(xxh.buf[p]).wrapping_mul(XXH_PRIME5)) & XXH_MASK32
+    h32 = xxh_rol(h32, 11).wrapping_mul(XXH_PRIME1) & XXH_MASK32
+    p += 1
+  }
+
+  xxh_avalanche(h32)
+}
+
+/// Appends the 4-byte little-endian XXH32 digest to `b` (default empty) without mutating `xxh`.
+pub fn (xxh: XXHZero) sum_bytes(b: Bytes = b"") -> Bytes {
+  let h32 = xxh.sum32()
+  var out = BytesBuilder.with_capacity(b.len() + 4)
+  out.write(b)
+  out.write_le(h32, 4)
+  out.freeze()
+}
+
+/// Computes the 32-bit XXH32 digest of `input` with seed `0`, returning a value in `0..=0xffffffff`.
+pub fn checksum_zero(input: Bytes) -> Int {
+  xxh32(input, 0)
+}
+
+/// Computes the 32-bit XXH32 digest of `input` with `seed` (low 32 bits), returning a value in `0..=0xffffffff`.
+pub fn xxh32(input: Bytes, seed: Int = 0) -> Int {
+  let s = seed & XXH_MASK32
+  let n = input.len()
+  var h32 = n & XXH_MASK32
+
+  var offset = 0
+  if n >= 16 {
+    var v0 = s.wrapping_add(XXH_PRIME1_PLUS_2) & XXH_MASK32
+    var v1 = s.wrapping_add(XXH_PRIME2) & XXH_MASK32
+    var v2 = s
+    var v3 = s.wrapping_sub(XXH_PRIME1) & XXH_MASK32
+    while offset + 16 <= n {
+      v0 = xxh_round(v0, xxh_u32_bytes(input, offset))
+      v1 = xxh_round(v1, xxh_u32_bytes(input, offset + 4))
+      v2 = xxh_round(v2, xxh_u32_bytes(input, offset + 8))
+      v3 = xxh_round(v3, xxh_u32_bytes(input, offset + 12))
+      offset += 16
+    }
+    h32 = h32.wrapping_add(xxh_rol(v0, 1)).wrapping_add(xxh_rol(v1, 7)).wrapping_add(xxh_rol(v2, 12)).wrapping_add(xxh_rol(v3, 18)) & XXH_MASK32
+  } else {
+    h32 = h32.wrapping_add(s.wrapping_add(XXH_PRIME5)) & XXH_MASK32
+  }
+
+  while offset + 4 <= n {
+    h32 = h32.wrapping_add(xxh_u32_bytes(input, offset).wrapping_mul(XXH_PRIME3)) & XXH_MASK32
+    h32 = xxh_rol(h32, 17).wrapping_mul(XXH_PRIME4) & XXH_MASK32
+    offset += 4
+  }
+  while offset < n {
+    h32 = h32.wrapping_add(Int(input[offset]).wrapping_mul(XXH_PRIME5)) & XXH_MASK32
+    h32 = xxh_rol(h32, 11).wrapping_mul(XXH_PRIME1) & XXH_MASK32
+    offset += 1
+  }
+
+  xxh_avalanche(h32)
+}
+
+fn xxh_round(acc: Int, lane: Int) -> Int {
+  let a = acc.wrapping_add(lane.wrapping_mul(XXH_PRIME2)) & XXH_MASK32
+  xxh_rol(a, 13).wrapping_mul(XXH_PRIME1) & XXH_MASK32
+}
+
+fn xxh_avalanche(h0: Int) -> Int {
+  var h = h0 & XXH_MASK32
+  h = h ^ h.shr_logical(15)
+  h = h.wrapping_mul(XXH_PRIME2) & XXH_MASK32
+  h = h ^ h.shr_logical(13)
+  h = h.wrapping_mul(XXH_PRIME3) & XXH_MASK32
+  (h ^ h.shr_logical(16)) & XXH_MASK32
+}
+
+fn xxh_rol(x: Int, k: Int) -> Int {
+  (x & XXH_MASK32).rotate_right32(32 - k) & XXH_MASK32
+}
+
+fn xxh_u32_bytes(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]).wrapping_shl(8) | Int(b[at + 2]).wrapping_shl(16) | Int(b[at + 3]).wrapping_shl(24)
+}
+
+fn xxh_u32_list(b: List[UInt8], at: Int) -> Int {
+  Int(b[at]) | Int(b[at + 1]).wrapping_shl(8) | Int(b[at + 2]).wrapping_shl(16) | Int(b[at + 3]).wrapping_shl(24)
+}

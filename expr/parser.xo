@@ -1,0 +1,881 @@
+// Precedence-climbing recursive descent parser for expr expressions.
+
+/// Maximum expression nesting depth allowed by the parser.
+pub const MAX_NESTING: Int = 10000
+
+/// Default maximum AST node count allowed during parsing.
+pub const DEFAULT_MAX_NODES: Int = 10000
+
+/// Configuration options controlling parser behavior.
+pub struct ParseConfig {
+  pub overridden: Map[Str, Bool] = {}
+  pub disabled: Map[Str, Bool] = {}
+  pub disable_if_operator: Bool = false
+  pub max_nodes: Int = DEFAULT_MAX_NODES
+}
+
+enum PredArgKind {
+  Expr
+  Predicate
+} derive Eq
+
+struct PredArgSpec {
+  kind: PredArgKind
+  optional: Bool = false
+}
+
+fn predicate_spec(name: Str) -> List[PredArgSpec]? {
+  let e = PredArgSpec{kind: PredArgKind.Expr}
+  let e_opt = PredArgSpec{kind: PredArgKind.Expr, optional: true}
+  let p = PredArgSpec{kind: PredArgKind.Predicate}
+  let p_opt = PredArgSpec{kind: PredArgKind.Predicate, optional: true}
+  match name {
+    "all" | "none" | "any" | "one" | "filter" | "map" | "find" | "findIndex" | "findLast" | "findLastIndex" | "groupBy" => {
+      Some([e, p])
+    }
+    "count" | "sum" => Some([e, p_opt])
+    "sortBy" | "reduce" => Some([e, p, e_opt])
+    _ => None
+  }
+}
+
+/// Returns all built-in function names recognized by the parser.
+pub fn all_builtin_names() -> List[Str] {
+  [
+    "all",
+    "none",
+    "any",
+    "one",
+    "filter",
+    "map",
+    "count",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "groupBy",
+    "sortBy",
+    "reduce",
+    "sum",
+    "len",
+    "type",
+    "abs",
+    "log2",
+    "ceil",
+    "floor",
+    "round",
+    "int",
+    "float",
+    "string",
+    "trim",
+    "trimPrefix",
+    "trimSuffix",
+    "upper",
+    "lower",
+    "split",
+    "splitAfter",
+    "replace",
+    "repeat",
+    "join",
+    "indexOf",
+    "lastIndexOf",
+    "hasPrefix",
+    "hasSuffix",
+    "max",
+    "min",
+    "mean",
+    "median",
+    "toJSON",
+    "fromJSON",
+    "toBase64",
+    "fromBase64",
+    "now",
+    "duration",
+    "date",
+    "timezone",
+    "first",
+    "last",
+    "get",
+    "take",
+    "keys",
+    "values",
+    "toPairs",
+    "fromPairs",
+    "merge",
+    "reverse",
+    "uniq",
+    "concat",
+    "flatten",
+    "sort",
+    "sprintf",
+    "bitand",
+    "bitor",
+    "bitxor",
+    "bitnand",
+    "bitshl",
+    "bitshr",
+    "bitushr",
+    "bitnot",
+    "$env",
+  ]
+}
+
+/// Reports whether `name` is a built-in function name recognized by the parser.
+pub fn is_builtin_name(name: Str) -> Bool {
+  if predicate_spec(name) is Some(_) {
+    return true
+  }
+  match name {
+    "len" | "type" | "abs" | "log2" | "ceil" | "floor" | "round" | "int" | "float" | "string" | "trim" | "trimPrefix" | "trimSuffix" | "upper" | "lower" | "split" | "splitAfter" | "replace" | "repeat" | "join" | "indexOf" | "lastIndexOf" | "hasPrefix" | "hasSuffix" | "max" | "min" | "mean" | "median" | "toJSON" | "fromJSON" | "toBase64" | "fromBase64" | "now" | "duration" | "date" | "timezone" | "first" | "last" | "get" | "take" | "keys" | "values" | "toPairs" | "fromPairs" | "merge" | "reverse" | "uniq" | "concat" | "flatten" | "sort" | "sprintf" | "bitand" | "bitor" | "bitxor" | "bitnand" | "bitshl" | "bitshr" | "bitushr" | "bitnot" => {
+      true
+    }
+    _ => false
+  }
+}
+
+struct ParserState {
+  source: Source
+  tokens: List[Token]
+  pos: Int = 0
+  current: Token = Token{}
+  stashed: Token = Token{}
+  has_stash: Bool = false
+  err: ExprError? = None
+  config: ParseConfig
+  depth: Int = 0
+  nesting: Int = 0
+  node_count: Int = 0
+}
+
+/// Parses `input` with default parser settings.
+pub fn parse(input: Str) -> Tree ! ExprError {
+  parse_with_config(input, ParseConfig{})
+}
+
+/// Parses `input` using `config`.
+pub fn parse_with_config(input: Str, config: ParseConfig) -> Tree ! ExprError {
+  let source = new_source(input)
+  let tokens = lex(source, disable_if_operator: config.disable_if_operator)?
+  var p = ParserState{
+    source: source,
+    tokens: tokens,
+    config: config,
+  }
+  p.next()
+  let node = p.parse_sequence_expression()
+  if p.err is None && !p.current.is_tok(TokenKind.Eof) {
+    p.error("unexpected token ${p.current.display()}")
+  }
+  if let Some(e) = p.err {
+    return Err(e)
+  }
+  let root = node ?? Node{kind: NodeKind.NilNode}
+  Tree{node: root, source: source}
+}
+
+fn (var p: ParserState) error(msg: Str) {
+  p.error_at(p.current, msg)
+}
+
+fn (var p: ParserState) error_at(tok: Token, msg: Str) {
+  if p.err is None {
+    p.err = Some(parse_error(tok.loc, msg, p.source))
+  }
+}
+
+fn (var p: ParserState) next() {
+  if p.has_stash {
+    p.current = p.stashed
+    p.has_stash = false
+    return
+  }
+  if p.pos < p.tokens.len() {
+    p.current = p.tokens[p.pos]
+    p.pos += 1
+    return
+  }
+  p.error("unexpected end of expression")
+}
+
+fn (var p: ParserState) expect(kind: TokenKind, values: List[Str] = []) {
+  if p.current.is_tok(kind, values) {
+    p.next()
+    return
+  }
+  p.error("unexpected token ${p.current.display()}")
+}
+
+fn (var p: ParserState) check_node_limit() -> Bool {
+  p.node_count += 1
+  if p.config.max_nodes > 0 && p.node_count > p.config.max_nodes {
+    p.error("compilation failed: expression exceeds maximum allowed nodes")
+    return false
+  }
+  true
+}
+
+fn (var p: ParserState) make_node(kind: NodeKind, loc: Location) -> Node? {
+  if !p.check_node_limit() || p.err is Some(_) {
+    return None
+  }
+  Some(Node{kind: kind, loc: loc})
+}
+
+fn (var p: ParserState) parse_sequence_expression() -> Node? {
+  let first = p.parse_expression(0) ?? return None
+  var nodes: List[Node] = [first]
+  while p.current.is_tok(TokenKind.Operator, [";"]) && p.err is None {
+    p.next()
+    if p.current.is_tok(TokenKind.Eof) {
+      break
+    }
+    let next_n = p.parse_expression(0) ?? return None
+    nodes.push(next_n)
+  }
+  if nodes.len() == 1 {
+    return Some(nodes[0])
+  }
+  p.make_node(NodeKind.SequenceNode(nodes: nodes), nodes[0].loc)
+}
+
+fn (var p: ParserState) parse_expression(precedence: Int) -> Node? {
+  if p.err is Some(_) {
+    return None
+  }
+  if p.nesting >= MAX_NESTING {
+    p.error("compilation failed: expression exceeds maximum allowed nesting depth")
+    return None
+  }
+  p.nesting += 1
+  let node = p.parse_expression_nested(precedence)
+  p.nesting -= 1
+  node
+}
+
+fn (var p: ParserState) parse_expression_nested(precedence: Int) -> Node? {
+  if precedence == 0 && p.current.is_tok(TokenKind.Operator, ["let"]) {
+    return p.parse_variable_declaration()
+  }
+  if precedence == 0 && !p.config.disable_if_operator && p.current.is_tok(TokenKind.Operator, ["if"]) {
+    return p.parse_conditional_if()
+  }
+
+  var node_left = p.parse_primary() ?? return None
+  var prev_op = ""
+  var op_token = p.current
+
+  while op_token.is_tok(TokenKind.Operator) && p.err is None {
+    let negate = op_token.is_tok(TokenKind.Operator, ["not"])
+    var not_token = op_token
+
+    if negate {
+      let token_backup = p.current
+      p.next()
+      if allowed_negate_suffix(p.current.value) {
+        if let Some(op_info) = binary_op_info(p.current.value) {
+          if op_info.precedence >= precedence {
+            not_token = p.current
+            op_token = p.current
+          } else {
+            p.has_stash = true
+            p.stashed = p.current
+            p.current = token_backup
+            break
+          }
+        } else {
+          p.error("unexpected token ${p.current.display()}")
+          break
+        }
+      } else {
+        p.error("unexpected token ${p.current.display()}")
+        break
+      }
+    }
+
+    let op_info = match binary_op_info(op_token.value) {
+      Some(info) if info.precedence >= precedence => info
+      _ => break
+    }
+    p.next()
+
+    if op_token.value == "|" {
+      let ident_token = p.current
+      p.expect(TokenKind.Identifier)
+      if p.err is Some(_) {
+        return None
+      }
+      node_left = p.parse_pipe_call(ident_token, node_left) ?? return None
+      prev_op = op_token.value
+      op_token = p.current
+      continue
+    }
+
+    if prev_op == "??" && op_token.value != "??" && !op_token.is_tok(TokenKind.Bracket, ["("]) {
+      p.error_at(op_token, "Operator (${op_token.value}) and coalesce expressions (??) cannot be mixed. Wrap either by parentheses.")
+      break
+    }
+
+    if is_comparison_op(op_token.value) {
+      node_left = p.parse_comparison(node_left, op_token, op_info.precedence) ?? return None
+      prev_op = op_token.value
+      op_token = p.current
+      continue
+    }
+
+    let next_prec = match op_info.assoc {
+      Associativity.Left => op_info.precedence + 1
+      Associativity.Right => op_info.precedence
+    }
+    let node_right = p.parse_expression(next_prec) ?? return None
+
+    node_left = p.make_node(
+      NodeKind.BinaryNode(op: op_token.value, left: node_left, right: node_right),
+      op_token.loc,
+    ) ?? return None
+
+    if negate {
+      node_left = p.make_node(
+        NodeKind.UnaryNode(op: "not", node: node_left),
+        not_token.loc,
+      ) ?? return None
+    }
+
+    prev_op = op_token.value
+    op_token = p.current
+  }
+
+  if precedence == 0 {
+    node_left = p.parse_conditional(node_left) ?? return None
+  }
+  Some(node_left)
+}
+
+fn (var p: ParserState) parse_variable_declaration() -> Node? {
+  p.expect(TokenKind.Operator, ["let"])
+  let var_name = p.current
+  p.expect(TokenKind.Identifier)
+  p.expect(TokenKind.Operator, ["="])
+  let value = p.parse_expression(0) ?? return None
+  p.expect(TokenKind.Operator, [";"])
+  let body = p.parse_sequence_expression() ?? return None
+  p.make_node(
+    NodeKind.VariableDeclaratorNode(name: var_name.value, value: value, expr: body),
+    var_name.loc,
+  )
+}
+
+fn (var p: ParserState) parse_conditional_if() -> Node? {
+  let start_tok = p.current
+  p.next()
+  if p.err is Some(_) {
+    return None
+  }
+  let cond = p.parse_expression(0) ?? return None
+  p.expect(TokenKind.Bracket, ["{"])
+  let exp1 = p.parse_sequence_expression() ?? return None
+  p.expect(TokenKind.Bracket, ["}"])
+  p.expect(TokenKind.Operator, ["else"])
+
+  let exp2 = if p.current.is_tok(TokenKind.Operator, ["if"]) {
+    p.parse_conditional_if() ?? return None
+  } else {
+    p.expect(TokenKind.Bracket, ["{"])
+    let e = p.parse_sequence_expression() ?? return None
+    p.expect(TokenKind.Bracket, ["}"])
+    e
+  }
+
+  p.make_node(
+    NodeKind.ConditionalNode(ternary: false, cond: cond, exp1: exp1, exp2: exp2),
+    start_tok.loc,
+  )
+}
+
+fn (var p: ParserState) parse_conditional(initial: Node) -> Node? {
+  var node = initial
+  while p.current.is_tok(TokenKind.Operator, ["?"]) && p.err is None {
+    p.next()
+    var exp1 = node
+    var exp2 = node
+    if !p.current.is_tok(TokenKind.Operator, [":"]) {
+      exp1 = p.parse_expression(0) ?? return None
+      p.expect(TokenKind.Operator, [":"])
+      exp2 = p.parse_expression(0) ?? return None
+    } else {
+      p.next()
+      exp1 = node
+      exp2 = p.parse_expression(0) ?? return None
+    }
+    node = p.make_node(
+      NodeKind.ConditionalNode(ternary: true, cond: node, exp1: exp1, exp2: exp2),
+      p.current.loc,
+    ) ?? return None
+  }
+  Some(node)
+}
+
+fn (var p: ParserState) parse_primary() -> Node? {
+  let token = p.current
+
+  if token.is_tok(TokenKind.Operator) {
+    if let Some(op_info) = unary_op_info(token.value) {
+      p.next()
+      let inner = p.parse_expression(op_info.precedence) ?? return None
+      let un = p.make_node(NodeKind.UnaryNode(op: token.value, node: inner), token.loc) ?? return None
+      return p.parse_postfix_expression(un)
+    }
+  }
+
+  if token.is_tok(TokenKind.Bracket, ["("]) {
+    p.next()
+    let inner = p.parse_sequence_expression() ?? return None
+    p.expect(TokenKind.Bracket, [")"])
+    return p.parse_postfix_expression(inner)
+  }
+
+  if p.depth > 0 {
+    if token.is_tok(TokenKind.Operator, ["#"]) || token.is_tok(TokenKind.Operator, ["."]) {
+      var name = ""
+      if token.is_tok(TokenKind.Operator, ["#"]) {
+        p.next()
+        if p.current.is_tok(TokenKind.Identifier) {
+          name = p.current.value
+          p.next()
+        }
+      }
+      let ptr = p.make_node(NodeKind.PointerNode(name: name), token.loc) ?? return None
+      return p.parse_postfix_expression(ptr)
+    }
+  }
+
+  if token.is_tok(TokenKind.Operator, ["::"]) {
+    p.next()
+    let fn_tok = p.current
+    p.expect(TokenKind.Identifier)
+    if p.err is Some(_) {
+      return None
+    }
+    let call_n = p.parse_call(fn_tok, [], false) ?? return None
+    return p.parse_postfix_expression(call_n)
+  }
+
+  p.parse_secondary()
+}
+
+fn (var p: ParserState) parse_secondary() -> Node? {
+  let token = p.current
+  var node: Node? = None
+
+  match token.kind {
+    TokenKind.Identifier => {
+      p.next()
+      match token.value {
+        "true" => return p.make_node(NodeKind.BoolNode(value: true), token.loc)
+        "false" => return p.make_node(NodeKind.BoolNode(value: false), token.loc)
+        "nil" => return p.make_node(NodeKind.NilNode, token.loc)
+        _ => {
+          if p.current.is_tok(TokenKind.Bracket, ["("]) {
+            node = p.parse_call(token, [], true)
+          } else {
+            node = p.make_node(NodeKind.IdentifierNode(value: token.value), token.loc)
+          }
+        }
+      }
+    }
+    TokenKind.Number => {
+      p.next()
+      let raw = token.value.replace("_", "")
+      let lower = raw.to_lower()
+      if lower.starts_with("0x") {
+        let num = match Int.parse_base(raw, 0) {
+          Some(n) => n
+          None => {
+            p.error_at(token, "invalid hex literal: ${token.value}")
+            0
+          }
+        }
+        return p.make_node(NodeKind.IntegerNode(value: num), token.loc)
+      }
+      if lower.contains(".") || lower.contains("e") {
+        let f = match Float.parse(raw) {
+          Some(v) if !v.is_inf() && !v.is_nan() => v
+          _ => {
+            p.error_at(token, "invalid float literal: ${token.value}")
+            0.0
+          }
+        }
+        return p.make_node(NodeKind.FloatNode(value: f), token.loc)
+      }
+      if lower.starts_with("0b") {
+        let num = match Int.parse_base(raw, 0) {
+          Some(n) => n
+          None => {
+            p.error_at(token, "invalid binary literal: ${token.value}")
+            0
+          }
+        }
+        return p.make_node(NodeKind.IntegerNode(value: num), token.loc)
+      }
+      if lower.starts_with("0o") {
+        let num = match Int.parse_base(raw, 0) {
+          Some(n) => n
+          None => {
+            p.error_at(token, "invalid octal literal: ${token.value}")
+            0
+          }
+        }
+        return p.make_node(NodeKind.IntegerNode(value: num), token.loc)
+      }
+      let num = match Int.parse(raw) {
+        Some(n) => n
+        None => {
+          p.error_at(token, "invalid integer literal: ${token.value}")
+          0
+        }
+      }
+      return p.make_node(NodeKind.IntegerNode(value: num), token.loc)
+    }
+    TokenKind.String => {
+      p.next()
+      node = p.make_node(NodeKind.StringNode(value: token.value), token.loc)
+    }
+    TokenKind.Bytes => {
+      p.next()
+      node = p.make_node(NodeKind.BytesNode(value: token.raw_bytes), token.loc)
+    }
+    TokenKind.Operator | TokenKind.Bracket | TokenKind.Eof => {
+      if token.is_tok(TokenKind.Bracket, ["["]) {
+        node = p.parse_array_expression(token)
+      } else if token.is_tok(TokenKind.Bracket, ["{"]) {
+        node = p.parse_map_expression(token)
+      } else {
+        p.error("unexpected token ${token.display()}")
+        return None
+      }
+    }
+  }
+
+  let base = node ?? return None
+  p.parse_postfix_expression(base)
+}
+
+fn (var p: ParserState) parse_call_args_for_predicate(
+  name: Str,
+  spec: List[PredArgSpec],
+  initial_args: List[Node],
+) -> List[Node]? {
+  p.expect(TokenKind.Bracket, ["("])
+  var args = initial_args
+  let remaining = spec[initial_args.len()..]
+  for (i, arg_spec) in remaining.indexed() {
+    if arg_spec.optional {
+      if p.current.is_tok(TokenKind.Bracket, [")"]) {
+        break
+      }
+    } else if p.current.is_tok(TokenKind.Bracket, [")"]) {
+      p.error("expected at least ${remaining.len()} arguments")
+      return None
+    }
+    if i > 0 {
+      p.expect(TokenKind.Operator, [","])
+    }
+    let arg_node = match arg_spec.kind {
+      PredArgKind.Expr => p.parse_expression(0) ?? return None
+      PredArgKind.Predicate => p.parse_predicate() ?? return None
+    }
+    args.push(arg_node)
+  }
+  if p.current.is_tok(TokenKind.Operator, [","]) {
+    p.next()
+  }
+  p.expect(TokenKind.Bracket, [")"])
+  let _ = name
+  Some(args)
+}
+
+fn (var p: ParserState) parse_call(
+  token: Token,
+  initial_args: List[Node],
+  check_overrides: Bool,
+) -> Node? {
+  let is_overridden = check_overrides && (p.config.overridden.get(token.value) ?? false)
+  let is_disabled = p.config.disabled.get(token.value) ?? false
+
+  if let Some(spec) = predicate_spec(token.value) {
+    if !is_overridden && is_disabled {
+      p.error_at(token, "unknown name ${token.value}")
+      return None
+    }
+    if !is_overridden {
+      let args = p.parse_call_args_for_predicate(token.value, spec, initial_args) ?? return None
+      return p.make_node(
+        NodeKind.BuiltinNode(name: token.value, arguments: args, throws: false, map_body: None, threshold: None),
+        token.loc,
+      )
+    }
+  }
+
+  if is_builtin_name(token.value) && !is_overridden && !is_disabled {
+    let args = p.parse_arguments(initial_args) ?? return None
+    return p.make_node(
+      NodeKind.BuiltinNode(name: token.value, arguments: args, throws: false, map_body: None, threshold: None),
+      token.loc,
+    )
+  }
+
+  let callee = p.make_node(NodeKind.IdentifierNode(value: token.value), token.loc) ?? return None
+  let args = p.parse_arguments(initial_args) ?? return None
+  p.make_node(NodeKind.CallNode(callee: callee, arguments: args), token.loc)
+}
+
+fn (var p: ParserState) parse_pipe_call(token: Token, left: Node) -> Node? {
+  let is_overridden = p.config.overridden.get(token.value) ?? false
+  let is_disabled = p.config.disabled.get(token.value) ?? false
+
+  if let Some(spec) = predicate_spec(token.value) {
+    if !is_overridden && is_disabled {
+      p.error_at(token, "unknown name ${token.value}")
+      return None
+    }
+    if !is_overridden {
+      let all_args = p.parse_call_args_for_predicate(token.value, spec, [left]) ?? return None
+      return p.make_node(
+        NodeKind.PipeNode(left: left, name: token.value, arguments: all_args[1..], is_builtin: true),
+        token.loc,
+      )
+    }
+  }
+
+  let rest_args = p.parse_arguments([]) ?? return None
+  let is_b = is_builtin_name(token.value) && !is_overridden && !is_disabled
+  p.make_node(
+    NodeKind.PipeNode(left: left, name: token.value, arguments: rest_args, is_builtin: is_b),
+    token.loc,
+  )
+}
+
+fn (var p: ParserState) parse_arguments(initial_args: List[Node]) -> List[Node]? {
+  let offset = initial_args.len()
+  var args = initial_args
+  p.expect(TokenKind.Bracket, ["("])
+  while !p.current.is_tok(TokenKind.Bracket, [")"]) && p.err is None {
+    if args.len() > offset {
+      p.expect(TokenKind.Operator, [","])
+    }
+    if p.current.is_tok(TokenKind.Bracket, [")"]) {
+      break
+    }
+    let arg = p.parse_expression(0) ?? return None
+    args.push(arg)
+  }
+  p.expect(TokenKind.Bracket, [")"])
+  if p.err is Some(_) {
+    return None
+  }
+  Some(args)
+}
+
+fn (var p: ParserState) parse_predicate() -> Node? {
+  let start_tok = p.current
+  var with_brackets = false
+  if p.current.is_tok(TokenKind.Bracket, ["{"]) {
+    p.next()
+    with_brackets = true
+  }
+
+  p.depth += 1
+  let body = if with_brackets {
+    p.parse_sequence_expression()
+  } else {
+    let b = p.parse_expression(0)
+    if p.current.is_tok(TokenKind.Operator, [";"]) {
+      p.error("wrap predicate with brackets { and }")
+    }
+    b
+  }
+  p.depth -= 1
+
+  if with_brackets {
+    p.expect(TokenKind.Bracket, ["}"])
+  }
+  let inner = body ?? return None
+  p.make_node(NodeKind.ClosureNode(body: inner), start_tok.loc)
+}
+
+fn (var p: ParserState) parse_array_expression(start_tok: Token) -> Node? {
+  var nodes: List[Node] = []
+  p.expect(TokenKind.Bracket, ["["])
+  while !p.current.is_tok(TokenKind.Bracket, ["]"]) && p.err is None {
+    if !nodes.is_empty() {
+      p.expect(TokenKind.Operator, [","])
+      if p.current.is_tok(TokenKind.Bracket, ["]"]) {
+        break
+      }
+    }
+    let elem = p.parse_expression(0) ?? return None
+    nodes.push(elem)
+  }
+  p.expect(TokenKind.Bracket, ["]"])
+  p.make_node(NodeKind.ArrayNode(nodes: nodes), start_tok.loc)
+}
+
+fn (var p: ParserState) parse_map_expression(start_tok: Token) -> Node? {
+  p.expect(TokenKind.Bracket, ["{"])
+  var pairs: List[PairNode] = []
+  while !p.current.is_tok(TokenKind.Bracket, ["}"]) && p.err is None {
+    if !pairs.is_empty() {
+      p.expect(TokenKind.Operator, [","])
+      if p.current.is_tok(TokenKind.Bracket, ["}"]) {
+        break
+      }
+      if p.current.is_tok(TokenKind.Operator, [","]) {
+        p.error("unexpected token ${p.current.display()}")
+        return None
+      }
+    }
+
+    let key: Node = if p.current.is_tok(TokenKind.Number) || p.current.is_tok(TokenKind.String) || p.current.is_tok(TokenKind.Identifier) {
+      let kt = p.current
+      p.next()
+      p.make_node(NodeKind.StringNode(value: kt.value), kt.loc) ?? return None
+    } else if p.current.is_tok(TokenKind.Bracket, ["("]) {
+      p.parse_expression(0) ?? return None
+    } else {
+      p.error("a map key must be a quoted string, a number, a identifier, or an expression enclosed in parentheses (unexpected token ${p.current.display()})")
+      return None
+    }
+
+    p.expect(TokenKind.Operator, [":"])
+    let val = p.parse_expression(0) ?? return None
+    pairs.push(PairNode{loc: start_tok.loc, key: key, value: val})
+  }
+  p.expect(TokenKind.Bracket, ["}"])
+  p.make_node(NodeKind.MapNode(pairs: pairs), start_tok.loc)
+}
+
+fn (var p: ParserState) parse_postfix_expression(initial: Node) -> Node? {
+  var node = initial
+  var postfix_token = p.current
+
+  while (postfix_token.is_tok(TokenKind.Operator) || postfix_token.is_tok(TokenKind.Bracket)) && p.err is None {
+    var optional = postfix_token.value == "?."
+    var is_dot = postfix_token.value == "." || postfix_token.value == "?."
+    if is_dot {
+      p.next()
+      if optional && p.current.is_tok(TokenKind.Bracket, ["["]) {
+        postfix_token = p.current
+        is_dot = false
+      }
+    }
+
+    if is_dot {
+      let prop_token = p.current
+      p.next()
+      if prop_token.kind != TokenKind.Identifier && (prop_token.kind != TokenKind.Operator || !is_valid_identifier(prop_token.value)) {
+        p.error("expected name")
+        return None
+      }
+      let prop = p.make_node(NodeKind.StringNode(value: prop_token.value), prop_token.loc) ?? return None
+
+      var is_chain = false
+      var base_node = node
+      if let NodeKind.ChainNode(node: inner) = node.kind {
+        is_chain = true
+        base_node = inner
+      }
+
+      if p.current.is_tok(TokenKind.Bracket, ["("]) {
+        let member = p.make_node(
+          NodeKind.MemberNode(node: base_node, property: prop, optional: optional, method: true),
+          prop_token.loc,
+        ) ?? return None
+        let args = p.parse_arguments([]) ?? return None
+        node = p.make_node(NodeKind.CallNode(callee: member, arguments: args), prop_token.loc) ?? return None
+      } else {
+        node = p.make_node(
+          NodeKind.MemberNode(node: base_node, property: prop, optional: optional, method: false),
+          prop_token.loc,
+        ) ?? return None
+      }
+
+      if is_chain || optional {
+        node = p.make_node(NodeKind.ChainNode(node: node), prop_token.loc) ?? return None
+      }
+    } else if postfix_token.value == "[" {
+      p.next()
+      if p.current.is_tok(TokenKind.Operator, [":"]) {
+        p.next()
+        var to_node: Node? = None
+        if !p.current.is_tok(TokenKind.Bracket, ["]"]) {
+          to_node = Some(p.parse_expression(0) ?? return None)
+        }
+        node = p.make_node(
+          NodeKind.SliceNode(node: node, from: None, to: to_node, optional: optional),
+          postfix_token.loc,
+        ) ?? return None
+        if optional {
+          node = p.make_node(NodeKind.ChainNode(node: node), postfix_token.loc) ?? return None
+        }
+        p.expect(TokenKind.Bracket, ["]"])
+      } else {
+        let from_node = p.parse_expression(0) ?? return None
+        if p.current.is_tok(TokenKind.Operator, [":"]) {
+          p.next()
+          var to_node: Node? = None
+          if !p.current.is_tok(TokenKind.Bracket, ["]"]) {
+            to_node = Some(p.parse_expression(0) ?? return None)
+          }
+          node = p.make_node(
+            NodeKind.SliceNode(node: node, from: Some(from_node), to: to_node, optional: optional),
+            postfix_token.loc,
+          ) ?? return None
+          if optional {
+            node = p.make_node(NodeKind.ChainNode(node: node), postfix_token.loc) ?? return None
+          }
+          p.expect(TokenKind.Bracket, ["]"])
+        } else {
+          node = p.make_node(
+            NodeKind.MemberNode(node: node, property: from_node, optional: optional, method: false),
+            postfix_token.loc,
+          ) ?? return None
+          if optional {
+            node = p.make_node(NodeKind.ChainNode(node: node), postfix_token.loc) ?? return None
+          }
+          p.expect(TokenKind.Bracket, ["]"])
+        }
+      }
+    } else {
+      break
+    }
+    postfix_token = p.current
+  }
+
+  Some(node)
+}
+
+fn (var p: ParserState) parse_comparison(initial_left: Node, initial_tok: Token, prec: Int) -> Node? {
+  var left = initial_left
+  var tok = initial_tok
+  var root: Node? = None
+  while true {
+    let comparator = p.parse_expression(prec + 1) ?? return None
+    let cmp_node = p.make_node(
+      NodeKind.BinaryNode(op: tok.value, left: left, right: comparator),
+      tok.loc,
+    ) ?? return None
+    root = match root {
+      None => Some(cmp_node)
+      Some(r) => p.make_node(NodeKind.BinaryNode(op: "&&", left: r, right: cmp_node), tok.loc)
+    }
+    if root is None {
+      return None
+    }
+    left = comparator
+    tok = p.current
+    if !(tok.is_tok(TokenKind.Operator) && is_comparison_op(tok.value) && p.err is None) {
+      break
+    }
+    p.next()
+  }
+  root
+}

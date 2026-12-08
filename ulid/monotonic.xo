@@ -1,0 +1,126 @@
+// Monotonic ULID generators with 80-bit entropy increment and overflow detection.
+// Ported from github.com/oklog/ulid/v2.
+
+/// Default maximum random increment per same-millisecond ULID (`2^32 - 1`).
+pub const DEFAULT_MONOTONIC_INC: Int = 4294967295
+
+/// Monotonic ULID generator parameterized by a `Rand` entropy source.
+///
+/// Within the same millisecond `ms`, each generated ULID increments the previous
+/// 80-bit entropy by a uniform random step in `1..=inc`. When `inc == 0`,
+/// `DEFAULT_MONOTONIC_INC` (`2^32 - 1`) is used. If incrementing would overflow
+/// 80 bits, `UlidErr.MonotonicOverflow` is returned.
+///
+/// Value-oriented with `var self` mutation; wrap in `LockedMonotonic` for
+/// concurrent multi-task sharing.
+pub struct Monotonic[fx: Effects] {
+  rand: Rand[fx]
+  inc: Int
+  ms: Int
+  ent_hi: Int
+  ent_lo: Int
+  initialized: Bool
+}
+
+/// Constructs a new monotonic ULID generator over `r` with maximum step `inc`.
+/// Passing `inc == 0` uses `DEFAULT_MONOTONIC_INC` (`4294967295`).
+/// Faults if `inc < 0`.
+pub fn monotonic[fx: Effects](r: Rand[fx], inc: Int = 0) -> Monotonic[fx] {
+  if inc < 0 {
+    fault("ulid.monotonic: negative increment ${inc}")
+  }
+  let step = if inc == 0 { DEFAULT_MONOTONIC_INC } else { inc }
+  Monotonic{
+    rand: r,
+    inc: step,
+    ms: 0,
+    ent_hi: 0,
+    ent_lo: 0,
+    initialized: false,
+  }
+}
+
+/// Reads 10 bytes of monotonically increasing entropy for timestamp `ms`.
+pub fn (var m: Monotonic[fx]) monotonic_read(ms: Int) -> Bytes ! UlidErr uses fx {
+  if m.initialized && m.ms == ms {
+    if m.ent_hi == 0xFFFF && m.ent_lo == -1 {
+      return Err(UlidErr.MonotonicOverflow)
+    }
+    let step = if m.inc <= 1 { 1 } else { 1 + m.rand.int(0, m.inc) }
+    let (new_lo, carry) = m.ent_lo.add_carry(step, 0)
+    let new_hi = m.ent_hi + carry
+    if new_hi > 0xFFFF {
+      return Err(UlidErr.MonotonicOverflow)
+    }
+    m.ent_hi = new_hi
+    m.ent_lo = new_lo
+    var out = BytesBuilder.with_capacity(ENTROPY_SIZE)
+    out.write_be(new_hi, 2)
+    out.write_be(new_lo, 8)
+    return Ok(out.freeze())
+  }
+
+  let ent = m.rand.bytes(ENTROPY_SIZE)
+  if ent.len() != ENTROPY_SIZE {
+    return Err(UlidErr.DataSize)
+  }
+  m.ms = ms
+  m.ent_hi = (Int(ent[0]) << 8) | Int(ent[1])
+  var lo = 0
+  for i in 2..10 {
+    lo = lo.wrapping_shl(8) | Int(ent[i])
+  }
+  m.ent_lo = lo
+  m.initialized = true
+  Ok(ent)
+}
+
+/// Generates the next monotonic ULID for Unix millisecond timestamp `ms`.
+pub fn (var m: Monotonic[fx]) next(ms: Int) -> Ulid ! UlidErr uses fx {
+  if ms < 0 || ms > MAX_TIME_MS {
+    return Err(UlidErr.BigTime)
+  }
+  let ent = m.monotonic_read(ms)?
+  from_entropy(ms, ent)
+}
+
+/// Generates the next monotonic ULID using the current time from `c`.
+pub fn (var m: Monotonic[fx]) make[cfx: Effects](c: Clock[cfx]) -> Ulid ! UlidErr uses (fx, cfx) {
+  m.next(c.now().unix_millis())
+}
+
+/// Thread-safe monotonic ULID generator guarded by a `Mutex`.
+pub struct LockedMonotonic[fx: Effects] {
+  inner: Mutex[Monotonic[fx]]
+}
+
+/// Constructs a thread-safe monotonic ULID generator over `r` with maximum step `inc`.
+/// Faults if `inc < 0`.
+pub fn locked_monotonic[fx: Effects](r: Rand[fx], inc: Int = 0) -> LockedMonotonic[fx] {
+  if inc < 0 {
+    fault("ulid.locked_monotonic: negative increment ${inc}")
+  }
+  LockedMonotonic{inner: Mutex[Monotonic[fx]].new(monotonic(r, inc))}
+}
+
+/// Reads 10 bytes of monotonically increasing entropy for timestamp `ms`.
+pub fn (m: LockedMonotonic[fx]) monotonic_read(ms: Int) -> Bytes ! UlidErr uses fx {
+  let res = m.inner.with(fn(var st) -> Result[Bytes, UlidErr] uses fx {
+    st.monotonic_read(ms)
+  })
+  res
+}
+
+/// Generates the next monotonic ULID for Unix millisecond timestamp `ms`.
+pub fn (m: LockedMonotonic[fx]) next(ms: Int) -> Ulid ! UlidErr uses fx {
+  if ms < 0 || ms > MAX_TIME_MS {
+    return Err(UlidErr.BigTime)
+  }
+  let ent = m.monotonic_read(ms)?
+  from_entropy(ms, ent)
+}
+
+/// Generates the next monotonic ULID using the current time from `c`.
+pub fn (m: LockedMonotonic[fx]) make[cfx: Effects](c: Clock[cfx]) -> Ulid ! UlidErr uses (fx, cfx) {
+  m.next(c.now().unix_millis())
+}

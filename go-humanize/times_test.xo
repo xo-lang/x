@@ -1,0 +1,141 @@
+// Tests for times.xo ported from times_test.go.
+
+test "rel_time past" {
+  os.clock.set(Time.from_unix(1700000000))
+  let now = os.clock.now()
+  let cases: List[(Str, Str)] = [
+    (time(now, os.clock), "now"),
+    (time(now - 1s, os.clock), "1 second ago"),
+    (time(now - 12s, os.clock), "12 seconds ago"),
+    (time(now - 30s, os.clock), "30 seconds ago"),
+    (time(now - 45s, os.clock), "45 seconds ago"),
+    (time(now - 63s, os.clock), "1 minute ago"),
+    (time(now - 15m, os.clock), "15 minutes ago"),
+    (time(now - 63m, os.clock), "1 hour ago"),
+    (time(now - 2h, os.clock), "2 hours ago"),
+    (time(now - 21h, os.clock), "21 hours ago"),
+    (time(now - 26h, os.clock), "1 day ago"),
+    (time(now - 49h, os.clock), "2 days ago"),
+    (time(now - 3 * DAY, os.clock), "3 days ago"),
+    (time(now - 7 * DAY, os.clock), "1 week ago"),
+    (time(now - 12 * DAY, os.clock), "1 week ago"),
+    (time(now - 15 * DAY, os.clock), "2 weeks ago"),
+    (time(now - 39 * DAY, os.clock), "1 month ago"),
+    (time(now - 99 * DAY, os.clock), "3 months ago"),
+    (time(now - 365 * DAY, os.clock), "1 year ago"),
+    (time(now - 400 * DAY, os.clock), "1 year ago"),
+    (time(now - 548 * DAY, os.clock), "2 years ago"),
+    (time(now - 725 * DAY, os.clock), "2 years ago"),
+    (time(now - 800 * DAY, os.clock), "2 years ago"),
+    (time(now - 3 * YEAR, os.clock), "3 years ago"),
+    (time(now - LONG_TIME, os.clock), "a long while ago"),
+  ]
+  for (got, want) in cases {
+    expect(got) == want
+  }
+}
+
+test "rel_time empty label" {
+  let now = os.clock.now()
+  expect(rel_time(now - 3 * WEEK, now, "", "")) == "3 weeks"
+  expect(rel_time(now, now + 3 * WEEK, "", "")) == "3 weeks"
+  expect(rel_time(now - 3 * WEEK, now, "ago", "from now")) == "3 weeks ago"
+}
+
+test "rel_time off-by-one boundaries" {
+  let epoch = Time.UNIX_EPOCH
+  let one_week = Time.from_unix(7 * 24 * 60 * 60)
+  let two_weeks = Time.from_unix(14 * 24 * 60 * 60)
+  expect(rel_time(epoch, one_week - Duration.from_nanos(1), "ago", "")) == "6 days ago"
+  expect(rel_time(epoch, one_week, "ago", "")) == "1 week ago"
+  expect(rel_time(epoch, one_week + Duration.from_nanos(1), "ago", "")) == "1 week ago"
+  expect(rel_time(epoch, two_weeks - Duration.from_nanos(1), "ago", "")) == "1 week ago"
+  expect(rel_time(epoch, two_weeks, "ago", "")) == "2 weeks ago"
+  expect(rel_time(epoch, two_weeks + Duration.from_nanos(1), "ago", "")) == "2 weeks ago"
+}
+
+test "rel_time future" {
+  os.clock.set(Time.from_unix(1700000000))
+  let base = os.clock.now()
+  let now = base + 250ms
+  let cases: List[(Str, Str)] = [
+    (time(now, os.clock), "now"),
+    (time(now + 1s, os.clock), "1 second from now"),
+    (time(now + 12s, os.clock), "12 seconds from now"),
+    (time(now + 30s, os.clock), "30 seconds from now"),
+    (time(now + 45s, os.clock), "45 seconds from now"),
+    (time(now + 15m, os.clock), "15 minutes from now"),
+    (time(now + 2h, os.clock), "2 hours from now"),
+    (time(now + 21h, os.clock), "21 hours from now"),
+    (time(now + 26h, os.clock), "1 day from now"),
+    (time(now + 49h, os.clock), "2 days from now"),
+    (time(now + 3 * DAY, os.clock), "3 days from now"),
+    (time(now + 7 * DAY, os.clock), "1 week from now"),
+    (time(now + 12 * DAY, os.clock), "1 week from now"),
+    (time(now + 15 * DAY, os.clock), "2 weeks from now"),
+    (time(now + 30 * DAY, os.clock), "1 month from now"),
+    (time(now + 365 * DAY, os.clock), "1 year from now"),
+    (time(now + 2 * YEAR, os.clock), "2 years from now"),
+    (time(now + LONG_TIME, os.clock), "a long while from now"),
+  ]
+  for (got, want) in cases {
+    expect(got) == want
+  }
+}
+
+test "rel_time extreme range" {
+  let start = Time.from_unix_nanos(Int.min)
+  let end = Time.from_unix_nanos(Int.max)
+  expect(rel_time(start, end, "ago", "from now")) == "a long while ago"
+  expect(rel_time(end, start, "ago", "from now")) == "a long while from now"
+}
+
+test "custom_rel_time" {
+  os.clock.set(Time.from_unix(1700000000))
+  let base = os.clock.now()
+  let now = base + 250ms
+  let magnitudes: List[RelTimeMagnitude] = [
+    RelTimeMagnitude{d: 1s, format: "now", div_by: 1s},
+    RelTimeMagnitude{d: 2s, format: "1 second %s", div_by: Duration.from_nanos(1)},
+    RelTimeMagnitude{d: 1m, format: "%d seconds %s", div_by: 1s},
+    RelTimeMagnitude{d: DAY - 1s, format: "%d minutes %s", div_by: 1m},
+    RelTimeMagnitude{d: DAY, format: "%d hours %s", div_by: 1h},
+    RelTimeMagnitude{d: 2 * DAY, format: "1 day %s", div_by: Duration.from_nanos(1)},
+    RelTimeMagnitude{d: WEEK, format: "%d days %s", div_by: DAY},
+    RelTimeMagnitude{d: 2 * WEEK, format: "1 week %s", div_by: Duration.from_nanos(1)},
+    RelTimeMagnitude{d: 6 * MONTH, format: "%d weeks %s", div_by: WEEK},
+    RelTimeMagnitude{d: YEAR, format: "%d months %s", div_by: MONTH},
+  ]
+  let cases: List[(Time, Str)] = [
+    (now, "now"),
+    (now + 1s, "1 second from now"),
+    (now + 12s, "12 seconds from now"),
+    (now + 30s, "30 seconds from now"),
+    (now + 45s, "45 seconds from now"),
+    (now + 15m, "15 minutes from now"),
+    (now + 2h, "120 minutes from now"),
+    (now + 21h, "1260 minutes from now"),
+    (now + 26h, "1 day from now"),
+    (now + 49h, "2 days from now"),
+    (now + 3 * DAY, "3 days from now"),
+    (now + 7 * DAY, "1 week from now"),
+    (now + 12 * DAY, "1 week from now"),
+    (now + 15 * DAY, "2 weeks from now"),
+    (now + 30 * DAY, "4 weeks from now"),
+    (now + 6 * MONTH - 1s, "25 weeks from now"),
+    (now + 365 * DAY, "12 months from now"),
+    (now + 2 * YEAR, "24 months from now"),
+    (now + LONG_TIME, "444 months from now"),
+  ]
+  for (t, want) in cases {
+    expect(custom_rel_time(t, base, "ago", "from now", magnitudes)) == want
+  }
+}
+
+test "custom_rel_time zero div_by and utf8 template" {
+  let t0 = Time.UNIX_EPOCH
+  let mags = [
+    RelTimeMagnitude{d: 0s, format: "héllo %s %d %%", div_by: 0s},
+  ]
+  expect(custom_rel_time(t0, t0, "ago", "from now", mags)) == "héllo ago 0 %"
+}

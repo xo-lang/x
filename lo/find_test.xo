@@ -1,0 +1,126 @@
+// Unit tests ported from samber/lo find_test.go.
+
+use std/random
+
+test "index_of, last_index_of, has_prefix, has_suffix" {
+  expect(index_of([0, 1, 2, 1, 2, 3], 2)) == 2
+  expect(index_of([0, 1, 2, 1, 2, 3], 6)) == -1
+  expect(last_index_of([0, 1, 2, 1, 2, 3], 2)) == 4
+  expect(last_index_of([0, 1, 2, 1, 2, 3], 6)) == -1
+
+  expect(has_prefix([1, 2, 3, 4], [1, 2])) == true
+  expect(has_prefix([1, 2, 3, 4], [2, 3])) == false
+  expect(has_suffix([1, 2, 3, 4], [3, 4])) == true
+  expect(has_suffix([1, 2, 3, 4], [2, 3])) == false
+}
+
+test "find, find_err, find_index_of, find_last_index_of, find_or_else, find_key, find_key_by" {
+  expect(find(["a", "b", "c"], fn(s) { s == "b" })) == Some("b")
+  expect(find(["a", "b", "c"], fn(s) { s == "z" })) == None
+
+  expect(find_err([1, 2, 3], fn(x) -> Bool ! Str {
+    if x == 2 { Err("boom") } else { Ok(false) }
+  })) == Err("boom")
+
+  expect(find_index_of(["a", "b", "c", "b"], fn(s) { s == "b" })) == Some(("b", 1))
+  expect(find_last_index_of(["a", "b", "c", "b"], fn(s) { s == "b" })) == Some(("b", 3))
+  expect(find_or_else(["a", "b"], "fallback", fn(s) { s == "z" })) == "fallback"
+
+  let m = {"apple": 1, "banana": 2, "cherry": 3}
+  expect(find_key(m, 2)) == Some("banana")
+  expect(find_key(m, 99)) == None
+  expect(find_key_by(m, fn(k, _v) { k == "cherry" })) == Some("cherry")
+}
+
+test "find_uniques and find_duplicates variants" {
+  expect(find_uniques([1, 2, 2, 1, 3, 4, 3, 5])) == [4, 5]
+  expect(find_uniques_by(["a", "bb", "cc", "ddd"], fn(s) { s.len() })) == ["a", "ddd"]
+
+  expect(find_duplicates([1, 2, 2, 1, 3, 4, 3, 2])) == [1, 2, 3]
+  expect(find_duplicates_by(["a", "bb", "cc", "d", "ee"], fn(s) { s.len() })) == ["a", "bb"]
+  expect(find_duplicates_by_err(["a", "b"], fn(s) -> Int ! Str {
+    if s == "b" { Err("d") } else { Ok(1) }
+  })) == Err("d")
+}
+
+test "min, max, min_by, max_by, earliest, latest" {
+  expect(min([3, 1, 4, 1, 5])) == Some(1)
+  let empty_ints: List[Int] = []
+  expect(min(empty_ints)) == None
+  expect(min_or(empty_ints, 99)) == 99
+  expect(min_index([3, 1, 4, 1])) == Some((1, 1))
+  expect(min_by(["ccc", "a", "bb"], fn(a, b) { a.len() < b.len() })) == Some("a")
+  expect(min_index_by(["ccc", "a", "bb"], fn(a, b) { a.len() < b.len() })) == Some(("a", 1))
+  expect(min_by_err([1, 2], fn(a, _b) -> Bool ! Str {
+    if a == 2 { Err("m") } else { Ok(false) }
+  })) == Err("m")
+
+  expect(max([3, 1, 4, 1, 5])) == Some(5)
+  expect(max(empty_ints)) == None
+  expect(max_or(empty_ints, -1)) == -1
+  expect(max_index([3, 5, 4, 5])) == Some((5, 1))
+  expect(max_by(["a", "ccc", "bb"], fn(a, b) { a.len() > b.len() })) == Some("ccc")
+  expect(max_index_by(["a", "ccc", "bb"], fn(a, b) { a.len() > b.len() })) == Some(("ccc", 1))
+  expect(max_by_err([1, 2], fn(a, _b) -> Bool ! Str {
+    if a == 2 { Err("m") } else { Ok(false) }
+  })) == Err("m")
+
+  let t1 = Time.from_unix(1000)
+  let t2 = Time.from_unix(500)
+  let t3 = Time.from_unix(2000)
+  expect(earliest([t1, t2, t3])) == Some(t2)
+  expect(latest([t1, t2, t3])) == Some(t3)
+  expect(earliest([])) == None
+  expect(latest([])) == None
+
+  let events = [("b", t1), ("a", t2), ("c", t3)]
+  expect(earliest_by(events, fn(ev) { ev.1 })) == Some(("a", t2))
+  expect(latest_by(events, fn(ev) { ev.1 })) == Some(("c", t3))
+  expect(earliest_by_err(events, fn(ev) -> Time ! Str {
+    if ev.0 == "a" { Err("t") } else { Ok(ev.1) }
+  })) == Err("t")
+  expect(latest_by_err(events, fn(ev) -> Time ! Str {
+    if ev.0 == "a" { Err("t") } else { Ok(ev.1) }
+  })) == Err("t")
+}
+
+test "first, last, nth, sample, samples" {
+  expect(first([10, 20, 30])) == Some(10)
+  let empty_ints: List[Int] = []
+  expect(first(empty_ints)) == None
+  expect(first_or(empty_ints, 99)) == 99
+
+  expect(last([10, 20, 30])) == Some(30)
+  expect(last(empty_ints)) == None
+  expect(last_or(empty_ints, 99)) == 99
+
+  expect(nth([10, 20, 30], 0)) == Ok(10)
+  expect(nth([10, 20, 30], -1)) == Ok(30)
+  expect(nth([10, 20, 30], 3)) == Err(LoErr.OutOfBounds(index: 3, length: 3))
+  expect(nth([10, 20, 30], -4)) == Err(LoErr.OutOfBounds(index: -4, length: 3))
+  expect(nth_opt([10, 20], 5)) == None
+  expect(nth_or([10, 20], 5, 77)) == 77
+
+  let rng = random.seeded(Bytes.zeroed(32))
+  let pool = [10, 20, 30, 40, 50]
+  let one = sample(pool, rng)
+  expect(one.is_some()) == true
+  expect(contains(pool, one ?? -1)) == true
+  expect(sample(empty_ints, rng)) == None
+
+  let picked = samples(pool, 3, rng)
+  expect(picked.len()) == 3
+  expect(is_uniq(picked)) == true
+  expect(every(pool, picked)) == true
+
+  // Also test the sparse displaced path (count <= size / 16)
+  let big_pool = range(200)
+  let small_sample = samples(big_pool, 5, rng)
+  expect(small_sample.len()) == 5
+  expect(is_uniq(small_sample)) == true
+  expect(every(big_pool, small_sample)) == true
+
+  // Sampling more than size caps at size
+  expect(samples(pool, 100, rng).len()) == 5
+  expect(samples(pool, 0, rng)) == []
+}

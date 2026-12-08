@@ -1,0 +1,24 @@
+// Big-integer order-of-magnitude helpers for go-humanize.
+use std/big
+
+/// Computes the scaled value and order of magnitude up to `max_mag` steps of base `b`.
+fn oomm(n: big.BigInt, b: big.BigInt, max_mag: Int) -> (Float, Int) {
+  var cur = n
+  var rem = big.from_int(0)
+  var mag = 0
+  while cur.cmp(b) >= 0 {
+    (cur, rem) = cur.div_mod(b)
+    mag += 1
+    if mag == max_mag && max_mag >= 0 {
+      break
+    }
+  }
+  let whole = Float(cur.to_int() ?? 0)
+  let frac = Float(rem.to_int() ?? 0) / Float(b.to_int() ?? 1)
+  (whole + frac, mag)
+}
+
+/// Computes the scaled value and total order of magnitude in base `b`.
+fn oom(n: big.BigInt, b: big.BigInt) -> (Float, Int) {
+  oomm(n, b, -1)
+}

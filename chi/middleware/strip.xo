@@ -1,0 +1,139 @@
+// Path-stripping, redirect, and rewriting middlewares matching strip.go, path_rewrite.go, page_route.go.
+
+use std/http
+use github.com/xo-lang/x/chi/routectx
+
+/// Strips trailing `'/'` from request routing paths with length > 1 before routing continues.
+pub fn strip_slashes(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    let rctx_opt = routectx.route_context(req)
+    var path = req.url.path
+    if let Some(rctx) = rctx_opt {
+      let rp = rctx.route_path()
+      if !rp.is_empty() {
+        path = rp
+      }
+    }
+
+    var req2 = req
+    if path.len() > 1 && path.ends_with("/") {
+      let new_path = path[0..path.len() - 1]
+      match rctx_opt {
+        Some(rctx) => rctx.set_route_path(new_path)
+        None => {
+          req2 = req with {path: new_path, url: req.url with {path: new_path}}
+          if req2.value(routectx.raw_path_key()).is_some() {
+            req2 = routectx.with_raw_path(req2, new_path)
+          }
+        }
+      }
+    }
+    next(req2)
+  }
+}
+
+/// Redirects trailing-slash request paths (length > 1) with HTTP 301 to the slashless URL.
+pub fn redirect_slashes(next: routectx.Handler) -> routectx.Handler {
+  fn(req: http.Request) -> http.Response uses sync {
+    var path = req.url.path
+    if let Some(rctx) = routectx.route_context(req) {
+      let rp = rctx.route_path()
+      if !rp.is_empty() {
+        path = rp
+      }
+    }
+
+    if path.len() > 1 && path.ends_with("/") {
+      let norm = path.replace("\\", "/")
+      var cleaned = "/" + trim_slashes(norm)
+      let raw_q = req.raw_query()
+      if !raw_q.is_empty() {
+        cleaned = "${cleaned}?${raw_q}"
+      }
+      return http.redirect(req, cleaned, 301)
+    }
+
+    next(req)
+  }
+}
+
+/// Removes `prefix` from the request URL path (and `RouteContext.route_path` if set),
+/// returning 404 if the path does not begin with `prefix`.
+pub fn strip_prefix(prefix: Str) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if prefix.is_empty() {
+        return next(req)
+      }
+      if !req.url.path.starts_with(prefix) {
+        return http.not_found()
+      }
+      let p = req.url.path[prefix.len()..]
+      var rp = req.escaped_path()
+      if let Some(raw_p) = req.value(routectx.raw_path_key()) {
+        if raw_p.starts_with(prefix) {
+          rp = raw_p[prefix.len()..]
+        }
+      } else if rp.starts_with(prefix) {
+        rp = rp[prefix.len()..]
+      }
+      if p.len() >= 0 {
+        var req2 = req with {path: p, url: req.url with {path: p}}
+        if req.value(routectx.raw_path_key()).is_some() {
+          req2 = routectx.with_raw_path(req2, rp)
+        }
+        return next(req2)
+      }
+      http.not_found()
+    }
+  }
+}
+
+/// Rewrites the first occurrence of `old_seg` with `new_seg` in the request path.
+pub fn path_rewrite(old_seg: Str, new_seg: Str) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      let new_path = replace_first(req.url.path, old_seg, new_seg)
+      var req2 = req with {path: new_path, url: req.url with {path: new_path}}
+      if let Some(raw_p) = req.value(routectx.raw_path_key()) {
+        req2 = routectx.with_raw_path(req2, replace_first(raw_p, old_seg, new_seg))
+      }
+      next(req2)
+    }
+  }
+}
+
+/// Serves `handler` immediately at the middleware layer for static `GET` requests matching `path`.
+pub fn page_route(path: Str, handler: routectx.Handler) -> routectx.Middleware {
+  fn(next: routectx.Handler) -> routectx.Handler uses sync {
+    fn(req: http.Request) -> http.Response uses sync {
+      if req.method == "GET" && req.url.path.to_lower() == path.to_lower() {
+        return handler(req)
+      }
+      next(req)
+    }
+  }
+}
+
+fn trim_slashes(s: Str) -> Str {
+  var start = 0
+  let bs = s.bytes()
+  while start < bs.len() && Int(bs[start]) == 47 {
+    start += 1
+  }
+  var end = bs.len()
+  while end > start && Int(bs[end - 1]) == 47 {
+    end -= 1
+  }
+  s[start..end]
+}
+
+fn replace_first(s: Str, old_seg: Str, new_seg: Str) -> Str {
+  if old_seg.is_empty() {
+    return s
+  }
+  match s.find(old_seg) {
+    Some(idx) => s[0..idx] + new_seg + s[idx + old_seg.len()..]
+    None => s
+  }
+}

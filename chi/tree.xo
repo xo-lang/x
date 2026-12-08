@@ -1,0 +1,991 @@
+// Radix trie router matching go-chi/chi/v5's tree.go.
+
+use std/regexp
+use github.com/xo-lang/x/chi/routectx
+
+/// Node type classification in the chi radix trie, ordered by match precedence.
+pub enum NodeTyp {
+  NtStatic
+  NtRegexp
+  NtParam
+  NtCatchAll
+} derive Debug, Eq
+
+fn (t: NodeTyp) idx() -> Int {
+  match t {
+    NodeTyp.NtStatic => 0
+    NodeTyp.NtRegexp => 1
+    NodeTyp.NtParam => 2
+    NodeTyp.NtCatchAll => 3
+  }
+}
+
+/// Stored handler endpoint on a trie leaf node.
+pub struct Endpoint {
+  pub handler: routectx.Handler
+  pub chain_info: routectx.ChainHandler?
+  pub pattern: Str
+  pub param_keys: List[Str]
+  pub tag_id: Int
+}
+
+struct NodeData {
+  subroutes: routectx.Routes?
+  rex_idx: Int
+  endpoints: Map[Int, Endpoint]
+  prefix: Str
+  children: List[List[Int]]
+  tail: Int
+  typ: NodeTyp
+  label: Int
+}
+
+struct TreeState {
+  nodes: List[NodeData]
+  regexes: List[regexp.Regex]
+  next_tag: Int
+}
+
+/// Thread-safe radix trie routing structure shared by a `Mux` and its inline groups.
+pub struct Tree {
+  pub methods: routectx.MethodRegistry
+  state: Mutex[TreeState]
+}
+
+fn empty_children() -> List[List[Int]] {
+  [[], [], [], []]
+}
+
+fn make_node(typ: NodeTyp, label: Int, tail: Int, prefix: Str) -> NodeData {
+  NodeData{
+    subroutes: None,
+    rex_idx: -1,
+    endpoints: {},
+    prefix: prefix,
+    children: empty_children(),
+    tail: tail,
+    typ: typ,
+    label: label,
+  }
+}
+
+/// Creates a new empty radix `Tree` with its own method registry.
+pub fn new_tree() -> Tree {
+  let root = make_node(NodeTyp.NtStatic, 0, 0, "")
+  Tree{
+    methods: routectx.new_method_registry(),
+    state: Mutex.new(TreeState{
+      nodes: [root],
+      regexes: [],
+      next_tag: 1,
+    }),
+  }
+}
+
+/// Reports whether `self` and `other` share the exact same underlying trie storage.
+pub fn (t: Tree) is_same(other: Tree) -> Bool {
+  t.state.with(fn(var _s: TreeState) -> Bool {
+    other.state.try_with(fn(var _o: TreeState) -> Bool { false }).is_none()
+  })
+}
+
+fn alloc_node(var ts: TreeState, typ: NodeTyp, label: Int, tail: Int, prefix: Str) -> Int {
+  let id = ts.nodes.len()
+  ts.nodes.push(make_node(typ, label, tail, prefix))
+  id
+}
+
+fn next_tag(var ts: TreeState) -> Int {
+  let tag = ts.next_tag
+  ts.next_tag += 1
+  tag
+}
+
+/// Result of matching a route in the trie.
+pub struct MatchResult {
+  pub matched: Bool
+  pub pattern: Str
+  pub handler: routectx.Handler?
+  pub subroutes: routectx.Routes?
+}
+
+/// Inserts a route endpoint into `t` for `method` and `pattern`, returning the leaf node id.
+pub fn (t: Tree) insert_route(method: Int, pattern: Str, handler: routectx.Handler, chain_info: routectx.ChainHandler? = None) -> Int {
+  t.state.with(fn(var ts: TreeState) -> Int {
+    let tag = next_tag(ts)
+    insert_route_state(ts, t.methods, method, pattern, handler, chain_info, tag)
+  })
+}
+
+/// Attaches `subroutes` to the leaf node `node_id`.
+pub fn (t: Tree) set_subroutes(node_id: Int, subroutes: routectx.Routes) {
+  t.state.with(fn(var ts: TreeState) {
+    if node_id >= 0 && node_id < ts.nodes.len() {
+      ts.nodes[node_id].subroutes = Some(subroutes)
+    }
+  })
+}
+
+/// Checks whether a routing pattern already exists in `t`.
+pub fn (t: Tree) find_pattern(pattern: Str) -> Bool {
+  t.state.with_read(fn(ts: TreeState) -> Bool {
+    find_pattern_rec(ts, 0, pattern)
+  })
+}
+
+/// Searches `t` for `method` and `path`, updating `rctx` with matched params/pattern/405 state.
+pub fn (t: Tree) find_route(rctx: routectx.RouteContext, method: Int, path: Str) -> MatchResult {
+  let outcome = t.state.with_read(fn(ts: TreeState) -> FindOutcome {
+    var acc = SearchAcc{
+      param_keys: [],
+      param_values: [],
+      methods_allowed: [],
+      method_not_allowed: false,
+    }
+    let found_id = find_route_rec(ts, 0, acc, method, path)
+    match found_id {
+      None => FindOutcome{
+        node_id: -1,
+        matched: false,
+        pattern: "",
+        handler: None,
+        subroutes: None,
+        acc: acc,
+      }
+      Some(nid) => {
+        let nd = ts.nodes[nid]
+        match nd.endpoints.get(method) {
+          Some(ep) => FindOutcome{
+            node_id: nid,
+            matched: true,
+            pattern: ep.pattern,
+            handler: Some(ep.handler),
+            subroutes: nd.subroutes,
+            acc: acc,
+          }
+          None => FindOutcome{
+            node_id: nid,
+            matched: false,
+            pattern: "",
+            handler: None,
+            subroutes: nd.subroutes,
+            acc: acc,
+          }
+        }
+      }
+    }
+  })
+
+  rctx.with_state(fn(var s: routectx.RouteContextState) {
+    s.route_pattern = ""
+    s.route_params.reset()
+    if outcome.matched {
+      for k in outcome.acc.param_keys {
+        s.route_params.keys.push(k)
+        s.url_params.keys.push(k)
+      }
+      for v in outcome.acc.param_values {
+        s.route_params.values.push(v)
+        s.url_params.values.push(v)
+      }
+      if outcome.pattern != "" {
+        s.route_pattern = outcome.pattern
+        s.route_patterns.push(outcome.pattern)
+      }
+    } else {
+      if outcome.acc.method_not_allowed {
+        s.method_not_allowed = true
+      }
+      for m in outcome.acc.methods_allowed {
+        if !s.methods_allowed.contains(m) {
+          s.methods_allowed.push(m)
+          let mname = t.methods.name_of(m)
+          if mname != "" && !s.method_names_allowed.contains(mname) {
+            s.method_names_allowed.push(mname)
+          }
+        }
+      }
+    }
+  })
+
+  MatchResult{
+    matched: outcome.matched,
+    pattern: outcome.pattern,
+    handler: outcome.handler,
+    subroutes: outcome.subroutes,
+  }
+}
+
+/// Traverses the trie returning flattened `Route` entries for `Routes.routes()`.
+pub fn (t: Tree) routes() -> List[routectx.Route] {
+  let all_bits = t.methods.all_method_bits()
+  t.state.with_read(fn(ts: TreeState) -> List[routectx.Route] {
+    var rts: List[routectx.Route] = []
+    collect_routes_rec(ts, t.methods, all_bits, 0, rts)
+    rts
+  })
+}
+
+fn collect_routes_rec(
+  ts: TreeState,
+  methods: routectx.MethodRegistry,
+  all_bits: List[Int],
+  node_id: Int,
+  var rts: List[routectx.Route],
+) {
+  let nd = ts.nodes[node_id]
+  if !nd.endpoints.is_empty() || nd.subroutes.is_some() {
+    var stub_tag = 0
+    if let Some(stub_ep) = nd.endpoints.get(routectx.M_STUB) {
+      stub_tag = stub_ep.tag_id
+    }
+
+    var pat_order: List[Str] = []
+    var pats: Map[Str, Map[Int, Endpoint]] = {}
+
+    let all_mask = methods.all_mask()
+    var bits_to_check: List[Int] = [all_mask]
+    for b in all_bits {
+      bits_to_check.push(b)
+    }
+    bits_to_check.push(routectx.M_STUB)
+
+    for mt in bits_to_check {
+      if let Some(ep) = nd.endpoints.get(mt) {
+        if ep.pattern == "" {
+          continue
+        }
+        if !pats.contains(ep.pattern) {
+          pat_order.push(ep.pattern)
+          pats[ep.pattern] = {}
+        }
+        var m = pats.get_or_fault(ep.pattern, "pattern map entry initialized")
+        m[mt] = ep
+        pats[ep.pattern] = m
+      }
+    }
+
+    for p in pat_order {
+      let mh = pats.get_or_fault(p, "pattern map entry in pat_order")
+      var hs: Map[Str, routectx.Handler] = {}
+      var chains: Map[Str, routectx.ChainHandler] = {}
+
+      if let Some(all_ep) = mh.get(all_mask) {
+        if nd.subroutes.is_some() || stub_tag == 0 || all_ep.tag_id != stub_tag {
+          hs["*"] = all_ep.handler
+          if let Some(ci) = all_ep.chain_info {
+            chains["*"] = ci
+          }
+        }
+      }
+
+      for mt in all_bits {
+        if let Some(ep) = mh.get(mt) {
+          if stub_tag != 0 && ep.tag_id == stub_tag {
+            continue
+          }
+          let mname = methods.name_of(mt)
+          if mname != "" {
+            hs[mname] = ep.handler
+            if let Some(ci) = ep.chain_info {
+              chains[mname] = ci
+            }
+          }
+        }
+      }
+
+      if hs.is_empty() && nd.subroutes.is_none() {
+        continue
+      }
+
+      rts.push(routectx.Route{
+        sub_routes: nd.subroutes,
+        handlers: hs,
+        chains: chains,
+        pattern: p,
+      })
+    }
+  }
+
+  for bucket in nd.children {
+    for cid in bucket {
+      collect_routes_rec(ts, methods, all_bits, cid, rts)
+    }
+  }
+}
+
+fn insert_route_state(
+  var ts: TreeState,
+  methods: routectx.MethodRegistry,
+  method: Int,
+  pattern: Str,
+  handler: routectx.Handler,
+  chain_info: routectx.ChainHandler?,
+  tag_id: Int,
+) -> Int {
+  var cur = 0
+  var parent = 0
+  var search = pattern
+
+  while true {
+    if search.is_empty() {
+      set_endpoint(ts, methods, cur, method, handler, chain_info, pattern, tag_id)
+      return cur
+    }
+
+    let sb = search.bytes()
+    let label = Int(sb[0])
+    var seg_tail = 0
+    var seg_end_idx = 0
+    var seg_typ = NodeTyp.NtStatic
+    var seg_rexpat = ""
+    if label == 123 || label == 42 {
+      let (st, _, sr, tl, _, ei) = pat_next_segment(search)
+      seg_typ = st
+      seg_rexpat = sr
+      seg_tail = tl
+      seg_end_idx = ei
+    }
+
+    var prefix = ""
+    if seg_typ == NodeTyp.NtRegexp {
+      prefix = seg_rexpat
+    }
+
+    parent = cur
+    match get_edge(ts, cur, seg_typ, label, seg_tail, prefix) {
+      None => {
+        let child_id = alloc_node(ts, NodeTyp.NtStatic, label, seg_tail, search)
+        let hn = add_child(ts, parent, child_id, search)
+        set_endpoint(ts, methods, hn, method, handler, chain_info, pattern, tag_id)
+        return hn
+      }
+      Some(edge_id) => {
+        cur = edge_id
+        if ts.nodes[cur].typ.idx() > 0 {
+          search = search[seg_end_idx..]
+          continue
+        }
+
+        let n_prefix = ts.nodes[cur].prefix
+        let common = longest_prefix(search, n_prefix)
+        if common == n_prefix.len() {
+          search = search[common..]
+          continue
+        }
+
+        let split_id = alloc_node(ts, NodeTyp.NtStatic, 0, 0, search[0..common])
+        replace_child(ts, parent, Int(search.bytes()[0]), seg_tail, split_id)
+
+        let rest_n = n_prefix[common..]
+        ts.nodes[cur].label = Int(n_prefix.bytes()[common])
+        ts.nodes[cur].prefix = rest_n
+        let _ = add_child(ts, split_id, cur, rest_n)
+
+        search = search[common..]
+        if search.is_empty() {
+          set_endpoint(ts, methods, split_id, method, handler, chain_info, pattern, tag_id)
+          return split_id
+        }
+
+        let sub_id = alloc_node(ts, NodeTyp.NtStatic, Int(search.bytes()[0]), 0, search)
+        let hn = add_child(ts, split_id, sub_id, search)
+        set_endpoint(ts, methods, hn, method, handler, chain_info, pattern, tag_id)
+        return hn
+      }
+    }
+  }
+  0
+}
+
+fn add_child(var ts: TreeState, parent_id: Int, child_id: Int, prefix: Str) -> Int {
+  var search = prefix
+  var hn = child_id
+
+  let (seg_typ, _, seg_rexpat, seg_tail, seg_start_raw, seg_end_idx) = pat_next_segment(search)
+  var seg_start_idx = seg_start_raw
+
+  if seg_typ != NodeTyp.NtStatic {
+    if seg_typ == NodeTyp.NtRegexp {
+      let rex = match regexp.compile(seg_rexpat) {
+        Ok(r) => r
+        Err(_) => fault("chi: invalid regexp pattern '${seg_rexpat}' in route param")
+      }
+      ts.nodes[child_id].prefix = seg_rexpat
+      let ridx = ts.regexes.len()
+      ts.regexes.push(rex)
+      ts.nodes[child_id].rex_idx = ridx
+    }
+
+    if seg_start_idx == 0 {
+      ts.nodes[child_id].typ = seg_typ
+      if seg_typ == NodeTyp.NtCatchAll {
+        seg_start_idx = -1
+      } else {
+        seg_start_idx = seg_end_idx
+      }
+      if seg_start_idx < 0 {
+        seg_start_idx = search.len()
+      }
+      ts.nodes[child_id].tail = seg_tail
+
+      if seg_start_idx != search.len() {
+        search = search[seg_start_idx..]
+        let nn_id = alloc_node(ts, NodeTyp.NtStatic, Int(search.bytes()[0]), 0, search)
+        hn = add_child(ts, child_id, nn_id, search)
+      }
+    } else if seg_start_idx > 0 {
+      ts.nodes[child_id].typ = NodeTyp.NtStatic
+      ts.nodes[child_id].prefix = search[0..seg_start_idx]
+      ts.nodes[child_id].rex_idx = -1
+
+      search = search[seg_start_idx..]
+      let nn_id = alloc_node(ts, seg_typ, Int(search.bytes()[0]), seg_tail, "")
+      hn = add_child(ts, child_id, nn_id, search)
+    }
+  }
+
+  let ctyp_idx = ts.nodes[child_id].typ.idx()
+  ts.nodes[parent_id].children[ctyp_idx].push(child_id)
+  sort_nodes_bucket(ts, ts.nodes[parent_id].children[ctyp_idx])
+  hn
+}
+
+fn replace_child(var ts: TreeState, parent_id: Int, label: Int, tail: Int, new_child_id: Int) {
+  let ctyp_idx = ts.nodes[new_child_id].typ.idx()
+  var bucket = ts.nodes[parent_id].children[ctyp_idx]
+  var i = 0
+  while i < bucket.len() {
+    let cid = bucket[i]
+    if ts.nodes[cid].label == label && ts.nodes[cid].tail == tail {
+      bucket[i] = new_child_id
+      ts.nodes[new_child_id].label = label
+      ts.nodes[new_child_id].tail = tail
+      ts.nodes[parent_id].children[ctyp_idx] = bucket
+      return ()
+    }
+    i += 1
+  }
+  fault("chi: replacing missing child")
+}
+
+fn get_edge(ts: TreeState, node_id: Int, ntyp: NodeTyp, label: Int, tail: Int, prefix: Str) -> Int? {
+  let nds = ts.nodes[node_id].children[ntyp.idx()]
+  for cid in nds {
+    let c = ts.nodes[cid]
+    if c.label == label && c.tail == tail {
+      if ntyp == NodeTyp.NtRegexp && c.prefix != prefix {
+        continue
+      }
+      return Some(cid)
+    }
+  }
+  None
+}
+
+fn set_endpoint(
+  var ts: TreeState,
+  methods: routectx.MethodRegistry,
+  node_id: Int,
+  method: Int,
+  handler: routectx.Handler,
+  chain_info: routectx.ChainHandler?,
+  pattern: Str,
+  tag_id: Int,
+) {
+  let param_keys = pat_param_keys(pattern)
+  let ep = Endpoint{
+    handler: handler,
+    chain_info: chain_info,
+    pattern: pattern,
+    param_keys: param_keys,
+    tag_id: tag_id,
+  }
+
+  if (method & routectx.M_STUB) == routectx.M_STUB {
+    let default_stub = Endpoint{
+      handler: handler,
+      chain_info: None,
+      pattern: "",
+      param_keys: [],
+      tag_id: 0,
+    }
+    ts.nodes[node_id].endpoints.update(routectx.M_STUB, default_stub, fn(var stub_ep: Endpoint) {
+      stub_ep.handler = handler
+      stub_ep.tag_id = tag_id
+    })
+  }
+
+  let all_mask = methods.all_mask()
+  if (method & all_mask) == all_mask {
+    ts.nodes[node_id].endpoints[all_mask] = ep
+    for m in methods.all_method_bits() {
+      ts.nodes[node_id].endpoints[m] = ep
+    }
+  } else {
+    ts.nodes[node_id].endpoints[method] = ep
+  }
+}
+
+struct SearchAcc {
+  param_keys: List[Str]
+  param_values: List[Str]
+  methods_allowed: List[Int]
+  method_not_allowed: Bool
+}
+
+struct FindOutcome {
+  node_id: Int
+  matched: Bool
+  pattern: Str
+  handler: routectx.Handler?
+  subroutes: routectx.Routes?
+  acc: SearchAcc
+}
+
+fn find_route_rec(
+  ts: TreeState,
+  node_id: Int,
+  var acc: SearchAcc,
+  method: Int,
+  path: Str,
+) -> Int? {
+  let nd = ts.nodes[node_id]
+
+  var t = 0
+  while t < nd.children.len() {
+    let nds = nd.children[t]
+    if nds.is_empty() {
+      t += 1
+      continue
+    }
+
+    var xn = -1
+    var xsearch = path
+    var label = 0
+    if !path.is_empty() {
+      label = Int(path.bytes()[0])
+    }
+
+    if t == 0 {
+      // NtStatic
+      match find_edge(ts, nds, NodeTyp.NtStatic, label) {
+        None => {
+          t += 1
+          continue
+        }
+        Some(eid) => {
+          let prefix = ts.nodes[eid].prefix
+          if !xsearch.starts_with(prefix) {
+            t += 1
+            continue
+          }
+          xn = eid
+          xsearch = xsearch[prefix.len()..]
+        }
+      }
+    } else if t == 1 || t == 2 {
+      // NtRegexp or NtParam
+      if xsearch.is_empty() {
+        t += 1
+        continue
+      }
+
+      for cand_id in nds {
+        xn = cand_id
+        let cand = ts.nodes[cand_id]
+        let tail = cand.tail
+        var p = find_byte(xsearch, tail)
+
+        if p < 0 {
+          if tail == 47 {
+            p = xsearch.len()
+          } else {
+            continue
+          }
+        } else if t == 1 && p == 0 {
+          continue
+        }
+
+        let seg = xsearch[0..p]
+        if find_byte(seg, 47) != -1 {
+          continue
+        }
+
+        if t == 1 && cand.rex_idx >= 0 && !ts.regexes[cand.rex_idx].is_match(seg) {
+          continue
+        }
+
+        let prev_len = acc.param_values.len()
+        acc.param_values.push(seg)
+        xsearch = xsearch[p..]
+
+        if xsearch.is_empty() && !cand.endpoints.is_empty() {
+          match cand.endpoints.get(method) {
+            Some(ep) => {
+              for pk in ep.param_keys {
+                acc.param_keys.push(pk)
+              }
+              return Some(cand_id)
+            }
+            None => record_methods_allowed(cand.endpoints, acc)
+          }
+        }
+
+        if let Some(fin) = find_route_rec(ts, cand_id, acc, method, xsearch) {
+          return Some(fin)
+        }
+
+        acc.param_values = truncate_strs(acc.param_values, prev_len)
+        xsearch = path
+      }
+
+      acc.param_values.push("")
+    } else {
+      // NtCatchAll
+      acc.param_values.push(path)
+      xn = nds[0]
+      xsearch = ""
+    }
+
+    if xn < 0 {
+      t += 1
+      continue
+    }
+
+    let xnode = ts.nodes[xn]
+    if xsearch.is_empty() && !xnode.endpoints.is_empty() {
+      match xnode.endpoints.get(method) {
+        Some(ep) => {
+          for pk in ep.param_keys {
+            acc.param_keys.push(pk)
+          }
+          return Some(xn)
+        }
+        None => record_methods_allowed(xnode.endpoints, acc)
+      }
+    }
+
+    if let Some(fin) = find_route_rec(ts, xn, acc, method, xsearch) {
+      return Some(fin)
+    }
+
+    if xnode.typ.idx() > 0 && !acc.param_values.is_empty() {
+      acc.param_values.pop()
+    }
+
+    t += 1
+  }
+
+  None
+}
+
+fn record_methods_allowed(endpoints: Map[Int, Endpoint], var acc: SearchAcc) {
+  let keys = endpoints.keys()
+  for mt in keys {
+    if mt == routectx.M_STUB {
+      continue
+    }
+    // Check whether mt is a single method bit (power of two; all_mask has multiple bits).
+    if (mt & (mt - 1)) != 0 {
+      continue
+    }
+    if !acc.methods_allowed.contains(mt) {
+      acc.methods_allowed.push(mt)
+    }
+  }
+  acc.method_not_allowed = true
+}
+
+fn truncate_strs(xs: List[Str], n: Int) -> List[Str] {
+  var out: List[Str] = []
+  var i = 0
+  while i < n && i < xs.len() {
+    out.push(xs[i])
+    i += 1
+  }
+  out
+}
+
+fn find_byte(s: Str, target: Int) -> Int {
+  let bs = s.bytes()
+  var i = 0
+  while i < bs.len() {
+    if Int(bs[i]) == target {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn find_edge(ts: TreeState, nds: List[Int], ntyp: NodeTyp, label: Int) -> Int? {
+  let num = nds.len()
+  if num == 0 {
+    return None
+  }
+  if ntyp == NodeTyp.NtCatchAll {
+    return Some(nds[0])
+  }
+  var idx = 0
+  var i = 0
+  var j = num - 1
+  while i <= j {
+    idx = i + (j - i) / 2
+    let nlabel = ts.nodes[nds[idx]].label
+    if label > nlabel {
+      i = idx + 1
+    } else if label < nlabel {
+      j = idx - 1
+    } else {
+      i = num
+    }
+  }
+  if ts.nodes[nds[idx]].label != label {
+    return None
+  }
+  Some(nds[idx])
+}
+
+fn find_pattern_rec(ts: TreeState, node_id: Int, pattern: Str) -> Bool {
+  if pattern.is_empty() {
+    return false
+  }
+  let p0 = Int(pattern.bytes()[0])
+  let nd = ts.nodes[node_id]
+  for nds in nd.children {
+    if nds.is_empty() {
+      continue
+    }
+    let first_typ = ts.nodes[nds[0]].typ
+    match find_edge(ts, nds, first_typ, p0) {
+      None => continue
+      Some(cid) => {
+        let cn = ts.nodes[cid]
+        let idx = match cn.typ {
+          NodeTyp.NtStatic => {
+            let cp = longest_prefix(pattern, cn.prefix)
+            if cp < cn.prefix.len() {
+              continue
+            }
+            cp
+          }
+          NodeTyp.NtParam | NodeTyp.NtRegexp => {
+            let close = find_byte(pattern, 125) // '}'
+            if close < 0 {
+              continue
+            }
+            close + 1
+          }
+          NodeTyp.NtCatchAll => longest_prefix(pattern, "*")
+        }
+        let xpattern = pattern[idx..]
+        if xpattern.is_empty() {
+          return true
+        }
+        return find_pattern_rec(ts, cid, xpattern)
+      }
+    }
+  }
+  false
+}
+
+fn sort_nodes_bucket(ts: TreeState, var bucket: List[Int]) {
+  var k = 1
+  while k < bucket.len() {
+    let key_id = bucket[k]
+    let key_lbl = ts.nodes[key_id].label
+    var j = k - 1
+    while j >= 0 && ts.nodes[bucket[j]].label > key_lbl {
+      bucket[j + 1] = bucket[j]
+      j -= 1
+    }
+    bucket[j + 1] = key_id
+    k += 1
+  }
+  // tailSort: push the trailing '/' delimiter param/regexp node to the end.
+  var i = bucket.len() - 1
+  while i >= 0 {
+    let n = ts.nodes[bucket[i]]
+    if n.typ.idx() > 0 && n.tail == 47 {
+      let last = bucket.len() - 1
+      let tmp = bucket[i]
+      bucket[i] = bucket[last]
+      bucket[last] = tmp
+      return ()
+    }
+    i -= 1
+  }
+}
+
+/// Parses the next segment from a route `pattern`:
+/// `(node_type, param_key, regex_pattern, tail_byte, start_idx, end_idx)`.
+pub fn pat_next_segment(pattern: Str) -> (NodeTyp, Str, Str, Int, Int, Int) {
+  let ps = pattern.find("{")
+  let ws = pattern.find("*")
+
+  if ps == None && ws == None {
+    return (NodeTyp.NtStatic, "", "", 0, 0, pattern.len())
+  }
+
+  if let Some(p_idx) = ps {
+    if let Some(w_idx) = ws {
+      if w_idx < p_idx {
+        fault("chi: wildcard '*' must be the last pattern in a route, otherwise use a '{param}'")
+      }
+    }
+    let bs = pattern.bytes()
+    var cc = 0
+    var pe = p_idx
+    var i = p_idx
+    while i < bs.len() {
+      let c = Int(bs[i])
+      if c == 123 { // '{'
+        cc += 1
+      } else if c == 125 { // '}'
+        cc -= 1
+        if cc == 0 {
+          pe = i
+          break
+        }
+      }
+      i += 1
+    }
+    if pe == p_idx {
+      fault("chi: route param closing delimiter '}' is missing")
+    }
+
+    let inner = pattern[p_idx + 1..pe]
+    pe += 1
+
+    var tail = 47 // '/'
+    if pe < bs.len() {
+      tail = Int(bs[pe])
+    }
+
+    var nt = NodeTyp.NtParam
+    var key = inner
+    var rexpat = ""
+    if let Some(colon) = inner.find(":") {
+      key = inner[0..colon]
+      rexpat = inner[colon + 1..]
+      nt = NodeTyp.NtRegexp
+    }
+
+    if rexpat.len() > 0 {
+      let rb = rexpat.bytes()
+      if Int(rb[0]) != 94 { // '^'
+        rexpat = "^" + rexpat
+      }
+      let rb2 = rexpat.bytes()
+      if Int(rb2[rb2.len() - 1]) != 36 { // '$'
+        rexpat = rexpat + "$"
+      }
+    }
+
+    return (nt, key, rexpat, tail, p_idx, pe)
+  }
+
+  let w_idx = ws.or_fault("wildcard index present")
+  if w_idx < pattern.len() - 1 {
+    fault("chi: wildcard '*' must be the last value in a route. trim trailing text or use a '{param}' instead")
+  }
+  (NodeTyp.NtCatchAll, "*", "", 0, w_idx, pattern.len())
+}
+
+/// Extracts all URL parameter names from `pattern`, faulting on duplicates.
+pub fn pat_param_keys(pattern: Str) -> List[Str] {
+  var pat = pattern
+  var param_keys: List[Str] = []
+  while true {
+    let (ptyp, param_key, _, _, _, e) = pat_next_segment(pat)
+    if ptyp == NodeTyp.NtStatic {
+      return param_keys
+    }
+    for k in param_keys {
+      if k == param_key {
+        fault("chi: routing pattern '${pattern}' contains duplicate param key, '${param_key}'")
+      }
+    }
+    param_keys.push(param_key)
+    pat = pat[e..]
+  }
+  param_keys
+}
+
+/// Returns the byte length of the longest shared prefix of `k1` and `k2`.
+pub fn longest_prefix(k1: Str, k2: Str) -> Int {
+  let b1 = k1.bytes()
+  let b2 = k2.bytes()
+  let n = b1.len().min(b2.len())
+  var i = 0
+  while i < n {
+    if b1[i] != b2[i] {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+/// Callback type passed to `walk`: returns `Ok(())` to continue or `Err(ChiErr)` to stop.
+pub type WalkFunc = fn(Str, Str, routectx.Handler, List[routectx.Middleware]) -> () ! routectx.ChiErr uses sync
+
+/// Walks every leaf route and mounted subrouter reachable from `r`.
+pub fn walk(r: routectx.Routes, walk_fn: WalkFunc) -> () ! routectx.ChiErr {
+  walk_rec(r, walk_fn, "", [])
+}
+
+fn walk_rec(
+  r: routectx.Routes,
+  walk_fn: WalkFunc,
+  parent_route: Str,
+  parent_mw: List[routectx.Middleware],
+) -> () ! routectx.ChiErr {
+  for route in r.routes() {
+    var mws: List[routectx.Middleware] = []
+    for mw in parent_mw {
+      mws.push(mw)
+    }
+    for mw in r.middlewares() {
+      mws.push(mw)
+    }
+
+    if let Some(sub) = route.sub_routes {
+      if let Some(ch) = route.chains.get("*") {
+        for mw in ch.middlewares {
+          mws.push(mw)
+        }
+      }
+      walk_rec(sub, walk_fn, parent_route + route.pattern, mws)?
+      continue
+    }
+
+    let method_keys = route.handlers.keys()
+    for method in method_keys {
+      if method == "*" {
+        continue
+      }
+      var full_route = parent_route + route.pattern
+      full_route = full_route.replace("/*/", "/")
+
+      match route.chains.get(method) {
+        Some(ch) => {
+          var combined: List[routectx.Middleware] = []
+          for mw in mws {
+            combined.push(mw)
+          }
+          for mw in ch.middlewares {
+            combined.push(mw)
+          }
+          walk_fn(method, full_route, ch.endpoint, combined)?
+        }
+        None => {
+          let h = route.handlers.get_or_fault(method, "handler present for method key")
+          walk_fn(method, full_route, h, mws)?
+        }
+      }
+    }
+  }
+  Ok(())
+}

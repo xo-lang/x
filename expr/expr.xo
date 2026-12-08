@@ -1,0 +1,208 @@
+// Public top-level entrypoints (`Option`, `compile`, `run`, `eval`) for the expr engine,
+// faithfully ported from expr.go.
+
+use std/time
+
+/// Declarative options configuring parsing, type checking, optimization, and runtime.
+pub enum ExprOption {
+  Env(val: Value)
+  EnvTypeOpt(env: EnvType)
+  AllowUndefined
+  AsBool
+  AsInt
+  AsFloat
+  AsStr
+  AsArray
+  AsMap
+  WarnOnAny
+  Optimize(enabled: Bool)
+  ShortCircuit(enabled: Bool)
+  DisableIfOperator
+  DisableBuiltin(name: Str)
+  DisableAllBuiltins
+  EnableBuiltin(name: Str)
+  MaxNodes(n: Int)
+  Function(name: Str, func: ExprFn, sig: FuncSig)
+  ConstExpr(name: Str)
+  Timezone(name: Str)
+}
+
+/// Convenience helper creating a function option defaulting to untyped variadic `any`.
+pub fn opt_function(
+  name: Str,
+  func: ExprFn,
+  sig: FuncSig = FuncSig{params: [ExprType.Array(elem: ExprType.Any)], ret: ExprType.Any, variadic: true},
+) -> ExprOption {
+  ExprOption.Function(name: name, func: func, sig: sig)
+}
+
+/// Parses, type-checks, optimizes, and compiles `input` into a bytecode `Program`.
+pub fn compile(input: Str, ops: List[ExprOption] = []) -> Program ! ExprError {
+  var env_t: EnvType = ExprType.Any
+  var has_env = false
+  var strict = false
+  var allow_undefined = false
+  var expect_t: ExpectType? = None
+  var expect_any = true
+  var warn_on_any_set = false
+  var optimize = true
+  var short_circuit = true
+  var disable_if_op = false
+  var max_nodes = DEFAULT_MAX_NODES
+  var disabled: Map[Str, Bool] = {}
+  var func_sigs: Map[Str, FuncSig] = {}
+  var custom_funcs: Map[Str, ExprFn] = {}
+  var const_exprs: Map[Str, Bool] = {}
+  var tz_opt: Str? = None
+
+  for op in ops {
+    match op {
+      ExprOption.Env(val: v) => {
+        has_env = true
+        env_t = match env_from_value(v) {
+          ExprType.Map(key: k, val: mv, fields: fs, ..) => {
+            ExprType.Map(key: k, val: mv, fields: fs, strict: true)
+          }
+          other => other
+        }
+        if !allow_undefined {
+          strict = true
+        }
+      }
+      ExprOption.EnvTypeOpt(env: et) => {
+        has_env = true
+        env_t = et
+        if !allow_undefined {
+          strict = true
+        }
+      }
+      ExprOption.AllowUndefined => {
+        allow_undefined = true
+        strict = false
+      }
+      ExprOption.AsBool => expect_t = Some(ExpectType.Bool)
+      ExprOption.AsInt => expect_t = Some(ExpectType.Int)
+      ExprOption.AsFloat => expect_t = Some(ExpectType.Float)
+      ExprOption.AsStr => expect_t = Some(ExpectType.Str)
+      ExprOption.AsArray => expect_t = Some(ExpectType.Array)
+      ExprOption.AsMap => expect_t = Some(ExpectType.Map)
+      ExprOption.WarnOnAny => {
+        warn_on_any_set = true
+        expect_any = false
+      }
+      ExprOption.Optimize(enabled: b) => optimize = b
+      ExprOption.ShortCircuit(enabled: b) => short_circuit = b
+      ExprOption.DisableIfOperator => disable_if_op = true
+      ExprOption.DisableBuiltin(name: n) => disabled[n] = true
+      ExprOption.DisableAllBuiltins => {
+        for bn in all_builtin_names() {
+          disabled[bn] = true
+        }
+      }
+      ExprOption.EnableBuiltin(name: n) => {
+        let _ = disabled.remove(n)
+      }
+      ExprOption.MaxNodes(n: mn) => max_nodes = mn
+      ExprOption.Function(name: name, func: f, sig: s) => {
+        func_sigs[name] = s
+        custom_funcs[name] = f
+      }
+      ExprOption.ConstExpr(name: name) => {
+        if !custom_funcs.contains(name) {
+          return Err(ExprError.InvalidOption(message: "unknown const expr function ${name}"))
+        }
+        const_exprs[name] = true
+      }
+      ExprOption.Timezone(name: zn) => {
+        if zn != "UTC" && zn != "" {
+          let _ = time.zone(zn).map_err(fn(_) { ExprError.InvalidOption(message: "unknown time zone ${zn}") })?
+        }
+        tz_opt = Some(zn)
+      }
+    }
+  }
+
+  let _ = has_env
+  if warn_on_any_set && expect_t is None {
+    return Err(ExprError.InvalidOption(
+      message: "WarnOnAny() works only with combination with AsInt(), AsBool(), etc. options",
+    ))
+  }
+
+  var overridden: Map[Str, Bool] = {}
+  for (fn_name, _) in func_sigs {
+    overridden[fn_name] = true
+  }
+  if let ExprType.Struct(fields: fs, methods: ms, ..) = env_t.deref() {
+    for (fk, _) in fs {
+      overridden[fk] = true
+    }
+    for (mk, _) in ms {
+      overridden[mk] = true
+    }
+  } else if let ExprType.Map(fields: fs, ..) = env_t.deref() {
+    for (fk, _) in fs {
+      overridden[fk] = true
+    }
+  }
+
+  let parse_cfg = ParseConfig{
+    overridden: overridden,
+    disabled: disabled,
+    disable_if_operator: disable_if_op,
+    max_nodes: max_nodes,
+  }
+  let tree = parse_with_config(input, parse_cfg)?
+
+  let check_cfg = CheckConfig{
+    env: env_t,
+    strict: strict,
+    expect: expect_t,
+    expect_any: expect_any,
+    functions: func_sigs,
+    disabled: disabled,
+    disable_if_operator: disable_if_op,
+    optimize: optimize,
+    short_circuit: short_circuit,
+    max_nodes: max_nodes,
+    const_exprs: const_exprs,
+    timezone: tz_opt,
+  }
+  let (checked_tree, _) = check(tree, check_cfg)?
+
+  let comp_cfg = CompileConfig{
+    expect: expect_t,
+    expect_any: expect_any,
+    optimize: optimize,
+    short_circuit: short_circuit,
+    custom_funcs: custom_funcs,
+    const_exprs: const_exprs,
+    timezone: tz_opt,
+  }
+  compile_tree(checked_tree, comp_cfg)
+}
+
+/// Parses, compiles, and evaluates `input` directly against a root `Value`.
+pub fn eval(input: Str, env: Value = Value.Nil) -> Value ! ExprError {
+  let tree = parse(input)?
+  let prog = compile_tree(tree, CompileConfig{})?
+  run(prog, env)
+}
+
+/// Parses, compiles, and evaluates `input` against a `RunEnv`.
+pub fn eval_env(input: Str, env: RunEnv) -> Value ! ExprError {
+  var overridden: Map[Str, Bool] = {}
+  for (fn_name, _) in env.funcs {
+    overridden[fn_name] = true
+  }
+  let tree = parse_with_config(input, ParseConfig{overridden: overridden})?
+  let prog = compile_tree(tree, CompileConfig{custom_funcs: env.funcs})?
+  run_with_env(prog, env)
+}
+
+/// Parses, compiles, and evaluates `input` with a `Clock` capability (`uses fx`).
+pub fn eval_clock[fx: Effects](input: Str, clk: Clock[fx], env: Value = Value.Nil) -> Value ! ExprError uses fx {
+  let tree = parse(input)?
+  let prog = compile_tree(tree, CompileConfig{})?
+  run_clock(prog, clk, env)
+}

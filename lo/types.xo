@@ -1,0 +1,328 @@
+// Core types, tuple structures (Tuple2..Tuple9), key-value entries, errors,
+// and coalesce helpers for package lo (faithful Xo 0.58 port of samber/lo).
+
+/// Error returned by `lo` validation, indexing, retry, and helper operations.
+pub enum LoErr {
+  /// Index is out of bounds for the collection length (e.g., `nth`).
+  OutOfBounds(index: Int, length: Int)
+  /// Caller supplied an invalid argument (e.g., chunk size <= 0).
+  InvalidArg(msg: Str)
+  /// Condition validation failed (`validate`).
+  Validation(msg: Str)
+  /// Retry loop reached `max_attempts` without succeeding.
+  MaxAttempts(attempts: Int, last_msg: Str)
+  /// No matching element found.
+  NoMatch
+} derive Eq, Hash
+
+/// Human-readable error message.
+pub fn (e: LoErr) display() -> Str {
+  match e {
+    LoErr.OutOfBounds(idx, length) => "index ${idx} out of bounds for length ${length}"
+    LoErr.InvalidArg(msg) => msg
+    LoErr.Validation(msg) => msg
+    LoErr.MaxAttempts(n, msg) => "failed after ${n} attempts: ${msg}"
+    LoErr.NoMatch => "no matching element found"
+  }
+}
+
+/// Key/value pair used by map entry conversion helpers (`entries`, `from_entries`).
+pub struct Entry[K, V] {
+  pub key: K
+  pub value: V
+} derive Eq
+
+/// 2-element generic tuple struct.
+pub struct Tuple2[A, B] {
+  pub a: A
+  pub b: B
+} derive Eq
+
+/// Unpacks fields into a native 2-tuple.
+pub fn (t: Tuple2[A, B]) unpack() -> (A, B) {
+  (t.a, t.b)
+}
+
+/// 3-element generic tuple struct.
+pub struct Tuple3[A, B, C] {
+  pub a: A
+  pub b: B
+  pub c: C
+} derive Eq
+
+/// Unpacks fields into a native 3-tuple.
+pub fn (t: Tuple3[A, B, C]) unpack() -> (A, B, C) {
+  (t.a, t.b, t.c)
+}
+
+/// 4-element generic tuple struct.
+pub struct Tuple4[A, B, C, D] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+} derive Eq
+
+/// Unpacks fields into a native 4-tuple.
+pub fn (t: Tuple4[A, B, C, D]) unpack() -> (A, B, C, D) {
+  (t.a, t.b, t.c, t.d)
+}
+
+/// 5-element generic tuple struct.
+pub struct Tuple5[A, B, C, D, E] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+  pub e: E
+} derive Eq
+
+/// Unpacks fields into a native 5-tuple.
+pub fn (t: Tuple5[A, B, C, D, E]) unpack() -> (A, B, C, D, E) {
+  (t.a, t.b, t.c, t.d, t.e)
+}
+
+/// 6-element generic tuple struct.
+pub struct Tuple6[A, B, C, D, E, F] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+  pub e: E
+  pub f: F
+} derive Eq
+
+/// Unpacks fields into a native 6-tuple.
+pub fn (t: Tuple6[A, B, C, D, E, F]) unpack() -> (A, B, C, D, E, F) {
+  (t.a, t.b, t.c, t.d, t.e, t.f)
+}
+
+/// 7-element generic tuple struct.
+pub struct Tuple7[A, B, C, D, E, F, G] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+  pub e: E
+  pub f: F
+  pub g: G
+} derive Eq
+
+/// Unpacks fields into a native 7-tuple.
+pub fn (t: Tuple7[A, B, C, D, E, F, G]) unpack() -> (A, B, C, D, E, F, G) {
+  (t.a, t.b, t.c, t.d, t.e, t.f, t.g)
+}
+
+/// 8-element generic tuple struct.
+pub struct Tuple8[A, B, C, D, E, F, G, H] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+  pub e: E
+  pub f: F
+  pub g: G
+  pub h: H
+} derive Eq
+
+/// Unpacks fields into a native 8-tuple.
+pub fn (t: Tuple8[A, B, C, D, E, F, G, H]) unpack() -> (A, B, C, D, E, F, G, H) {
+  (t.a, t.b, t.c, t.d, t.e, t.f, t.g, t.h)
+}
+
+/// 9-element generic tuple struct.
+pub struct Tuple9[A, B, C, D, E, F, G, H, I] {
+  pub a: A
+  pub b: B
+  pub c: C
+  pub d: D
+  pub e: E
+  pub f: F
+  pub g: G
+  pub h: H
+  pub i: I
+} derive Eq
+
+/// Unpacks fields into a native 9-tuple.
+pub fn (t: Tuple9[A, B, C, D, E, F, G, H, I]) unpack() -> (A, B, C, D, E, F, G, H, I) {
+  (t.a, t.b, t.c, t.d, t.e, t.f, t.g, t.h, t.i)
+}
+
+/// Creates a `Tuple2` from 2 values.
+pub fn t2[A, B](a: A, b: B) -> Tuple2[A, B] {
+  Tuple2{a: a, b: b}
+}
+
+/// Creates a `Tuple3` from 3 values.
+pub fn t3[A, B, C](a: A, b: B, c: C) -> Tuple3[A, B, C] {
+  Tuple3{a: a, b: b, c: c}
+}
+
+/// Creates a `Tuple4` from 4 values.
+pub fn t4[A, B, C, D](a: A, b: B, c: C, d: D) -> Tuple4[A, B, C, D] {
+  Tuple4{a: a, b: b, c: c, d: d}
+}
+
+/// Creates a `Tuple5` from 5 values.
+pub fn t5[A, B, C, D, E](a: A, b: B, c: C, d: D, e: E) -> Tuple5[A, B, C, D, E] {
+  Tuple5{a: a, b: b, c: c, d: d, e: e}
+}
+
+/// Creates a `Tuple6` from 6 values.
+pub fn t6[A, B, C, D, E, F](a: A, b: B, c: C, d: D, e: E, f: F) -> Tuple6[A, B, C, D, E, F] {
+  Tuple6{a: a, b: b, c: c, d: d, e: e, f: f}
+}
+
+/// Creates a `Tuple7` from 7 values.
+pub fn t7[A, B, C, D, E, F, G](a: A, b: B, c: C, d: D, e: E, f: F, g: G) -> Tuple7[A, B, C, D, E, F, G] {
+  Tuple7{a: a, b: b, c: c, d: d, e: e, f: f, g: g}
+}
+
+/// Creates a `Tuple8` from 8 values.
+pub fn t8[A, B, C, D, E, F, G, H](
+  a: A,
+  b: B,
+  c: C,
+  d: D,
+  e: E,
+  f: F,
+  g: G,
+  h: H,
+) -> Tuple8[A, B, C, D, E, F, G, H] {
+  Tuple8{a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h}
+}
+
+/// Creates a `Tuple9` from 9 values.
+pub fn t9[A, B, C, D, E, F, G, H, I](
+  a: A,
+  b: B,
+  c: C,
+  d: D,
+  e: E,
+  f: F,
+  g: G,
+  h: H,
+  i: I,
+) -> Tuple9[A, B, C, D, E, F, G, H, I] {
+  Tuple9{a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h, i: i}
+}
+
+/// Unpacks a `Tuple2`.
+pub fn unpack2[A, B](t: Tuple2[A, B]) -> (A, B) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple3`.
+pub fn unpack3[A, B, C](t: Tuple3[A, B, C]) -> (A, B, C) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple4`.
+pub fn unpack4[A, B, C, D](t: Tuple4[A, B, C, D]) -> (A, B, C, D) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple5`.
+pub fn unpack5[A, B, C, D, E](t: Tuple5[A, B, C, D, E]) -> (A, B, C, D, E) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple6`.
+pub fn unpack6[A, B, C, D, E, F](t: Tuple6[A, B, C, D, E, F]) -> (A, B, C, D, E, F) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple7`.
+pub fn unpack7[A, B, C, D, E, F, G](t: Tuple7[A, B, C, D, E, F, G]) -> (A, B, C, D, E, F, G) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple8`.
+pub fn unpack8[A, B, C, D, E, F, G, H](
+  t: Tuple8[A, B, C, D, E, F, G, H],
+) -> (A, B, C, D, E, F, G, H) {
+  t.unpack()
+}
+
+/// Unpacks a `Tuple9`.
+pub fn unpack9[A, B, C, D, E, F, G, H, I](
+  t: Tuple9[A, B, C, D, E, F, G, H, I],
+) -> (A, B, C, D, E, F, G, H, I) {
+  t.unpack()
+}
+
+/// Returns the first `Some(v)` from `values`, or `None`.
+pub fn coalesce[T](values: List[T?]) -> T? {
+  for opt in values {
+    if let Some(v) = opt {
+      return Some(v)
+    }
+  }
+  None
+}
+
+/// Returns the first value in `values` not equal to `zero`, or `None`.
+pub fn coalesce_value[T: Eq](values: List[T], zero: T) -> T? {
+  for v in values {
+    if v != zero {
+      return Some(v)
+    }
+  }
+  None
+}
+
+/// Returns the first value in `values` not equal to `zero`, or `zero` if all
+/// match `zero` or `values` is empty.
+pub fn coalesce_or_empty[T: Eq](values: List[T], zero: T) -> T {
+  coalesce_value(values, zero) ?? zero
+}
+
+/// Returns the first non-empty list in `slices`, or `None`.
+pub fn coalesce_slice[T](slices: List[List[T]]) -> List[T]? {
+  for s in slices {
+    if !s.is_empty() {
+      return Some(s)
+    }
+  }
+  None
+}
+
+/// Returns the first non-empty list in `slices`, or `[]`.
+pub fn coalesce_slice_or_empty[T](slices: List[List[T]]) -> List[T] {
+  coalesce_slice(slices) ?? []
+}
+
+/// Returns the first non-empty map in `maps`, or `None`.
+pub fn coalesce_map[K: Hash, V](maps: List[Map[K, V]]) -> Map[K, V]? {
+  for m in maps {
+    if !m.is_empty() {
+      return Some(m)
+    }
+  }
+  None
+}
+
+/// Returns the first non-empty map in `maps`, or `{}`.
+pub fn coalesce_map_or_empty[K: Hash, V](maps: List[Map[K, V]]) -> Map[K, V] {
+  coalesce_map(maps) ?? {}
+}
+
+/// Reports whether `v == zero` (Xo equivalent of `lo.IsEmpty` with an explicit zero).
+pub fn is_empty[T: Eq](v: T, zero: T) -> Bool {
+  v == zero
+}
+
+/// Reports whether `v != zero` (Xo equivalent of `lo.IsNotEmpty` with an explicit zero).
+pub fn is_not_empty[T: Eq](v: T, zero: T) -> Bool {
+  v != zero
+}
+
+/// Returns the value inside an `Option` or `fallback` if `None`.
+pub fn from_opt_or[T](opt: T?, fallback: T) -> T {
+  opt ?? fallback
+}
+
+/// Converts `(value, ok)` Go style to an `Option`.
+pub fn to_opt[T](ok: Bool, value: T) -> T? {
+  if ok { Some(value) } else { None }
+}

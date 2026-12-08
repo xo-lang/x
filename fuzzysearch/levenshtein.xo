@@ -1,0 +1,41 @@
+// Rune-based Levenshtein edit distance using O(min(m, n)) space.
+// Faithfully ported from github.com/lithammer/fuzzysearch/fuzzy.
+
+/// Measures the minimum number of single-rune edits (insertions, deletions,
+/// or substitutions) required to transform `s` into `t`.
+pub fn levenshtein_distance(s: Str, t: Str) -> Int {
+  if s == t {
+    return 0
+  }
+  var r1 = s.runes()
+  var r2 = t.runes()
+  if r1.len() > r2.len() {
+    let tmp = r1
+    r1 = r2
+    r2 = tmp
+  }
+  let n1 = r1.len()
+  let n2 = r2.len()
+  if n1 == 0 {
+    return n2
+  }
+  var column = List[Int].with_capacity(n1 + 1)
+  for y in 0..=n1 {
+    column.push(y)
+  }
+  for x in 1..=n2 {
+    column[0] = x
+    var last_diag = x - 1
+    let c2 = r2[x - 1]
+    for y in 1..=n1 {
+      let old_diag = column[y]
+      let cost = if r1[y - 1] != c2 { 1 } else { 0 }
+      let del_cost = column[y] + 1
+      let ins_cost = column[y - 1] + 1
+      let sub_cost = last_diag + cost
+      column[y] = del_cost.min(ins_cost).min(sub_cost)
+      last_diag = old_diag
+    }
+  }
+  column[n1]
+}

@@ -1,0 +1,1302 @@
+// Path parsing, query filters, array/object traversal, subselectors, and path reconstruction.
+
+struct QuerySpec {
+  on: Bool = false
+  all: Bool = false
+  path: Str = ""
+  op: Str = ""
+  value: Str = ""
+}
+
+struct ArrayPathResult {
+  part: Str = ""
+  path: Str = ""
+  pipe: Str = ""
+  piped: Bool = false
+  more: Bool = false
+  alogok: Bool = false
+  arrch: Bool = false
+  alogkey: Str = ""
+  query: QuerySpec = QuerySpec{}
+}
+
+struct ObjectPathResult {
+  part: Str = ""
+  path: Str = ""
+  pipe: Str = ""
+  piped: Bool = false
+  wild: Bool = false
+  more: Bool = false
+}
+
+struct SubSelector {
+  name: Str
+  path: Str
+}
+
+struct ParseContext {
+  json: Bytes
+  value: Res = Res{}
+  pipe: Str = ""
+  piped: Bool = false
+  calcd: Bool = false
+  lines: Bool = false
+}
+
+fn trim_ws(s: Str) -> Str {
+  let b = s.bytes()
+  var lo = 0
+  var hi = b.len()
+  while lo < hi && b[lo] <= ' ' {
+    lo += 1
+  }
+  while hi > lo && b[hi - 1] <= ' ' {
+    hi -= 1
+  }
+  b[lo..hi].to_str_lossy()
+}
+
+fn is_dot_piper_char(s: Str, mods: Modifiers) -> Bool {
+  let b = s.bytes()
+  if b.len() == 0 {
+    return false
+  }
+  let c = b[0]
+  if c == '@' {
+    var i = 1
+    while i < b.len() {
+      if b[i] == '.' || b[i] == '|' || b[i] == ':' {
+        break
+      }
+      i += 1
+    }
+    return mods.exists(b[1..i].to_str_lossy())
+  }
+  c == '[' || c == '{'
+}
+
+fn parse_query(query: Str) -> (Str, Str, Str, Str, Int, Bool, Bool) {
+  let qb = query.bytes()
+  let n = qb.len()
+  if n < 2 || qb[0] != '#' || (qb[1] != '(' && qb[1] != '[') {
+    return ("", "", "", "", 0, false, false)
+  }
+  var i = 2
+  var j = 0
+  var depth = 1
+  var vesc = false
+  while i < n {
+    let c = qb[i]
+    if depth == 1 && j == 0 {
+      if c == '!' || c == '=' || c == '<' || c == '>' || c == '%' {
+        j = i
+        i += 1
+        continue
+      }
+    }
+    if c == '\\' {
+      i += 1
+    } else if c == '[' || c == '(' {
+      depth += 1
+    } else if c == ']' || c == ')' {
+      depth -= 1
+      if depth == 0 {
+        break
+      }
+    } else if c == '"' {
+      i += 1
+      while i < n {
+        if qb[i] == '\\' {
+          vesc = true
+          i += 1
+        } else if qb[i] == '"' {
+          break
+        }
+        i += 1
+      }
+    }
+    i += 1
+  }
+  if depth > 0 {
+    return ("", "", "", "", i, false, false)
+  }
+  if j > 0 {
+    let path = trim_ws(qb[2..j].to_str_lossy())
+    var value = trim_ws(qb[j..i].to_str_lossy())
+    let remain = qb[(i + 1)..n].to_str_lossy()
+    let vb = value.bytes()
+    var opsz = 0
+    if vb.len() == 1 {
+      opsz = 1
+    } else if vb.len() >= 2 {
+      if vb[0] == '!' && vb[1] == '=' {
+        opsz = 2
+      } else if vb[0] == '!' && vb[1] == '%' {
+        opsz = 2
+      } else if vb[0] == '<' && vb[1] == '=' {
+        opsz = 2
+      } else if vb[0] == '>' && vb[1] == '=' {
+        opsz = 2
+      } else if vb[0] == '=' && vb[1] == '=' {
+        value = vb[1..vb.len()].to_str_lossy()
+        opsz = 1
+      } else if vb[0] == '<' || vb[0] == '>' || vb[0] == '=' || vb[0] == '%' {
+        opsz = 1
+      }
+    }
+    let vb2 = value.bytes()
+    let op = vb2[0..opsz].to_str_lossy()
+    let val_out = trim_ws(vb2[opsz..vb2.len()].to_str_lossy())
+    return (path, op, val_out, remain, i + 1, vesc, true)
+  }
+  let path = trim_ws(qb[2..i].to_str_lossy())
+  let remain = qb[(i + 1)..n].to_str_lossy()
+  (path, "", "", remain, i + 1, vesc, true)
+}
+
+fn parse_array_path(path: Str, mods: Modifiers) -> ArrayPathResult {
+  var r = ArrayPathResult{}
+  let pb = path.bytes()
+  let n = pb.len()
+  var i = 0
+  while i < n {
+    let c = pb[i]
+    if c == '|' {
+      r.part = pb[0..i].to_str_lossy()
+      r.pipe = pb[(i + 1)..n].to_str_lossy()
+      r.piped = true
+      return r
+    }
+    if c == '.' {
+      r.part = pb[0..i].to_str_lossy()
+      if !r.arrch && i < n - 1 && is_dot_piper_char(pb[(i + 1)..n].to_str_lossy(), mods) {
+        r.pipe = pb[(i + 1)..n].to_str_lossy()
+        r.piped = true
+      } else {
+        r.path = pb[(i + 1)..n].to_str_lossy()
+        r.more = true
+      }
+      return r
+    }
+    if c == '#' {
+      r.arrch = true
+      if i == 0 && n > 1 {
+        if pb[1] == '.' {
+          r.alogok = true
+          r.alogkey = pb[2..n].to_str_lossy()
+          r.path = pb[0..1].to_str_lossy()
+        } else if pb[1] == '[' || pb[1] == '(' {
+          r.query.on = true
+          let (qpath, op, mut_val, _, fi, vesc, ok) = parse_query(pb[i..n].to_str_lossy())
+          if !ok {
+            break
+          }
+          var val = mut_val
+          let vb = val.bytes()
+          if vb.len() >= 2 && vb[0] == '"' && vb[vb.len() - 1] == '"' {
+            let inner = vb[1..(vb.len() - 1)]
+            val = if vesc { unescape(inner) } else { inner.to_str_lossy() }
+          }
+          r.query.path = qpath
+          r.query.op = op
+          r.query.value = val
+          i = fi - 1
+          if i + 1 < n && pb[i + 1] == '#' {
+            r.query.all = true
+          }
+        }
+      }
+      i += 1
+      continue
+    }
+    i += 1
+  }
+  r.part = path
+  r.path = ""
+  r
+}
+
+fn parse_object_path(path: Str, mods: Modifiers) -> ObjectPathResult {
+  var r = ObjectPathResult{}
+  let pb = path.bytes()
+  let n = pb.len()
+  var i = 0
+  while i < n {
+    let c = pb[i]
+    if c == '|' {
+      r.part = pb[0..i].to_str_lossy()
+      r.pipe = pb[(i + 1)..n].to_str_lossy()
+      r.piped = true
+      return r
+    }
+    if c == '.' {
+      r.part = pb[0..i].to_str_lossy()
+      if i < n - 1 && is_dot_piper_char(pb[(i + 1)..n].to_str_lossy(), mods) {
+        r.pipe = pb[(i + 1)..n].to_str_lossy()
+        r.piped = true
+      } else {
+        r.path = pb[(i + 1)..n].to_str_lossy()
+        r.more = true
+      }
+      return r
+    }
+    if c == '*' || c == '?' {
+      r.wild = true
+      i += 1
+      continue
+    }
+    if c == '\\' {
+      var epart = BytesBuilder.new()
+      epart.write(pb[0..i])
+      i += 1
+      if i < n {
+        epart.write_byte(pb[i])
+        i += 1
+        while i < n {
+          let ec = pb[i]
+          if ec == '\\' {
+            i += 1
+            if i < n {
+              epart.write_byte(pb[i])
+            }
+            i += 1
+            continue
+          }
+          if ec == '.' {
+            r.part = epart.freeze().to_str_lossy()
+            if i < n - 1 && is_dot_piper_char(pb[(i + 1)..n].to_str_lossy(), mods) {
+              r.pipe = pb[(i + 1)..n].to_str_lossy()
+              r.piped = true
+            } else {
+              r.path = pb[(i + 1)..n].to_str_lossy()
+              r.more = true
+            }
+            return r
+          }
+          if ec == '|' {
+            r.part = epart.freeze().to_str_lossy()
+            r.pipe = pb[(i + 1)..n].to_str_lossy()
+            r.piped = true
+            return r
+          }
+          if ec == '*' || ec == '?' {
+            r.wild = true
+          }
+          epart.write_byte(ec)
+          i += 1
+        }
+      }
+      r.part = epart.freeze().to_str_lossy()
+      return r
+    }
+    i += 1
+  }
+  r.part = path
+  r
+}
+
+fn split_possible_pipe(path: Str) -> (Str, Str, Bool) {
+  let pb = path.bytes()
+  let n = pb.len()
+  var possible = false
+  for i in 0..n {
+    if pb[i] == '|' {
+      possible = true
+      break
+    }
+  }
+  if !possible {
+    return ("", "", false)
+  }
+  if n > 0 && pb[0] == '{' {
+    let squashed_end = squash_end(pb, 1) - 1
+    if squashed_end < n - 1 {
+      let full_end = squashed_end + 1
+      if pb[full_end] == '|' {
+        return (pb[0..full_end].to_str_lossy(), pb[(full_end + 1)..n].to_str_lossy(), true)
+      }
+    }
+    return ("", "", false)
+  }
+  var i = 0
+  while i < n {
+    let c = pb[i]
+    if c == '\\' {
+      i += 1
+    } else if c == '.' {
+      if i == n - 1 {
+        return ("", "", false)
+      }
+      if pb[i + 1] == '#' {
+        i += 2
+        if i == n {
+          return ("", "", false)
+        }
+        if pb[i] == '[' || pb[i] == '(' {
+          let start = pb[i]
+          let end: UInt8 = if start == '[' { ']' } else { ')' }
+          i += 1
+          var depth = 1
+          while i < n {
+            let ic = pb[i]
+            if ic == '\\' {
+              i += 1
+            } else if ic == start {
+              depth += 1
+            } else if ic == end {
+              depth -= 1
+              if depth == 0 {
+                break
+              }
+            } else if ic == '"' {
+              i += 1
+              while i < n {
+                if pb[i] == '\\' {
+                  i += 1
+                } else if pb[i] == '"' {
+                  break
+                }
+                i += 1
+              }
+            }
+            i += 1
+          }
+        }
+      }
+    } else if c == '|' {
+      return (pb[0..i].to_str_lossy(), pb[(i + 1)..n].to_str_lossy(), true)
+    }
+    i += 1
+  }
+  ("", "", false)
+}
+
+fn parse_sub_selectors(path: Str) -> (List[SubSelector], Str, Bool) {
+  var sels: List[SubSelector] = []
+  let pb = path.bytes()
+  let n = pb.len()
+  var modifier = 0
+  var depth = 1
+  var colon = 0
+  var start = 1
+  var i = 1
+  while i < n {
+    let c = pb[i]
+    if c == '\\' {
+      i += 1
+    } else if c == '@' {
+      if modifier == 0 && i > 0 && (pb[i - 1] == '.' || pb[i - 1] == '|') {
+        modifier = i
+      }
+    } else if c == ':' {
+      if modifier == 0 && colon == 0 && depth == 1 {
+        colon = i
+      }
+    } else if c == ',' {
+      if depth == 1 {
+        let sel = if colon == 0 {
+          SubSelector{name: "", path: pb[start..i].to_str_lossy()}
+        } else {
+          SubSelector{name: pb[start..colon].to_str_lossy(), path: pb[(colon + 1)..i].to_str_lossy()}
+        }
+        sels.push(sel)
+        colon = 0
+        modifier = 0
+        start = i + 1
+      }
+    } else if c == '"' {
+      i += 1
+      while i < n {
+        if pb[i] == '\\' {
+          i += 1
+        } else if pb[i] == '"' {
+          break
+        }
+        i += 1
+      }
+    } else if c == '[' || c == '(' || c == '{' {
+      depth += 1
+    } else if c == ']' || c == ')' || c == '}' {
+      depth -= 1
+      if depth == 0 {
+        let sel = if colon == 0 {
+          SubSelector{name: "", path: pb[start..i].to_str_lossy()}
+        } else {
+          SubSelector{name: pb[start..colon].to_str_lossy(), path: pb[(colon + 1)..i].to_str_lossy()}
+        }
+        sels.push(sel)
+        return (sels, pb[(i + 1)..n].to_str_lossy(), true)
+      }
+    }
+    i += 1
+  }
+  ([], "", false)
+}
+
+fn name_of_last(path: Str) -> Str {
+  let pb = path.bytes()
+  var i = pb.len() - 1
+  while i >= 0 {
+    if pb[i] == '|' || pb[i] == '.' {
+      if i > 0 && pb[i - 1] == '\\' {
+        i -= 1
+        continue
+      }
+      return pb[(i + 1)..pb.len()].to_str_lossy()
+    }
+    i -= 1
+  }
+  path
+}
+
+fn is_simple_name(comp: Str) -> Bool {
+  let b = comp.bytes()
+  for i in 0..b.len() {
+    let c = b[i]
+    if c < ' ' {
+      return false
+    }
+    if c == '[' || c == ']' || c == '{' || c == '}' || c == '(' || c == ')' || c == '#' || c == '|' || c == '!' {
+      return false
+    }
+  }
+  true
+}
+
+fn falseish(t: Res) -> Bool {
+  match t.kind {
+    Type.Null | Type.False => true
+    Type.String => match Bool.parse(t.str_val.to_lower()) {
+      Some(b) => !b
+      None => false
+    }
+    Type.Number => t.num == 0.0
+    Type.True | Type.Json => false
+  }
+}
+
+fn trueish(t: Res) -> Bool {
+  match t.kind {
+    Type.True => true
+    Type.String => Bool.parse(t.str_val.to_lower()) ?? false
+    Type.Number => t.num != 0.0
+    Type.Null | Type.False | Type.Json => false
+  }
+}
+
+fn nullish(t: Res) -> Bool { t.kind == Type.Null }
+
+fn query_matches(rp: ArrayPathResult, mut_val: Res) -> Bool {
+  var value = mut_val
+  var rpv = rp.query.value
+  let rb = rpv.bytes()
+  if rb.len() > 0 && rb[0] == '~' {
+    let tail = rb[1..rb.len()].to_str_lossy()
+    var ish = false
+    var ok = false
+    if tail == "*" {
+      ish = value.exists()
+      ok = true
+    } else if tail == "null" {
+      ish = nullish(value)
+      ok = true
+    } else if tail == "true" {
+      ish = trueish(value)
+      ok = true
+    } else if tail == "false" {
+      ish = falseish(value)
+      ok = true
+    }
+    if ok {
+      rpv = "true"
+      value = Res{kind: if ish { Type.True } else { Type.False }}
+    } else {
+      rpv = ""
+      value = Res{}
+    }
+  }
+  if !value.exists() {
+    return false
+  }
+  let op = rp.query.op
+  if op == "" {
+    return true
+  }
+  match value.kind {
+    Type.String => {
+      if op == "=" {
+        return value.str_val == rpv
+      }
+      if op == "!=" {
+        return value.str_val != rpv
+      }
+      if op == "<" {
+        return value.str_val < rpv
+      }
+      if op == "<=" {
+        return value.str_val <= rpv
+      }
+      if op == ">" {
+        return value.str_val > rpv
+      }
+      if op == ">=" {
+        return value.str_val >= rpv
+      }
+      if op == "%" {
+        return match_pattern(value.str_val, rpv)
+      }
+      if op == "!%" {
+        return !match_pattern(value.str_val, rpv)
+      }
+      false
+    }
+    Type.Number => {
+      let rpvn = Float.parse(rpv) ?? 0.0
+      if op == "=" {
+        return value.num == rpvn
+      }
+      if op == "!=" {
+        return value.num != rpvn
+      }
+      if op == "<" {
+        return value.num < rpvn
+      }
+      if op == "<=" {
+        return value.num <= rpvn
+      }
+      if op == ">" {
+        return value.num > rpvn
+      }
+      if op == ">=" {
+        return value.num >= rpvn
+      }
+      false
+    }
+    Type.True => {
+      if op == "=" {
+        return rpv == "true"
+      }
+      if op == "!=" {
+        return rpv != "true"
+      }
+      if op == ">" {
+        return rpv == "false"
+      }
+      if op == ">=" {
+        return true
+      }
+      false
+    }
+    Type.False => {
+      if op == "=" {
+        return rpv == "false"
+      }
+      if op == "!=" {
+        return rpv != "false"
+      }
+      if op == "<" {
+        return rpv == "true"
+      }
+      if op == "<=" {
+        return true
+      }
+      false
+    }
+    Type.Null | Type.Json => false
+  }
+}
+
+fn parse_object(var c: ParseContext, start: Int, path: Str, mods: Modifiers) -> (Int, Bool) {
+  let jb = c.json
+  let n = jb.len()
+  let rp = parse_object_path(path, mods)
+  if !rp.more && rp.piped {
+    c.pipe = rp.pipe
+    c.piped = true
+  }
+  var i = start
+  while i < n {
+    var key = ""
+    var kesc = false
+    var ok = false
+    while i < n {
+      if jb[i] == '"' {
+        i += 1
+        let s = i
+        var found_key = false
+        while i < n {
+          let kc = jb[i]
+          if kc > '\\' {
+            i += 1
+            continue
+          }
+          if kc == '"' {
+            key = jb[s..i].to_str_lossy()
+            kesc = false
+            ok = true
+            i += 1
+            found_key = true
+            break
+          }
+          if kc == '\\' {
+            i += 1
+            while i < n {
+              let ekc = jb[i]
+              if ekc > '\\' {
+                i += 1
+                continue
+              }
+              if ekc == '"' {
+                if is_even_backslashes(jb, i, s) {
+                  i += 1
+                  continue
+                }
+                key = jb[s..i].to_str_lossy()
+                kesc = true
+                ok = true
+                i += 1
+                found_key = true
+                break
+              }
+              i += 1
+            }
+            break
+          }
+          i += 1
+        }
+        if !found_key {
+          key = jb[s..n].to_str_lossy()
+          kesc = false
+          ok = false
+        }
+        break
+      }
+      if jb[i] == '}' {
+        return (i + 1, false)
+      }
+      i += 1
+    }
+    if !ok {
+      return (i, false)
+    }
+    let key_cmp = if kesc { unescape(key.bytes()) } else { key }
+    let pmatch = if rp.wild {
+      match_pattern(key_cmp, rp.part)
+    } else {
+      rp.part == key_cmp
+    }
+    let hit = pmatch && !rp.more
+    while i < n {
+      let vc = jb[i]
+      if vc == '"' {
+        let s = i
+        let (next_i, val, vesc, sok) = parse_string(jb, i + 1)
+        i = next_i
+        if !sok {
+          return (i, false)
+        }
+        if hit {
+          let vb = val.bytes()
+          c.value.str_val = if vesc {
+            unescape(vb[1..(vb.len() - 1)])
+          } else {
+            vb[1..(vb.len() - 1)].to_str_lossy()
+          }
+          c.value.raw = val
+          c.value.kind = Type.String
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      if vc == '{' {
+        if pmatch && !hit {
+          let (next_i, sub_hit) = parse_object(c, i + 1, rp.path, mods)
+          i = next_i
+          if sub_hit {
+            return (i, true)
+          }
+        } else {
+          let s = i
+          let (next_i, val) = parse_squash(jb, i)
+          i = next_i
+          if hit {
+            c.value.raw = val
+            c.value.kind = Type.Json
+            c.value.index = s
+            return (i, true)
+          }
+        }
+        break
+      }
+      if vc == '[' {
+        if pmatch && !hit {
+          let (next_i, sub_hit) = parse_array(c, i + 1, rp.path, mods)
+          i = next_i
+          if sub_hit {
+            return (i, true)
+          }
+        } else {
+          let s = i
+          let (next_i, val) = parse_squash(jb, i)
+          i = next_i
+          if hit {
+            c.value.raw = val
+            c.value.kind = Type.Json
+            c.value.index = s
+            return (i, true)
+          }
+        }
+        break
+      }
+      if vc == 'n' || vc == 't' || vc == 'f' {
+        let s = i
+        let (next_i, val) = parse_literal(jb, i)
+        i = next_i
+        if hit {
+          c.value.raw = val
+          if vc == 't' {
+            c.value.kind = Type.True
+          } else if vc == 'f' {
+            c.value.kind = Type.False
+          }
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      if vc == '-' || (vc >= '0' && vc <= '9') {
+        let s = i
+        let (next_i, val) = parse_number(jb, i)
+        i = next_i
+        if hit {
+          c.value.raw = val
+          c.value.kind = Type.Number
+          c.value.num = Float.parse(val) ?? 0.0
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      i += 1
+    }
+  }
+  (i, false)
+}
+
+fn proc_query(
+  var c: ParseContext,
+  var rp: ArrayPathResult,
+  var multires: List[UInt8],
+  var query_indexes: List[Int],
+  qval: Res,
+  parent_index: Int,
+  mods: Modifiers,
+) -> Bool {
+  if rp.query.all && multires.is_empty() {
+    multires.push('[')
+  }
+  let check_res = if qval.kind == Type.Json {
+    qval.get(rp.query.path, modifiers: mods)
+  } else {
+    if rp.query.path != "" {
+      return false
+    }
+    qval
+  }
+  if query_matches(rp, check_res) {
+    var hit_res = qval
+    var hit_from_source = true
+    if rp.more {
+      let (left, right, has_pipe) = split_possible_pipe(rp.path)
+      if has_pipe {
+        rp.path = left
+        c.pipe = right
+        c.piped = true
+      }
+      let sub = get_with_bytes_tracked(qval.raw.bytes(), rp.path, mods)
+      hit_res = sub.0
+      hit_from_source = sub.1
+    } else {
+      hit_res = Res{
+        kind: qval.kind,
+        raw: qval.raw,
+        str_val: qval.str_val,
+        num: qval.num,
+        index: 0,
+        indexes: qval.indexes,
+      }
+    }
+    if rp.query.all {
+      var raw = hit_res.raw
+      if raw.len() == 0 {
+        raw = hit_res.str()
+      }
+      if raw != "" {
+        if multires.len() > 1 {
+          multires.push(',')
+        }
+        let rb = raw.bytes()
+        for k in 0..rb.len() {
+          multires.push(rb[k])
+        }
+        query_indexes.push(hit_res.index + parent_index)
+      }
+    } else {
+      if hit_from_source && hit_res.exists() {
+        hit_res.index = hit_res.index + parent_index
+      } else {
+        hit_res.index = 0
+        c.calcd = true
+      }
+      c.value = hit_res
+      return true
+    }
+  }
+  false
+}
+
+fn parse_array(var c: ParseContext, start: Int, path: Str, mods: Modifiers) -> (Int, Bool) {
+  let jb = c.json
+  let n = jb.len()
+  var rp = parse_array_path(path, mods)
+  var part_idx = -1
+  if !rp.arrch {
+    if let Some(u) = parse_uint(rp.part) {
+      if u <= UInt64(Int.max) {
+        part_idx = Int(u)
+      }
+    }
+  }
+  if !rp.more && rp.piped {
+    c.pipe = rp.pipe
+    c.piped = true
+  }
+  var alog: List[Int] = []
+  var multires: List[UInt8] = []
+  var query_indexes: List[Int] = []
+  var h = 0
+  var i = start
+  while i < n + 1 {
+    var pmatch = false
+    var hit = false
+    if !rp.arrch {
+      pmatch = part_idx == h
+      hit = pmatch && !rp.more
+    }
+    h += 1
+    if rp.alogok {
+      alog.push(i)
+    }
+    while true {
+      if i > n {
+        break
+      }
+      let ch: UInt8 = if i == n { ']' } else { jb[i] }
+      if ch == '"' {
+        let s = i
+        let (next_i, val, vesc, ok) = parse_string(jb, i + 1)
+        i = next_i
+        if !ok {
+          return (i, false)
+        }
+        if rp.query.on {
+          let vb = val.bytes()
+          let str_val = if vesc {
+            unescape(vb[1..(vb.len() - 1)])
+          } else {
+            vb[1..(vb.len() - 1)].to_str_lossy()
+          }
+          let qval = Res{kind: Type.String, raw: val, str_val: str_val}
+          if proc_query(c, rp, multires, query_indexes, qval, s, mods) {
+            return (i, true)
+          }
+        } else if hit {
+          if rp.alogok {
+            break
+          }
+          let vb = val.bytes()
+          c.value.str_val = if vesc {
+            unescape(vb[1..(vb.len() - 1)])
+          } else {
+            vb[1..(vb.len() - 1)].to_str_lossy()
+          }
+          c.value.raw = val
+          c.value.kind = Type.String
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      if ch == '{' {
+        if pmatch && !hit {
+          let (next_i, sub_hit) = parse_object(c, i + 1, rp.path, mods)
+          i = next_i
+          if sub_hit {
+            if rp.alogok {
+              break
+            }
+            return (i, true)
+          }
+        } else {
+          let s = i
+          let (next_i, val) = parse_squash(jb, i)
+          i = next_i
+          if rp.query.on {
+            if proc_query(c, rp, multires, query_indexes, Res{raw: val, kind: Type.Json}, s, mods) {
+              return (i, true)
+            }
+          } else if hit {
+            if rp.alogok {
+              break
+            }
+            c.value.raw = val
+            c.value.kind = Type.Json
+            c.value.index = s
+            return (i, true)
+          }
+        }
+        break
+      }
+      if ch == '[' {
+        if pmatch && !hit {
+          let (next_i, sub_hit) = parse_array(c, i + 1, rp.path, mods)
+          i = next_i
+          if sub_hit {
+            if rp.alogok {
+              break
+            }
+            return (i, true)
+          }
+        } else {
+          let s = i
+          let (next_i, val) = parse_squash(jb, i)
+          i = next_i
+          if rp.query.on {
+            if proc_query(c, rp, multires, query_indexes, Res{raw: val, kind: Type.Json}, s, mods) {
+              return (i, true)
+            }
+          } else if hit {
+            if rp.alogok {
+              break
+            }
+            c.value.raw = val
+            c.value.kind = Type.Json
+            c.value.index = s
+            return (i, true)
+          }
+        }
+        break
+      }
+      if ch == 'n' || ch == 't' || ch == 'f' {
+        let s = i
+        let (next_i, val) = parse_literal(jb, i)
+        i = next_i
+        let kind = if ch == 't' {
+          Type.True
+        } else if ch == 'f' {
+          Type.False
+        } else {
+          Type.Null
+        }
+        if rp.query.on {
+          if proc_query(c, rp, multires, query_indexes, Res{raw: val, kind: kind}, s, mods) {
+            return (i, true)
+          }
+        } else if hit {
+          if rp.alogok {
+            break
+          }
+          c.value.raw = val
+          c.value.kind = kind
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      if ch == '-' || (ch >= '0' && ch <= '9') {
+        let s = i
+        let (next_i, val) = parse_number(jb, i)
+        i = next_i
+        let num = Float.parse(val) ?? 0.0
+        if rp.query.on {
+          if proc_query(c, rp, multires, query_indexes, Res{raw: val, kind: Type.Number, num: num}, s, mods) {
+            return (i, true)
+          }
+        } else if hit {
+          if rp.alogok {
+            break
+          }
+          c.value.raw = val
+          c.value.kind = Type.Number
+          c.value.num = num
+          c.value.index = s
+          return (i, true)
+        }
+        break
+      }
+      if ch == ']' {
+        if rp.arrch && rp.part == "#" {
+          if rp.alogok {
+            let (left, right, has_pipe) = split_possible_pipe(rp.alogkey)
+            if has_pipe {
+              rp.alogkey = left
+              c.pipe = right
+              c.piped = true
+            }
+            var indexes: List[Int] = []
+            var jsons = BytesBuilder.new()
+            var nested = false
+            jsons.write_byte('[')
+            var k = 0
+            for j in 0..alog.len() {
+              var idx = alog[j]
+              while idx < n {
+                let wc = jb[idx]
+                if wc == ' ' || wc == '\t' || wc == '\r' || wc == '\n' {
+                  idx += 1
+                  continue
+                }
+                break
+              }
+              if idx < n && jb[idx] != ']' {
+                let (_, r0, ok0) = parse_any(jb, idx, true)
+                if ok0 {
+                  let r1 = r0.get(rp.alogkey, modifiers: mods)
+                  if r1.exists() {
+                    if k > 0 {
+                      jsons.write_byte(',')
+                    }
+                    nested = nested || !r1.indexes.is_empty()
+                    var raw = r1.raw
+                    if raw.len() == 0 {
+                      raw = r1.str()
+                    }
+                    jsons.write_str(raw)
+                    indexes.push(r1.index)
+                    k += 1
+                  }
+                }
+              }
+            }
+            jsons.write_byte(']')
+            c.value.kind = Type.Json
+            c.value.raw = jsons.freeze().to_str_lossy()
+            c.value.indexes = indexes
+            if nested || rp.alogkey == "#" {
+              c.value.index = 0
+              c.value.indexes = []
+            }
+            return (i + 1, true)
+          }
+          c.value.kind = Type.Number
+          c.value.num = Float(h - 1)
+          c.value.raw = "${h - 1}"
+          c.value.indexes = []
+          c.calcd = true
+          return (i + 1, true)
+        }
+        if !c.value.exists() {
+          if !multires.is_empty() {
+            multires.push(']')
+            c.value = Res{
+              raw: Bytes.from_list(multires).to_str_lossy(),
+              kind: Type.Json,
+              indexes: query_indexes,
+            }
+          } else if rp.query.all {
+            c.value = Res{raw: "[]", kind: Type.Json}
+          }
+        }
+        return (i + 1, false)
+      }
+      i += 1
+    }
+  }
+  (i, false)
+}
+
+fn rev_squash(json: Str) -> Str {
+  let jb = json.bytes()
+  if jb.len() == 0 {
+    return json
+  }
+  var i = jb.len() - 1
+  var depth = 0
+  if jb[i] != '"' {
+    depth += 1
+  }
+  if jb[i] == '}' || jb[i] == ']' || jb[i] == ')' {
+    i -= 1
+  }
+  while i >= 0 {
+    let c = jb[i]
+    if c == '"' {
+      i -= 1
+      while i >= 0 {
+        if jb[i] == '"' {
+          var esc = 0
+          while i > 0 && jb[i - 1] == '\\' {
+            i -= 1
+            esc += 1
+          }
+          if (esc & 1) == 1 {
+            i -= 1
+            continue
+          }
+          i += esc
+          break
+        }
+        i -= 1
+      }
+      if depth == 0 {
+        if i < 0 {
+          i = 0
+        }
+        return jb[i..jb.len()].to_str_lossy()
+      }
+    } else if c == '}' || c == ']' || c == ')' {
+      depth += 1
+    } else if c == '{' || c == '[' || c == '(' {
+      depth -= 1
+      if depth == 0 {
+        return jb[i..jb.len()].to_str_lossy()
+      }
+    }
+    i -= 1
+  }
+  json
+}
+
+/// Returns the GJSON paths of the elements matched by a `#` query `Res` inside `json`.
+///
+/// Returns an empty list if paths cannot be determined.
+pub fn (r: Res) paths(json: Str) -> List[Str] {
+  if r.indexes.is_empty() {
+    return []
+  }
+  var out: List[Str] = List[Str].with_capacity(r.indexes.len())
+  var it = new_entry_iter(r)
+  for (_, val) in it {
+    out.push(val.path(json))
+  }
+  if out.len() != r.indexes.len() {
+    return []
+  }
+  out
+}
+
+/// Returns the original GJSON path for a single `Res` inside `json`, or `""` if unknown.
+pub fn (r: Res) path(json: Str) -> Str {
+  let jb = json.bytes()
+  if r.index < 0 || r.index + r.raw.len() > jb.len() {
+    return ""
+  }
+  let tail = jb[r.index..jb.len()]
+  if !tail.starts_with(r.raw.bytes()) {
+    return ""
+  }
+  var comps: List[Str] = []
+  var i = r.index - 1
+  while i >= 0 {
+    let c = jb[i]
+    if c <= ' ' {
+      i -= 1
+      continue
+    }
+    if c == ':' {
+      while i >= 0 {
+        if jb[i] == '"' {
+          break
+        }
+        i -= 1
+      }
+      let raw_k = rev_squash(jb[0..(i + 1)].to_str_lossy())
+      i = i - raw_k.len()
+      comps.push(raw_k)
+      let raw_v = rev_squash(jb[0..(i + 1)].to_str_lossy())
+      i = i - raw_v.len()
+      continue
+    }
+    if c == '{' {
+      return ""
+    }
+    if c == ',' || c == '[' {
+      var arr_idx = 0
+      if c == ',' {
+        arr_idx += 1
+        i -= 1
+      }
+      var closed_arr = false
+      while i >= 0 {
+        let ac = jb[i]
+        if ac == ':' {
+          return ""
+        }
+        if ac == ',' {
+          arr_idx += 1
+        } else if ac == '[' {
+          comps.push("${arr_idx}")
+          closed_arr = true
+          break
+        } else if ac == ']' || ac == '}' || ac == '"' {
+          let raw_e = rev_squash(jb[0..(i + 1)].to_str_lossy())
+          i = i - raw_e.len() + 1
+        }
+        i -= 1
+      }
+      if !closed_arr {
+        break
+      }
+    }
+    i -= 1
+  }
+  if comps.is_empty() {
+    return "@this"
+  }
+  var path = BytesBuilder.new()
+  var k = comps.len() - 1
+  while k >= 0 {
+    let rcomp = parse(comps[k])
+    if !rcomp.exists() {
+      return ""
+    }
+    let escaped = escape(rcomp.str())
+    if path.len() > 0 {
+      path.write_byte('.')
+    }
+    path.write_str(escaped)
+    k -= 1
+  }
+  path.freeze().to_str_lossy()
+}
+
+fn is_safe_path_key_char(c: UInt8) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+    (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') ||
+    c <= ' ' ||
+    c > '~' ||
+    c == '_' ||
+    c == '-' ||
+    c == ':'
+}
+
+/// Escapes special path characters in `comp` with `\`.
+pub fn escape(comp: Str) -> Str {
+  let b = comp.bytes()
+  for i in 0..b.len() {
+    if !is_safe_path_key_char(b[i]) {
+      var out = BytesBuilder.with_capacity(b.len() + 1)
+      out.write(b[0..i])
+      for j in i..b.len() {
+        if !is_safe_path_key_char(b[j]) {
+          out.write_byte('\\')
+        }
+        out.write_byte(b[j])
+      }
+      return out.freeze().to_str_lossy()
+    }
+  }
+  comp
+}

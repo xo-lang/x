@@ -1,0 +1,316 @@
+// Unit tests for Counts and RollingCounts ported from sony/gobreaker/v2/counter_test.go.
+
+test "Counts methods update requests, successes, failures, exclusions, and clear" {
+  var counts = Counts{}
+
+  counts.on_request()
+  expect(counts) == Counts{requests: 1}
+
+  counts.on_success()
+  expect(counts) == Counts{requests: 1, total_successes: 1, consecutive_successes: 1}
+
+  counts.on_request()
+  expect(counts) == Counts{requests: 2, total_successes: 1, consecutive_successes: 1}
+
+  counts.on_success()
+  expect(counts) == Counts{requests: 2, total_successes: 2, consecutive_successes: 2}
+
+  counts.on_request()
+  expect(counts) == Counts{requests: 3, total_successes: 2, consecutive_successes: 2}
+
+  counts.on_failure()
+  expect(counts) == Counts{
+    requests: 3,
+    total_successes: 2,
+    total_failures: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+
+  counts.on_request()
+  expect(counts) == Counts{
+    requests: 4,
+    total_successes: 2,
+    total_failures: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+
+  counts.on_failure()
+  expect(counts) == Counts{
+    requests: 4,
+    total_successes: 2,
+    total_failures: 2,
+    consecutive_successes: 0,
+    consecutive_failures: 2,
+  }
+
+  counts.on_request()
+  expect(counts) == Counts{
+    requests: 5,
+    total_successes: 2,
+    total_failures: 2,
+    consecutive_successes: 0,
+    consecutive_failures: 2,
+  }
+
+  counts.on_exclusion()
+  expect(counts) == Counts{
+    requests: 5,
+    total_successes: 2,
+    total_failures: 2,
+    total_exclusions: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 2,
+  }
+  expect(counts.valid_requests()) == 4
+
+  counts.clear()
+  expect(counts) == Counts{}
+}
+
+test "new_rolling_counts handles negative, zero, and positive bucket counts" {
+  let rc_neg = new_rolling_counts(-1)
+  expect(rc_neg.age) == 0
+  expect(rc_neg.buckets.len()) == 0
+  expect(rc_neg.counts) == Counts{}
+
+  let rc_zero = new_rolling_counts(0)
+  expect(rc_zero.age) == 0
+  expect(rc_zero.buckets.len()) == 0
+  expect(rc_zero.counts) == Counts{}
+
+  let rc5 = new_rolling_counts(5)
+  expect(rc5.age) == 0
+  expect(rc5.buckets.len()) == 5
+  expect(rc5.counts) == Counts{}
+  for b in rc5.buckets {
+    expect(b) == Counts{}
+  }
+}
+
+test "RollingCounts index and current wrap around bucket length" {
+  let rc0 = new_rolling_counts(0)
+  expect(rc0.index(0)) == 0
+  expect(rc0.index(1)) == 0
+
+  var rc_zero = new_rolling_counts(0)
+  expect(rc_zero.current()) == 0
+  rc_zero.roll()
+  expect(rc_zero.current()) == 0
+
+  var rc = new_rolling_counts(5)
+  expect(rc.index(0)) == 0
+  expect(rc.index(1)) == 1
+  expect(rc.index(2)) == 2
+  expect(rc.index(3)) == 3
+  expect(rc.index(4)) == 4
+  expect(rc.index(5)) == 0
+  expect(rc.index(6)) == 1
+
+  expect(rc.current()) == 0
+  rc.roll()
+  expect(rc.current()) == 1
+  rc.roll()
+  expect(rc.current()) == 2
+  rc.roll()
+  expect(rc.current()) == 3
+  rc.roll()
+  expect(rc.current()) == 4
+  rc.roll()
+  expect(rc.current()) == 0
+  rc.roll()
+  expect(rc.current()) == 1
+}
+
+test "RollingCounts methods track buckets across rolls and clear" {
+  var rc = new_rolling_counts(2)
+  expect(rc.age) == 0
+  expect(rc.counts) == Counts{}
+  expect(rc.buckets[rc.index(0)]) == Counts{}
+  expect(rc.buckets[rc.index(1)]) == Counts{}
+
+  rc.on_request()
+  rc.on_success(0)
+  rc.on_request()
+  rc.on_failure(0)
+  rc.on_request()
+  rc.on_success(0)
+  rc.on_request()
+  rc.on_exclusion(0)
+
+  expect(rc.counts) == Counts{
+    requests: 4,
+    total_successes: 2,
+    total_failures: 1,
+    total_exclusions: 1,
+    consecutive_successes: 1,
+    consecutive_failures: 0,
+  }
+  expect(rc.buckets[rc.index(0)]) == rc.counts
+  expect(rc.buckets[rc.index(1)]) == Counts{}
+
+  rc.roll()
+  expect(rc.age) == 1
+  expect(rc.counts) == Counts{
+    requests: 4,
+    total_successes: 2,
+    total_failures: 1,
+    total_exclusions: 1,
+    consecutive_successes: 1,
+    consecutive_failures: 0,
+  }
+
+  rc.on_request()
+  rc.on_success(1)
+  expect(rc.counts) == Counts{
+    requests: 5,
+    total_successes: 3,
+    total_failures: 1,
+    total_exclusions: 1,
+    consecutive_successes: 2,
+    consecutive_failures: 0,
+  }
+  expect(rc.buckets[rc.index(1)]) == Counts{requests: 1, total_successes: 1, consecutive_successes: 1}
+
+  rc.roll()
+  expect(rc.age) == 2
+  expect(rc.counts) == Counts{requests: 1, total_successes: 1, consecutive_successes: 1}
+  expect(rc.buckets[rc.index(0)]) == Counts{}
+  expect(rc.buckets[rc.index(1)]) == Counts{requests: 1, total_successes: 1, consecutive_successes: 1}
+
+  rc.clear()
+  expect(rc.age) == 0
+  expect(rc.counts) == Counts{}
+  expect(rc.buckets[rc.index(0)]) == Counts{}
+  expect(rc.buckets[rc.index(1)]) == Counts{}
+}
+
+test "RollingCounts grow discards stale buckets and ignores out-of-window ages" {
+  var rc = new_rolling_counts(2)
+
+  rc.on_request()
+  rc.on_success(0)
+  rc.on_request()
+  rc.on_failure(0)
+  rc.on_request()
+  rc.on_exclusion(0)
+
+  rc.grow(0)
+  expect(rc.age) == 0
+  expect(rc.counts) == Counts{
+    requests: 3,
+    total_successes: 1,
+    total_failures: 1,
+    total_exclusions: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+  expect(rc.bucket_at(0)) == rc.counts
+  expect(rc.bucket_at(1)) == Counts{}
+
+  rc.grow(1)
+  expect(rc.age) == 1
+  expect(rc.bucket_at(0)) == Counts{}
+  expect(rc.bucket_at(1)) == rc.counts
+
+  rc.grow(0)
+  expect(rc.age) == 1
+
+  rc.grow(2)
+  expect(rc.age) == 2
+  expect(rc.counts) == Counts{}
+  expect(rc.bucket_at(0)) == Counts{}
+  expect(rc.bucket_at(1)) == Counts{}
+
+  // age 0 is outside the 2-bucket window when rc.age == 2
+  rc.on_request()
+  rc.on_success(0)
+  rc.on_request()
+  rc.on_failure(0)
+  rc.on_request()
+  rc.on_exclusion(0)
+  expect(rc.counts) == Counts{requests: 3}
+
+  // future age 3 > rc.age == 2 is ignored
+  rc.on_request()
+  rc.on_success(3)
+  rc.on_request()
+  rc.on_failure(3)
+  rc.on_request()
+  rc.on_exclusion(3)
+  expect(rc.counts) == Counts{requests: 6}
+
+  // age 1 is inside the 2-bucket window
+  rc.on_request()
+  rc.on_success(1)
+  rc.on_request()
+  rc.on_failure(1)
+  rc.on_request()
+  rc.on_exclusion(1)
+  expect(rc.counts) == Counts{
+    requests: 9,
+    total_successes: 1,
+    total_failures: 1,
+    total_exclusions: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+
+  // age 2 is current bucket
+  rc.on_request()
+  rc.on_success(2)
+  rc.on_request()
+  rc.on_failure(2)
+  rc.on_request()
+  rc.on_exclusion(2)
+  expect(rc.counts) == Counts{
+    requests: 12,
+    total_successes: 2,
+    total_failures: 2,
+    total_exclusions: 2,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+
+  rc.grow(4)
+  expect(rc.age) == 4
+  expect(rc.counts) == Counts{}
+}
+
+test "RollingCounts bucket_at supports negative offsets and empty rolling counts" {
+  var rc = new_rolling_counts(2)
+  rc.on_request()
+  rc.on_failure(0)
+  rc.on_request()
+  expect(rc.bucket_at(2)) == Counts{requests: 2, total_failures: 1, consecutive_failures: 1}
+  expect(rc.bucket_at(3)) == Counts{}
+
+  rc.on_success(0)
+  expect(rc.bucket_at(-2)) == Counts{
+    requests: 2,
+    total_successes: 1,
+    total_failures: 1,
+    consecutive_successes: 1,
+    consecutive_failures: 0,
+  }
+  expect(rc.bucket_at(-3)) == Counts{}
+
+  rc.roll()
+  rc.on_request()
+  rc.on_failure(1)
+  rc.on_request()
+  rc.on_exclusion(0)
+  expect(rc.counts) == Counts{
+    requests: 4,
+    total_successes: 1,
+    total_failures: 2,
+    total_exclusions: 1,
+    consecutive_successes: 0,
+    consecutive_failures: 1,
+  }
+
+  var empty = new_rolling_counts(0)
+  empty.subtract(0)
+  expect(empty.bucket_at(0)) == Counts{}
+}

@@ -1,0 +1,170 @@
+// SQL placeholder formatting respecting quoted string literals, quoted identifiers,
+// SQL comments, and `??` escaping.
+
+/// Formats SQL `?` placeholders into a dialect-specific placeholder format.
+pub interface PlaceholderFormat {
+  /// Rewrites `?` placeholders in `sql` according to this format.
+  fn replace_placeholders(self, sql: Str) -> Str ! BuilderErr
+}
+
+/// Leaves `?` placeholders unchanged.
+pub struct QuestionFormat {} derive Eq, Hash
+
+/// Replaces `?` with `$1`, `$2`, ... (PostgreSQL).
+pub struct DollarFormat {} derive Eq, Hash
+
+/// Replaces `?` with `:1`, `:2`, ... (Oracle).
+pub struct ColonFormat {} derive Eq, Hash
+
+/// Replaces `?` with `@p1`, `@p2`, ... (SQL Server).
+pub struct AtPFormat {} derive Eq, Hash
+
+/// `PlaceholderFormat` instance leaving placeholders as `?`.
+pub const QUESTION: QuestionFormat = QuestionFormat{}
+
+/// `PlaceholderFormat` instance formatting placeholders as `$1`, `$2`, ...
+pub const DOLLAR: DollarFormat = DollarFormat{}
+
+/// `PlaceholderFormat` instance formatting placeholders as `:1`, `:2`, ...
+pub const COLON: ColonFormat = ColonFormat{}
+
+/// `PlaceholderFormat` instance formatting placeholders as `@p1`, `@p2`, ...
+pub const AT_P: AtPFormat = AtPFormat{}
+
+/// Leaves SQL untouched (Question format).
+pub fn (f: QuestionFormat) replace_placeholders(sql: Str) -> Str ! BuilderErr {
+  Ok(sql)
+}
+
+/// Replaces unquoted `?` placeholders with `$1`, `$2`, ... and unescapes `??` -> `?`.
+pub fn (f: DollarFormat) replace_placeholders(sql: Str) -> Str ! BuilderErr {
+  replace_positional_placeholders(sql, "$")
+}
+
+/// Replaces unquoted `?` placeholders with `:1`, `:2`, ... and unescapes `??` -> `?`.
+pub fn (f: ColonFormat) replace_placeholders(sql: Str) -> Str ! BuilderErr {
+  replace_positional_placeholders(sql, ":")
+}
+
+/// Replaces unquoted `?` placeholders with `@p1`, `@p2`, ... and unescapes `??` -> `?`.
+pub fn (f: AtPFormat) replace_placeholders(sql: Str) -> Str ! BuilderErr {
+  replace_positional_placeholders(sql, "@p")
+}
+
+/// Returns a string containing `count` `?` placeholders separated by commas.
+/// Returns `""` when `count < 1`.
+pub fn placeholders(count: Int) -> Str {
+  if count < 1 {
+    return ""
+  }
+  var parts: List[Str] = List[Str].with_capacity(count)
+  for _ in 0..count {
+    parts.push("?")
+  }
+  parts.join(",")
+}
+
+/// If `bytes[i]` starts a single-quoted string (`'...'` with `''` escapes) or
+/// a double-quoted identifier (`"..."` with `""` escapes), returns the byte
+/// index immediately after the closing quote (or `bytes.len()` if unclosed).
+pub fn skip_quoted_span(bytes: Bytes, start: Int) -> Int? {
+  let n = bytes.len()
+  if start >= n {
+    return None
+  }
+  let q = bytes[start]
+  if q != '\'' && q != '"' {
+    return None
+  }
+  var i = start + 1
+  while i < n {
+    if bytes[i] == q {
+      if i + 1 < n && bytes[i + 1] == q {
+        i += 2
+        continue
+      }
+      return Some(i + 1)
+    }
+    i += 1
+  }
+  Some(n)
+}
+
+/// If `bytes[i]` starts a SQL line comment (`--...`) or block comment (`/*...*/`),
+/// returns the byte index immediately after the comment.
+pub fn skip_comment_span(bytes: Bytes, start: Int) -> Int? {
+  let n = bytes.len()
+  if start + 1 >= n {
+    return None
+  }
+  if bytes[start] == '-' && bytes[start + 1] == '-' {
+    var i = start + 2
+    while i < n {
+      if bytes[i] == '\n' {
+        return Some(i + 1)
+      }
+      i += 1
+    }
+    return Some(n)
+  }
+  if bytes[start] == '/' && bytes[start + 1] == '*' {
+    var i = start + 2
+    while i + 1 < n {
+      if bytes[i] == '*' && bytes[i + 1] == '/' {
+        return Some(i + 2)
+      }
+      i += 1
+    }
+    return Some(n)
+  }
+  None
+}
+
+/// Returns the end of a quoted literal or SQL comment starting at `start`, if any.
+pub fn skip_non_sql_span(bytes: Bytes, start: Int) -> Int? {
+  if let Some(end) = skip_quoted_span(bytes, start) {
+    return Some(end)
+  }
+  skip_comment_span(bytes, start)
+}
+
+/// Scans `sql` replacing unquoted `?` placeholders with `<prefix><1-based-index>`
+/// and unescaping `??` outside literals/comments into `?`.
+/// Single-quoted string literals (`'...'` with `''` escapes), double-quoted
+/// identifiers (`"..."` with `""` escapes), line comments (`--...`), and
+/// block comments (`/*...*/`) are preserved verbatim.
+pub fn replace_positional_placeholders(sql: Str, prefix: Str) -> Str ! BuilderErr {
+  let bytes = sql.bytes()
+  let n = bytes.len()
+  var out = BytesBuilder.with_capacity(n + 16)
+  var i = 0
+  var idx = 0
+  var run_start = 0
+
+  while i < n {
+    if let Some(end) = skip_non_sql_span(bytes, i) {
+      i = end
+      continue
+    }
+    if bytes[i] == '?' {
+      if i > run_start {
+        out.write(bytes[run_start..i])
+      }
+      if i + 1 < n && bytes[i + 1] == '?' {
+        out.write_byte('?')
+        i += 2
+      } else {
+        idx += 1
+        out.write_str("${prefix}${idx}")
+        i += 1
+      }
+      run_start = i
+      continue
+    }
+    i += 1
+  }
+  if n > run_start {
+    out.write(bytes[run_start..n])
+  }
+  Ok(out.freeze().to_str_lossy())
+}

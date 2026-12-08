@@ -1,0 +1,177 @@
+use std/csv
+
+/// Parses comma-separated `k=v` entries using `parse_val`.
+fn parse_kv_comma[V](val: Str, parse_val: fn(Str) -> V ! Str) -> Map[Str, V] ! Str {
+  let pairs = val.split(",")
+  var out: Map[Str, V] = {}
+  for pair in pairs {
+    let (k, raw_v) = pair.cut("=") ?? return Err("${pair} must be formatted as key=value")
+    out.put(k, parse_val(raw_v)?)
+  }
+  Ok(out)
+}
+
+/// Replaces default map on first invocation, or merges keys on subsequent invocations.
+fn commit_map_set[V](var changed: Bool, cell: Var[Map[Str, V]], parsed: Map[Str, V]) {
+  if !changed {
+    cell.set(parsed)
+  } else {
+    cell.update(fn(var cur) {
+      for (k, v) in parsed {
+        cur.put(k, v)
+      }
+    })
+  }
+  changed = true
+}
+
+/// Formats `cell` as `[k=v,k2=v2]` in key-sorted order for deterministic display.
+fn format_kv_sorted[V](cell: Var[Map[Str, V]], fmt_val: fn(V) -> Str) -> Str {
+  let m = cell.get()
+  var keys: List[Str] = []
+  for (k, _) in m {
+    keys.push(k)
+  }
+  keys = keys.sort()
+  var sb = StrBuilder.new()
+  sb.write("[")
+  for (i, k) in keys.indexed() {
+    if i > 0 {
+      sb.write(",")
+    }
+    let v = m.get_or_fault(k, "missing key")
+    sb.write("${k}=${fmt_val(v)}")
+  }
+  sb.write("]")
+  sb.freeze()
+}
+
+/// Shared converter helper for bracketed comma-separated `k=v` maps.
+pub fn conv_bracket_kv_map[V](val: Str, parse_val: fn(Str) -> V ! Str) -> Map[Str, V] ! Str {
+  let inner = strip_brackets(val)
+  if inner.is_empty() {
+    return Ok({})
+  }
+  parse_kv_comma(inner, parse_val)
+}
+
+/// Key-value `Map[Str, Int]` flag value (`kind() == "stringToInt"`).
+pub struct StringToIntValue {
+  pub val: Var[Map[Str, Int]]
+  changed: Bool = false
+}
+
+/// Formats `[a=1,b=2]`.
+pub fn (s: StringToIntValue) string() -> Str {
+  format_kv_sorted(s.val, fn(v) { "${v}" })
+}
+
+/// Parses comma-separated `k=int` pairs and updates or merges the map.
+pub fn (var s: StringToIntValue) set(val: Str) -> () ! Str {
+  let out = parse_kv_comma(val, parse_int_strict)?
+  var ch = s.changed
+  commit_map_set(ch, s.val, out)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"stringToInt"`.
+pub fn (s: StringToIntValue) kind() -> Str { "stringToInt" }
+
+/// Key-value `Map[Str, Int64]` flag value (`kind() == "stringToInt64"`).
+pub struct StringToInt64Value {
+  pub val: Var[Map[Str, Int64]]
+  changed: Bool = false
+}
+
+/// Formats `[a=1,b=2]`.
+pub fn (s: StringToInt64Value) string() -> Str {
+  format_kv_sorted(s.val, fn(v) { "${v}" })
+}
+
+/// Parses comma-separated `k=int64` pairs and updates or merges the map.
+pub fn (var s: StringToInt64Value) set(val: Str) -> () ! Str {
+  let out = parse_kv_comma(val, fn(raw) {
+    let v = parse_signed_checked(raw, Int.min, Int.max, "must be an integer")?
+    Int64.try(v).or_err("value out of range")
+  })?
+  var ch = s.changed
+  commit_map_set(ch, s.val, out)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"stringToInt64"`.
+pub fn (s: StringToInt64Value) kind() -> Str { "stringToInt64" }
+
+/// Key-value `Map[Str, Str]` flag value supporting CSV quoting for values containing `,` or `=` (`kind() == "stringToString"`).
+pub struct StringToStringValue {
+  pub val: Var[Map[Str, Str]]
+  changed: Bool = false
+}
+
+/// Formats sorted entries as `[k=v,...]` with CSV quoting where required.
+pub fn (s: StringToStringValue) string() -> Str {
+  let m = s.val.get()
+  var keys: List[Str] = []
+  for (k, _) in m {
+    keys.push(k)
+  }
+  keys = keys.sort()
+  var records: List[Str] = []
+  for k in keys {
+    let v = m.get_or_fault(k, "missing key")
+    records.push("${k}=${v}")
+  }
+  "[${write_as_csv(records)}]"
+}
+
+/// Parses `key=value` entries (handling both commas inside single pairs and CSV quoting for multi-pairs).
+pub fn (var s: StringToStringValue) set(val: Str) -> () ! Str {
+  var eq_count = 0
+  for b in val.bytes() {
+    if b == '=' {
+      eq_count += 1
+    }
+  }
+  let pairs: List[Str] = if eq_count == 0 {
+    return Err("${val} must be formatted as key=value")
+  } else if eq_count == 1 {
+    [val.trim_chars("\"")]
+  } else {
+    let rows = csv.parse(val) ?? e => return Err(e.display())
+    if rows.len() > 1 {
+      return Err("must be a single CSV record; quote fields containing newlines")
+    }
+    if rows.is_empty() {
+      []
+    } else {
+      rows[0]
+    }
+  }
+
+  var out: Map[Str, Str] = {}
+  for pair in pairs {
+    let (k, v) = pair.cut("=") ?? return Err("${pair} must be formatted as key=value")
+    out.put(k, v)
+  }
+
+  var ch = s.changed
+  commit_map_set(ch, s.val, out)
+  s.changed = ch
+  Ok(())
+}
+
+/// Returns `"stringToString"`.
+pub fn (s: StringToStringValue) kind() -> Str { "stringToString" }
+
+/// Parses serialized `[k=v,...]` string back into `Map[Str, Str]`.
+pub fn conv_string_to_string(val: Str) -> Map[Str, Str] ! Str {
+  let records = parse_bracketed_string_list(val)?
+  var out: Map[Str, Str] = {}
+  for pair in records {
+    let (k, v) = pair.cut("=") ?? return Err("${pair} must be formatted as key=value")
+    out.put(k, v)
+  }
+  Ok(out)
+}

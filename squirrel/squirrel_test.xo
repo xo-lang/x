@@ -1,0 +1,135 @@
+// Tests for Runner interfaces, DebugSqlizer, and std/sql integration.
+
+struct DbStub {
+  last_exec_sql: Mutex[Str]
+  last_exec_args: Mutex[List[SqlVal]]
+  last_query_sql: Mutex[Str]
+  last_query_args: Mutex[List[SqlVal]]
+  last_row_sql: Mutex[Str]
+  last_row_args: Mutex[List[SqlVal]]
+}
+
+fn new_db_stub() -> DbStub {
+  DbStub{
+    last_exec_sql: Mutex[Str].new(""),
+    last_exec_args: Mutex[List[SqlVal]].new([]),
+    last_query_sql: Mutex[Str].new(""),
+    last_query_args: Mutex[List[SqlVal]].new([]),
+    last_row_sql: Mutex[Str].new(""),
+    last_row_args: Mutex[List[SqlVal]].new([]),
+  }
+}
+
+fn (d: DbStub) exec(query: Str, args: List[SqlVal]) -> Int ! BuilderErr {
+  d.last_exec_sql.with(fn(var s) { s = query })
+  d.last_exec_args.with(fn(var a) { a = args })
+  1
+}
+
+fn (d: DbStub) query(query: Str, args: List[SqlVal]) -> List[List[SqlVal]] ! BuilderErr {
+  d.last_query_sql.with(fn(var s) { s = query })
+  d.last_query_args.with(fn(var a) { a = args })
+  []
+}
+
+fn (d: DbStub) query_row(query: Str, args: List[SqlVal]) -> List[SqlVal]? ! BuilderErr {
+  d.last_row_sql.with(fn(var s) { s = query })
+  d.last_row_args.with(fn(var a) { a = args })
+  None
+}
+
+test "exec_with, query_with, query_row_with dispatch SQL and args to Runner" {
+  let db = new_db_stub()
+  let q = select_stmt(["test"]).where_eq({"id": sql_int(7)})
+
+  let n = exec_with(db, q)?
+  expect(n) == 1
+  expect(db.last_exec_sql.with_read(fn(s) { s })) == "SELECT test WHERE id = ?"
+  expect(db.last_exec_args.with_read(fn(a) { a })) == [sql_int(7)]
+
+  let _ = query_with(db, q)?
+  expect(db.last_query_sql.with_read(fn(s) { s })) == "SELECT test WHERE id = ?"
+
+  let _ = query_row_with(db, q)?
+  expect(db.last_row_sql.with_read(fn(s) { s })) == "SELECT test WHERE id = ?"
+
+  let bad = select_stmt()
+  expect(exec_with(db, bad) is Err(_))
+  expect(query_with(db, bad) is Err(_))
+  expect(query_row_with(db, bad) is Err(_))
+}
+
+test "debug_sqlizer across update, delete, insert, select and all placeholder formats" {
+  let upd = update("table").set_map({"x": sql_int(1), "y": sql_str("val")})
+  let expected_upd = "UPDATE table SET x = '1', y = 'val'"
+  expect(debug_sqlizer(upd.placeholder_format(QUESTION))) == expected_upd
+  expect(debug_sqlizer(upd.placeholder_format(DOLLAR))) == expected_upd
+  expect(debug_sqlizer(upd.placeholder_format(COLON))) == expected_upd
+  expect(debug_sqlizer(upd.placeholder_format(AT_P))) == expected_upd
+
+  let del = delete("table").where_expr(and([eq({"column": sql_str("val")}), eq({"other": sql_int(1)})]))
+  let expected_del = "DELETE FROM table WHERE (column = 'val' AND other = '1')"
+  expect(debug_sqlizer(del.placeholder_format(QUESTION))) == expected_del
+  expect(debug_sqlizer(del.placeholder_format(DOLLAR))) == expected_del
+  expect(debug_sqlizer(del.placeholder_format(COLON))) == expected_del
+  expect(debug_sqlizer(del.placeholder_format(AT_P))) == expected_del
+
+  let ins = insert("table").values([sql_int(1), sql_str("test")])
+  let expected_ins = "INSERT INTO table VALUES ('1','test')"
+  expect(debug_sqlizer(ins.placeholder_format(QUESTION))) == expected_ins
+  expect(debug_sqlizer(ins.placeholder_format(DOLLAR))) == expected_ins
+  expect(debug_sqlizer(ins.placeholder_format(COLON))) == expected_ins
+  expect(debug_sqlizer(ins.placeholder_format(AT_P))) == expected_ins
+
+  let sel = select_stmt(["*"]).from("table").where_expr(and([eq({"column": sql_str("val")}), eq({"other": sql_int(1)})]))
+  let expected_sel = "SELECT * FROM table WHERE (column = 'val' AND other = '1')"
+  expect(debug_sqlizer(sel.placeholder_format(QUESTION))) == expected_sel
+  expect(debug_sqlizer(sel.placeholder_format(DOLLAR))) == expected_sel
+  expect(debug_sqlizer(sel.placeholder_format(COLON))) == expected_sel
+  expect(debug_sqlizer(sel.placeholder_format(AT_P))) == expected_sel
+}
+
+test "debug_sqlizer escapes ?? and reports placeholder/arg mismatches" {
+  let e = expr("x = ? AND y = ? AND z = '??'", [sql_int(1), sql_str("text")])
+  expect(debug_sqlizer(e)) == "x = '1' AND y = 'text' AND z = '?'"
+
+  expect(debug_sqlizer(expr("x = ?", [sql_int(1), sql_int(2)])).starts_with("[DebugSqlizer error: "))
+  expect(debug_sqlizer(expr("x = ? AND y = ?", [sql_int(1)])).starts_with("[DebugSqlizer error: "))
+  expect(debug_sqlizer(lt({"x": sql_null()})).starts_with("[ToSql error: "))
+}
+
+test "end-to-end execution against testing.fake_db (std/sql)" {
+  let db = testing.fake_db("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INT)")?
+  defer db.close().ignore_err("in-memory test db")
+
+  let pg = statement_builder().placeholder_format(DOLLAR)
+
+  let ins_res = exec_db(
+    db,
+    pg.insert("users")
+      .columns(["id", "name", "age"])
+      .values([sql_int(1), sql_str("Ada"), sql_int(36)])
+      .values([sql_int(2), sql_str("Bob"), sql_int(28)]),
+  )?
+  expect(ins_res.rows_affected) == 2
+
+  let _ = exec_db(
+    db,
+    pg.update("users").set("age", sql_int(37)).where_eq({"name": sql_str("Ada")}),
+  )?
+
+  let rows = query_db(
+    db,
+    pg.select_stmt(["id", "name", "age"])
+      .from("users")
+      .where_expr(gt_or_eq({"age": sql_int(30)}))
+      .order_by(["id ASC"]),
+  )?
+  expect(rows.len()) == 1
+  expect(rows[0].str("name")?) == "Ada"
+  expect(rows[0].int("age")?) == 37
+
+  let _ = exec_db(db, pg.delete("users").where_eq({"id": sql_int(2)}))?
+  let remaining = query_db(db, pg.select_stmt(["id"]).from("users"))?
+  expect(remaining.len()) == 1
+}

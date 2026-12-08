@@ -1,0 +1,106 @@
+// Nullable UUID type with binary, text, and JSON codecs.
+
+/// A `Uuid` that may be null (`valid == false`).
+pub struct NullUuid {
+  pub uuid: Uuid = NIL
+  pub valid: Bool = false
+} derive Ord, Json(via: Uuid?, to: null_uuid_to_opt, from: null_uuid_from_opt)
+
+fn null_uuid_to_opt(nu: NullUuid) -> Uuid? {
+  if nu.valid {
+    Some(nu.uuid)
+  } else {
+    None
+  }
+}
+
+fn null_uuid_from_opt(opt: Uuid?) -> NullUuid {
+  match opt {
+    Some(u) => NullUuid{uuid: u, valid: true}
+    None => NullUuid{uuid: NIL, valid: false}
+  }
+}
+
+/// Returns a valid `NullUuid` wrapping `u`.
+pub fn null_uuid(u: Uuid) -> NullUuid {
+  NullUuid{uuid: u, valid: true}
+}
+
+/// Formats `nu` as its UUID string when valid, or `"null"` otherwise.
+pub fn (nu: NullUuid) display() -> Str {
+  if nu.valid {
+    nu.uuid.string()
+  } else {
+    "null"
+  }
+}
+
+/// Returns the 16-byte binary encoding when valid, or empty `Bytes` when invalid.
+pub fn (nu: NullUuid) marshal_binary() -> Bytes {
+  if nu.valid {
+    nu.uuid.marshal_binary()
+  } else {
+    b""
+  }
+}
+
+/// Decodes a 16-byte slice into a valid `NullUuid`.
+pub fn unmarshal_null_binary(data: Bytes) -> NullUuid ! UuidErr {
+  let u = unmarshal_binary(data)?
+  Ok(NullUuid{uuid: u, valid: true})
+}
+
+/// Returns the canonical UUID text bytes when valid, or `b"null"` otherwise.
+pub fn (nu: NullUuid) marshal_text() -> Bytes {
+  if nu.valid {
+    nu.uuid.marshal_text()
+  } else {
+    b"null"
+  }
+}
+
+/// Decodes text bytes into a valid `NullUuid`.
+pub fn unmarshal_null_text(data: Bytes) -> NullUuid ! UuidErr {
+  let u = parse_bytes(data)?
+  Ok(NullUuid{uuid: u, valid: true})
+}
+
+/// Scans an optional database string (empty or `None` becomes an invalid `NullUuid`).
+pub fn scan_null_str(src: Str?) -> NullUuid ! UuidErr {
+  match src {
+    None => Ok(NullUuid{uuid: NIL, valid: false})
+    Some(s) => {
+      if s == "" {
+        return Ok(NullUuid{uuid: NIL, valid: false})
+      }
+      let u = parse(s)?
+      Ok(NullUuid{uuid: u, valid: true})
+    }
+  }
+}
+
+/// Scans an optional database byte slice (16 raw bytes or text format; empty/`None` becomes invalid).
+pub fn scan_null_bytes(src: Bytes?) -> NullUuid ! UuidErr {
+  match src {
+    None => Ok(NullUuid{uuid: NIL, valid: false})
+    Some(b) => {
+      if b.is_empty() {
+        return Ok(NullUuid{uuid: NIL, valid: false})
+      }
+      if b.len() == 16 {
+        return Ok(NullUuid{uuid: uuid_from_16_bytes(b, 0), valid: true})
+      }
+      let u = parse_bytes(b)?
+      Ok(NullUuid{uuid: u, valid: true})
+    }
+  }
+}
+
+/// Returns the database value string (`Some(uuid.string())` if valid, `None` if null).
+pub fn (nu: NullUuid) sql_value() -> Str? {
+  if nu.valid {
+    Some(nu.uuid.string())
+  } else {
+    None
+  }
+}

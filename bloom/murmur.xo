@@ -1,0 +1,302 @@
+// MurmurHash3 128-bit (x64) hashing ported faithfully from
+// github.com/bits-and-blooms/bloom/v3 (murmur.go) and compatible with
+// github.com/twmb/murmur3.
+
+use std/binary
+
+const C1_128_U: UInt64 = 0x87c37b91114253d5
+const C2_128_U: UInt64 = 0x4cf5ad432745937f
+const FMIX1_U: UInt64 = 0xff51afd7ed558ccd
+const FMIX2_U: UInt64 = 0xc4ceb9fe1a85ec53
+
+const C1_128: Int = C1_128_U.to_bits()
+const C2_128: Int = C2_128_U.to_bits()
+const FMIX1: Int = FMIX1_U.to_bits()
+const FMIX2: Int = FMIX2_U.to_bits()
+
+const BLOCK_SIZE: Int = 16
+
+/// Partial evaluation state of a MurmurHash3 128-bit (x64) hash.
+///
+/// Supports both unbuffered block/tail hashing (`bmix`, `bmix_words`,
+/// `sum128_tail`, `sum256`) and incremental streaming (`write`, `sum128`).
+pub struct Digest128 {
+  h1: Int = 0
+  h2: Int = 0
+  buf: List[UInt8] = []
+  n: Int = 0
+  total: Int = 0
+} derive Eq, Debug
+
+/// Creates a new `Digest128` initialized with zero seeds.
+pub fn digest128_new() -> Digest128 {
+  Digest128{
+    h1: 0,
+    h2: 0,
+    buf: List[UInt8].filled(BLOCK_SIZE, UInt8(0)),
+    n: 0,
+    total: 0,
+  }
+}
+
+/// Creates a new `Digest128` initialized with `seed1` and `seed2`.
+pub fn digest128_with_seed(seed1: UInt64, seed2: UInt64) -> Digest128 {
+  Digest128{
+    h1: seed1.to_bits(),
+    h2: seed2.to_bits(),
+    buf: List[UInt8].filled(BLOCK_SIZE, UInt8(0)),
+    n: 0,
+    total: 0,
+  }
+}
+
+/// Creates a new `Digest128` with zero seeds (alias of `digest128_new()`).
+pub fn murmur3_128() -> Digest128 {
+  digest128_new()
+}
+
+/// Resets `d` to the initial zero-seed state.
+pub fn (var d: Digest128) reset() {
+  d.h1 = 0
+  d.h2 = 0
+  d.n = 0
+  d.total = 0
+}
+
+/// Resets `d` with the given 64-bit seeds.
+pub fn (var d: Digest128) reset_with_seed(seed1: UInt64, seed2: UInt64) {
+  d.h1 = seed1.to_bits()
+  d.h2 = seed2.to_bits()
+  d.n = 0
+  d.total = 0
+}
+
+/// Hashes all complete 16-byte blocks in `p` into `d`.
+pub fn (var d: Digest128) bmix(p: Bytes) {
+  let nblocks = p.len() / BLOCK_SIZE
+  for i in 0..nblocks {
+    let base = i * BLOCK_SIZE
+    let k1 = binary.get_u64_le(p, base)
+    let k2 = binary.get_u64_le(p, base + 8)
+    d.bmix_words(k1, k2)
+  }
+}
+
+/// Mixes two 64-bit little-endian words (`k1`, `k2`) into `d`.
+pub fn (var d: Digest128) bmix_words(k1: Int, k2: Int) {
+  var h1 = d.h1
+  var h2 = d.h2
+
+  let m1 = mix_k1(k1)
+  h1 = h1 ^ m1
+  h1 = h1.rotate_right(37)
+  h1 = h1.wrapping_add(h2)
+  h1 = h1.wrapping_mul(5).wrapping_add(0x52dce729)
+
+  let m2 = mix_k2(k2)
+  h2 = h2 ^ m2
+  h2 = h2.rotate_right(33)
+  h2 = h2.wrapping_add(h1)
+  h2 = h2.wrapping_mul(5).wrapping_add(0x38495ab5)
+
+  d.h1 = h1
+  d.h2 = h2
+}
+
+/// Feeds `data` into the streaming digest and returns `data.len()`.
+pub fn (var d: Digest128) write(data: Bytes) -> Int {
+  let len = data.len()
+  if len == 0 {
+    return 0
+  }
+  if d.buf.len() < BLOCK_SIZE {
+    d.buf = List[UInt8].filled(BLOCK_SIZE, UInt8(0))
+  }
+  d.total = d.total.wrapping_add(len)
+
+  if d.n + len < BLOCK_SIZE {
+    for i in 0..len {
+      d.buf.set(d.n + i, data[i])
+    }
+    d.n += len
+    return len
+  }
+
+  var offset = 0
+  if d.n > 0 {
+    let fill = BLOCK_SIZE - d.n
+    for i in 0..fill {
+      d.buf.set(d.n + i, data[i])
+    }
+    let blk = Bytes.from_list(d.buf)
+    d.bmix_words(binary.get_u64_le(blk, 0), binary.get_u64_le(blk, 8))
+    offset = fill
+    d.n = 0
+  }
+
+  while offset + BLOCK_SIZE <= len {
+    d.bmix_words(binary.get_u64_le(data, offset), binary.get_u64_le(data, offset + 8))
+    offset += BLOCK_SIZE
+  }
+
+  let rem = len - offset
+  for i in 0..rem {
+    d.buf.set(i, data[offset + i])
+  }
+  d.n = rem
+  len
+}
+
+/// Feeds the UTF-8 bytes of `s` into the streaming digest and returns `s.len()`.
+pub fn (var d: Digest128) write_str(s: Str) -> Int {
+  d.write(s.bytes())
+}
+
+/// Returns the finalized 128-bit hash (`(h1, h2)`) of the bytes written so far
+/// without mutating `d`.
+pub fn (d: Digest128) sum128() -> (UInt64, UInt64) {
+  let tail = if d.n > 0 { Bytes.from_list(d.buf[0..d.n]) } else { b"" }
+  let (h1, h2) = finalize_128(d.h1, d.h2, false, d.total, tail)
+  (UInt64.from_bits(h1), UInt64.from_bits(h2))
+}
+
+/// Finalizes a 128-bit hash from `d` given the remaining `tail` (< 16 bytes)
+/// and total byte `length`. When `pad_tail` is true, behaves as if an extra
+/// `0x01` byte were appended to `tail`.
+pub fn (d: Digest128) sum128_tail(pad_tail: Bool, length: Int, tail: Bytes) -> (UInt64, UInt64) {
+  let (h1, h2) = finalize_128(d.h1, d.h2, pad_tail, length, tail)
+  (UInt64.from_bits(h1), UInt64.from_bits(h2))
+}
+
+/// Computes four 64-bit hash values from `data` without intermediate buffer
+/// allocation, equivalent to hashing `data` for `(h1, h2)` and then `data ++ [1]`
+/// for `(h3, h4)`.
+pub fn (var d: Digest128) sum256(data: Bytes) -> (UInt64, UInt64, UInt64, UInt64) {
+  let (h1, h2, h3, h4) = d.sum256_bits(data)
+  (UInt64.from_bits(h1), UInt64.from_bits(h2), UInt64.from_bits(h3), UInt64.from_bits(h4))
+}
+
+fn (var d: Digest128) sum256_bits(data: Bytes) -> (Int, Int, Int, Int) {
+  d.h1 = 0
+  d.h2 = 0
+  d.n = 0
+  d.total = 0
+  d.bmix(data)
+
+  let length = data.len()
+  let tail_length = length % BLOCK_SIZE
+  let tail = data[(length - tail_length)..]
+  let (hash1, hash2) = finalize_128(d.h1, d.h2, false, length, tail)
+
+  if tail_length + 1 == BLOCK_SIZE {
+    let word1 = binary.get_u64_le(tail, 0)
+    var word2 = binary.get_u32_le(tail, 8)
+    word2 = word2 | Int(tail[12]).wrapping_shl(32)
+    word2 = word2 | Int(tail[13]).wrapping_shl(40)
+    word2 = word2 | Int(tail[14]).wrapping_shl(48)
+    word2 = word2 | (1).wrapping_shl(56)
+    d.bmix_words(word1, word2)
+    let (hash3, hash4) = finalize_128(d.h1, d.h2, false, length + 1, b"")
+    (hash1, hash2, hash3, hash4)
+  } else {
+    let (hash3, hash4) = finalize_128(d.h1, d.h2, true, length + 1, tail)
+    (hash1, hash2, hash3, hash4)
+  }
+}
+
+/// Computes the 128-bit MurmurHash3 (`(h1, h2)`) of `data` with zero seed.
+pub fn sum128(data: Bytes) -> (UInt64, UInt64) {
+  sum128_with_seed(data, 0, 0)
+}
+
+/// Computes the 128-bit MurmurHash3 (`(h1, h2)`) of `data` with seeds `seed1` and `seed2`.
+pub fn sum128_with_seed(data: Bytes, seed1: UInt64, seed2: UInt64) -> (UInt64, UInt64) {
+  var d = Digest128{h1: seed1.to_bits(), h2: seed2.to_bits()}
+  d.bmix(data)
+  let length = data.len()
+  let tail_length = length % BLOCK_SIZE
+  let tail = data[(length - tail_length)..]
+  let (h1, h2) = finalize_128(d.h1, d.h2, false, length, tail)
+  (UInt64.from_bits(h1), UInt64.from_bits(h2))
+}
+
+/// Computes the four 64-bit hashes of `data` used by `BloomFilter`.
+pub fn sum256(data: Bytes) -> (UInt64, UInt64, UInt64, UInt64) {
+  var d = Digest128{}
+  d.sum256(data)
+}
+
+/// Computes the four 64-bit hashes of `data` as raw 64-bit `Int` bit patterns.
+pub fn sum256_bits(data: Bytes) -> (Int, Int, Int, Int) {
+  var d = Digest128{}
+  d.sum256_bits(data)
+}
+
+/// Applies the 64-bit MurmurHash3 finalizer avalanche to `k`.
+pub fn fmix64(k: UInt64) -> UInt64 {
+  UInt64.from_bits(fmix64_bits(k.to_bits()))
+}
+
+/// Applies the 64-bit MurmurHash3 finalizer avalanche to raw 64-bit word `k`.
+pub fn fmix64_bits(k0: Int) -> Int {
+  var k = k0
+  k = k ^ k.shr_logical(33)
+  k = k.wrapping_mul(FMIX1)
+  k = k ^ k.shr_logical(33)
+  k = k.wrapping_mul(FMIX2)
+  k ^ k.shr_logical(33)
+}
+
+fn mix_k1(k1: Int) -> Int {
+  k1.wrapping_mul(C1_128).rotate_right(33).wrapping_mul(C2_128)
+}
+
+fn mix_k2(k2: Int) -> Int {
+  k2.wrapping_mul(C2_128).rotate_right(31).wrapping_mul(C1_128)
+}
+
+fn finalize_128(h1_in: Int, h2_in: Int, pad_tail: Bool, length: Int, tail: Bytes) -> (Int, Int) {
+  var h1 = h1_in
+  var h2 = h2_in
+  var k1 = 0
+  var k2 = 0
+
+  let rem = tail.len() & 15
+  let p = (tail.len() + 1) & 15
+  if pad_tail {
+    if p >= 9 {
+      k2 = k2 ^ (1).wrapping_shl((p - 9) * 8)
+    } else if p >= 1 {
+      k1 = k1 ^ (1).wrapping_shl((p - 1) * 8)
+    }
+  }
+
+  for i in 8..rem {
+    k2 = k2 ^ Int(tail[i]).wrapping_shl((i - 8) * 8)
+  }
+  if rem >= 9 || (pad_tail && p == 9) {
+    h2 = h2 ^ mix_k2(k2)
+  }
+
+  let k1_end = rem.min(8)
+  for i in 0..k1_end {
+    k1 = k1 ^ Int(tail[i]).wrapping_shl(i * 8)
+  }
+  if rem >= 1 || (pad_tail && p == 1) {
+    h1 = h1 ^ mix_k1(k1)
+  }
+
+  h1 = h1 ^ length
+  h2 = h2 ^ length
+
+  h1 = h1.wrapping_add(h2)
+  h2 = h2.wrapping_add(h1)
+
+  h1 = fmix64_bits(h1)
+  h2 = fmix64_bits(h2)
+
+  h1 = h1.wrapping_add(h2)
+  h2 = h2.wrapping_add(h1)
+
+  (h1, h2)
+}

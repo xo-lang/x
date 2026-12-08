@@ -1,0 +1,73 @@
+struct CleanPathCase {
+  path: Str
+  result: Str
+}
+
+const CLEAN_TESTS: List[CleanPathCase] = [
+  // Already clean
+  CleanPathCase{path: "/", result: "/"},
+  CleanPathCase{path: "/abc", result: "/abc"},
+  CleanPathCase{path: "/a/b/c", result: "/a/b/c"},
+  CleanPathCase{path: "/abc/", result: "/abc/"},
+  CleanPathCase{path: "/a/b/c/", result: "/a/b/c/"},
+
+  // Missing root
+  CleanPathCase{path: "", result: "/"},
+  CleanPathCase{path: "a/", result: "/a/"},
+  CleanPathCase{path: "abc", result: "/abc"},
+  CleanPathCase{path: "abc/def", result: "/abc/def"},
+  CleanPathCase{path: "a/b/c", result: "/a/b/c"},
+
+  // Remove doubled slash
+  CleanPathCase{path: "//", result: "/"},
+  CleanPathCase{path: "/abc//", result: "/abc/"},
+  CleanPathCase{path: "/abc/def//", result: "/abc/def/"},
+  CleanPathCase{path: "/a/b/c//", result: "/a/b/c/"},
+  CleanPathCase{path: "/abc//def//ghi", result: "/abc/def/ghi"},
+  CleanPathCase{path: "//abc", result: "/abc"},
+  CleanPathCase{path: "///abc", result: "/abc"},
+  CleanPathCase{path: "//abc//", result: "/abc/"},
+
+  // Remove . elements
+  CleanPathCase{path: ".", result: "/"},
+  CleanPathCase{path: "./", result: "/"},
+  CleanPathCase{path: "/abc/./def", result: "/abc/def"},
+  CleanPathCase{path: "/./abc/def", result: "/abc/def"},
+  CleanPathCase{path: "/abc/.", result: "/abc/"},
+
+  // Remove .. elements
+  CleanPathCase{path: "..", result: "/"},
+  CleanPathCase{path: "../", result: "/"},
+  CleanPathCase{path: "../../", result: "/"},
+  CleanPathCase{path: "../..", result: "/"},
+  CleanPathCase{path: "../../abc", result: "/abc"},
+  CleanPathCase{path: "/abc/def/ghi/../jkl", result: "/abc/def/jkl"},
+  CleanPathCase{path: "/abc/def/../ghi/../jkl", result: "/abc/jkl"},
+  CleanPathCase{path: "/abc/def/..", result: "/abc"},
+  CleanPathCase{path: "/abc/def/../..", result: "/"},
+  CleanPathCase{path: "/abc/def/../../..", result: "/"},
+  CleanPathCase{path: "/abc/def/../../../ghi/jkl/../../../mno", result: "/mno"},
+
+  // Combinations
+  CleanPathCase{path: "abc/./../def", result: "/def"},
+  CleanPathCase{path: "abc//./../def", result: "/def"},
+  CleanPathCase{path: "abc/../../././../def", result: "/def"},
+]
+
+test "clean_path cases" {
+  for tc in CLEAN_TESTS {
+    expect(clean_path(tc.path)) == tc.result
+    expect(clean_path(tc.result)) == tc.result
+  }
+}
+
+test "clean_path long paths" {
+  for i in 1..=200 {
+    let ss = "a".repeat(i)
+    let correct = "/${ss}"
+    expect(clean_path(correct)) == correct
+    expect(clean_path(ss)) == correct
+    expect(clean_path("//${ss}")) == correct
+    expect(clean_path("/${ss}/b/..")) == correct
+  }
+}
