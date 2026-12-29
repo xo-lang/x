@@ -19,6 +19,7 @@ Official first-party extended packages for [Xo](https://xolang.dev), maintained 
 | `protobuf` | `github.com/xo-lang/x/protobuf` | Protocol Buffers wire format plus `protowire`, `protoparse`, `protodesc`, `protowkt`, `protojson`, and `prototext`. |
 | `safetensors` | `github.com/xo-lang/x/safetensors` | SafeTensors model file reader, writer, and tensor decoder. |
 | `tokenizer` | `github.com/xo-lang/x/tokenizer` | Pure-Xo BPE, SentencePiece, GGUF/HuggingFace vocab, and chat-template tokenization without GPU deps. |
+| `tui` | `github.com/xo-lang/x/tui` | Terminal UI primitives, ANSI Markdown renderer, Mermaid diagram renderer, and spinners. |
 | `ui` | `github.com/xo-lang/x/ui` | Server-authoritative reactive UI framework with optimistic client replicas and WebSocket sync. |
 | `yaml` | `github.com/xo-lang/x/yaml` | YAML 1.2 / `yaml.v3` scanner, parser, node composer, resolver, and emitter. |
 

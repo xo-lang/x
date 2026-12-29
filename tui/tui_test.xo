@@ -1,0 +1,981 @@
+// Unit tests for standalone CLI TUI raw key decoder, LineEditor, paste/image chips, and footer ANSI.
+
+test "decode_raw_keys parses ASCII, UTF-8, CSI arrows, Backspace, Ctrl keys, and Enter" {
+  let ks = decode_raw_keys("hi\x1b[D\x1b[C\x1b[A\x1b[B\x7f\x03\x1b[Z\r".bytes())
+  expect(ks.len()) == 10
+  match ks[0] {
+    KeyEvent.Char(s: c) => expect(c) == "h"
+    _ => fault("expected h")
+  }
+  match ks[2] {
+    KeyEvent.Left => {}
+    _ => fault("expected Left")
+  }
+  match ks[3] {
+    KeyEvent.Right => {}
+    _ => fault("expected Right")
+  }
+  match ks[4] {
+    KeyEvent.Up => {}
+    _ => fault("expected Up")
+  }
+  match ks[5] {
+    KeyEvent.Down => {}
+    _ => fault("expected Down")
+  }
+  match ks[6] {
+    KeyEvent.Backspace => {}
+    _ => fault("expected Backspace")
+  }
+  match ks[7] {
+    KeyEvent.CtrlC => {}
+    _ => fault("expected CtrlC")
+  }
+  match ks[8] {
+    KeyEvent.ShiftTab => {}
+    _ => fault("expected ShiftTab")
+  }
+  match ks[9] {
+    KeyEvent.Enter => {}
+    _ => fault("expected Enter")
+  }
+}
+
+test "LineEditor supports cursor edits, Ctrl-W/U/K, Up/Down history, and Enter submit" {
+  var ed = LineEditor{}
+  for k in decode_raw_keys("hello world".bytes()) {
+    expect(ed.handle_key(k).is_none()) == true
+  }
+  expect(ed.text()) == "hello world"
+  let _ = ed.handle_key(KeyEvent.CtrlW)
+  expect(ed.text()) == "hello "
+  for k in decode_raw_keys("xo".bytes()) { let _ = ed.handle_key(k) }
+  expect(ed.text()) == "hello xo"
+  let sub1 = ed.handle_key(KeyEvent.Enter) ?? fault("expected submit")
+  expect(sub1) == "hello xo"
+  expect(ed.text()) == ""
+
+  // Up arrow recalls history; Down arrow restores empty draft.
+  let _ = ed.handle_key(KeyEvent.Up)
+  expect(ed.text()) == "hello xo"
+  let _ = ed.handle_key(KeyEvent.Home)
+  let _ = ed.handle_key(KeyEvent.Right)
+  let _ = ed.handle_key(KeyEvent.CtrlK)
+  expect(ed.text()) == "h"
+  let _ = ed.handle_key(KeyEvent.Down)
+  expect(ed.text()) == ""
+}
+
+test "build_footer_ansi renders bordered inline composer, placeholder, approval override, and banner" {
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  let banner = render_tui_banner(pal, "qwen4", "responses", ".", "ax-1", 7, 15)
+  expect(banner.contains("Hxo")) == true
+  expect(banner.contains("qwen4")) == true
+  let uline = format_user_prompt_line(pal, "hello world")
+  expect(uline.contains("❯")) == true
+  expect(uline.contains("hello world")) == true
+  expect(uline.contains("\x1b[48;2;46;42;38m")) == true
+  expect(format_user_prompt_line(CliPalette{}, "hi")) == "❯ hi"
+
+  var st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "(shift+tab to cycle)", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  let empty_out = build_footer_ansi(st, pal)
+  expect(empty_out.contains("Try \"how to troubleshoot a bug\"?")) == true
+  expect(empty_out.contains("❯")) == true
+  expect(empty_out.contains("\x1b[3A\r")) == true
+  expect(empty_out.contains("Ctrl-C stop")) == true
+  expect(empty_out.contains("/plugins")) == false
+  expect(footer_cursor_offset(st)) == 1
+
+  st.editor.set_text("check tests")
+  let out = build_footer_ansi(st, pal)
+  expect(out.contains("check tests")) == true
+  expect(out.contains("\x1b[33m▸▸ edit on\x1b[0m")) == true
+
+  st.mode = "plan"
+  let plan_out = build_footer_ansi(st, pal)
+  expect(plan_out.contains("\x1b[32m▸▸ plan on\x1b[0m")) == true
+  st.mode = "edit"
+
+  // Active shimmer spinner + tip subline includes breathing line before top divider.
+  let sline = format_spinner_line(2, "Flambéing", "running Bash", 75, 1450, pal)
+  expect(sline.contains("✺")) == true
+  expect(sline.contains("running Bash")) == true
+  expect(sline.contains("1m 15s")) == true
+  expect(sline.contains("1.4k tokens")) == true
+  st.activity_line = sline
+  st.tip_line = format_tip_subline("Use /plan", pal)
+  expect(footer_cursor_offset(st)) == 5
+  st.last_was_blank = true
+  expect(footer_cursor_offset(st)) == 4
+  st.last_was_blank = false
+  let act_out = build_footer_ansi(st, pal)
+  expect(act_out.contains("⎿  Tip: Use /plan")) == true
+  expect(THINK_WORDS.len() >= 180) == true
+  expect(pick_think_word(0)) == "Accomplishing"
+  expect(past_tense_word("Working")) == "Worked"
+  expect(past_tense_word("Warping")) == "Warped"
+  expect(past_tense_word("Flambéing")) == "Flambéd"
+  expect(past_tense_word("Gitifying")) == "Gitified"
+  expect(past_tense_word("Beboppin'")) == "Bebopped"
+  let done_ln = format_done_line("Working", 5, 2, 3, 2100, 250, "model", pal)
+  expect(done_ln.contains("✻ Worked for 5s · 2 turns · 3 tools · 2.1k in / 250 out")) == true
+  expect(done_ln.contains("---")) == false
+  expect(format_clock_12h(0, 5)) == "12:05 AM"
+  expect(format_clock_12h(2, 50)) == "2:50 AM"
+  expect(format_clock_12h(12, 0)) == "12:00 PM"
+  expect(format_clock_12h(23, 59)) == "11:59 PM"
+  let done_ts = format_done_line("Baking", 16, 1, 0, 0, 0, "model", pal, "2:50 AM")
+  expect(done_ts.contains("✻ Baked for 16s · done 2:50 AM")) == true
+
+  st.approval_prompt = "Allow Bash? [y]es/[n]o/[a]lways"
+  let ap_out = build_footer_ansi(st, pal)
+  expect(ap_out.contains("Allow Bash?")) == true
+
+  // Narrow terminal width clipping multi-byte UTF-8 status hint must stay valid UTF-8.
+  var narrow = TuiState{rows: 12, cols: 24, mode: "edit", status_hint: "(shift+tab · cycle · long-hint)", status_line2: "Ctrl-C · extra overflow", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  let n_out = build_footer_ansi(narrow, pal)
+  expect(n_out.contains("▸▸ edit on")) == true
+}
+
+test "slash command menu filters, highlights selected item, and decodes Tab" {
+  let tab_ks = decode_raw_keys("\t".bytes())
+  expect(tab_ks.len()) == 1
+  match tab_ks[0] {
+    KeyEvent.Tab => {}
+    _ => fault("expected Tab")
+  }
+
+  let all = default_slash_commands()
+  expect(filter_slash_commands(all, "/").len()) == all.len()
+  let nw = filter_slash_commands(all, "/new")
+  expect(nw.len() >= 1) == true
+  expect(nw[0].name) == "/clear"
+  let pl = filter_slash_commands(all, "/pl")
+  expect(pl.len() >= 2) == true
+  expect(pl[0].name) == "/plan"
+  expect(pl[1].name) == "/plugins"
+
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  var st = TuiState{rows: 24, cols: 90, mode: "edit", status_hint: "(shift+tab to cycle)", status_line2: "Ctrl-C stop", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: all, slash_sel: 1, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  st.editor.set_text("/pl")
+  let menu_out = build_footer_ansi(st, pal)
+  // Selected row (index 1 = /plugins) has `› ` highlight; 2-line mode footer is replaced while menu is open.
+  expect(menu_out.contains("› /plugins")) == true
+  expect(menu_out.contains("/plan")) == true
+  expect(menu_out.contains("▸▸ edit on")) == false
+  // 1 bottom divider + matches (plan, plugins, profile via description) -> cursor moves up 1 + pl.len().
+  expect(pl.len()) == 3
+  expect(menu_out.contains("\x1b[4A\r")) == true
+
+  st.editor.set_text("/rew")
+  st.slash_sel = 0
+  let rew_out = build_footer_ansi(st, pal)
+  expect(rew_out.contains("› /rewind")) == true
+  expect(rew_out.contains("\x1b[2A\r")) == true
+
+  // Adding a space closes the slash popup and restores the 2-line footer.
+  st.editor.set_text("/profile disable ui.cli.tui")
+  let closed_out = build_footer_ansi(st, pal)
+  expect(closed_out.contains("▸▸ edit on")) == true
+}
+
+test "gutter wrapping keeps icon column reserved across wrapped lines and tool blocks" {
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  let wrapped = wrap_gutter_line("⏺ ", "  ", 2, 2, "The CI arm64 split works and keeps wrapped lines out of the icon gutter", 30)
+  expect(wrapped.len() >= 3) == true
+  expect(wrapped[0].starts_with("⏺ ")) == true
+  expect(wrapped[1].starts_with("  ")) == true
+  expect(wrapped[2].starts_with("  ")) == true
+
+  let ts = format_tool_start_block("Bash {\"command\":\"git status\"}", pal, 80)
+  expect(ts.contains("⏺")) == true
+  expect(ts.contains("Bash")) == true
+  expect(ts.contains("(git status)")) == true
+
+  let ts_empty_obj = format_tool_start_block("ListAgents {}", pal, 80)
+  expect(ts_empty_obj.contains("ListAgents")) == true
+  expect(ts_empty_obj.contains("{}")) == false
+
+  let td = format_tool_done_block("Bash -> line one\nline two", pal, 80)
+  let td_lines = td.split("\n")
+  expect(td_lines.len()) == 2
+  expect(td_lines[0].starts_with("  ")) == true
+  expect(td_lines[0].contains("⎿")) == true
+  expect(td_lines[1].starts_with("     ")) == true
+
+  let td_empty = format_tool_done_block("Bash -> ", pal, 80)
+  expect(td_empty.contains("⎿")) == true
+  expect(td_empty.contains("(No output)")) == true
+  let td_ok_no_out = format_tool_done_block("Bash -> (ok, no output)", pal, 80)
+  expect(td_ok_no_out.contains("(No output)")) == true
+
+  // Bare `\r` progress overwrites (e.g. git checkout) must collapse and never leak `\r` to col 0.
+  let td_cr = format_tool_done_block("Bash -> branch 'main'\nUpdating files: 10%\rUpdating files: 55%\rUpdating files: 100%", pal, 80)
+  expect(td_cr.contains("\r")) == false
+  expect(td_cr.contains("Updating files: 100%")) == true
+  expect(td_cr.contains("Updating files: 10%")) == false
+  let td_cr_lines = td_cr.split("\n")
+  expect(td_cr_lines[1].starts_with("     ")) == true
+
+  let cmd_empty = format_cmd_output_block("", true, pal, 80)
+  expect(cmd_empty.contains("⎿")) == true
+  expect(cmd_empty.contains("(No output)")) == true
+  let cmd_done = format_cmd_output_block("Renamed session a -> b", true, pal, 80)
+  expect(cmd_done.contains("⎿")) == true
+  expect(cmd_done.contains("Renamed session a -> b")) == true
+
+  // Wrapping must never shift a space before an ANSI background span inside the highlight.
+  let bg_line = "parses \x1b[48;2;46;42;38m --workspace \x1b[0m next"
+  let bg_wrapped = wrap_gutter_line("⏺ ", "  ", 2, 2, bg_line, 80)
+  expect(bg_wrapped.len()) == 1
+  expect(bg_wrapped[0]) == "⏺ parses \x1b[48;2;46;42;38m --workspace \x1b[0m next"
+}
+
+test "multiline editor, bracketed paste collapse/expand, dragged images, and multimodal payloads" uses clock, fs {
+  // Multi-chunk bracketed paste + Shift+Enter / Option+Enter / Ctrl+V
+  var kp = RawKeyParser{}
+  let k1 = kp.feed("\x1b[200~line1\rline2\r\nline3\x1b[20".bytes())
+  expect(k1.len()) == 0
+  let k2 = kp.feed("1~\x1b[13;2u\x1b\r\x16".bytes())
+  expect(k2.len()) == 4
+  match k2[0] {
+    KeyEvent.Paste(text: t) => expect(t) == "line1\nline2\nline3"
+    _ => fault("expected Paste")
+  }
+  match k2[1] {
+    KeyEvent.Newline => {}
+    _ => fault("expected Shift+Enter Newline")
+  }
+  match k2[2] {
+    KeyEvent.Newline => {}
+    _ => fault("expected Alt+Enter Newline")
+  }
+  match k2[3] {
+    KeyEvent.CtrlV => {}
+    _ => fault("expected CtrlV")
+  }
+
+  // Long paste (> 3 lines) collapses into [Pasted text #1 +4 lines], expands on submit, and expands inline on second paste.
+  var ed = LineEditor{}
+  let big = "a\nb\nc\nd\ne"
+  let hint = ed.insert_paste(big)
+  expect(hint) == "paste again to expand"
+  expect(ed.text()) == "[Pasted text #1 +4 lines]"
+  let sp = ed.expand_prompt()
+  expect(sp.display) == "[Pasted text #1 +4 lines]"
+  expect(sp.expanded) == big
+
+  // Pasting the same text again expands the chip inline and clears the hint.
+  let hint2 = ed.insert_paste(big)
+  expect(hint2) == ""
+  expect(ed.text()) == big
+
+  // Multiline cursor movement & backslash+Enter newline
+  ed.clear()
+  for k in decode_raw_keys("abc\\".bytes()) { let _ = ed.handle_key(k) }
+  expect(ed.handle_key(KeyEvent.Enter).is_none()) == true
+  for k in decode_raw_keys("def".bytes()) { let _ = ed.handle_key(k) }
+  expect(ed.text()) == "abc\ndef"
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  var st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "(shift+tab to cycle)", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: ed, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  // Cursor is on row 1 (second composer row): 1 top divider + 1 row above = 2.
+  expect(footer_cursor_offset(st)) == 2
+  let ml_out = build_footer_ansi(st, pal)
+  expect(ml_out.contains("abc")) == true
+  expect(ml_out.contains("def")) == true
+
+  // Dragged image detection (with shell-escaped space) + [Image #1] chip + multimodal payload serialization
+  let dir = "/tmp/hxo_img_test_${os.clock.now().unix_millis()}"
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir img test")
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup img test") }
+  let img_path = "${dir}/my shot.png"
+  let _ = os.fs.write(img_path, b"\x89PNG\r\n\x1a\n").ignore_err("write png test")
+  let escaped = "${dir}/my\\ shot.png"
+  let found = detect_dragged_image_paths(os.fs, escaped)
+  expect(found.len()) == 1
+  expect(found[0]) == img_path
+
+  var ed2 = LineEditor{}
+  let chip = ed2.insert_image(img_path)
+  expect(chip) == "[Image #1]"
+  let _ = ed2.handle_key(KeyEvent.Char(s: " "))
+  for k in decode_raw_keys("what is this?".bytes()) { let _ = ed2.handle_key(k) }
+  let sp2 = ed2.expand_prompt()
+  expect(sp2.display) == "[Image #1] what is this?"
+  expect(sp2.image_paths.len()) == 1
+  expect(sp2.image_paths[0]) == img_path
+}
+
+test "LineEditor Up/Down moves across wrapped and explicit multiline rows before recalling history" {
+  var ed = LineEditor{}
+  ed.push_history("older prompt")
+  // Soft-wrapped single-paragraph text at width 16 (32 chars -> 2 visual rows: [0..16), [16..32))
+  ed.set_text("0123456789abcdefGHIJKLMNOPQRSTUV")
+  expect(ed.cursor) == 32
+  // Move cursor to col 4 on row 2 (index 20)
+  ed.cursor = 20
+  let _ = ed.handle_key_width(KeyEvent.Up, 16)
+  expect(ed.cursor) == 4
+  expect(ed.text()) == "0123456789abcdefGHIJKLMNOPQRSTUV"
+  // Down returns to row 2 col 4 (index 20)
+  let _ = ed.handle_key_width(KeyEvent.Down, 16)
+  expect(ed.cursor) == 20
+  // Up to row 1, then Up again from top row recalls history!
+  let _ = ed.handle_key_width(KeyEvent.Up, 16)
+  expect(ed.cursor) == 4
+  let _ = ed.handle_key_width(KeyEvent.Up, 16)
+  expect(ed.text()) == "older prompt"
+  // Down restores draft
+  let _ = ed.handle_key_width(KeyEvent.Down, 16)
+  expect(ed.text()) == "0123456789abcdefGHIJKLMNOPQRSTUV"
+}
+
+test "LineEditor editing keys, TuiScreen lifecycle, and prompt/spinner formatting" uses clock, fs, stdio {
+  // 1. LineEditor editing shortcuts: insert_tokens, Left/Right, Delete, Home/End, CtrlA/E/U/K/W, logical move_vertical
+  var ed = LineEditor{}
+  ed.insert_tokens(["h", "e", "l", "l", "o", " ", "w", "o", "r", "l", "d"])
+  expect(ed.text()) == "hello world"
+  let _ = ed.handle_key(KeyEvent.CtrlA)
+  expect(ed.cursor) == 0
+  let _ = ed.handle_key(KeyEvent.Right)
+  let _ = ed.handle_key(KeyEvent.Delete)
+  expect(ed.text()) == "hllo world"
+  let _ = ed.handle_key(KeyEvent.CtrlE)
+  let _ = ed.handle_key(KeyEvent.CtrlW)
+  expect(ed.text()) == "hllo "
+  let _ = ed.handle_key(KeyEvent.Left)
+  let _ = ed.handle_key(KeyEvent.CtrlK)
+  expect(ed.text()) == "hllo"
+  let _ = ed.handle_key(KeyEvent.CtrlU)
+  expect(ed.text()) == ""
+  ed.set_text("line1\nline2\nline3")
+  let _ = ed.handle_key(KeyEvent.Up)
+  let _ = ed.handle_key(KeyEvent.Home)
+  let _ = ed.handle_key(KeyEvent.Down)
+  let _ = ed.handle_key(KeyEvent.End)
+  expect(ed.cursor) == ed.buf.len()
+
+  // 2. Spinner & prompt formatting helpers
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", err: "\x1b[31m", reset: "\x1b[0m"}
+  expect(pick_cli_tip(0) != "") == true
+  expect(format_tip_subline("Use /plan", pal).contains("Use /plan")) == true
+  expect(format_tip_subline("", pal)) == ""
+  expect(format_tok_short(1250000)) == "1.2M"
+  expect(format_tok_short(1650)) == "1.6k"
+  expect(format_tok_short(42)) == "42"
+  let up = format_user_prompt_block(pal, "hello world\nsecond line", 60)
+  expect(up.contains("hello world")) == true
+  expect(up.contains("second line")) == true
+
+  // 3. TuiScreen full lifecycle (in-process via testing.run_main)
+  let dir = "/tmp/hxo_tui_life_${os.clock.now().unix_millis()}"
+  let _ = os.fs.create_dir_all(dir).ignore_err("mkdir tui life")
+  defer { let _ = os.fs.remove_all(dir).ignore_err("cleanup tui life") }
+  let img_p = "${dir}/pic.png"
+  let _ = os.fs.write(img_p, b"\x89PNG\r\n\x1a\n").ignore_err("write pic")
+
+  let rc = testing.run_main(fn(o: Os) -> () ! Error {
+    let scr = new_tui_screen(24, 80, "edit")
+    expect(scr.cols()) == 80
+    expect(scr.editor_is_empty()) == true
+    scr.seed_history(["prev cmd"])
+    expect(scr.history_entries().len()) == 1
+    scr.set_slash_commands(default_slash_commands())
+    scr.start(o.stdio, pal, "banner")
+    scr.println(o.stdio, pal, "hello\n\n\nworld")
+    scr.print_gutter(o.stdio, pal, "⏺ ", "  ", 2, 2, "wrapped gutter line here")
+    scr.set_mode(o.stdio, pal, "plan")
+    scr.set_status_line2(o.stdio, pal, "hint2")
+    scr.set_activity(o.stdio, pal, "✻ Working...", "tip text")
+    scr.set_approval_prompt(o.stdio, pal, "Allow? [y/n]")
+    scr.set_approval_prompt(o.stdio, pal, "")
+    scr.attach_image(o.stdio, pal, img_p)
+    expect(scr.editor_is_empty()) == false
+    scr.clear_editor(o.stdio, pal)
+    expect(scr.editor_is_empty()) == true
+    scr.apply_paste(o.stdio, pal, o.fs, "pasted line")
+    expect(scr.slash_menu_open()) == false
+    scr.clear_editor(o.stdio, pal)
+    let _ = scr.apply_key(o.stdio, pal, KeyEvent.Char(s: "/"))
+    expect(scr.slash_menu_open()) == true
+    let _ = scr.apply_key(o.stdio, pal, KeyEvent.Down)
+    let _ = scr.apply_key(o.stdio, pal, KeyEvent.Up)
+    let _ = scr.apply_key(o.stdio, pal, KeyEvent.Esc)
+    expect(scr.slash_menu_open()) == false
+    let _ = scr.apply_key(o.stdio, pal, KeyEvent.Enter)
+    // `/rewind` takes an optional turn: one Enter runs it (it lists the turns).
+    scr.clear_editor(o.stdio, pal)
+    for ch in ["/", "r", "e", "w", "i", "n", "d"] { let _ = scr.apply_key(o.stdio, pal, KeyEvent.Char(s: ch)) }
+    expect(scr.slash_menu_open()) == true
+    let rsub = scr.apply_key(o.stdio, pal, KeyEvent.Enter)
+    expect((rsub ?? fault("expected /rewind to submit on the first Enter")).expanded) == "/rewind"
+    // Claude-style arrow picker lifecycle: open, move down/up with wrap, jump by index, close.
+    let pm = PickerMenu{
+      title: "Select provider",
+      subtitle: "Pick an LLM provider.",
+      items: [
+        PickerItem{value: "subconscious", label: "subconscious", description: "DeepSeek", active: true},
+        PickerItem{value: "anthropic", label: "anthropic", description: "Claude"},
+        PickerItem{value: "openai", label: "openai", description: "GPT-4.1"},
+      ],
+      selected: 0,
+    }
+    expect(scr.picker_open()) == false
+    scr.set_picker(o.stdio, pal, Some(pm))
+    expect(scr.picker_open()) == true
+    expect(scr.picker_selected_value()) == Some("subconscious")
+    expect(scr.move_picker(o.stdio, pal, 1)) == 1
+    expect(scr.picker_selected_value()) == Some("anthropic")
+    expect(scr.move_picker(o.stdio, pal, -2)) == 2
+    expect(scr.picker_selected_value()) == Some("openai")
+    expect(scr.set_picker_index(o.stdio, pal, 0)) == true
+    expect(scr.picker_selected_value()) == Some("subconscious")
+    scr.set_picker(o.stdio, pal, None)
+    expect(scr.picker_open()) == false
+    scr.stop(o.stdio)
+    Ok(())
+  }, os)
+  expect(rc) == 0
+}
+
+test "PickerMenu ANSI rendering includes title, active checkmark, and highlight arrow" {
+  let pal = CliPalette{ansi: false}
+  let pm = PickerMenu{
+    title: "Select model",
+    subtitle: "Provider: anthropic",
+    items: [
+      PickerItem{value: "claude-sonnet-4-6", label: "claude-sonnet-4-6", description: "current · config", active: true},
+      PickerItem{value: "claude-opus-4-6", label: "claude-opus-4-6", description: "config"},
+    ],
+    selected: 1,
+    footer_hint: "↑/↓ to navigate · Enter to save · Esc cancel",
+  }
+  let st = TuiState{rows: 24, cols: 80, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  expect(footer_cursor_offset(st)) == 0
+  let out = build_footer_ansi(st, pal)
+  expect(out.contains("Select model")) == true
+  expect(out.contains("Provider: anthropic")) == true
+  expect(out.contains("claude-sonnet-4-6 ✓")) == true
+  expect(out.contains("❯ 2. claude-opus-4-6")) == true
+  expect(out.contains("↑/↓ to navigate")) == true
+}
+
+test "PickerMenu shows full long model names on wide terminals and ellipses on narrow" {
+  let pal = CliPalette{ansi: false}
+  let pm = PickerMenu{
+    title: "Select model",
+    subtitle: "Providers: subconscious",
+    items: [
+      PickerItem{value: "subconscious/deepseek-v4.1-flash-marathon", label: "subconscious/deepseek-v4.1-flash-marathon", description: "subconscious · current · live", active: true},
+      PickerItem{value: "subconscious/deepseek-v4.1-flash-128k-thinking", label: "subconscious/deepseek-v4.1-flash-128k-thinking", description: "subconscious · live"},
+    ],
+    selected: 1,
+    footer_hint: "Enter select",
+  }
+  let wide = TuiState{rows: 24, cols: 100, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  let wide_out = build_footer_ansi(wide, pal)
+  expect(wide_out.contains("subconscious/deepseek-v4.1-flash-marathon ✓")) == true
+  expect(wide_out.contains("subconscious/deepseek-v4.1-flash-128k-thinking")) == true
+  expect(wide_out.contains("subconscious · current · live")) == true
+
+  let narrow = TuiState{rows: 24, cols: 56, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  let narrow_out = build_footer_ansi(narrow, pal)
+  expect(narrow_out.contains("… ✓")) == true
+}
+
+test "terminal resize reflows wrapped divider rows cleanly on shrink" {
+  // Drawn at 160 cols: top divider is 160 chars wide (1 row above cursor).
+  var st = TuiState{
+    rows: 24,
+    cols: 160,
+    mode: "edit",
+    status_hint: "",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: true,
+    cursor_from_top: 1,
+    last_was_blank: false,
+    drawn_cols: 160,
+    drawn_above_lens: [160],
+    drawn_cursor_col: 3,
+  }
+  // No resize -> moves up 1 row.
+  expect(erase_footer_ansi_for_cols(st, 160)) == "\x1b[1A\r\x1b[J"
+  // Shrunk to 50 cols -> 160-col divider wrapped into ceil(160/50)=4 visual rows -> moves up 4 rows!
+  expect(erase_footer_ansi_for_cols(st, 50)) == "\x1b[4A\r\x1b[J"
+  // Widened to 200 cols -> stays 1 row.
+  expect(erase_footer_ansi_for_cols(st, 200)) == "\x1b[1A\r\x1b[J"
+  // Sync helper updates `st.cols` to new width after computing erase sequence.
+  let e = sync_and_erase_locked(st, Some(50))
+  expect(e) == "\x1b[4A\r\x1b[J"
+  expect(st.cols) == 50
+
+  // Resize repaint pins the composer cleanly at the bottom without climbing or losing transcript tail.
+  var lines: List[Str] = []
+  var li = 1
+  while li <= 30 {
+    lines.push("line ${li}")
+    li = li + 1
+  }
+  var st2 = TuiState{
+    rows: 12,
+    cols: 50,
+    mode: "edit",
+    status_hint: "",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: true,
+    cursor_from_top: 1,
+    last_was_blank: false,
+    transcript_lines: lines,
+  }
+  let rep = build_resize_repaint_ansi(st2, CliPalette{ansi: false})
+  expect(rep.contains("\x1b[H\x1b[J")) == true
+  expect(rep.contains("line 30")) == true
+  expect(rep.contains("line 1\r\n")) == false
+}
+
+test "TUI footer displays background shell badge and renders DetailPanel overlay cleanly" {
+  let pal = CliPalette{ansi: false}
+  var st = TuiState{
+    rows: 24,
+    cols: 80,
+    mode: "edit",
+    status_hint: "(shift+tab to cycle)",
+    status_line2: "",
+    activity_line: "",
+    tip_line: "",
+    approval_prompt: "",
+    bg_shell_count: 1,
+    editor: LineEditor{},
+    slash_cmds: [],
+    slash_sel: 0,
+    slash_dismissed: false,
+    active: true,
+    footer_drawn: false,
+    cursor_from_top: 1,
+    last_was_blank: false,
+  }
+  let f1 = build_footer_ansi(st, pal)
+  expect(f1.contains("▸▸ edit on")) == true
+  expect(f1.contains("1 shell")) == true
+  expect(f1.contains("↓ to manage")) == true
+
+  st.bg_shell_count = 3
+  let f3 = build_footer_ansi(st, pal)
+  expect(f3.contains("3 shells")) == true
+
+  st.detail = Some(DetailPanel{
+    title: "bg-1",
+    subtitle: "shell",
+    fields: [
+      DetailField{label: "Status", value: "running"},
+      DetailField{label: "Runtime", value: "4m 21s"},
+      DetailField{label: "Command", value: "xo test ./std/log"},
+    ],
+    section_title: "Output",
+    body_lines: [],
+    footer_hint: "← to go back · x to stop · Enter/Space to close · Esc to close",
+  })
+  let dp_out = build_footer_ansi(st, pal)
+  expect(dp_out.contains("bg-1")) == true
+  expect(dp_out.contains("Status:")) == true
+  expect(dp_out.contains("4m 21s")) == true
+  expect(dp_out.contains("No output yet")) == true
+  expect(dp_out.contains("x to stop")) == true
+  expect(footer_cursor_offset(st)) == 0
+
+  // Pinned todo checklist renders above the composer with Braille spinner + sweep shimmer
+  st.detail = None
+  st.todo_anim_frame = 0
+  st.todos = [
+    TodoItem{title: "Step one", status: "done"},
+    TodoItem{title: "Step two", status: "in_progress"},
+    TodoItem{title: "Step three", status: "pending"},
+  ]
+  let td_plain = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(td_plain.contains("⠿ 1/3 steps")) == true
+  expect(td_plain.contains("✓ Step one")) == true
+  expect(td_plain.contains("⠾ Step two")) == true
+  expect(td_plain.contains("○ Step three")) == true
+  // ANSI sweep highlight + accent orange Braille spinner on `in_progress` step
+  let ansi_pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", reset: "\x1b[0m"}
+  let td_f0 = build_footer_ansi(st, ansi_pal)
+  expect(td_f0.contains("\x1b[38;2;217;119;87m")) == true
+  st.todo_anim_frame = 3
+  let td_f3 = build_footer_ansi(st, ansi_pal)
+  expect(td_f3 != td_f0) == true
+  expect(td_f3.contains("\x1b[38;2;130;178;255m")) == true
+  expect(td_f3.contains("⠟")) == true
+  // Calm `⠿` header when no step is in_progress
+  let td_idle = render_todo_lines([TodoItem{title: "All done", status: "done"}], 80, 3, CliPalette{ansi: false})
+  expect(td_idle[0].contains("⠿ 1/1 steps")) == true
+  // UTF-8 safe sweep shimmer + plain fallback
+  expect(render_sweep_shimmer(4, "Flambéing", false)) == "Flambéing"
+  expect(render_sweep_shimmer(4, "Flambéing", true).contains("é")) == true
+  // 1 leading blank + 1 header + 3 step rows + 1 trailing blank + 1 top divider = 7
+  expect(footer_cursor_offset(st)) == 7
+  // Active spinner + todos includes 1 breathing blank line between them (+2 total: spinner + blank)
+  st.activity_line = "⋆ Working..."
+  expect(footer_cursor_offset(st)) == 9
+  st.activity_line = ""
+
+  let tw = format_tool_start_block("TodoWrite {\"steps\":[{\"title\":\"a\",\"status\":\"done\"},{\"title\":\"b\",\"status\":\"pending\"}]}", pal, 80)
+  expect(tw.contains("TodoWrite(2 steps)")) == true
+  let tw_clr = format_tool_start_block("TodoWrite {\"steps\":[]}", pal, 80)
+  expect(tw_clr.contains("TodoWrite(clear)")) == true
+  let aq1 = format_tool_start_block("AskUserQuestion {\"questions\":[{\"question\":\"Which auth?\",\"options\":[{\"label\":\"OAuth\"}]}]}", pal, 80)
+  expect(aq1.contains("AskUserQuestion(Which auth?)")) == true
+  let aq2 = format_tool_start_block("AskUserQuestion {\"questions\":[{\"question\":\"Q1\",\"options\":[]},{\"question\":\"Q2\",\"options\":[]}]}", pal, 80)
+  expect(aq2.contains("AskUserQuestion(2 questions)")) == true
+
+  // Indented Tool Hint / Policy Denied formatting inside `format_tool_done_block`
+  let th_blk = format_tool_done_block("Bash -> Tool hint: use built-in Grep", CliPalette{ansi: false}, 80)
+  expect(th_blk.contains("⎿  ◆ Tool Hint: use built-in Grep")) == true
+  let pd_blk = format_tool_done_block("Bash -> Policy denied: blocked", CliPalette{ansi: false}, 80)
+  expect(pd_blk.contains("⎿  ✕ Policy Denied: blocked")) == true
+
+  // Ctrl+B key parsing + footer hint while Bash is running
+  var kp = RawKeyParser{}
+  let evs_b = kp.feed(b"\x02")
+  expect(evs_b.len()) == 1
+  let is_ctrl_b = match evs_b[0] {
+    KeyEvent.CtrlB => true
+    _ => false
+  }
+  expect(is_ctrl_b) == true
+  st.activity_line = "⋆ Working... (running Bash · 4s)"
+  let bash_ftr = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(bash_ftr.contains("Ctrl-B bg · Ctrl-C stop")) == true
+  st.activity_line = ""
+
+  // Queued messages render above the top divider under a `Queued · ↑ to edit` heading, with exact cursor offset math
+  st.todos = []
+  st.queued = ["/compact", "check tests next"]
+  let q_ftr = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(q_ftr.contains("  Queued · ↑ to edit")) == true
+  expect(q_ftr.contains("↳ /compact")) == true
+  expect(q_ftr.contains("↳ check tests next")) == true
+  expect(q_ftr.contains("(↑ to edit)")) == false
+  // 1 leading blank + heading + 2 queued lines + 1 trailing blank + 1 top divider = 6
+  expect(footer_cursor_offset(st)) == 6
+  st.queued = ["one", "two", "three", "four"]
+  let q_many = build_footer_ansi(st, CliPalette{ansi: false})
+  expect(q_many.contains("… (+1 earlier)")) == true
+  expect(q_many.contains("↳ four")) == true
+  // Unread peer messages get their own heading, above the queue.
+  let ql = render_queued_lines(["xw: job done"], ["next"], 80, CliPalette{ansi: false})
+  expect(ql) == ["  Unread", "  ⇄ xw: job done", "  Queued · ↑ to edit", "  ↳ next"]
+  st.queued = []
+
+  // Ctrl+T key parsing + collapsed/paused todo rendering & cursor math
+  let evs_t = kp.feed(b"\x14")
+  expect(evs_t.len()) == 1
+  let is_ctrl_t = match evs_t[0] {
+    KeyEvent.CtrlT => true
+    _ => false
+  }
+  expect(is_ctrl_t) == true
+  let td_items = [
+    TodoItem{title: "Step one", status: "done"},
+    TodoItem{title: "Run race suite", status: "in_progress"},
+    TodoItem{title: "Push commit", status: "pending"},
+  ]
+  let td_paused = render_todo_lines(td_items, 80, 2, CliPalette{ansi: false}, false, true)
+  expect(td_paused.len()) == 4
+  expect(td_paused[0].contains("paused")) == true
+  expect(td_paused[2].contains("◌ Run race suite")) == true
+  let td_coll = render_todo_lines(td_items, 80, 2, CliPalette{ansi: false}, true, true)
+  expect(td_coll.len()) == 1
+  expect(td_coll[0].contains("▸ 1/3 steps · paused")) == true
+  expect(td_coll[0].contains("Run race suite")) == true
+  expect(td_coll[0].contains("Ctrl+T")) == true
+  st.todos = td_items
+  st.todos_collapsed = true
+  st.todos_paused = true
+  // 1 leading blank + 1 collapsed line + 1 trailing blank + 1 top divider = 4
+  expect(footer_cursor_offset(st)) == 4
+  st.todos = []
+  st.todos_collapsed = false
+  st.todos_paused = false
+}
+
+test "composer rule shows the session name near its right end" {
+  let p = CliPalette{}
+  expect(composer_rule(20, "", p)) == repeat_str("─", 20)
+  let named = composer_rule(20, "xo-lead", p)
+  expect(named) == "───────── xo-lead ──"
+  expect(utf8_col_len(named)) == 20
+  // A long name is clipped to half the width with an ellipsis.
+  let long = composer_rule(20, "a-very-long-session-name", p)
+  expect(utf8_col_len(long)) == 20
+  expect(long.contains("…")) == true
+  // Too narrow for a name: plain rule.
+  expect(composer_rule(6, "x", p)) == repeat_str("─", 6)
+}
+
+test "a parallel batch renders as a tree under a header" {
+  let pal = CliPalette{ansi: false}
+  expect(format_batch_header(4, 1234, pal)) == "⏺ 4 tools in parallel · 1.2s"
+  expect(format_batch_header(2, 80, pal)) == "⏺ 2 tools in parallel · 80ms"
+  let start = format_tool_start_block("Glob {\"pattern\":\"compiler/lexer/*.xo\"}", pal, 80)
+  expect(tree_branch_block(start, "  ├ ", "  │ ", true, pal)) == "  ├ Glob(compiler/lexer/*.xo)"
+  let done = format_tool_done_block("Glob -> a.xo\nb.xo", pal, 80)
+  expect(tree_branch_block(done, "    ", "    ", false, pal)) == "      ⎿  a.xo\n         b.xo"
+}
+
+test "a long prompt keeps its first and last lines in the transcript" {
+  expect(cap_prompt_lines("a\nb")) == "a\nb"
+  var ls: List[Str] = []
+  var i = 1
+  while i <= 20 {
+    ls.push("l${i}")
+    i = i + 1
+  }
+  let c = cap_prompt_lines(ls.join("\n"))
+  expect(c) == "l1\nl2\nl3\nl4\nl5\nl6\n… 11 more lines …\nl18\nl19\nl20"
+}
+
+test "image chips are found in order and linked to their files" {
+  expect(image_chips("see [Image #2] and [Image #3]")) == ["[Image #2]", "[Image #3]"]
+  expect(image_chips("none")) == []
+  expect(file_link("/tmp/a b.png", "[Image #1]")) == "\x1b]8;;file:///tmp/a%20b.png\x1b\\[Image #1]\x1b]8;;\x1b\\"
+}
+
+test "every row of a multi-line prompt is indented and highlighted to the edge" {
+  let pal = CliPalette{ansi: true}
+  let b = format_user_prompt_block(pal, "Test these:\nApplyPatch\nBash", 80)
+  let rows = b.split("\n")
+  expect(rows.len()) == 3
+  for r in rows { expect(r.contains("\x1b[K")) == true }
+  expect(rows[1].contains("  ")) == true
+  expect(rows[1].contains("ApplyPatch")) == true
+  let plain = format_user_prompt_block(CliPalette{ansi: false}, "a\nb", 80)
+  expect(plain) == "❯ a\n  b"
+}
+
+test "wrap_cols breaks at spaces and caps lines" {
+  expect(wrap_cols("aa bb cc", 5)) == ["aa bb", "cc"]
+  expect(wrap_cols("abcdefgh", 3)) == ["abc", "def", "gh"]
+  expect(wrap_cols("aa bb cc dd ee", 5, 2)) == ["aa bb", "cc d…"]
+  expect(wrap_cols("", 5)) == [""]
+}
+
+test "a long list keeps the cursor in the middle row while it scrolls" {
+  expect(list_rows(10)) == 10
+  expect(list_rows(7)) == 6
+  // 26 items, 10 rows: the cursor walks to row 5, then the list moves under it.
+  expect(list_window(0, 26, 10)) == (0, 10)
+  expect(list_window(4, 26, 10)) == (0, 10)
+  expect(list_window(5, 26, 10)) == (1, 11)
+  expect(list_window(12, 26, 10)) == (8, 18)
+  expect(list_window(20, 26, 10)) == (16, 26)
+  expect(list_window(25, 26, 10)) == (16, 26)
+  // A list that fits never scrolls.
+  expect(list_window(3, 6, 10)) == (0, 6)
+  expect(list_more_line(0, 10, 26)) == "↓ 16 more"
+  expect(list_more_line(8, 18, 26)) == "↑ 8 more  ↓ 8 more"
+  expect(list_more_line(16, 26, 26)) == "↑ 16 more"
+}
+
+test "a wrapped picker's frame height counts every row it draws (no stray lines on redraw)" {
+  let long = "word word word word word word word word word word word word word word word word word word"
+  let pm = PickerMenu{
+    title: "Allow ParallelAgents?",
+    subtitle: "2 agents at once:\n1) ${long} 2) ${long}",
+    items: [
+      PickerItem{value: "a", label: "Yes", description: "", active: false},
+      PickerItem{value: "b", label: "No, and tell the agent", description: "${long} ${long}", active: false},
+    ],
+    wrap: true,
+  }
+  let st = TuiState{rows: 30, cols: 60, mode: "ask", status_hint: "", status_line2: "", activity_line: "working", tip_line: "", approval_prompt: "", picker: Some(pm), editor: LineEditor{}, slash_cmds: [], slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 0, last_was_blank: false}
+  let frame = build_picker_ansi(st, pm, CliPalette{})
+  // Every row break is a counted \r\n; the subtitle's own line break is gone.
+  expect(frame.split("\n").len()) == frame.split("\r\n").len()
+  expect(footer_visual_rows(st)) == frame.split("\n").len()
+  // Wrapped: more rows than the unwrapped 1 + title + subtitle + blank + 2 items + blank + hint.
+  expect(footer_visual_rows(st) > 9) == true
+}
+
+test "PlanReady's call line names the plan's first heading" {
+  let pal = CliPalette{}
+  let blk = format_tool_start_block("PlanReady {\"plan\":\"## Add caching\\n1. step\"}", pal, 100)
+  expect(blk.contains("Add caching")) == true
+  expect(blk.contains("1. step")) == false
+}
+
+test "a tool's diff shows each code line's number in the file" {
+  let lines = [
+    "Applied patch (2 file(s)):",
+    "M spec/core.md",
+    "--- a/spec/core.md",
+    "+++ b/spec/core.md",
+    "@@ -51,4 +51,5 @@",
+    " ## Consequences",
+    "",
+    "-old line",
+    "+new line one",
+    "+new line two",
+    "... (+3 more lines)",
+    "A notes/new.md (20 bytes)",
+    "+# Title",
+    "+",
+  ]
+  let nums = diff_line_numbers(lines)
+  expect(nums) == [0, 0, 0, 0, 0, 51, 52, 53, 53, 54, 0, 0, 1, 2]
+  // A new file written whole (`+++` with no `---`) counts from 1.
+  expect(diff_line_numbers(["Wrote x.md (9 bytes, 2 lines)", "+++ b/x.md", "+a", "+b"])) == [0, 0, 1, 2]
+
+  let pal = CliPalette{ansi: false}
+  let out = format_tool_done_block("ApplyPatch -> ${lines.join("\n")}", pal, 120)
+  expect(out.contains("51  ## Consequences")) == true
+  expect(out.contains("53 -old line")) == true
+  expect(out.contains("54 +new line two")) == true
+  expect(out.contains(" 1 +# Title")) == true
+  expect(out.contains("@@ -51,4 +51,5 @@")) == true
+}
+
+test "a Bash command's file changes render one numbered block per file" {
+  let pal = CliPalette{ansi: false}
+  let msg = "Updated a.ts +1 -1\n--- a/a.ts\n+++ b/a.ts\n@@ -6,3 +6,3 @@\n import {\n-  Old,\n+  New,\n } from 'x'\nCreated n.md +2\n+++ b/n.md\n+# T\n+body"
+  let out = format_file_changes_block(msg, pal, 120)
+  expect(out.contains("⎿  Updated a.ts +1 -1")) == true
+  expect(out.contains(" 6  import {")) == true
+  expect(out.contains(" 7 -  Old,")) == true
+  expect(out.contains(" 7 +  New,")) == true
+  expect(out.contains("⎿  Created n.md +2")) == true
+  expect(out.contains("1 +# T")) == true
+  expect(out.contains("2 +body")) == true
+}
+
+test "a failed call reads as one: a red dot and Error: Exit code N" {
+  expect(tool_done_status("Bash -> exit 1\nmain.xo:5: error")) == "error"
+  expect(tool_done_status("Bash -> error: bash command timed out after 5s")) == "error"
+  expect(tool_done_status("Read -> error: file not found: x")) == "error"
+  expect(tool_done_status("Bash -> Tool hint: use Grep")) == "hint"
+  expect(tool_done_status("Bash -> ok\nexit 1 later")) == "ok"
+  // Only Bash speaks in exit statuses.
+  expect(tool_done_status("Read -> exit 1")) == "ok"
+  let pal = CliPalette{ansi: true, ok: "<ok>", err: "<err>", muted: "<m>", bold: "<b>", reset: "</>"}
+  let out = format_tool_done_block("Bash -> exit 1\nmain.xo:5:11: error XO0201\nls: marker-*: No such file", pal, 120)
+  expect(out.contains("<err>Error: Exit code 1</>")) == true
+  expect(out.contains("<err>main.xo:5:11: error XO0201</>")) == true
+  expect(out.contains("exit 1")) == false
+  let to = format_tool_done_block("Bash -> exit 124 (stopped after 5s: on_timeout=stop)", pal, 120)
+  expect(to.contains("Error: Exit code 124 (stopped after 5s: on_timeout=stop)")) == true
+  let rd = format_tool_done_block("Read -> error: file not found: x.md", pal, 120)
+  expect(rd.contains("<err>Error: file not found: x.md</>")) == true
+  // A success stays muted.
+  expect(format_tool_done_block("Bash -> fine", pal, 120).contains("<m>fine</>")) == true
+  // The call's dot: green done, grey running, red failed.
+  expect(format_tool_start_block("Bash {\"command\":\"ls\"}", pal, 120).starts_with("<ok>⏺")) == true
+  expect(format_tool_start_block("Bash {\"command\":\"ls\"}", pal, 120, "running").starts_with("<m>⏺")) == true
+  expect(format_tool_start_block("Bash {\"command\":\"ls\"}", pal, 120, "error").starts_with("<err>⏺")) == true
+  expect(tool_call_summary("Bash {\"command\":\"make test\"}")) == ("Bash", "make test")
+}
+
+test "a file named in a code span links to the file, and the link survives wrapping" {
+  expect(looks_like_file_ref("test-policy.md")) == true
+  expect(looks_like_file_ref("knowledgebase/gotchas/README.md")) == true
+  expect(looks_like_file_ref("src/main.xo:42")) == true
+  expect(looks_like_file_ref("~/.hxo/HXO.md")) == true
+  expect(looks_like_file_ref("xo test")) == false
+  expect(looks_like_file_ref("e.g.")) == false
+  expect(looks_like_file_ref("1.5")) == false
+  expect(looks_like_file_ref("Map.put")) == true
+  expect(looks_like_file_ref("v1.2.3")) == false
+  expect(file_ref_path("src/main.xo:42-50")) == "src/main.xo"
+  expect(code_span_file_refs("Skipping `test-policy.md` and `agent-tools.md:3` is a gap, `xo test` too")) == ["test-policy.md", "agent-tools.md"]
+
+  var links: Map[Str, Str] = {}
+  links.put("test-policy.md", "/w/kb/test-policy.md")
+  let pal = CliPalette{ansi: true, links: links}
+  let out = render_cli_inline("read `test-policy.md` and `other.md`", pal)
+  expect(out.contains("\x1b]8;;file:///w/kb/test-policy.md\x1b\\")) == true
+  expect(out.contains("other.md")) == true
+  expect(out.split("\x1b]8;;file://").len()) == 2
+  // Escapes take no columns.
+  expect(ansi_vis_cols(out)) == ansi_vis_cols(render_cli_inline("read `test-policy.md` and `other.md`", CliPalette{ansi: true}))
+
+  // A wrapped row closes the open link at its end and reopens it on the next.
+  let long = "\x1b]8;;file:///a.md\x1b\\aaaa bbbb cccc dddd eeee ffff\x1b]8;;\x1b\\ tail"
+  let rows = wrap_gutter_line("", "", 0, 0, long, 20)
+  expect(rows.len() >= 2) == true
+  expect(rows[0].ends_with("\x1b]8;;\x1b\\")) == true
+  expect(rows[1].starts_with("\x1b]8;;file:///a.md\x1b\\")) == true
+}
+
+test "running calls draw live: one call, a batch tree, flat, and +N more" {
+  let pal = CliPalette{ansi: false}
+  let bash = "Bash {\"command\":\"make test\"}"
+  let one = render_live_calls([LiveCall{msg: bash, start_ms: 0, timeout_s: 600}], 0, true, 68000, pal, 80)
+  expect(one) == ["⏺ Bash(make test)", "  ⎿ Running… 1m 8s / 10m timeout"]
+  let two = [LiveCall{msg: bash, start_ms: 0, timeout_s: 600}, LiveCall{msg: "Glob {\"pattern\":\"**/*.md\"}", start_ms: 1000, end_ms: 3000, status: "ok"}]
+  expect(render_live_calls(two, 1, true, 68000, pal, 80)) == [
+    "⏺ 2 tools in parallel · 1m 7s",
+    "  ├ ⏺ Bash(make test)  1m 8s / 10m timeout",
+    "  └ ⏺ Glob(**/*.md)  2s",
+  ]
+  expect(render_live_calls(two, 0, true, 68000, pal, 80)) == [
+    "⏺ Bash(make test)  1m 8s / 10m timeout",
+    "⏺ Glob(**/*.md)  2s",
+  ]
+  var many: List[LiveCall] = []
+  var i = 0
+  while i < 7 {
+    many.push(LiveCall{msg: "Read {\"file_path\":\"f${i}.md\"}", start_ms: 0})
+    i = i + 1
+  }
+  let lines = render_live_calls(many, 1, true, 5000, pal, 80)
+  expect(lines.len()) == 7
+  expect(lines[5]) == "  ├ ⏺ Read(f4.md)  5s"
+  expect(lines[6]) == "  └ … +2 more"
+  // Every line fits one terminal row.
+  for ln in render_live_calls([LiveCall{msg: "Bash {\"command\":\"${repeat_str("x", 300)}\"}", start_ms: 0, timeout_s: 600}], 0, true, 1000, pal, 40) {
+    expect(utf8_col_len(ln) < 40) == true
+  }
+}
+
+test "a batch run one after another lists every call: done, running, waiting" {
+  let pal = CliPalette{ansi: false}
+  let calls = [
+    LiveCall{msg: "Bash {\"command\":\"sleep 6\"}", start_ms: 0, end_ms: 6000, status: "error"},
+    LiveCall{msg: "Bash {\"command\":\"sleep 12\"}", start_ms: 6000, timeout_s: 120},
+    LiveCall{msg: "Bash {\"command\":\"sleep 20\"}", start_ms: 0, status: "wait"},
+  ]
+  expect(render_live_calls(calls, 1, true, 10000, pal, 80, true)) == [
+    "⏺ Batch of 3 · 9s",
+    "  ├ ⏺ Bash(sleep 6)  6s",
+    "  ├ ⏺ Bash(sleep 12)  4s / 2m timeout",
+    "  └ ○ Bash(sleep 20)  waiting",
+  ]
+}
+
+test "an installed update shows a green note at the bottom right, under a transient hint" {
+  let pal = CliPalette{ansi: true, accent: "\x1b[38;2;217;119;87m", bold: "\x1b[1m", muted: "\x1b[90m", ok: "\x1b[32m", warn: "\x1b[33m", reset: "\x1b[0m"}
+  var st = TuiState{rows: 24, cols: 60, mode: "edit", status_hint: "", status_line2: "", activity_line: "", tip_line: "", approval_prompt: "", editor: LineEditor{}, slash_cmds: default_slash_commands(), slash_sel: 0, slash_dismissed: false, active: true, footer_drawn: false, cursor_from_top: 1, last_was_blank: false}
+  expect(build_footer_ansi(st, pal).contains("Updated")) == false
+  st.update_note = "✔ Updated, restart"
+  let out = build_footer_ansi(st, pal)
+  // Flush right: 60 columns less the note and a 1-column margin.
+  expect(out.contains("\r\x1b[2K${repeat_str(" ", 60 - 18 - 1)}\x1b[32m✔ Updated, restart\x1b[0m")) == true
+  st.status_line2 = "ctrl+c again to exit"
+  let busy = build_footer_ansi(st, pal)
+  expect(busy.contains("ctrl+c again to exit")) == true
+  expect(busy.contains("Updated")) == false
+}

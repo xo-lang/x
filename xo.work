@@ -11,5 +11,6 @@ use ./otlp
 use ./protobuf
 use ./safetensors
 use ./tokenizer
+use ./tui
 use ./ui
 use ./yaml

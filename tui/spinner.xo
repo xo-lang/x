@@ -1,0 +1,497 @@
+// Animated thinking spinner with the full Claude verb list and Ani's
+// multi-color character shimmer (`⋆`, `✴`, `✺`, `✻`), elapsed timer, and
+// rotating contextual tips for the CLI TUI.
+
+pub const THINK_ICONS: List[Str] = ["⋆", "✴", "✺", "✻"]
+pub const WIN_THINK_ICONS: List[Str] = ["·", "+", "*", "+"]
+
+/// Spinning 6-dot Braille frames (`⠾ ⠷ ⠯ ⠟ ⠻ ⠽`) rotating clockwise around a 2x3 cell.
+pub const BRAILLE_SPINNER_FRAMES: List[Str] = ["⠾", "⠷", "⠯", "⠟", "⠻", "⠽"]
+pub const WIN_SPINNER_FRAMES: List[Str] = ["|", "/", "-", "\\"]
+
+pub fn is_windows_tui() -> Bool {
+  target.os == TargetOs.Windows
+}
+
+pub fn think_icons_for(windows: Bool) -> List[Str] {
+  if windows { WIN_THINK_ICONS } else { THINK_ICONS }
+}
+
+pub fn spinner_frames_for(windows: Bool) -> List[Str] {
+  if windows { WIN_SPINNER_FRAMES } else { BRAILLE_SPINNER_FRAMES }
+}
+
+pub fn dot_glyph_for(windows: Bool) -> Str {
+  if windows { "•" } else { "⏺" }
+}
+
+pub fn thought_glyph_for(windows: Bool) -> Str {
+  if windows { "*" } else { "✻" }
+}
+
+pub fn branch_glyph_for(windows: Bool) -> Str {
+  if windows { "└" } else { "⎿" }
+}
+
+pub fn dot_glyph() -> Str { dot_glyph_for(is_windows_tui()) }
+pub fn thought_glyph() -> Str { thought_glyph_for(is_windows_tui()) }
+pub fn branch_glyph() -> Str { branch_glyph_for(is_windows_tui()) }
+
+pub fn think_icon_glyph(frame: Int) -> Str {
+  let icons = think_icons_for(is_windows_tui())
+  let idx = (if frame < 0 { -frame } else { frame }) % icons.len()
+  icons[idx]
+}
+
+pub fn braille_spinner_glyph(frame: Int) -> Str {
+  let frames = spinner_frames_for(is_windows_tui())
+  let idx = (if frame < 0 { -frame } else { frame }) % frames.len()
+  frames[idx]
+}
+
+pub const THINK_WORDS: List[Str] = [
+  "Accomplishing",
+  "Actioning",
+  "Actualizing",
+  "Architecting",
+  "Baking",
+  "Beaming",
+  "Beboppin'",
+  "Befuddling",
+  "Billowing",
+  "Blanching",
+  "Bloviating",
+  "Boogieing",
+  "Boondoggling",
+  "Booping",
+  "Bootstrapping",
+  "Brewing",
+  "Burrowing",
+  "Calculating",
+  "Canoodling",
+  "Caramelizing",
+  "Cascading",
+  "Catapulting",
+  "Cerebrating",
+  "Channelling",
+  "Choreographing",
+  "Churning",
+  "Clauding",
+  "Coalescing",
+  "Cogitating",
+  "Combobulating",
+  "Composing",
+  "Computing",
+  "Concocting",
+  "Considering",
+  "Contemplating",
+  "Cooking",
+  "Crafting",
+  "Creating",
+  "Crystallizing",
+  "Cultivating",
+  "Crunching",
+  "Deciphering",
+  "Deliberating",
+  "Determining",
+  "Dilly-dallying",
+  "Discombobulating",
+  "Doing",
+  "Doodling",
+  "Drizzling",
+  "Ebbing",
+  "Effecting",
+  "Elucidating",
+  "Embellishing",
+  "Enchanting",
+  "Envisioning",
+  "Evaporating",
+  "Fermenting",
+  "Fiddle-faddling",
+  "Finagling",
+  "Flambéing",
+  "Flibbertigibbeting",
+  "Flowing",
+  "Flummoxing",
+  "Fluttering",
+  "Forging",
+  "Forming",
+  "Frosting",
+  "Frolicking",
+  "Gallivanting",
+  "Galloping",
+  "Garnishing",
+  "Generating",
+  "Germinating",
+  "Gitifying",
+  "Grooving",
+  "Gusting",
+  "Harmonizing",
+  "Hashing",
+  "Hatching",
+  "Herding",
+  "Hibernating",
+  "Honking",
+  "Hullaballooing",
+  "Hyperspacing",
+  "Ideating",
+  "Imagining",
+  "Improvising",
+  "Incubating",
+  "Inferring",
+  "Infusing",
+  "Ionizing",
+  "Jitterbugging",
+  "Julienning",
+  "Kneading",
+  "Leavening",
+  "Levitating",
+  "Lollygagging",
+  "Manifesting",
+  "Marinating",
+  "Meandering",
+  "Metamorphosing",
+  "Misting",
+  "Moonwalking",
+  "Moseying",
+  "Mulling",
+  "Mustering",
+  "Musing",
+  "Nebulizing",
+  "Nesting",
+  "Noodling",
+  "Nucleating",
+  "Orbiting",
+  "Orchestrating",
+  "Osmosing",
+  "Perambulating",
+  "Percolating",
+  "Perusing",
+  "Philosophising",
+  "Photosynthesizing",
+  "Pollinating",
+  "Pontificating",
+  "Pondering",
+  "Pouncing",
+  "Precipitating",
+  "Prestidigitating",
+  "Processing",
+  "Proofing",
+  "Propagating",
+  "Puttering",
+  "Puzzling",
+  "Quantumizing",
+  "Razzle-dazzling",
+  "Razzmatazzing",
+  "Recombobulating",
+  "Reticulating",
+  "Roosting",
+  "Ruminating",
+  "Sautéing",
+  "Scampering",
+  "Scheming",
+  "Schlepping",
+  "Scurrying",
+  "Seasoning",
+  "Shenaniganing",
+  "Shimmying",
+  "Simmering",
+  "Skedaddling",
+  "Sketching",
+  "Slithering",
+  "Smooshing",
+  "Sock-hopping",
+  "Spelunking",
+  "Spinning",
+  "Sprouting",
+  "Stewing",
+  "Sublimating",
+  "Sussing",
+  "Swirling",
+  "Swooping",
+  "Symbioting",
+  "Synthesizing",
+  "Tempering",
+  "Thinking",
+  "Thundering",
+  "Tinkering",
+  "Tomfoolering",
+  "Topsy-turvying",
+  "Transfiguring",
+  "Transmuting",
+  "Twisting",
+  "Undulating",
+  "Unfurling",
+  "Unravelling",
+  "Vibing",
+  "Waddling",
+  "Wandering",
+  "Warping",
+  "Whatchamacalliting",
+  "Whirlpooling",
+  "Whirring",
+  "Whisking",
+  "Wibbling",
+  "Working",
+  "Wrangling",
+  "Zesting",
+  "Zigzagging",
+]
+
+// Ani's signature violet -> electric purple -> sky blue -> teal -> bright cyan shimmer palette.
+const SHIMMER_ANSI: List[Str] = [
+  "\x1b[38;2;191;95;255m",
+  "\x1b[38;2;155;89;182m",
+  "\x1b[38;2;108;92;231m",
+  "\x1b[38;2;9;132;227m",
+  "\x1b[38;2;0;180;216m",
+  "\x1b[38;2;0;207;200m",
+  "\x1b[38;2;0;210;255m",
+  "\x1b[38;2;72;202;228m",
+]
+
+pub const CLI_TIPS: List[Str] = [
+  "Use /plan for read-only mode or /edit to re-enable edits",
+  "Use /rewind <turn> to undo edits and rewind conversation state",
+  "Use /profile disable <plugin> to toggle Ambient plugins live",
+  "Press Esc or Ctrl-C while thinking to interrupt the current turn",
+  "Use --profile profiles/claude-subconscious.json to load presets",
+  "Use /plugins to inspect mounted Ambient plugins, tools, and effects",
+]
+
+pub fn pick_think_word(seed: Int) -> Str {
+  let idx = (if seed < 0 { -seed } else { seed }) % THINK_WORDS.len()
+  THINK_WORDS[idx]
+}
+
+pub fn pick_cli_tip(seed: Int) -> Str {
+  let idx = (if seed < 0 { -seed } else { seed }) % CLI_TIPS.len()
+  CLI_TIPS[idx]
+}
+
+pub fn format_elapsed_secs(secs: Int) -> Str {
+  if secs < 60 {
+    "${secs}s"
+  } else {
+    let m = secs / 60
+    let s = secs % 60
+    "${m}m ${s}s"
+  }
+}
+
+pub fn format_tok_short(n: Int) -> Str {
+  if n >= 1000000 {
+    let whole = n / 1000000
+    let tenths = (n % 1000000) / 100000
+    "${whole}.${tenths}M"
+  } else if n >= 1000 {
+    let whole = n / 1000
+    let tenths = (n % 1000) / 100
+    "${whole}.${tenths}k"
+  } else {
+    "${n}"
+  }
+}
+
+/// Render `text` with Ani's animated per-codepoint color shimmer (UTF-8 safe).
+pub fn render_shimmer_text(frame: Int, text: Str, ansi: Bool) -> Str {
+  if !ansi {
+    return text
+  }
+  let bs = text.bytes()
+  var sb = StrBuilder.new()
+  var i = 0
+  var ci = 0
+  let n = bs.len()
+  let nc = SHIMMER_ANSI.len()
+  while i < n {
+    let b = Int(bs[i])
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end_i = if i + step <= n { i + step } else { n }
+    let color = SHIMMER_ANSI[(ci + frame) % nc]
+    sb.write(color)
+    sb.write("\x1b[3m")
+    sb.write(text[i..end_i])
+    i = end_i
+    ci = ci + 1
+  }
+  sb.write("\x1b[0m")
+  sb.freeze()
+}
+
+/// Render `text` with a Gemini-style sweeping light-wave spotlight that glides
+/// left-to-right across the sentence in cornflower blue over a muted base
+/// (UTF-8 safe; returns plain `text` when `ansi` is false).
+pub fn render_sweep_shimmer(frame: Int, text: Str, ansi: Bool) -> Str {
+  if !ansi || text == "" {
+    return text
+  }
+  let bs = text.bytes()
+  let n = bs.len()
+  var cps: List[Str] = []
+  var i = 0
+  while i < n {
+    let b = Int(bs[i])
+    let step = if b < 128 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let end_i = if i + step <= n { i + step } else { n }
+    cps.push(text[i..end_i])
+    i = end_i
+  }
+  let cp_len = cps.len()
+  if cp_len == 0 {
+    return text
+  }
+  let span = cp_len + 10
+  let f = if frame < 0 { -frame } else { frame }
+  let pos = (f % span) - 3
+  let c_core = "\x1b[38;2;130;178;255m"
+  let c_mid = "\x1b[38;2;110;154;236m"
+  let c_edge = "\x1b[38;2;114;130;166m"
+  let c_base = "\x1b[38;2;140;146;162m"
+  var sb = StrBuilder.new()
+  var prev_c = ""
+  for (ci, ch) in cps.indexed() {
+    let diff = if ci >= pos { ci - pos } else { pos - ci }
+    let col = if diff <= 1 {
+      c_core
+    } else if diff == 2 {
+      c_mid
+    } else if diff == 3 {
+      c_edge
+    } else {
+      c_base
+    }
+    if col != prev_c {
+      sb.write(col)
+      prev_c = col
+    }
+    sb.write(ch)
+  }
+  sb.write("\x1b[0m")
+  sb.freeze()
+}
+
+/// Build the full animated waiting line, e.g.:
+///   `✺ Warping... (running Bash · 14s · ↓ 1.4k tokens)`
+pub fn format_spinner_line(
+  frame: Int,
+  word: Str,
+  detail: Str,
+  elapsed_secs: Int,
+  tokens: Int,
+  pal: CliPalette,
+  elapsed_label: Str = "",
+) -> Str {
+  let icon = think_icon_glyph(frame)
+  let head = render_shimmer_text(frame, "${icon} ${word}...", pal.ansi)
+  var parts: List[Str] = []
+  if detail != "" {
+    parts.push(detail)
+  }
+  if elapsed_secs >= 1 {
+    parts.push(if elapsed_label != "" { "${format_elapsed_secs(elapsed_secs)} ${elapsed_label}" } else { format_elapsed_secs(elapsed_secs) })
+  }
+  if tokens > 0 {
+    parts.push("↓ ${format_tok_short(tokens)} tokens")
+  }
+  if parts.is_empty() {
+    "${head}"
+  } else {
+    "${head} ${pal.muted}(${parts.join(" · ")})${pal.reset}"
+  }
+}
+
+pub fn format_tip_subline(tip: Str, pal: CliPalette) -> Str {
+  if tip == "" {
+    return ""
+  }
+  "  ${pal.muted}${branch_glyph()}  Tip: ${tip}${pal.reset}"
+}
+
+/// Convert a present-participle Claude verb into its past-tense summary form
+/// (e.g. `"Working"` -> `"Worked"`, `"Warping"` -> `"Warped"`, `"Flambéing"` -> `"Flambéd"`).
+pub fn past_tense_word(word: Str) -> Str {
+  if word == "Thinking" { return "Thought" }
+  if word == "Doing" { return "Did" }
+  if word == "Spinning" { return "Spun" }
+  if word.ends_with("in'") {
+    return word[0..word.len() - 3] + "ed"
+  }
+  if !word.ends_with("ing") {
+    return word + "ed"
+  }
+  let stem = word[0..word.len() - 3]
+  if stem == "" {
+    return word + "ed"
+  }
+  if stem.ends_with("é") {
+    return stem + "d"
+  }
+  if stem.ends_with("y") {
+    return stem[0..stem.len() - 1] + "ied"
+  }
+  stem + "ed"
+}
+
+/// Format a 24-hour clock `(hour, minute)` into a compact 12-hour string
+/// like `"2:50 AM"` or `"12:05 PM"`.
+pub fn format_clock_12h(hour24: Int, minute: Int) -> Str {
+  let h_norm = ((hour24 % 24) + 24) % 24
+  let m_norm = ((minute % 60) + 60) % 60
+  let ampm = if h_norm < 12 { "AM" } else { "PM" }
+  let h12 = if h_norm == 0 { 12 } else if h_norm > 12 { h_norm - 12 } else { h_norm }
+  let min_s = if m_norm < 10 { "0${m_norm}" } else { "${m_norm}" }
+  "${h12}:${min_s} ${ampm}"
+}
+
+/// Format the Claude-style post-turn summary line (no `---` dashes):
+///   `✻ Warped for 5s · done 2:50 AM · 2 turns · 3 tools · 4.2k in (84% cached) / 812 out · $0.0041`
+pub fn format_done_line(
+  word: Str,
+  elapsed_secs: Int,
+  turns: Int,
+  tool_calls: Int,
+  input_tokens: Int,
+  output_tokens: Int,
+  stopped_by: Str,
+  pal: CliPalette,
+  done_at: Str = "",
+  cached_input_tokens: Int = 0,
+  cost_usd_str: Str = "",
+) -> Str {
+  let verb = if stopped_by == "canceled" {
+    "Canceled after"
+  } else {
+    "${past_tense_word(word)} for"
+  }
+  let dur = format_elapsed_secs(if elapsed_secs < 1 { 1 } else { elapsed_secs })
+  var parts: List[Str] = ["${verb} ${dur}"]
+  if done_at.trim() != "" {
+    parts.push("done ${done_at.trim()}")
+  }
+  if turns > 1 {
+    parts.push("${turns} turns")
+  }
+  if tool_calls == 1 {
+    parts.push("1 tool")
+  } else if tool_calls > 1 {
+    parts.push("${tool_calls} tools")
+  }
+  if input_tokens > 0 || output_tokens > 0 {
+    let cache_note = if input_tokens > 0 && cached_input_tokens > 0 {
+      let pct = (cached_input_tokens * 100) / input_tokens
+      let capped = if pct > 100 { 100 } else { pct }
+      " (${capped}% cached)"
+    } else {
+      ""
+    }
+    parts.push("${format_tok_short(input_tokens)} in${cache_note} / ${format_tok_short(output_tokens)} out")
+  }
+  if cost_usd_str.trim() != "" && cost_usd_str.trim() != "$0.00" {
+    parts.push(cost_usd_str.trim())
+  }
+  if stopped_by != "" && stopped_by != "model" && stopped_by != "canceled" {
+    parts.push(stopped_by)
+  }
+  "${pal.muted}${thought_glyph()} ${parts.join(" · ")}${pal.reset}"
+}
