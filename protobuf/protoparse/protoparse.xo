@@ -1,0 +1,2404 @@
+// std/protoparse: A parser for proto3 .proto files.
+//
+// std/protoparse (decision 0530): a parser for `.proto` files (proto3), for `xo proto gen`.
+// Pure.
+//
+// std/protoparse on the native backends (decision 0530): the lexer of a `.proto` file.
+
+/// Where and why a parse failed; the position is 1 based.
+pub struct ParseErr {
+  pub line: Int
+  pub col: Int
+  pub msg: Str
+}
+
+/// `LINE:COL: MSG`.
+pub fn (e: ParseErr) display() -> Str { "${e.line}:${e.col}: ${e.msg}" }
+
+/// A token kind: an identifier (dots allowed inside, as in `foo.Bar`), an integer, a float, a
+/// string literal (unquoted, escapes decoded), or one symbol character.
+pub enum Kind {
+  Ident
+  Int
+  Float
+  Str
+  Sym
+}
+
+pub struct Token {
+  pub kind: Kind
+  pub text: Str
+  pub line: Int
+  pub col: Int
+  /// A string literal's bytes, escapes applied (text is the same read as UTF-8, lossy); empty for
+  /// other kinds
+  pub raw: Bytes = b""
+  /// protoc's column (0 based; a tab moves to the next multiple of 8) of the token's first byte, and of
+  /// the byte after it (source info spans)
+  pub pcol: Int = 0
+  pub pend: Int = 0
+}
+
+/// The tokens of `src` without comments (`//` and `/* */`). A token never spans lines except
+/// inside a comment.
+pub fn tokens(src: Str) -> List[Token] ! ParseErr { Ok(lex(src)?.tokens) }
+
+/// A comment, kept for source info (`protodesc.build_with_source_info`): its text as written (a line
+/// comment without its newline), protoc's line (0 based) and columns of its first byte and of the byte
+/// after it, and the token it belongs to, `tok` (an index into the tokens, their count for the end of the
+/// file), as that token's trailing comment or one of its leading ones (protocompile's lexer rules).
+pub struct Comment {
+  pub text: Str
+  pub line: Int
+  pub col: Int
+  pub end_line: Int
+  pub end_col: Int
+  /// A line comment ended by a newline (source info keeps the newline).
+  pub nl: Bool
+  pub tok: Int
+  pub trailing: Bool = false
+}
+
+/// The tokens and comments of a file, and protoc's position of its end (0 based line and column).
+pub struct Lexed {
+  pub tokens: List[Token]
+  pub comments: List[Comment]
+  pub eof_line: Int
+  pub eof_col: Int
+}
+
+/// A cursor for protoc's columns on the line starting at byte `ls`: byte `i` is at column `c`.
+struct Pc {
+  ls: Int
+  i: Int
+  c: Int
+}
+
+/// Protoc's column of byte `to` on the line starting at byte `ls`: a byte is one column, a tab moves to
+/// the next multiple of 8.
+fn pc_at(b: Bytes, var pc: Pc, ls: Int, to: Int) -> Int {
+  if pc.ls != ls || pc.i > to {
+    pc.ls = ls
+    pc.i = ls
+    pc.c = 0
+  }
+  while pc.i < to {
+    if Int(b[pc.i]) == 9 {
+      pc.c += 8 - pc.c % 8
+    } else {
+      pc.c += 1
+    }
+    pc.i += 1
+  }
+  pc.c
+}
+
+/// The tokens of `src` with each token's protoc columns, and its comments, each given to the token
+/// before it as a trailing comment or to the one after it as a leading one.
+pub fn lex(src: Str) -> Lexed ! ParseErr {
+  let b = src.bytes()
+  var out: List[Token] = []
+  var cs: List[Comment] = []
+  var pc = Pc{ls: 0, i: 0, c: 0}
+  var i = 0
+  var line = 1
+  var ls = 0
+  while i < b.len() {
+    let c = Int(b[i])
+    let col = i - ls + 1
+    if c == 10 {
+      line += 1
+      i += 1
+      ls = i
+    } else if c == 32 || c == 9 || c == 13 || c == 12 || c == 11 {
+      i += 1
+    } else if c == 47 && i + 1 < b.len() && Int(b[i + 1]) == 47 {
+      let s = i
+      while i < b.len() && Int(b[i]) != 10 { i += 1 }
+      let pcs = pc_at(b, pc, ls, s)
+      cs.push(Comment{text: src[s..i], line: line - 1, col: pcs, end_line: line - 1, end_col: pc_at(b, pc, ls, i), nl: i < b.len(), tok: out.len()})
+    } else if c == 47 && i + 1 < b.len() && Int(b[i + 1]) == 42 {
+      let s = i
+      let sl = line - 1
+      let scol = pc_at(b, pc, ls, s)
+      i += 2
+      var closed = false
+      while i < b.len() {
+        if Int(b[i]) == 42 && i + 1 < b.len() && Int(b[i + 1]) == 47 {
+          i += 2
+          closed = true
+          break
+        }
+        if Int(b[i]) == 10 {
+          line += 1
+          ls = i + 1
+        }
+        i += 1
+      }
+      if !closed { return Err(ParseErr{line: sl + 1, col: col, msg: "unterminated comment"}) }
+      cs.push(Comment{text: src[s..i], line: sl, col: scol, end_line: line - 1, end_col: pc_at(b, pc, ls, i), nl: false, tok: out.len()})
+    } else if is_letter(c) {
+      let s = i
+      while i < b.len() && (is_letter(Int(b[i])) || is_digit(Int(b[i])) || Int(b[i]) == 46) { i += 1 }
+      let pcs = pc_at(b, pc, ls, s)
+      out.push(Token{kind: Kind.Ident, text: src[s..i], line: line, col: col, pcol: pcs, pend: pc_at(b, pc, ls, i)})
+    } else if is_digit(c) || (c == 46 && i + 1 < b.len() && is_digit(Int(b[i + 1]))) {
+      let s = i
+      var fl = false
+      while i < b.len() {
+        let d = Int(b[i])
+        if is_digit(d) || is_letter(d) {
+          i += 1
+        } else if d == 46 {
+          fl = true
+          i += 1
+        } else if (d == 43 || d == 45) && (Int(b[i - 1]) == 101 || Int(b[i - 1]) == 69) && !(i - s > 1 && Int(b[s + 1]) == 120) {
+          fl = true
+          i += 1
+        } else {
+          break
+        }
+      }
+      let t = src[s..i]
+      let isf = fl || ((t.contains("e") || t.contains("E")) && !t.starts_with("0x") && !t.starts_with("0X"))
+      // digits run into letters (`31reserved`): protocompile's lexer
+      // rejects the number
+      if Int.parse_base(t, 0) is None && Float.parse(t) is None {
+        return Err(ParseErr{line: line, col: col, msg: "invalid syntax in ${if isf { "float" } else { "int" }} value: ${t}"})
+      }
+      let pcs = pc_at(b, pc, ls, s)
+      out.push(Token{kind: if isf { Kind.Float } else { Kind.Int }, text: t, line: line, col: col, pcol: pcs, pend: pc_at(b, pc, ls, i)})
+    } else if c == 34 || c == 39 {
+      let s = i
+      i += 1
+      var sb = BytesBuilder.new()
+      var closed = false
+      while i < b.len() {
+        let d = Int(b[i])
+        if d == c {
+          i += 1
+          closed = true
+          break
+        }
+        if d == 10 { break }
+        if d == 92 && i + 1 < b.len() {
+          i = str_escape(b, i, sb)
+        } else {
+          sb.write(b[i..i + 1])
+          i += 1
+        }
+      }
+      if !closed { return Err(ParseErr{line: line, col: col, msg: "unterminated string"}) }
+      let pcs = pc_at(b, pc, ls, s)
+      let raw = sb.freeze()
+      out.push(Token{kind: Kind.Str, text: raw.to_str_lossy(), line: line, col: col, pcol: pcs, pend: pc_at(b, pc, ls, i), raw: raw})
+    } else if c < 128 {
+      let pcs = pc_at(b, pc, ls, i)
+      out.push(Token{kind: Kind.Sym, text: src[i..i + 1], line: line, col: col, pcol: pcs, pend: pcs + 1})
+      i += 1
+    } else {
+      return Err(ParseErr{line: line, col: col, msg: "unexpected character"})
+    }
+  }
+  let eof_line = line - 1
+  let eof_col = pc_at(b, pc, ls, b.len())
+  attribute_comments(cs, out, eof_line)
+  Ok(Lexed{tokens: out, comments: cs, eof_line: eof_line, eof_col: eof_col})
+}
+
+fn hex_val(c: Int) -> Int {
+  if is_digit(c) { return c - 48 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  -1
+}
+
+/// The escape at b[i] (a backslash) of a string literal, written to sb as protoc reads it: `\n \t \r \a \b
+/// \f \v \\ \' \" \?`, up to 3 octal digits, `\x` and up to 2 hex digits, `\u` and 4 or `\U` and 8 hex digits
+/// (as UTF-8); any other character stands for itself. The index after it.
+fn str_escape(b: Bytes, i0: Int, var sb: BytesBuilder) -> Int {
+  var i = i0 + 1
+  let e = Int(b[i])
+  i += 1
+  if e >= 48 && e <= 55 {
+    var v = e - 48
+    var n = 1
+    while n < 3 && i < b.len() && Int(b[i]) >= 48 && Int(b[i]) <= 55 {
+      v = v * 8 + Int(b[i]) - 48
+      i += 1
+      n += 1
+    }
+    sb.write_byte(UInt8.wrapping_from(v))
+    return i
+  }
+  if (e == 120 || e == 88) && i < b.len() && hex_val(Int(b[i])) >= 0 {
+    var v = 0
+    var n = 0
+    while n < 2 && i < b.len() && hex_val(Int(b[i])) >= 0 {
+      v = v * 16 + hex_val(Int(b[i]))
+      i += 1
+      n += 1
+    }
+    sb.write_byte(UInt8.wrapping_from(v))
+    return i
+  }
+  if e == 117 || e == 85 {
+    let want = if e == 117 { 4 } else { 8 }
+    var v = 0
+    var n = 0
+    while n < want && i < b.len() && hex_val(Int(b[i])) >= 0 {
+      v = v * 16 + hex_val(Int(b[i]))
+      i += 1
+      n += 1
+    }
+    // the code point as UTF-8
+    if v < 128 {
+      sb.write_byte(UInt8.wrapping_from(v))
+    } else if v < 2048 {
+      sb.write_byte(UInt8.wrapping_from(192 | (v >> 6)))
+      sb.write_byte(UInt8.wrapping_from(128 | (v & 63)))
+    } else if v < 65536 {
+      sb.write_byte(UInt8.wrapping_from(224 | (v >> 12)))
+      sb.write_byte(UInt8.wrapping_from(128 | ((v >> 6) & 63)))
+      sb.write_byte(UInt8.wrapping_from(128 | (v & 63)))
+    } else {
+      sb.write_byte(UInt8.wrapping_from(240 | ((v >> 18) & 7)))
+      sb.write_byte(UInt8.wrapping_from(128 | ((v >> 12) & 63)))
+      sb.write_byte(UInt8.wrapping_from(128 | ((v >> 6) & 63)))
+      sb.write_byte(UInt8.wrapping_from(128 | (v & 63)))
+    }
+    return i
+  }
+  let c = match e {
+    110 => 10
+    116 => 9
+    114 => 13
+    97 => 7
+    98 => 8
+    102 => 12
+    118 => 11
+    _ => e
+  }
+  sb.write_byte(UInt8.wrapping_from(c))
+  i
+}
+
+/// protocompile's lexer rule: of the comments between two tokens, the first is the earlier token's
+/// trailing comment when it starts on that token's line, the later token (the end of the file counts
+/// as on the next line) is on a later line, and it is a line comment, one of several, or a block
+/// comment ending before the later token's line. The rest lead the later token.
+fn attribute_comments(var cs: List[Comment], toks: List[Token], eof_line: Int) {
+  var i = 0
+  while i < cs.len() {
+    let k = cs[i].tok
+    var j = i
+    while j < cs.len() && cs[j].tok == k { j += 1 }
+    if k > 0 {
+      let prev_end = toks[k - 1].line - 1
+      var n_start = if k < toks.len() { toks[k].line - 1 } else { eof_line }
+      if k == toks.len() && n_start == prev_end { n_start += 1 }
+      let c = cs[i]
+      if n_start > prev_end && c.line == prev_end && (c.text.starts_with("//") || j - i > 1 || c.end_line < n_start) {
+        var t = c
+        t.trailing = true
+        t.tok = k - 1
+        cs[i] = t
+      }
+    }
+    i = j
+  }
+}
+
+/// A field of a message. `typ` is the type as written (`int32`, `Other.Msg`); for a map it is the
+/// value type and `key` the key type. `oneof` names the oneof it belongs to, or is empty.
+pub struct Field {
+  pub name: Str
+  pub num: Int
+  pub typ: Str
+  pub key: Str
+  pub repeated: Bool
+  pub optional: Bool
+  /// proto2 `required`
+  pub required: Bool
+  pub oneof: Str
+  /// A proto2 `group`: `typ` is its nested message, `name` that name in lower case.
+  pub group: Bool = false
+  /// The `default` option's value as written (a string unquoted, its escapes applied, so a bytes
+  /// default may hold any bytes).
+  pub default_value: Bytes = b""
+  /// The `json_name` option, empty when not given.
+  pub json_name: Str = ""
+  /// The field's other options, (name, value as written) in order.
+  pub options: List[(Str, Bytes)] = []
+  /// How each of options' values was written, parallel to options.
+  pub option_kinds: List[LitKind] = []
+}
+
+/// How an option's value was written (owner, xw ask #723 answered A): an
+/// identifier (`true`, an enum value, `inf`), a string literal, a number
+/// (a sign included), or an aggregate `{ ... }`. Each options list has a
+/// parallel list of kinds, so protodesc can refuse `java_package = 1` or
+/// `deprecated = "true"` as protocompile does.
+pub enum LitKind { Ident, Str, Number, Aggregate }
+
+/// An `extend NAME { ... }` block: the extended message as written and the extension fields.
+pub struct Extend {
+  pub extendee: Str
+  pub fields: List[Field]
+  /// each field's number token, parallel to fields
+  pub tag_at: List[Int] = []
+}
+
+pub struct EnumValue {
+  pub name: Str
+  pub num: Int
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+}
+
+pub struct Enum {
+  pub name: Str
+  pub values: List[EnumValue]
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+  /// `reserved` numbers, (start, end) with end included; `max` is 2147483647.
+  pub reserved: List[(Int, Int)] = []
+  pub reserved_names: List[Str] = []
+  /// The token of the first value's number (check_open_enums' error).
+  first_at: Int = 0
+}
+
+pub struct Message {
+  pub name: Str
+  pub fields: List[Field]
+  pub oneofs: List[Str]
+  pub nested: List[Message]
+  pub enums: List[Enum]
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+  /// `reserved` numbers, (start, end) with end included; `max` is 536870911.
+  pub reserved: List[(Int, Int)] = []
+  pub reserved_names: List[Str] = []
+  /// `extensions` ranges, (start, end) with end included.
+  pub extensions: List[(Int, Int)] = []
+  /// Each range's options (those of its `extensions` statement), parallel to `extensions`.
+  pub extension_options: List[List[(Str, Bytes)]] = []
+  pub extension_option_kinds: List[List[LitKind]] = []
+  /// For each map field, in field order, how many of `nested` came before it (protoc puts a map's
+  /// entry message among the nested messages where the field is).
+  pub map_at: List[Int] = []
+  /// `extend` blocks inside the message, in order.
+  pub extends: List[Extend] = []
+  /// Each oneof's options, parallel to `oneofs`.
+  pub oneof_options: List[List[(Str, Bytes)]] = []
+  pub oneof_option_kinds: List[List[LitKind]] = []
+}
+
+pub struct Rpc {
+  pub name: Str
+  pub req: Str
+  pub resp: Str
+  pub client_stream: Bool
+  pub server_stream: Bool
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+  /// The rpc had a `{ ... }` body (protoc then writes its options message, also when empty).
+  pub body: Bool = false
+}
+
+pub struct Service {
+  pub name: Str
+  pub rpcs: List[Rpc]
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+}
+
+pub struct File {
+  pub syntax: Str
+  pub package: Str
+  pub imports: List[Str]
+  /// the imports marked `import public` (also in `imports`)
+  pub public_imports: List[Str] = []
+  pub messages: List[Message]
+  pub enums: List[Enum]
+  pub services: List[Service]
+  pub options: List[(Str, Bytes)] = []
+  pub option_kinds: List[LitKind] = []
+  /// the imports marked `import weak` (also in `imports`)
+  pub weak_imports: List[Str] = []
+  /// Top level `extend` blocks, in order.
+  pub extends: List[Extend] = []
+  /// An editions file's edition (`edition = "2023"`; syntax is then `editions`), else "".
+  pub edition: Str = ""
+}
+
+/// protocompile's link check for an extension whose tag is outside the
+/// extended type's ranges (resolve.go), for an extended type in this file.
+/// protocompile's linker (validateEnum, v0.14.1): in an editions file an
+/// open enum (features.enum_type, from the enum, its messages or the
+/// file; OPEN by default in edition 2023) has zero as its first value.
+/// proto3's own check is the parser's (p_enum); proto2 enums are closed.
+fn check_open_enums(var p: P, f: File) ! ParseErr {
+  if f.edition.is_empty() {
+    return
+  }
+  let kind = g_feature(f.options, "enum_type") ?? "OPEN"
+  let pre = if f.package.is_empty() { "" } else { f.package + "." }
+  for e in f.enums {
+    check_open_enum(p, e, pre, kind)?
+  }
+  for m in f.messages {
+    check_open_enums_in(p, m, pre, kind)?
+  }
+}
+
+fn check_open_enums_in(var p: P, m: Message, pre: Str, kind0: Str) ! ParseErr {
+  let kind = g_feature(m.options, "enum_type") ?? kind0
+  let scope = pre + m.name + "."
+  for e in m.enums {
+    check_open_enum(p, e, scope, kind)?
+  }
+  for n in m.nested {
+    check_open_enums_in(p, n, scope, kind)?
+  }
+}
+
+fn check_open_enum(var p: P, e: Enum, pre: Str, kind0: Str) ! ParseErr {
+  let kind = g_feature(e.options, "enum_type") ?? kind0
+  if kind != "CLOSED" && e.values.len() > 0 && e.values[0].num != 0 {
+    p.at = e.first_at
+    p_bad(p, "first value of open enum ${pre}${e.name} must have numeric value zero", STAGE_VALIDATE)?
+  }
+}
+
+fn check_extend_ranges(var p: P, f: File) ! ParseErr {
+  for x in f.extends {
+    let name = if f.package.is_empty() || !x.extendee.starts_with(f.package + ".") { x.extendee } else { x.extendee[f.package.len() + 1..] }
+    for m in f.messages {
+      if m.name == name {
+        for k in 0..x.fields.len() {
+          let n = x.fields[k].num
+          var ok = false
+          for (a, b) in m.extensions {
+            if a <= n && n <= b { ok = true }
+          }
+          if !ok {
+            p.at = if k < x.tag_at.len() { x.tag_at[k] } else { 0 }
+            p_bad(p, "extension ${x.fields[k].name}: tag ${n} is not in valid range for extended type ${x.extendee}", STAGE_VALIDATE)?
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Parses a proto3 or proto2 file. Options are kept as (name, value) pairs on the file, messages,
+/// fields, enums, values, services and rpcs (an aggregate value as `{}`), with
+/// a field's `default` and `json_name` in their own fields; `reserved` and `extensions` ranges and
+/// names are kept; `extend` blocks are read and dropped. In proto2 every field outside a oneof needs a
+/// label (`required`, `optional` or `repeated`); a `group` becomes a nested message and a field of
+/// that type named in lower case. A proto3 file rejects `required` and `group`.
+pub fn parse(src: Str) -> File ! ParseErr { Ok(parse_in(src, false)?.file) }
+
+/// A parse that goes on past failed checks (decision #933, protocompile's
+/// reporter returning nil): the file read, every check's error in source
+/// order, and the warnings (a JSON name conflict in proto2, as
+/// protocompile's). A syntax error still ends it, as the Err.
+pub struct ParseReport {
+  pub file: File
+  /// the parser's checks (protocompile's parser stage)
+  pub errors: List[ParseErr]
+  /// checks protocompile makes as it interprets options (a default of the
+  /// wrong kind), after linking
+  pub option_errors: List[ParseErr]
+  /// checks protocompile's linker makes last (packed, JSON names, an open
+  /// enum's first value, an extension's number for its extendee)
+  pub link_errors: List[ParseErr]
+  /// the JSON name conflicts proto2 allows (link_errors' stage)
+  pub warnings: List[ParseErr]
+}
+
+/// parse's collecting form (task #2354): its checks do not stop the
+/// parse, they fill the report's errors; only a syntax error is an Err.
+pub fn parse_report(src: Str) -> ParseReport ! ParseErr { parse_in(src, true) }
+
+fn parse_in(src: Str, collect: Bool) -> ParseReport ! ParseErr {
+  // a file with no syntax statement is proto2, as protoc reads it
+  var p = P{ts: tokens(src)?, at: 0, proto2: true, collect: collect}
+  var f = File{syntax: "proto2", package: "", imports: [], messages: [], enums: [], services: []}
+  while p.at < p.ts.len() {
+    // syntax and edition come first, before any statement, even `;` (protocompile proto.y)
+    if p.at > 0 && (p_is(p, "syntax") || p_is(p, "edition")) {
+      return Err(p_unexpected(p))
+    }
+    if p_is(p, "syntax") {
+      p.at += 1
+      p_expect(p, "=")?
+      let sat = p.at
+      f.syntax = p_str(p)?
+      if !(f.syntax is "proto2" | "proto3") {
+        p.at = sat
+        p_bad(p, "syntax value must be \"proto2\" or \"proto3\"")?
+      }
+      p.proto2 = f.syntax == "proto2"
+      p_expect(p, ";")?
+    } else if p_is(p, "edition") {
+      p.at += 1
+      p_expect(p, "=")?
+      let ed = p_str(p)?
+      // protoc 36.2 compiles editions 2023 and 2024
+      if !(ed is "2023" | "2024") {
+        p_bad(p, "edition ${ed.quote()} is not supported (2023 and 2024 are)")?
+      }
+      f.syntax = "editions"
+      f.edition = ed
+      p.editions = true
+      p.proto2 = false
+      p_expect(p, ";")?
+    } else if p_is(p, "package") {
+      p.at += 1
+      // a package name has no leading `.`
+      if p.at < p.ts.len() && p.ts[p.at].text.starts_with(".") {
+        let t = p.ts[p.at]
+        return Err(ParseErr{line: t.line, col: t.col, msg: "syntax error: unexpected '.'"})
+      }
+      f.package = p_type(p)?
+      p_expect(p, ";")?
+    } else if p_is(p, "import") {
+      p.at += 1
+      let public = p_is(p, "public")
+      let weak = !public && p_is(p, "weak")
+      if public || weak { p.at += 1 }
+      let path = p_str(p)?
+      f.imports.push(path)
+      if public { f.public_imports.push(path) }
+      if weak { f.weak_imports.push(path) }
+      p_expect(p, ";")?
+    } else if p_is(p, "option") {
+      let fo = p_option_stmt(p)?
+      if fo.0 == "features.json_format" {
+        p.json_legacy = fo.1 == b"LEGACY_BEST_EFFORT"
+      }
+      f.options.push(fo)
+      f.option_kinds.push(p.lit)
+    } else if p_is(p, "extend") {
+      p.at += 1
+      let (x, groups) = p_extend(p)?
+      f.extends.push(x)
+      for g in groups { f.messages.push(g) }
+    } else if p_is(p, "message") {
+      p.at += 1
+      f.messages.push(p_message(p)?)
+    } else if p_is(p, "enum") {
+      p.at += 1
+      f.enums.push(p_enum(p)?)
+    } else if p_is(p, "service") {
+      p.at += 1
+      f.services.push(p_service(p)?)
+    } else if p_is(p, ";") {
+      p.at += 1
+    } else {
+      return Err(p_err(p, "unexpected `${p_peek(p)}`"))
+    }
+  }
+  check_extend_ranges(p, f)?
+  check_open_enums(p, f)?
+  Ok(ParseReport{file: f, errors: p.errs, option_errors: p.opt_errs, link_errors: p.val_errs, warnings: p.warns})
+}
+
+/// Xo source for the messages, enums and oneofs of `f`, using `derive Proto` (decision 0530):
+/// a nested type `Inner` of `Outer` becomes `OuterInner`, a oneof `kind` of `Msg` the enum
+/// `MsgKind` held in an optional field marked `proto "oneof"`, an enum an open `Int` enum with a
+/// catch-all `Other(v: Int)`. Fields keep their proto names. Services are not generated here.
+pub fn gen(f: File) -> Str ! ParseErr {
+  let out = gen_set([("", f)])?
+  Ok(out[0])
+}
+
+/// The Xo source of each file of a set, in the order given; each file is `(import path, File)`, the path as
+/// other files of the set import it, or a path ending in `/` and that import path. A type resolves as protoc
+/// resolves it: in the file's own package scopes first, then among the types of the files it imports and the
+/// files those import with `import public`. The generated sources share one Xo package (`xo proto gen
+/// --out=DIR`), so a message keeps the name `gen` gives it in its own file and every type is `pub`; an
+/// enum of another file is taken as derive Proto takes it (decision 0683 item 4). A well-known type of
+/// google/protobuf is std/protowkt's (`google.protobuf.Timestamp` is `protowkt.Timestamp`, and the
+/// source starts `use std/protowkt`); any other type outside the set is an error.
+pub fn gen_set(files: List[(Str, File)]) -> List[Str] ! ParseErr {
+  var res: List[Str] = []
+  for (_, f) in files {
+    var names: List[(Str, Str)] = []
+    names = g_names(f, names)
+    var visible: List[Str] = []
+    var queue = f.imports
+    while !queue.is_empty() {
+      let path = queue[0]
+      queue = queue[1..]
+      if visible.contains(path) { continue }
+      visible.push(path)
+      for (q, g) in files {
+        if q != "" && (q == path || q.ends_with("/${path}")) {
+          names = g_names(g, names)
+          for pp in g.public_imports { queue.push(pp) }
+        }
+      }
+    }
+    let scope = if f.package == "" { "" } else { "${f.package}." }
+    // the set's sources share one Xo package, so an enum's generated name is unique in the set
+    var enums: List[Str] = []
+    for (_, g) in files {
+      for e in g.enums { enums.push(g_tname(e.name)) }
+      for m in g.messages { enums = g_enum_gens("", m, enums) }
+    }
+    let pk = GenPack{proto2: f.syntax == "proto2", enums: enums, editions: f.syntax == "editions", presence: g_feature(f.options, "field_presence") ?? "EXPLICIT", repeated: g_feature(f.options, "repeated_field_encoding") ?? "PACKED", encoding: g_feature(f.options, "message_encoding") ?? "LENGTH_PREFIXED"}
+    var o: List[Str] = []
+    for e in f.enums { o = g_enum(e, g_tname(e.name), o) }
+    for m in f.messages { o = g_message(m, scope, "", names, pk, o)? }
+    for sv in f.services { o = g_service(sv, scope, names, o)? }
+    var src = o.join("\n")
+    // a well-known type is std/protowkt's (decision 0683 item 4): the only use line gen writes
+    if src.contains(": protowkt.") || src.contains("[protowkt.") || src.contains("(v: protowkt.") {
+      src = "use std/protowkt\n\n${src}"
+    }
+    // a service's stubs call std/grpc with protobuf's wire form (decision 0706)
+    if !f.services.is_empty() {
+      src = "use std/grpc\nuse std/protobuf\n\n${src}"
+    }
+    res.push(src)
+  }
+  Ok(res)
+}
+
+/// The declared names of `f`'s types, fully qualified by its package, with their generated names (the
+/// same for an imported file's: the set's sources share one Xo package, and derive Proto takes an enum
+/// of another file of it, decision 0683 item 4).
+fn g_names(f: File, out: List[(Str, Str)]) -> List[(Str, Str)] {
+  var names = out
+  let pre = if f.package == "" { "" } else { "${f.package}." }
+  for m in f.messages { names = g_collect(pre, "", m, names) }
+  for e in f.enums { names.push(("${pre}${e.name}", g_tname(e.name))) }
+  names
+}
+
+fn is_letter(c: Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+struct P {
+  ts: List[Token]
+  at: Int
+  proto2: Bool
+  /// an editions file: no `optional`, `required` or `group`; reserved names are identifiers
+  editions: Bool = false
+  /// the message being read: each field's name, number, label and type
+  /// tokens, parallel to its fields (label and type fall back to the name
+  /// when the field has none to point at)
+  fat: List[(Int, Int, Int, Int)] = []
+  /// the last p_ranges_opts call: each reserved name's token
+  names_at: List[Int] = []
+  /// each field's default value token and its kind ("string", "integer",
+  /// "float", "boolean", "identifier"; empty when the field has none),
+  /// parallel to fat and the message's fields
+  def_at: List[Int] = []
+  def_kind: List[Str] = []
+  /// how the last p_option's value was written, and each of the last
+  /// p_opts list's values
+  lit: LitKind = LitKind.Ident
+  lits: List[LitKind] = []
+  /// parse_report: checks add to errs and warnings instead of failing
+  collect: Bool = false
+  /// the file's features.json_format is LEGACY_BEST_EFFORT (as read so far)
+  json_legacy: Bool = false
+  errs: List[ParseErr] = []
+  opt_errs: List[ParseErr] = []
+  val_errs: List[ParseErr] = []
+  warns: List[ParseErr] = []
+}
+
+/// A check's failure (protocompile's validation, not syntax): an error
+/// at the current token, or with p.collect (parse_report) one more of
+/// p.errs, the parse going on (task #2354, decision #933).
+fn p_bad(var p: P, msg: Str, stage: Int = 0) -> () ! ParseErr {
+  let e = p_err(p, msg)
+  if p.collect {
+    if stage == STAGE_OPTIONS {
+      p.opt_errs.push(e)
+    } else if stage == STAGE_VALIDATE {
+      p.val_errs.push(e)
+    } else {
+      p.errs.push(e)
+    }
+    return Ok(())
+  }
+  Err(e)
+}
+
+/// The protocompile stage a check belongs to (parse_report): the parser's
+/// own, option interpretation, or the linker's validation after it.
+const STAGE_PARSE = 0
+const STAGE_OPTIONS = 2
+const STAGE_VALIDATE = 3
+
+fn p_err(p: P, msg: Str) -> ParseErr {
+  if p.at < p.ts.len() {
+    let t = p.ts[p.at]
+    ParseErr{line: t.line, col: t.col, msg: msg}
+  } else if p.ts.len() > 0 {
+    let t = p.ts[p.ts.len() - 1]
+    ParseErr{line: t.line, col: t.col + t.text.len(), msg: msg}
+  } else {
+    ParseErr{line: 1, col: 1, msg: msg}
+  }
+}
+
+fn p_peek(p: P) -> Str { if p.at < p.ts.len() { p.ts[p.at].text } else { "" } }
+
+fn p_is(p: P, s: Str) -> Bool {
+  p.at < p.ts.len() && p.ts[p.at].text == s && p.ts[p.at].kind != Kind.Str
+}
+
+fn p_expect(var p: P, s: Str) ! ParseErr {
+  if !p_is(p, s) { return Err(p_err(p, "expected `${s}`, found `${p_peek(p)}`")) }
+  p.at += 1
+  Ok(())
+}
+
+fn p_ident(var p: P) -> Str ! ParseErr {
+  if p.at >= p.ts.len() || p.ts[p.at].kind != Kind.Ident {
+    return Err(p_err(p, "expected a name, found `${p_peek(p)}`"))
+  }
+  p.at += 1
+  Ok(p.ts[p.at - 1].text)
+}
+
+/// A declared name (message, enum, value, field, oneof, service, rpc): one identifier, where protoc's
+/// grammar has no dotted name (`message M.`: syntax error at the `.`, expecting what follows the name).
+fn p_name(var p: P, expecting: Str) -> Str ! ParseErr {
+  let n = p_ident(p)?
+  if let Some(d) = n.find(".") {
+    let t = p.ts[p.at - 1]
+    return Err(ParseErr{line: t.line, col: t.col + d, msg: "syntax error: unexpected '.', expecting ${expecting}"})
+  }
+  Ok(n)
+}
+
+/// protocompile's check of allow_alias and message_set_wire_format (parser/validate.go, result.go): the
+/// value, the token at `at`, is the identifier `true` or `false` (`"true"`, `1`, `true0x10` are errors).
+fn bool_value_ok(p: P, at: Int) -> Bool {
+  at < p.ts.len() && p.ts[at].kind == Kind.Ident && (p.ts[at].text == "true" || p.ts[at].text == "false")
+}
+
+/// A type name, possibly starting with a dot. Its parts may be apart (`foo . Bar`, a comment or a line
+/// between them), as protoc reads it.
+fn p_type(var p: P) -> Str ! ParseErr {
+  var s = ""
+  if p_is(p, ".") {
+    p.at += 1
+    s = "."
+  }
+  s = s + p_ident(p)?
+  while true {
+    if s.ends_with(".") {
+      s = s + p_ident(p)?
+    } else if p_is(p, ".") && p.at + 1 < p.ts.len() && p.ts[p.at + 1].kind == Kind.Ident {
+      p.at += 1
+      s = s + "." + p_ident(p)?
+    } else {
+      break
+    }
+  }
+  Ok(s)
+}
+
+fn p_int(var p: P) -> Int ! ParseErr {
+  var neg = false
+  if p_is(p, "-") {
+    neg = true
+    p.at += 1
+  }
+  if p.at >= p.ts.len() || p.ts[p.at].kind != Kind.Int {
+    return Err(p_err(p, "expected an integer, found `${p_peek(p)}`"))
+  }
+  let t = p.ts[p.at].text
+  let v = Int.parse_base(t, 0)
+  match v {
+    Some(n) => {
+      p.at += 1
+      Ok(if neg { -n } else { n })
+    }
+    None => Err(p_err(p, "bad integer `${t}`"))
+  }
+}
+
+fn p_str(var p: P) -> Str ! ParseErr {
+  Ok(p_str_bytes(p)?.to_str_lossy())
+}
+
+/// A string literal's bytes, adjacent literals concatenated: escapes that give invalid UTF-8 (`"\377"`)
+/// keep their bytes, as protoc reads them.
+fn p_str_bytes(var p: P) -> Bytes ! ParseErr {
+  if p.at >= p.ts.len() || p.ts[p.at].kind != Kind.Str {
+    return Err(p_err(p, "expected a string, found `${p_peek(p)}`"))
+  }
+  p.at += 1
+  var s = p.ts[p.at - 1].raw
+  // adjacent string literals concatenate
+  while p.at < p.ts.len() && p.ts[p.at].kind == Kind.Str {
+    s = s + p.ts[p.at].raw
+    p.at += 1
+  }
+  Ok(s)
+}
+
+/// Skips tokens up to and including the next `;` outside brackets and braces.
+fn p_skip_stmt(var p: P) ! ParseErr {
+  var depth = 0
+  while p.at < p.ts.len() {
+    let t = p.ts[p.at]
+    p.at += 1
+    if t.kind == Kind.Sym {
+      if t.text == "{" || t.text == "[" || t.text == "(" {
+        depth += 1
+      } else if t.text == "}" || t.text == "]" || t.text == ")" {
+        depth -= 1
+      } else if t.text == ";" && depth <= 0 {
+        return Ok(())
+      }
+    }
+  }
+  Err(p_err(p, "unexpected end of file, expected `;`"))
+}
+
+/// `extend NAME { fields }` after `extend`: the fields as a message's, and the messages of its groups
+/// (protoc puts them among the messages of the scope the `extend` is in, where it is).
+fn p_extend(var p: P) -> (Extend, List[Message]) ! ParseErr {
+  let ext_kw = p.at - 1
+  let name = p_type(p)?
+  p_expect(p, "{")?
+  var m = Message{name: name, fields: [], oneofs: [], nested: [], enums: []}
+  var tags: List[Int] = []
+  // an extend's fields are not the enclosing message's
+  let outer_fat = p.fat
+  let outer_def_at = p.def_at
+  let outer_def_kind = p.def_kind
+  while !p_is(p, "}") {
+    if p.at >= p.ts.len() { return Err(p_err(p, "unterminated `extend` block")) }
+    // protoc's grammar has no empty statement in an extend block
+    // (protocompile: "syntax error: unexpected ';'"), unlike a message's
+    if p_is(p, ";") {
+      return Err(p_err(p, "syntax error: unexpected ';'"))
+    }
+    let lab = p.at
+    m = p_field(p, "", m)?
+    tags.push(p.fat[p.fat.len() - 1].1)
+    // protocompile's validateField: a proto2 extension is optional or repeated, the error at its label
+    let x = m.fields[m.fields.len() - 1]
+    if x.required {
+      p.at = lab
+      p_bad(p, "extension ${x.name}: extension fields cannot be 'required'")?
+    }
+  }
+  if m.fields.is_empty() {
+    p.at = ext_kw
+    p_bad(p, "extend sections must define at least one extension")?
+  }
+  p.at += 1
+  p.fat = outer_fat
+  p.def_at = outer_def_at
+  p.def_kind = outer_def_kind
+  Ok((Extend{extendee: name, fields: m.fields, tag_at: tags}, m.nested))
+}
+
+/// `option NAME = VALUE;`: (NAME, VALUE as written; an aggregate `{ ... }` is `{}`).
+fn p_option_stmt(var p: P) -> (Str, Bytes) ! ParseErr {
+  p.at += 1
+  let o = p_option(p)?
+  p_expect(p, ";")?
+  Ok(o)
+}
+
+/// `NAME = VALUE` of an option: NAME's tokens joined (`(my.ext).field`), VALUE a constant (a string
+/// unquoted, a negative number with its sign) or an aggregate `{ key: value ... }`, kept as `{`, then
+/// each key and value separated by U+1F and the pairs by U+1E, then `}` (`aggregate_pairs` reads
+/// it); an aggregate holding another one is `{}`.
+/// protocompile's keywords: its errors quote one (`unexpected "enum"`)
+/// where another identifier is `identifier`.
+const KEYWORDS = ["syntax", "edition", "import", "weak", "public", "package", "option", "true", "false", "inf", "nan", "repeated", "optional", "required", "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes", "group", "oneof", "map", "extensions", "to", "max", "reserved", "enum", "message", "extend", "service", "rpc", "stream", "returns"]
+
+/// The types a map's key may have (protoc's mapKeyType).
+const MAP_KEYS = ["int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string"]
+
+/// The token at p as protocompile's syntax errors name it.
+fn tok_desc(p: P) -> Str {
+  if p.at >= p.ts.len() {
+    return "EOF"
+  }
+  let t = p.ts[p.at]
+  match t.kind {
+    Kind.Int => "int literal"
+    Kind.Float => "float literal"
+    Kind.Str => "string literal"
+    Kind.Sym => "'${t.text}'"
+    Kind.Ident => if KEYWORDS.contains(t.text) { "\"${t.text}\"" } else { "identifier" }
+  }
+}
+
+/// protocompile's syntax error at p: `syntax error: unexpected X`, and
+/// `, expecting Y` when one token would do.
+fn p_unexpected(p: P, expecting: Str = "") -> ParseErr {
+  p_err(p, "syntax error: unexpected ${tok_desc(p)}" + (if expecting.is_empty() { "" } else { ", expecting ${expecting}" }))
+}
+
+fn p_ident_tok(p: P) -> Bool { p.at < p.ts.len() && p.ts[p.at].kind == Kind.Ident }
+
+fn p_option(var p: P, compact: Bool = false) -> (Str, Bytes) ! ParseErr {
+  // protoc's optionName: parts joined by `.`, each an identifier or a
+  // parenthesized full name (`(my.ext)`, `(.pkg.ext)`)
+  var name = ""
+  while true {
+    if p_is(p, "(") {
+      name = name + "("
+      p.at += 1
+      if p_is(p, ".") {
+        name = name + "."
+        p.at += 1
+      }
+      if !p_ident_tok(p) { return Err(p_unexpected(p)) }
+      name = name + p.ts[p.at].text
+      p.at += 1
+      while p_is(p, ".") && p.at + 1 < p.ts.len() && p.ts[p.at + 1].kind == Kind.Ident {
+        name = name + "." + p.ts[p.at + 1].text
+        p.at += 2
+      }
+      if !p_is(p, ")") { return Err(p_unexpected(p, "')'")) }
+      name = name + ")"
+      p.at += 1
+    } else if p_ident_tok(p) {
+      let text = p.ts[p.at].text
+      name = name + text
+      p.at += 1
+      // the lexer keeps a name's dots in its identifier, a trailing one
+      // too: `features.(my.ext).x`'s first part is `features.` (task #2354)
+      if text.ends_with(".") && p_is(p, "(") {
+        continue
+      }
+    } else {
+      return Err(p_unexpected(p))
+    }
+    if p_is(p, ".") {
+      name = name + "."
+      p.at += 1
+      continue
+    }
+    break
+  }
+  if !p_is(p, "=") {
+    if compact { return Err(p_err(p, "compact option must have a value")) }
+    return Err(p_unexpected(p, "'='"))
+  }
+  p.at += 1
+  if p_is(p, "{") {
+    var pairs: List[Bytes] = []
+    p_aggregate(p, "", pairs)?
+    var sb = BytesBuilder.new()
+    sb.write(b"{")
+    var first = true
+    for x in pairs {
+      if !first { sb.write(b"\x1e") }
+      first = false
+      sb.write(x)
+    }
+    sb.write(b"}")
+    p.lit = LitKind.Aggregate
+    return Ok((name, sb.freeze()))
+  }
+  // an identifier value is one identifier (protocompile proto.y): `true.x` and
+  // `foo.bar` are syntax errors at the `.`
+  if p.at < p.ts.len() && p.ts[p.at].kind == Kind.Ident {
+    let t = p.ts[p.at]
+    if let Some(d) = t.text.find(".") {
+      if d > 0 {
+        let msg = if compact { "syntax error: unexpected '.', expecting ']'" } else { "syntax error: expecting ';'" }
+        return Err(ParseErr{line: t.line, col: t.col + d, msg: msg})
+      }
+    }
+  }
+  p.lit = if p.at < p.ts.len() && p.ts[p.at].kind == Kind.Str {
+    LitKind.Str
+  } else if p.at < p.ts.len() && p.ts[p.at].kind == Kind.Ident {
+    LitKind.Ident
+  } else {
+    LitKind.Number
+  }
+  Ok((name, p_constant(p)?))
+}
+
+/// An aggregate option value `{ key: value ... }` from its `{`: each scalar as `KEY\u{1f}VALUE` in
+/// pairs, a nested message's keys joined to its own with a dot (`limits.min`), in the order written.
+fn p_aggregate(var p: P, prefix: Str, var pairs: List[Bytes]) -> () ! ParseErr {
+  let close = if p_is(p, "<") { ">" } else { "}" }
+  p.at += 1
+  while !p_is(p, close) {
+    if p.at >= p.ts.len() { return Err(p_err(p, "unterminated option value")) }
+    if p_is(p, ",") || p_is(p, ";") {
+      p.at += 1
+      continue
+    }
+    // an extension (`[pkg.ext]`) or an Any's type URL (`[type.googleapis.com/pkg.Msg]`) is kept bracketed
+    var name = ""
+    if p_is(p, "[") {
+      p.at += 1
+      name = "["
+      while !p_is(p, "]") {
+        if p.at >= p.ts.len() { return Err(p_err(p, "unterminated `[` in an option value")) }
+        name = name + p.ts[p.at].text
+        p.at += 1
+      }
+      p.at += 1
+      name = name + "]"
+    } else {
+      name = p_ident(p)?
+    }
+    let key = prefix + name
+    if p_is(p, ":") { p.at += 1 }
+    if p_is(p, "{") || p_is(p, "<") {
+      pairs.push(key.bytes() + b"{\x1f")
+      p_aggregate(p, key + ".", pairs)?
+      continue
+    }
+    // a list `[a, b]` or `[{ ... }, { ... }]`: each element under the same key, in order
+    if p_is(p, "[") {
+      p.at += 1
+      while !p_is(p, "]") {
+        if p.at >= p.ts.len() { return Err(p_err(p, "unterminated list in an option value")) }
+        if p_is(p, ",") {
+          p.at += 1
+        } else if p_is(p, "{") || p_is(p, "<") {
+          pairs.push(key.bytes() + b"{\x1f")
+          p_aggregate(p, key + ".", pairs)?
+        } else {
+          pairs.push(key.bytes() + b"\x1f" + p_constant(p)?)
+        }
+      }
+      p.at += 1
+      continue
+    }
+    pairs.push(key.bytes() + b"\x1f" + p_constant(p)?)
+  }
+  p.at += 1
+}
+
+/// The (key, value) pairs of an aggregate option value as `p_option` keeps it.
+pub fn aggregate_pairs(v: Bytes) -> List[(Str, Bytes)] {
+  aggregate_items(v).filter(fn(kv: (Str, Bytes)) -> Bool { !kv.0.ends_with("{") })
+}
+
+/// aggregate_pairs with an item (`KEY{`, "") where each nested message starts (`m { k: 1 } m { k: 2 }` is
+/// `m{`, `m.k`, `m{`, `m.k`), so a repeated message field's elements stay apart.
+pub fn aggregate_items(v: Bytes) -> List[(Str, Bytes)] {
+  var out: List[(Str, Bytes)] = []
+  if v.len() < 3 || !v.starts_with(b"{") || !v.ends_with(b"}") { return out }
+  for pair in v[1..v.len() - 1].split(b"\x1e") {
+    let kv = pair.split_n(b"\x1f", 2)
+    if kv.len() == 2 { out.push((kv[0].to_str_lossy(), kv[1])) }
+  }
+  out
+}
+
+/// A constant: a string (adjacent ones joined, unquoted), or one token with an optional sign.
+fn p_constant(var p: P) -> Bytes ! ParseErr {
+  if p.at < p.ts.len() && p.ts[p.at].kind == Kind.Str {
+    return p_str_bytes(p)
+  }
+  var v = ""
+  if p_is(p, "-") || p_is(p, "+") {
+    if p_is(p, "-") { v = "-" }
+    p.at += 1
+  }
+  if p.at >= p.ts.len() { return Err(p_err(p, "expected an option value")) }
+  // a constant: a number, or an identifier (true, an enum value, inf)
+  if !(p.ts[p.at].kind is Kind.Int | Kind.Float | Kind.Ident) {
+    return Err(p_unexpected(p))
+  }
+  v = v + p.ts[p.at].text
+  p.at += 1
+  Ok(v.bytes())
+}
+
+/// A `[ ... ]` option list when present.
+fn p_opts(var p: P) -> List[(Str, Bytes)] ! ParseErr {
+  var out: List[(Str, Bytes)] = []
+  p.lits = []
+  if !p_is(p, "[") { return Ok(out) }
+  p.at += 1
+  var lits: List[LitKind] = []
+  while true {
+    out.push(p_option(p, compact: true)?)
+    lits.push(p.lit)
+    p.lits = lits
+    if p_is(p, ",") {
+      p.at += 1
+    } else {
+      break
+    }
+  }
+  p_expect(p, "]")?
+  Ok(out)
+}
+
+/// `reserved` or `extensions` ranges (`1, 5 to 9, 20 to max`), or reserved names (`"a", "b"`), up to `;`.
+fn p_ranges(var p: P, max: Int, signed: Bool = false) -> (List[(Int, Int)], List[Str]) ! ParseErr {
+  let (rs, ns, _) = p_ranges_opts(p, max, signed: signed, names: true)?
+  Ok((rs, ns))
+}
+
+/// p_ranges, and the statement's `[ ... ]` options.
+/// signed: an enum's ranges (a message's have no sign in protoc's grammar); names: `reserved`, not `extensions`.
+fn p_ranges_opts(var p: P, max: Int, signed: Bool = false, names: Bool = false) -> (List[(Int, Int)], List[Str], List[(Str, Bytes)]) ! ParseErr {
+  p.at += 1
+  var rs: List[(Int, Int)] = []
+  var ns: List[Str] = []
+  p.names_at = []
+  while true {
+    // protoc's grammar for a message's ranges (protocompile proto.y): a sign
+    // is a syntax error, its expecting text by where it stands
+    if !signed && (p_is(p, "-") || p_is(p, "+")) {
+      let first = rs.is_empty() && ns.is_empty()
+      let what = if first { if names { "" } else { "int literal" } } else if !ns.is_empty() { "string literal" } else { "int literal" }
+      return Err(p_unexpected(p, what))
+    }
+    // names and numbers do not mix (protocompile proto.y), and extensions take no names
+    let is_str = p.at < p.ts.len() && p.ts[p.at].kind == Kind.Str
+    if !p.editions && is_str && (!names || !rs.is_empty()) { return Err(p_unexpected(p, "int literal")) }
+    if !p.editions && !is_str && !ns.is_empty() { return Err(p_unexpected(p, "string literal")) }
+    // in an editions file the names are identifiers, and they do not mix
+    // with numbers either (protocompile proto.y: msgReserved takes ranges or
+    // names), nor stand in extensions
+    // (`max` too: it is a keyword only after `to`, and a range never
+    // starts with it; task #1558, protodesc fuzz seed 239: `reserved max;`)
+    let is_ident = p.editions && p.at < p.ts.len() && p.ts[p.at].kind == Kind.Ident
+    if p.editions && is_ident && (!names || !rs.is_empty()) { return Err(p_unexpected(p, "int literal")) }
+    if p.editions && !is_ident && !is_str && !ns.is_empty() { return Err(p_unexpected(p, "identifier")) }
+    if is_str {
+      if p.editions { p_bad(p, "reserved names are identifiers in editions, not strings")? }
+      p.names_at.push(p.at)
+      ns.push(p_str(p)?)
+    } else if is_ident {
+      p.names_at.push(p.at)
+      ns.push(p_ident(p)?)
+    } else {
+      let a_at = p.at
+      let a = p_int(p)?
+      var b = a
+      if p_is(p, "to") {
+        p.at += 1
+        if p_is(p, "max") {
+          p.at += 1
+          b = max
+        } else if !signed && (p_is(p, "-") || p_is(p, "+")) {
+          return Err(p_unexpected(p, "int literal or \"max\""))
+        } else {
+          b = p_int(p)?
+        }
+      }
+      // protocompile's validate.go: a range's end is not below its start
+      if b < a {
+        let back = p.at
+        p.at = a_at
+        let e = p_err(p, "range, ${a} to ${b}, is invalid: start must be <= end")
+        p.at = back
+        return Err(e)
+      }
+      rs.push((a, b))
+    }
+    if p_is(p, ",") {
+      p.at += 1
+    } else {
+      break
+    }
+  }
+  let opts = p_opts(p)?
+  p_expect(p, ";")?
+  Ok((rs, ns, opts))
+}
+
+/// protobuf's default JSON name: `_` is dropped and the next letter is
+/// uppercased, the first letter keeps its case (protocompile's JSONName).
+fn json_name_of(s: Str) -> Str {
+  var out: List[UInt8] = []
+  var up = false
+  for x in s.bytes() {
+    if x == 95 {
+      up = true
+      continue
+    }
+    if up && x >= 97 && x <= 122 {
+      out.push(x - 32)
+    } else {
+      out.push(x)
+    }
+    up = false
+  }
+  Bytes.from_list(out).to_str_lossy()
+}
+
+/// protocompile's options.valueKind for a default's first token.
+fn const_kind(t: Token) -> Str {
+  match t.kind {
+    Kind.Str => "string"
+    Kind.Int => "integer"
+    Kind.Float => "float"
+    Kind.Ident => if t.text == "true" || t.text == "false" { "boolean" } else { "identifier" }
+    Kind.Sym => "unknown"
+  }
+}
+
+/// The default option's value token in the option list starting at `from`
+/// (the `[`), and its kind; (-1, "") when there is none.
+fn default_tok(p: P, from: Int) -> (Int, Str) {
+  if from >= p.ts.len() || p.ts[from].text != "[" { return (-1, "") }
+  var i = from + 1
+  var depth = 0
+  while i + 2 < p.ts.len() {
+    let t = p.ts[i].text
+    if t == "]" && depth == 0 { break }
+    if t == "{" || t == "<" {
+      depth += 1
+    } else if t == "}" || t == ">" {
+      if depth > 0 { depth -= 1 }
+    } else if depth == 0 && t == "default" && p.ts[i + 1].text == "=" {
+      // a sign is part of a number's (or inf's) constant
+      let signed = (p.ts[i + 2].text == "-" || p.ts[i + 2].text == "+") && p.ts[i + 2].kind == Kind.Sym && i + 3 < p.ts.len()
+      return (i + 2, const_kind(p.ts[if signed { i + 3 } else { i + 2 }]))
+    }
+    i += 1
+  }
+  (-1, "")
+}
+
+/// protocompile's validateMessage, its field loop: reserved names are identifiers, then each field in order
+/// (a reserved name, a number another field has, a number in a reserved range, then in an extension range).
+fn check_fields(var p: P, scope: Str, m: Message, fat: List[(Int, Int, Int, Int)], rn_at: List[Int], def_at: List[Int], def_kind: List[Str]) ! ParseErr {
+  for k in 0..m.reserved_names.len() {
+    if !is_identifier(m.reserved_names[k]) && k < rn_at.len() {
+      p.at = rn_at[k]
+      p_bad(p, "${scope}: reserved name ${m.reserved_names[k].quote()} is not a valid identifier")?
+    }
+  }
+  if fat.len() != m.fields.len() { return Ok(()) }
+  // protocompile's validateMessage checks JSON names before its fields
+  check_json_names(p, m, fat)?
+  for i in 0..m.fields.len() {
+    let fl = m.fields[i]
+    if m.reserved_names.contains(fl.name) {
+      p.at = fat[i].0
+      p_bad(p, "${scope}: field ${fl.name} is using a reserved name")?
+    }
+    for j in 0..i {
+      if m.fields[j].num == fl.num {
+        p.at = fat[i].1
+        p_bad(p, "${scope}: fields ${m.fields[j].name} and ${fl.name} both have the same tag ${fl.num}")?
+        break
+      }
+    }
+    for (a, b) in m.reserved {
+      if a <= fl.num && fl.num <= b {
+        p.at = fat[i].1
+        p_bad(p, "${scope}: field ${fl.name} is using tag ${fl.num} which is in reserved range ${a} to ${b}")?
+      }
+    }
+    for (a, b) in m.extensions {
+      if a <= fl.num && fl.num <= b {
+        p.at = fat[i].1
+        p_bad(p, "${scope}: field ${fl.name} is using tag ${fl.num} which is in extension range ${a} to ${b}")?
+      }
+    }
+    // protocompile's validatePacked: packed only on repeated, and only on
+    // numeric, boolean and enum fields (string, bytes and groups are not)
+    var packed = false
+    for (k, v) in fl.options {
+      if k == "packed" && v == b"true" { packed = true }
+    }
+    if packed {
+      if !fl.repeated {
+        p.at = fat[i].2
+        p_bad(p, "packed option is only allowed on repeated fields", STAGE_VALIDATE)?
+      }
+      if fl.group || fl.typ == "string" || fl.typ == "bytes" {
+        p.at = fat[i].3
+        p_bad(p, "packed option is only allowed on numeric, boolean, and enum fields", STAGE_VALIDATE)?
+      }
+    }
+    // protocompile's options: a bytes default written as a number
+    if fl.typ == "bytes" && i < def_kind.len() && !def_kind[i].is_empty() && def_kind[i] != "string" {
+      p.at = def_at[i]
+      p_bad(p, "field ${m.name}.${fl.name}: option default: expecting bytes, got ${def_kind[i]}", STAGE_OPTIONS)?
+    }
+    // protocompile's options: a scalar default written as its type takes
+    // it (task #1544: `int32 a = 1 [default = "s"]` from the corpus
+    // fuzz's token mutation)
+    if i < def_kind.len() && !def_kind[i].is_empty() {
+      let da = def_at[i]
+      let vt = if da + 1 < p.ts.len() && p.ts[da].kind == Kind.Sym && (p.ts[da].text == "-" || p.ts[da].text == "+") { p.ts[da + 1].text } else { p.ts[da].text }
+      if let Some(want) = default_kind_bad(fl.typ, def_kind[i], vt) {
+        p.at = def_at[i]
+        p_bad(p, "field ${m.name}.${fl.name}: option default: expecting ${want}, got ${def_kind[i]}", STAGE_OPTIONS)?
+      }
+    }
+  }
+  Ok(())
+}
+
+/// protocompile's validateFieldJSONNames, its two passes (the first only
+/// in parse_report: parse accepts what protodesc.NewFile does): the default
+/// JSON names first (a conflict an error in a JSON-compliant message,
+/// proto3 or editions' json_format ALLOW, else a warning: proto2 had no
+/// JSON names, task #2354), then the custom ones (a conflict involving
+/// a custom name an error). Each field against the first that holds its
+/// name.
+fn check_json_names(var p: P, m: Message, fat: List[(Int, Int, Int, Int)]) ! ParseErr {
+  if fat.len() != m.fields.len() { return Ok(()) }
+  let legacy = g_feature(m.options, "json_format") ?? (if p.json_legacy { "LEGACY_BEST_EFFORT" } else { "ALLOW" })
+  let compliant = !p.proto2 && legacy == "ALLOW"
+  // the default names' pass is protocompile's alone: parse, as
+  // protodesc.NewFile, accepts such a conflict (build_report reports it)
+  for custom_pass in (if p.collect { [false, true] } else { [true] }) {
+    for i in 0..m.fields.len() {
+      let fl = m.fields[i]
+      let mine_custom = custom_pass && !fl.json_name.is_empty()
+      let jn = if mine_custom { fl.json_name } else { json_name_of(fl.name) }
+      for j in 0..i {
+        let fj = m.fields[j]
+        let theirs_custom = custom_pass && !fj.json_name.is_empty()
+        let jj = if theirs_custom { fj.json_name } else { json_name_of(fj.name) }
+        if jj != jn {
+          continue
+        }
+        if custom_pass && !mine_custom && !theirs_custom {
+          // a default pair: the first pass's
+          break
+        }
+        let mine = if mine_custom { "custom" } else { "default" }
+        let theirs = if theirs_custom { "custom" } else { "default" }
+        let was = p.ts[fat[j].2]
+        p.at = fat[i].2
+        let msg = "field ${m.name}.${fl.name}: ${mine} JSON name ${jn.quote()} conflicts with ${theirs} JSON name of field ${fj.name}, defined at ${was.line}:${was.col}"
+        if !custom_pass && !compliant {
+          p.warns.push(p_err(p, msg))
+        } else {
+          p_bad(p, msg, STAGE_VALIDATE)?
+        }
+        break
+      }
+    }
+  }
+}
+
+/// protocompile's isIdentifier: letters, digits and `_`, not starting with a digit.
+fn is_identifier(s: Str) -> Bool {
+  if s.is_empty() { return false }
+  let b = s.bytes()
+  for i in 0..b.len() {
+    let c = Int(b[i])
+    let digit = c >= 48 && c <= 57
+    if i == 0 && digit { return false }
+    if !(digit || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95) { return false }
+  }
+  true
+}
+
+/// The indexes of rs sorted by start, then end (protocompile's tagRanges).
+fn range_order(rs: List[(Int, Int)]) -> List[Int] {
+  var idx: List[Int] = []
+  for i in 0..rs.len() {
+    var j = idx.len()
+    idx.push(i)
+    while j > 0 && (rs[idx[j - 1]].0 > rs[i].0 || (rs[idx[j - 1]].0 == rs[i].0 && rs[idx[j - 1]].1 > rs[i].1)) {
+      idx[j] = idx[j - 1]
+      j -= 1
+    }
+    idx[j] = i
+  }
+  idx
+}
+
+/// protocompile's validate.go: ranges (end included) that overlap, sorted,
+/// fail at the later one's statement (at, a token index per range).
+fn check_overlap(var p: P, scope: Str, what: Str, rs: List[(Int, Int)], at: List[Int]) ! ParseErr {
+  let o = range_order(rs)
+  for k in 1..o.len() {
+    let (a, b) = rs[o[k - 1]]
+    let (c, d) = rs[o[k]]
+    if c <= b {
+      p.at = at[o[k]]
+      p_bad(p, "${scope}: ${what} ranges overlap: ${a} to ${b} and ${c} to ${d}")?
+    }
+  }
+  Ok(())
+}
+
+/// protocompile's check that no extension range overlaps a reserved one
+/// (its merge of the two sorted lists).
+fn check_ext_reserved(var p: P, scope: Str, rs: List[(Int, Int)], rat: List[Int], xs: List[(Int, Int)], xat: List[Int]) ! ParseErr {
+  let ro = range_order(rs)
+  let xo = range_order(xs)
+  var i = 0
+  var j = 0
+  while i < ro.len() && j < xo.len() {
+    let (rs0, re) = rs[ro[i]]
+    let (xs0, xe) = xs[xo[j]]
+    let r_in_x = rs0 >= xs0 && rs0 <= xe
+    if r_in_x || (xs0 >= rs0 && xs0 <= re) {
+      p.at = if r_in_x { rat[ro[i]] } else { xat[xo[j]] }
+      p_bad(p, "${scope}: extension range ${xs0} to ${xe} overlaps reserved range ${rs0} to ${re}")?
+    }
+    if rs0 < xs0 { i += 1 } else { j += 1 }
+  }
+  Ok(())
+}
+
+fn p_enum(var p: P) -> Enum ! ParseErr {
+  let enum_at = p.at - 1
+  let name = p_name(p, "'{'")?
+  p_expect(p, "{")?
+  var e = Enum{name: name, values: []}
+  // token indexes for the checks at the end: allow_alias's value, each
+  // value's number, each reserved range's statement
+  var alias_at = -1
+  // allow_alias's value token when it is not `true` or `false`
+  var alias_bad = -1
+  var val_at: List[Int] = []
+  // each value's name token, each reserved name's token
+  var vname_at: List[Int] = []
+  var rn_at: List[Int] = []
+  var rsv_at: List[Int] = []
+  while !p_is(p, "}") {
+    if p.at >= p.ts.len() { return Err(p_err(p, "unterminated enum `${name}`")) }
+    if p_is(p, "option") {
+      let at = p.at
+      let o = p_option_stmt(p)?
+      if o.0 == "allow_alias" {
+        alias_at = if o.1 == b"true" && bool_value_ok(p, at + 3) { at + 3 } else { -1 }
+        if !bool_value_ok(p, at + 3) && alias_bad < 0 { alias_bad = at + 3 }
+      }
+      e.options.push(o)
+      e.option_kinds.push(p.lit)
+    } else if p_is(p, "reserved") {
+      let at = p.at
+      let (rs, ns) = p_ranges(p, 2147483647, signed: true)?
+      for r in rs {
+        e.reserved.push(r)
+        rsv_at.push(at)
+      }
+      for n in ns { e.reserved_names.push(n) }
+      for k in p.names_at { rn_at.push(k) }
+    } else if p_is(p, ";") {
+      p.at += 1
+    } else {
+      vname_at.push(p.at)
+      let vn = p_name(p, "'='")?
+      p_expect(p, "=")?
+      val_at.push(p.at)
+      let n = p_int(p)?
+      let opts = p_opts(p)?
+      let kinds = p.lits
+      p_expect(p, ";")?
+      e.values.push(EnumValue{name: vn, num: n, options: opts, option_kinds: kinds})
+    }
+  }
+  let end = p.at
+  if val_at.len() > 0 {
+    e.first_at = val_at[0]
+  }
+  // protocompile's validateEnum: a proto3 enum's first value is zero,
+  // then aliases, then reserved ranges
+  let scope = "enum ${name}"
+  if e.values.is_empty() {
+    p.at = enum_at
+    p_bad(p, "${scope}: enums must define at least one value")?
+  }
+  if alias_bad >= 0 {
+    p.at = alias_bad
+    p_bad(p, "${scope}: expecting bool value for allow_alias option")?
+  }
+  if !p.proto2 && !p.editions && e.values.len() > 0 && e.values[0].num != 0 {
+    p.at = val_at[0]
+    p_bad(p, "${scope}: proto3 requires that first value of enum have numeric value zero")?
+  }
+  var has_alias = false
+  for i in 0..e.values.len() {
+    for j in 0..i {
+      if e.values[j].num == e.values[i].num {
+        if alias_at < 0 {
+          p.at = val_at[i]
+          p_bad(p, "${scope}: values ${e.values[j].name} and ${e.values[i].name} both have the same numeric value ${e.values[i].num}; use allow_alias option if intentional")?
+        }
+        has_alias = true
+      }
+    }
+  }
+  if alias_at >= 0 && !has_alias {
+    p.at = alias_at
+    p_bad(p, "${scope}: allow_alias is true but no values are aliases")?
+  }
+  check_overlap(p, scope, "reserved", e.reserved, rsv_at)?
+  // reserved names are identifiers; then each value: a reserved name, a number in a reserved range
+  for k in 0..e.reserved_names.len() {
+    if !is_identifier(e.reserved_names[k]) && k < rn_at.len() {
+      p.at = rn_at[k]
+      p_bad(p, "${scope}: reserved name ${e.reserved_names[k].quote()} is not a valid identifier")?
+    }
+  }
+  for i in 0..e.values.len() {
+    let v = e.values[i]
+    if e.reserved_names.contains(v.name) {
+      p.at = vname_at[i]
+      p_bad(p, "${scope}: value ${v.name} is using a reserved name")?
+    }
+    // the first range by start (then end) that reaches the number, as sort.Search
+    var hit = -1
+    for k in range_order(e.reserved) {
+      let (a, b) = e.reserved[k]
+      if b >= v.num {
+        if a <= v.num { hit = k }
+        break
+      }
+    }
+    if hit >= 0 {
+      p.at = val_at[i]
+      p_bad(p, "${scope}: value ${v.name} is using number ${v.num} which is in reserved range ${e.reserved[hit].0} to ${e.reserved[hit].1}")?
+    }
+  }
+  // protocompile's validateJSONNamesInEnum (task #2354; parse_report
+  // only, as protodesc.NewFile accepts it): two values of
+  // different numbers whose camel-case names, the enum's name as a prefix
+  // removed, are the same; an error in a JSON-compliant enum, a warning
+  // in proto2 or under json_format LEGACY_BEST_EFFORT
+  if p.collect && vname_at.len() == e.values.len() {
+    let jf = g_feature(e.options, "json_format") ?? (if p.json_legacy { "LEGACY_BEST_EFFORT" } else { "ALLOW" })
+    let compliant = !p.proto2 && jf == "ALLOW"
+    var seen: List[(Str, Int)] = []
+    for i in 0..e.values.len() {
+      let v = e.values[i]
+      let cn = enum_val_camel(remove_prefix(v.name, e.name))
+      var hit = -1
+      for (k, (n, _)) in seen.indexed() {
+        if n == cn { hit = k }
+      }
+      if hit < 0 {
+        seen.push((cn, i))
+        continue
+      }
+      let first = e.values[seen[hit].1]
+      if first.num == v.num {
+        continue
+      }
+      let was = p.ts[vname_at[seen[hit].1]]
+      p.at = vname_at[i]
+      let msg = "enum value ${e.name}.${v.name}: camel-case name (with optional enum name prefix removed) ${cn.quote()} conflicts with camel-case name of enum value ${first.name}, defined at ${was.line}:${was.col}"
+      if compliant {
+        p_bad(p, msg, STAGE_VALIDATE)?
+      } else {
+        p.warns.push(p_err(p, msg))
+      }
+    }
+  }
+  p.at = end + 1
+  Ok(e)
+}
+
+/// protocompile's removePrefix (from protoc's descriptor.cc): str without
+/// prefix, matched ignoring case and underscores, and the underscores
+/// that then lead; str itself when it does not start with prefix or
+/// nothing would be left.
+fn remove_prefix(str: Str, prefix: Str) -> Str {
+  let sb = str.bytes()
+  let pb = prefix.bytes()
+  var j = 0
+  for i in 0..sb.len() {
+    let r = Int(sb[i])
+    if r == 95 {
+      continue
+    }
+    while j < pb.len() && Int(pb[j]) == 95 {
+      j += 1
+    }
+    if j == pb.len() {
+      var k = i
+      while k < sb.len() && Int(sb[k]) == 95 {
+        k += 1
+      }
+      if k == sb.len() {
+        return str
+      }
+      return str[k..]
+    }
+    if ascii_lower(r) != ascii_lower(Int(pb[j])) {
+      return str
+    }
+    j += 1
+  }
+  str
+}
+
+fn ascii_lower(c: Int) -> Int { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+/// protocompile's enumValCamelCase: upper camel case, `_` starting the
+/// next word.
+fn enum_val_camel(name: Str) -> Str {
+  var out: List[UInt8] = []
+  var up = true
+  for x in name.bytes() {
+    let c = Int(x)
+    if c == 95 {
+      up = true
+      continue
+    }
+    let o = if up { if c >= 97 && c <= 122 { c - 32 } else { c } } else { ascii_lower(c) }
+    up = false
+    out.push(UInt8.wrapping_from(o))
+  }
+  Bytes.from_list(out).to_str_lossy()
+}
+
+fn p_field(var p: P, oneof: Str, var m: Message) -> Message ! ParseErr {
+  // the label (or the type when unlabeled) and the type's token, for
+  // protocompile's packed spans
+  let label_at = p.at
+  var repeated = false
+  var optional = false
+  var required = false
+  var labeled = false
+  // protoc's grammar has no label in a oneof (`syntax error: unexpected "repeated"`)
+  if oneof != "" && (p_is(p, "repeated") || p_is(p, "optional") || p_is(p, "required")) {
+    return Err(p_unexpected(p))
+  }
+  if oneof == "" {
+    if p_is(p, "repeated") {
+      repeated = true
+      labeled = true
+      p.at += 1
+    } else if p_is(p, "optional") {
+      if p.editions { p_bad(p, "`optional` is not allowed in editions (presence is features.field_presence)")? }
+      optional = true
+      labeled = true
+      p.at += 1
+    } else if p_is(p, "required") {
+      if p.editions { p_bad(p, "`required` is not allowed in editions (use features.field_presence = LEGACY_REQUIRED)")? }
+      if !p.proto2 { p_bad(p, "`required` is proto2 only")? }
+      required = true
+      labeled = true
+      p.at += 1
+    }
+    // a map field takes no label in proto2 either
+    let is_map = p_is(p, "map") && p.at + 1 < p.ts.len() && p.ts[p.at + 1].text == "<"
+    // after a label `map` is a type name, so its `<` is unexpected (protocompile proto.y)
+    if labeled && is_map {
+      p.at += 1
+      return Err(p_unexpected(p))
+    }
+    if p.proto2 && !labeled && !is_map {
+      p_bad(p, "proto2 field needs `required`, `optional` or `repeated`, found `${p_peek(p)}`")?
+    }
+  }
+  if p_is(p, "group") {
+    if p.editions { p_bad(p, "`group` is not allowed in editions (use features.message_encoding = DELIMITED)")? }
+    if !p.proto2 { p_bad(p, "`group` is proto2 only")? }
+    p.at += 1
+    let gname_at = p.at
+    let gname = p_name(p, "'='")?
+    let g0 = if gname.len() > 0 { Int(gname.bytes()[0]) } else { 0 }
+    if !(g0 >= 65 && g0 <= 90) {
+      p.at -= 1
+      p_bad(p, "group ${gname} should have a name that starts with a capital letter")?
+      p.at += 1
+    }
+    p_expect(p, "=")?
+    if p_is(p, "-") { return Err(p_unexpected(p, "int literal")) }
+    let gn_at = p.at
+    let gn = p_int(p)?
+    let opts_at = p.at
+    let all = p_opts(p)?
+    let (opts, dv, jn) = field_opts(all)
+    let kinds = field_kinds(all, p.lits)
+    json_name_str(p, all, opts_at)?
+    let (da, dk) = if dv.is_empty() { (-1, "") } else { default_tok(p, opts_at) }
+    m.nested.push(p_message_body(p, gname)?)
+    m.fields.push(Field{name: gname.to_lower(), num: gn, typ: gname, key: "", repeated: repeated, optional: optional, required: required, oneof: oneof, group: true, default_value: dv, json_name: jn, options: opts, option_kinds: kinds})
+    p.fat.push((gname_at, gn_at, label_at, gname_at))
+    p.def_at.push(da)
+    p.def_kind.push(dk)
+    return Ok(m)
+  }
+  var key = ""
+  var typ = ""
+  let typ_at = p.at
+  if p_is(p, "map") && p.at + 1 < p.ts.len() && p.ts[p.at + 1].text == "<" {
+    p.at += 2
+    if !(p_ident_tok(p) && MAP_KEYS.contains(p.ts[p.at].text)) {
+      return Err(p_unexpected(p))
+    }
+    key = p_ident(p)?
+    p_expect(p, ",")?
+    typ = p_type(p)?
+    p_expect(p, ">")?
+  } else {
+    typ = p_type(p)?
+  }
+  let name_at = p.at
+  let name = p_name(p, "'='")?
+  p_expect(p, "=")?
+  // a field number has no sign (protoc's grammar)
+  if p_is(p, "-") { return Err(p_unexpected(p, "int literal")) }
+  let n_at = p.at
+  let n = p_int(p)?
+  let opts_at = p.at
+  let all = p_opts(p)?
+  let (opts, dv, jn) = field_opts(all)
+  let kinds = field_kinds(all, p.lits)
+  json_name_str(p, all, opts_at)?
+  let (da, dk) = if dv.is_empty() { (-1, "") } else { default_tok(p, opts_at) }
+  p_expect(p, ";")?
+  if !key.is_empty() {
+    m.map_at.push(m.nested.len())
+  }
+  m.fields.push(Field{name: name, num: n, typ: typ, key: key, repeated: repeated, optional: optional, required: required, oneof: oneof, default_value: dv, json_name: jn, options: opts, option_kinds: kinds})
+  p.fat.push((name_at, n_at, label_at, typ_at))
+  p.def_at.push(da)
+  p.def_kind.push(dk)
+  Ok(m)
+}
+
+/// The type a default of kind k ("string", "integer", "float",
+/// "boolean", "identifier") cannot be for a field of scalar type typ, or
+/// None (an enum or message field is checked by protodesc).
+fn default_kind_bad(typ: Str, k: Str, text: Str) -> Str? {
+  if typ == "string" {
+    return if k == "string" { None } else { Some("string") }
+  }
+  if typ == "bool" {
+    return if k == "boolean" { None } else { Some("bool") }
+  }
+  if typ == "double" || typ == "float" {
+    return if k == "integer" || k == "float" || (k == "identifier" && (text == "inf" || text == "nan")) { None } else { Some(typ) }
+  }
+  if ["int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64", "sfixed32", "sfixed64"].contains(typ) {
+    return if k == "integer" { None } else { Some(typ) }
+  }
+  None
+}
+
+/// protocompile's check that a field's json_name is a string literal
+/// (`[json_name = 1]` is an error; task #1544, from the corpus fuzz's
+/// token mutation).
+fn json_name_str(p: P, all: List[(Str, Bytes)], at: Int) -> () ! ParseErr {
+  for i in 0..all.len() {
+    if all[i].0 == "json_name" && i < p.lits.len() && p.lits[i] != LitKind.Str {
+      // the position of the value, as protocompile gives it
+      var q = p
+      q.at = at
+      var k = at
+      while k + 2 < p.ts.len() && p.ts[k].text != "]" {
+        if p.ts[k].text == "json_name" && p.ts[k + 1].text == "=" {
+          q.at = k + 2
+          break
+        }
+        k += 1
+      }
+      return Err(p_err(q, "option json_name: expecting string"))
+    }
+  }
+  Ok(())
+}
+
+/// The kinds of a field's options without the `default` and `json_name`
+/// pseudo options, as field_opts leaves them.
+fn field_kinds(all: List[(Str, Bytes)], lits: List[LitKind]) -> List[LitKind] {
+  var out: List[LitKind] = []
+  for i in 0..all.len() {
+    if all[i].0 != "default" && all[i].0 != "json_name" && i < lits.len() {
+      out.push(lits[i])
+    }
+  }
+  out
+}
+
+/// A field's options without the `default` and `json_name` pseudo options, and those two.
+fn field_opts(all: List[(Str, Bytes)]) -> (List[(Str, Bytes)], Bytes, Str) {
+  var opts: List[(Str, Bytes)] = []
+  var dv = b""
+  var jn = ""
+  for (k, v) in all {
+    if k == "default" {
+      dv = v
+    } else if k == "json_name" {
+      jn = v.to_str_lossy()
+    } else {
+      opts.push((k, v))
+    }
+  }
+  (opts, dv, jn)
+}
+
+fn p_message(var p: P) -> Message ! ParseErr {
+  let name = p_name(p, "'{'")?
+  p_message_body(p, name)
+}
+
+fn p_message_body(var p: P, name: Str) -> Message ! ParseErr {
+  p_expect(p, "{")?
+  var m = Message{name: name, fields: [], oneofs: [], nested: [], enums: []}
+  let outer_fat = p.fat
+  p.fat = []
+  let outer_def_at = p.def_at
+  let outer_def_kind = p.def_kind
+  p.def_at = []
+  p.def_kind = []
+  // each reserved name's token
+  var rn_at: List[Int] = []
+  // each reserved and extensions range's statement (token index)
+  var rsv_at: List[Int] = []
+  var ext_at: List[Int] = []
+  // message_set_wire_format's value token when it is not `true` or `false`
+  var msw_bad = -1
+  while !p_is(p, "}") {
+    if p.at >= p.ts.len() { return Err(p_err(p, "unterminated message `${name}`")) }
+    if p_is(p, "message") {
+      p.at += 1
+      m.nested.push(p_message(p)?)
+    } else if p_is(p, "enum") {
+      p.at += 1
+      m.enums.push(p_enum(p)?)
+    } else if p_is(p, "option") {
+      let at = p.at
+      let o = p_option_stmt(p)?
+      if o.0 == "message_set_wire_format" && !bool_value_ok(p, at + 3) && msw_bad < 0 { msw_bad = at + 3 }
+      m.options.push(o)
+      m.option_kinds.push(p.lit)
+    } else if p_is(p, "reserved") {
+      let at = p.at
+      let (rs, ns) = p_ranges(p, 536870911)?
+      for r in rs {
+        m.reserved.push(r)
+        rsv_at.push(at)
+      }
+      for n in ns { m.reserved_names.push(n) }
+      for k in p.names_at { rn_at.push(k) }
+    } else if p_is(p, "extensions") {
+      let at = p.at
+      let (rs, _, opts) = p_ranges_opts(p, 536870911)?
+      let kinds = p.lits
+      for r in rs {
+        m.extensions.push(r)
+        m.extension_options.push(opts)
+        m.extension_option_kinds.push(kinds)
+        ext_at.push(at)
+      }
+    } else if p_is(p, "extend") {
+      p.at += 1
+      let (x, groups) = p_extend(p)?
+      m.extends.push(x)
+      for g in groups { m.nested.push(g) }
+    } else if p_is(p, "oneof") {
+      let on_at = p.at
+      p.at += 1
+      let on = p_name(p, "'{'")?
+      p_expect(p, "{")?
+      m.oneofs.push(on)
+      var oo: List[(Str, Bytes)] = []
+      var ok_kinds: List[LitKind] = []
+      let nf = m.fields.len()
+      while !p_is(p, "}") {
+        if p.at >= p.ts.len() { return Err(p_err(p, "unterminated oneof `${on}`")) }
+        if p_is(p, "option") {
+          oo.push(p_option_stmt(p)?)
+          ok_kinds.push(p.lit)
+        } else if p_is(p, ";") {
+          // a oneof has no empty statement (protocompile proto.y)
+          return Err(p_unexpected(p))
+        } else {
+          m = p_field(p, on, m)?
+        }
+      }
+      if m.fields.len() == nf {
+        p.at = on_at
+        p_bad(p, "oneof must contain at least one field")?
+      }
+      m.oneof_options.push(oo)
+      m.oneof_option_kinds.push(ok_kinds)
+      p.at += 1
+    } else if p_is(p, ";") {
+      p.at += 1
+    } else {
+      m = p_field(p, "", m)?
+    }
+  }
+  // protocompile's validateMessage: reserved ranges, extension ranges,
+  // then one against the other
+  let end = p.at
+  let scope = "message ${name}"
+  let fat = p.fat
+  let def_at = p.def_at
+  let def_kind = p.def_kind
+  p.fat = outer_fat
+  p.def_at = outer_def_at
+  p.def_kind = outer_def_kind
+  if !p.proto2 && !p.editions && m.extensions.len() > 0 {
+    p.at = ext_at[0] + 1
+    p_bad(p, "${scope}: extension ranges are not allowed in proto3")?
+  }
+  if msw_bad >= 0 {
+    p.at = msw_bad
+    p_bad(p, "${scope}: expecting bool value for message_set_wire_format option")?
+  }
+  check_overlap(p, scope, "reserved", m.reserved, rsv_at)?
+  check_overlap(p, scope, "extension", m.extensions, ext_at)?
+  check_ext_reserved(p, scope, m.reserved, rsv_at, m.extensions, ext_at)?
+  check_fields(p, scope, m, fat, rn_at, def_at, def_kind)?
+  p.at = end + 1
+  Ok(m)
+}
+
+fn p_service(var p: P) -> Service ! ParseErr {
+  let name = p_name(p, "'{'")?
+  p_expect(p, "{")?
+  var rpcs: List[Rpc] = []
+  var sopts: List[(Str, Bytes)] = []
+  var skinds: List[LitKind] = []
+  while !p_is(p, "}") {
+    if p.at >= p.ts.len() { return Err(p_err(p, "unterminated service `${name}`")) }
+    if p_is(p, "option") {
+      sopts.push(p_option_stmt(p)?)
+      skinds.push(p.lit)
+    } else if p_is(p, ";") {
+      p.at += 1
+    } else {
+      p_expect(p, "rpc")?
+      let rn = p_name(p, "'('")?
+      p_expect(p, "(")?
+      var cs = false
+      if p_is(p, "stream") {
+        cs = true
+        p.at += 1
+      }
+      let req = p_type(p)?
+      p_expect(p, ")")?
+      p_expect(p, "returns")?
+      p_expect(p, "(")?
+      var ss = false
+      if p_is(p, "stream") {
+        ss = true
+        p.at += 1
+      }
+      let resp = p_type(p)?
+      p_expect(p, ")")?
+      var ropts: List[(Str, Bytes)] = []
+      var rkinds: List[LitKind] = []
+      let body = p_is(p, "{")
+      if body {
+        // the rpc's options block
+        p.at += 1
+        while !p_is(p, "}") {
+          if p.at >= p.ts.len() { return Err(p_err(p, "unterminated rpc `${rn}`")) }
+          if p_is(p, "option") {
+            ropts.push(p_option_stmt(p)?)
+            rkinds.push(p.lit)
+          } else if p_is(p, ";") {
+            p.at += 1
+          } else {
+            return Err(p_err(p, "unexpected `${p_peek(p)}` in rpc `${rn}`"))
+          }
+        }
+        p.at += 1
+      } else {
+        p_expect(p, ";")?
+      }
+      rpcs.push(Rpc{name: rn, req: req, resp: resp, client_stream: cs, server_stream: ss, options: ropts, option_kinds: rkinds, body: body})
+    }
+  }
+  p.at += 1
+  Ok(Service{name: name, rpcs: rpcs, options: sopts, option_kinds: skinds})
+}
+
+/// `SayHello` as `say_hello`: an underscore before an upper case letter that follows a lower case letter or a
+/// digit, or that starts a word after an acronym (`HTTPServer` is `http_server`).
+fn g_snake(s: Str) -> Str {
+  let b = s.bytes()
+  var o = BytesBuilder.new()
+  for i in 0..b.len() {
+    let c = Int(b[i])
+    let up = c >= 65 && c <= 90
+    if up && i > 0 {
+      let p = Int(b[i - 1])
+      let p_low = (p >= 97 && p <= 122) || (p >= 48 && p <= 57)
+      let p_up = p >= 65 && p <= 90
+      let n_low = i + 1 < b.len() && Int(b[i + 1]) >= 97 && Int(b[i + 1]) <= 122
+      if p_low || (p_up && n_low) {
+        o.write_byte(95)
+      }
+    }
+    o.write_byte(if up { UInt8.wrapping_from(c + 32) } else { b[i] })
+  }
+  o.freeze().to_str() ?? s
+}
+
+/// The typed gRPC stubs of service `sv` (decision 0706): a full method name constant per rpc, a client with one
+/// method per rpc, typed stream, receive and send wrappers, and a `handle_` function per rpc registering a typed
+/// handler on a grpc.Server. Only std/grpc's public calls are used (Client.unary and call, Server.unary and
+/// stream), so a client's interceptors, credentials and retries apply.
+fn g_service(sv: Service, scope: Str, names: List[(Str, Str)], out: List[Str]) -> List[Str] ! ParseErr {
+  var o = out
+  let full = "${scope}${sv.name}"
+  let sn = g_snake(sv.name)
+  let cl = "${sv.name}Client"
+  // `${e}` in the generated text, not here
+  let ie = "$" + "{e}"
+  let dec_c = "grpc.Status{code: grpc.Code.Internal, message: \"grpc: failed to unmarshal the received message: ${ie}\"}"
+  let dec_s = "grpc.Status{code: grpc.Code.Internal, message: \"grpc: error unmarshalling request: ${ie}\"}"
+  var b: List[Str] = []
+  b.push("/// A client of ${full} (protoc-gen-go-grpc's ${cl}).")
+  b.push("pub struct ${cl} {\n  pub c: grpc.Client\n}\n")
+  b.push("/// A ${full} client calling through c.")
+  b.push("pub fn new_${sn}_client(c: grpc.Client) -> ${cl} { ${cl}{c: c} }\n")
+  for rpc in sv.rpcs {
+    let (req, _) = g_type(rpc.req, scope, names)?
+    let (resp, _) = g_type(rpc.resp, scope, names)?
+    let mn = g_snake(rpc.name)
+    let k = "${sn.to_upper()}_${mn.to_upper()}"
+    let tn = "${sv.name}${rpc.name}"
+    b.push("/// ${full}'s ${rpc.name} as a full method name.")
+    b.push("pub const ${k}: Str = \"/${full}/${rpc.name}\"\n")
+    // the typed receive and send of a handler, and a client's stream (bidirectional)
+    if rpc.client_stream {
+      b.push("/// The requests of a ${rpc.name} call, read by its handler.")
+      b.push("pub struct ${tn}Recv {\n  pub r: grpc.Recv\n}\n")
+      b.push("/// The next request, None after the last.")
+      b.push("pub fn (x: ${tn}Recv) next() -> ${req}? ! grpc.Status {\n  match x.r.next()? {\n    Some(m) => Ok(Some(protobuf.unmarshal[${req}](m).map_err(fn(e) { ${dec_s} })?))\n    None => Ok(None)\n  }\n}\n")
+    }
+    if rpc.server_stream {
+      b.push("/// The responses of a ${rpc.name} call, written by its handler.")
+      b.push("pub struct ${tn}Send {\n  pub s: grpc.Send\n}\n")
+      b.push("/// Sends one response.")
+      b.push("pub fn (x: ${tn}Send) send(m: ${resp}) -> () ! grpc.Status { x.s.send(protobuf.marshal(m)) }\n")
+    }
+    if rpc.client_stream && rpc.server_stream {
+      b.push("/// A ${rpc.name} call's stream on the client: send requests, close_send, recv responses.")
+      b.push("pub struct ${tn}Stream {\n  pub cc: grpc.ClientCall\n}\n")
+      b.push("pub fn (x: ${tn}Stream) send(m: ${req}) -> () ! grpc.Status { x.cc.send(protobuf.marshal(m)) }\n")
+      b.push("pub fn (x: ${tn}Stream) close_send() { x.cc.close_send() }\n")
+      b.push("/// The next response, None after the last (the call's status when it is not OK).")
+      b.push("pub fn (x: ${tn}Stream) recv() -> ${resp}? ! grpc.Status uses net.dial {\n  match x.cc.recv()? {\n    Some(m) => Ok(Some(protobuf.unmarshal[${resp}](m).map_err(fn(e) { ${dec_c} })?))\n    None => Ok(None)\n  }\n}\n")
+    }
+    // the client's method
+    let opts = "metadata: Map[Str, Str] = {}, timeout: Duration? = None"
+    if !rpc.client_stream && !rpc.server_stream {
+      b.push("/// Calls ${rpc.name}.")
+      b.push("pub fn (c: ${cl}) ${mn}(req: ${req}, ${opts}) -> ${resp} ! grpc.Status uses net.dial {\n  let b = c.c.unary(${k}, protobuf.marshal(req), metadata, timeout)?\n  protobuf.unmarshal[${resp}](b).map_err(fn(e) { ${dec_c} })\n}\n")
+    } else if !rpc.client_stream {
+      b.push("/// Calls ${rpc.name}: f gets each response and returns false to stop reading (the call then ends OK).")
+      b.push("pub fn (c: ${cl}) ${mn}[fx: Effects](req: ${req}, f: fn(${resp}) -> Bool uses fx, ${opts}) -> () ! grpc.Status uses (fx, net.dial) {\n  c.c.call(${k}, metadata, timeout, fn(cc) -> () ! grpc.Status uses (fx, net.dial) {\n    cc.send(protobuf.marshal(req))?\n    cc.close_send()\n    while let Some(m) = cc.recv()? {\n      if !f(protobuf.unmarshal[${resp}](m).map_err(fn(e) { ${dec_c} })?) {\n        return Ok(())\n      }\n    }\n    Ok(())\n  })\n}\n")
+    } else if !rpc.server_stream {
+      b.push("/// Calls ${rpc.name} with reqs, the response when the server has read them.")
+      b.push("pub fn (c: ${cl}) ${mn}(reqs: List[${req}], ${opts}) -> ${resp} ! grpc.Status uses net.dial {\n  c.c.call(${k}, metadata, timeout, fn(cc) -> ${resp} ! grpc.Status uses net.dial {\n    for r in reqs {\n      cc.send(protobuf.marshal(r))?\n    }\n    cc.close_send()\n    match cc.recv()? {\n      Some(m) => protobuf.unmarshal[${resp}](m).map_err(fn(e) { ${dec_c} })\n      None => Err(grpc.Status{code: grpc.Code.Internal, message: \"cardinality violation: expected <EOF> for non server-streaming RPCs, but received another message\"})\n    }\n  })\n}\n")
+    } else {
+      b.push("/// Calls ${rpc.name}: f sends and reads on the call's stream; the call's status is f's result.")
+      b.push("pub fn (c: ${cl}) ${mn}[R, fx: Effects](f: fn(${tn}Stream) -> R ! grpc.Status uses fx, ${opts}) -> R ! grpc.Status uses (fx, net.dial) {\n  c.c.call(${k}, metadata, timeout, fn(cc) -> R ! grpc.Status uses fx { f(${tn}Stream{cc: cc}) })\n}\n")
+    }
+    // the server's registration
+    let h = "handle_${sn}_${mn}"
+    if !rpc.client_stream && !rpc.server_stream {
+      b.push("/// Serves ${rpc.name} on s with f.")
+      b.push("pub fn ${h}[fx: Effects](var s: grpc.Server, f: fn(grpc.Call, ${req}) -> ${resp} ! grpc.Status uses fx) uses (fx, clock) {\n  s.unary(${k}, fn(call, b) -> Bytes ! grpc.Status uses fx {\n    let req = protobuf.unmarshal[${req}](b).map_err(fn(e) { ${dec_s} })?\n    Ok(protobuf.marshal(f(call, req)?))\n  })\n}\n")
+    } else if !rpc.client_stream {
+      b.push("/// Serves ${rpc.name} on s with f, which sends its responses.")
+      b.push("pub fn ${h}[fx: Effects](var s: grpc.Server, f: fn(grpc.Call, ${req}, ${tn}Send) -> () ! grpc.Status uses fx) uses (fx, clock) {\n  s.stream(${k}, fn(call, recv, send) -> () ! grpc.Status uses fx {\n    let m = recv.next()? ?? return Err(grpc.Status{code: grpc.Code.Internal, message: \"grpc: client sent no request message\"})\n    let req = protobuf.unmarshal[${req}](m).map_err(fn(e) { ${dec_s} })?\n    f(call, req, ${tn}Send{s: send})\n  }, client_stream: false, server_stream: true)\n}\n")
+    } else if !rpc.server_stream {
+      b.push("/// Serves ${rpc.name} on s with f, which reads the requests and returns the response.")
+      b.push("pub fn ${h}[fx: Effects](var s: grpc.Server, f: fn(grpc.Call, ${tn}Recv) -> ${resp} ! grpc.Status uses fx) uses (fx, clock) {\n  s.stream(${k}, fn(call, recv, send) -> () ! grpc.Status uses fx {\n    send.send(protobuf.marshal(f(call, ${tn}Recv{r: recv})?))\n  }, client_stream: true, server_stream: false)\n}\n")
+    } else {
+      b.push("/// Serves ${rpc.name} on s with f, which reads the requests and sends the responses.")
+      b.push("pub fn ${h}[fx: Effects](var s: grpc.Server, f: fn(grpc.Call, ${tn}Recv, ${tn}Send) -> () ! grpc.Status uses fx) uses (fx, clock) {\n  s.stream(${k}, fn(call, recv, send) -> () ! grpc.Status uses fx { f(call, ${tn}Recv{r: recv}, ${tn}Send{s: send}) })\n}\n")
+    }
+  }
+  for line in b { o.push(line) }
+  Ok(o)
+}
+
+fn g_camel(s: Str) -> Str {
+  var o = ""
+  for part in s.split("_") {
+    if part.is_empty() { continue }
+    o = o + part[0..1].to_upper() + part[1..]
+  }
+  o
+}
+
+/// The Xo type name of the message or enum name: itself when it starts
+/// with a capital letter, else its parts in UpperCamel (`lower_case` is
+/// `LowerCase`, `type` is `Type`): an Xo type name is UpperCamel (XO0101)
+/// and never a keyword (task #883).
+fn g_tname(name: Str) -> Str {
+  if name.is_empty() {
+    return name
+  }
+  let c = Int(name.bytes()[0])
+  if c >= 65 && c <= 90 {
+    return name
+  }
+  g_camel(name)
+}
+
+/// std/protowkt's type for a well-known type of google/protobuf (`google.protobuf.Timestamp`), None
+/// for any other name.
+fn g_wkt(typ: Str) -> Str? {
+  let t = typ.trim_prefix(".")
+  if !t.starts_with("google.protobuf.") { return None }
+  let n = t["google.protobuf.".len()..t.len()]
+  if n is "Timestamp" | "Duration" | "Empty" | "FieldMask" | "Any" | "Struct" | "Value" | "ListValue" | "DoubleValue" | "FloatValue" | "Int64Value" | "UInt64Value" | "Int32Value" | "UInt32Value" | "BoolValue" | "StringValue" | "BytesValue" {
+    return Some("protowkt.${n}")
+  }
+  None
+}
+
+/// The Xo type name of a scalar proto type, with the field option it needs.
+fn g_scalar(t: Str) -> (Str, Str)? {
+  match t {
+    "int64" => Some(("Int", ""))
+    "int32" => Some(("Int32", ""))
+    "uint32" => Some(("UInt32", ""))
+    "uint64" => Some(("UInt64", ""))
+    "sint32" => Some(("Int32", ",zigzag"))
+    "sint64" => Some(("Int", ",zigzag"))
+    "fixed32" => Some(("UInt32", ",fixed"))
+    "fixed64" => Some(("UInt64", ",fixed"))
+    "sfixed32" => Some(("Int32", ",fixed"))
+    "sfixed64" => Some(("Int", ",fixed"))
+    "double" => Some(("Float", ""))
+    "float" => Some(("Float32", ""))
+    "bool" => Some(("Bool", ""))
+    "string" => Some(("Str", ""))
+    "bytes" => Some(("Bytes", ""))
+    _ => None
+  }
+}
+
+/// Every type name declared in the file as (full dotted name inside the package, generated name).
+fn g_collect(prefix_dot: Str, prefix_gen: Str, m: Message, out: List[(Str, Str)]) -> List[(Str, Str)] {
+  var o = out
+  let d = "${prefix_dot}${m.name}"
+  let g = "${prefix_gen}${g_tname(m.name)}"
+  o.push((d, g))
+  for e in m.enums { o.push(("${d}.${e.name}", "${g}${g_tname(e.name)}")) }
+  for n in m.nested { o = g_collect("${d}.", g, n, o) }
+  o
+}
+
+/// Resolves a type name used in the scope `scope` (the dotted name of the enclosing message)
+/// the way protoc does: the innermost scope that declares the first component wins.
+fn g_resolve(typ: Str, scope: Str, names: List[(Str, Str)]) -> Str? {
+  var t = typ
+  if t.starts_with(".") { t = t[1..] }
+  var sc = scope
+  while true {
+    let cand = if sc == "" { t } else { "${sc}.${t}" }
+    for (d, g) in names { if d == cand { return Some(g) } }
+    if sc == "" { break }
+    sc = match sc.rfind(".") {
+      Some(at) => sc[0..at]
+      None => ""
+    }
+  }
+  // a name qualified by the package: keep the last components that match
+  for (d, g) in names { if t.ends_with(".${d}") { return Some(g) } }
+  None
+}
+
+fn g_enum(e: Enum, gname: Str, out: List[Str]) -> List[Str] {
+  var o = out
+  o.push("pub enum ${gname}: Int {")
+  var seen: List[Int] = []
+  for v in e.values {
+    // an alias of an earlier number is dropped
+    if seen.contains(v.num) { continue }
+    seen.push(v.num)
+    o.push("  ${g_camel(v.name.to_lower())} = ${v.num}")
+  }
+  o.push("  Other(v: Int)")
+  o.push("}")
+  o.push("")
+  o
+}
+
+/// What gen needs to write a repeated field unpacked as protoc does: the file's syntax and the generated
+/// names of its enums.
+struct GenPack {
+  proto2: Bool
+  enums: List[Str]
+  /// an editions file, with its file level field_presence, repeated_field_encoding and
+  /// message_encoding (the edition 2023 defaults EXPLICIT, PACKED and LENGTH_PREFIXED)
+  editions: Bool = false
+  presence: Str = "EXPLICIT"
+  repeated: Str = "PACKED"
+  encoding: Str = "LENGTH_PREFIXED"
+}
+
+/// The value of the `features.NAME` option in opts, None when not set.
+fn g_feature(opts: List[(Str, Bytes)], name: Str) -> Str? {
+  var v: Str? = None
+  for (k, x) in opts {
+    if k == "features.${name}" { v = Some(x.to_str_lossy()) }
+  }
+  v
+}
+
+/// The generated names of the enums nested in m, appended to out.
+fn g_enum_gens(prefix_gen: Str, m: Message, out: List[Str]) -> List[Str] {
+  var o = out
+  let g = "${prefix_gen}${g_tname(m.name)}"
+  for e in m.enums { o.push("${g}${g_tname(e.name)}") }
+  for n in m.nested { o = g_enum_gens(g, n, o) }
+  o
+}
+
+/// True when a repeated field of type typ (generated as gtyp) goes on the wire unpacked, one element per
+/// key: a number, Bool or enum in a proto2 file unless `[packed = true]`, or in proto3 with
+/// `[packed = false]` (protoc's encoding; `derive Proto` packs by default).
+fn g_unpacked(fl: Field, gtyp: Str, pk: GenPack) -> Bool {
+  let packable = match g_scalar(fl.typ) {
+    Some(_) => !(fl.typ is "string" | "bytes")
+    None => pk.enums.contains(gtyp)
+  }
+  if !packable { return false }
+  if pk.editions {
+    return (g_feature(fl.options, "repeated_field_encoding") ?? pk.repeated) == "EXPANDED"
+  }
+  var packed = !pk.proto2
+  for (k, v) in fl.options {
+    if k == "packed" { packed = v == b"true" }
+  }
+  !packed
+}
+
+/// Whether fl's message is written as a group: proto2's `group`, or editions'
+/// `features.message_encoding = DELIMITED` on the field or the file. A scalar,
+/// enum or map field ignores the feature, as protoc does.
+fn g_delimited(fl: Field, msg: Bool, pk: GenPack) -> Bool {
+  fl.group || (msg && fl.key == "" && (g_feature(fl.options, "message_encoding") ?? pk.encoding) == "DELIMITED")
+}
+
+/// Whether field fl, generated as gtyp, holds a message (not a scalar or an enum).
+fn g_is_msg(fl: Field, gtyp: Str, pk: GenPack) -> Bool {
+  g_scalar(fl.typ) is None && !pk.enums.contains(gtyp)
+}
+
+/// Xo's keywords (core 1.4): a .proto field or oneof with one of these
+/// names cannot keep it as an Xo field name.
+const XO_KEYWORDS = ["as", "break", "const", "continue", "defer", "else", "ensures", "enum", "fn", "for", "if", "in", "interface", "invariant", "let", "match", "pub", "requires", "return", "select", "struct", "test", "type", "use", "uses", "var", "while"]
+
+/// The Xo field name of the message field (or oneof) name, and the tag's
+/// `,name=NAME` option when they differ: a name that is an Xo keyword
+/// takes a trailing underscore (`type` is `type_`, as protoc's C++
+/// generator does), more while another field of the message has that
+/// name, and derive Proto keeps the .proto name for the descriptor and
+/// protojson (task #883: the keyword went out as written, XO0160).
+fn g_field_name(name: Str, m: Message) -> (Str, Str) {
+  if !XO_KEYWORDS.contains(name) {
+    return (name, "")
+  }
+  var x = name + "_"
+  while true {
+    var taken = m.oneofs.contains(x)
+    for fl in m.fields {
+      if fl.name == x {
+        taken = true
+      }
+    }
+    if !taken {
+      break
+    }
+    x = x + "_"
+  }
+  (x, ",name=${name}")
+}
+
+fn g_message(m: Message, scope: Str, gprefix: Str, names: List[(Str, Str)], pk: GenPack, out: List[Str]) -> List[Str] ! ParseErr {
+  var o = out
+  let d = "${scope}${m.name}"
+  let g = "${gprefix}${g_tname(m.name)}"
+  for n in m.nested { o = g_message(n, "${d}.", g, names, pk, o)? }
+  for e in m.enums { o = g_enum(e, "${g}${g_tname(e.name)}", o) }
+  // oneof enums first
+  for on in m.oneofs {
+    o.push("pub enum ${g}${g_camel(on)} {")
+    for fl in m.fields {
+      if fl.oneof != on { continue }
+      let ty = g_type(fl.typ, d, names)?
+      if g_delimited(fl, g_is_msg(fl, ty.0, pk), pk) {
+        // derive Proto writes a oneof variant length prefixed; a group's start and end tags would be wrong bytes
+        return Err(ParseErr{line: 0, col: 0, msg: "field `${fl.name}` of `${m.name}` is a group (delimited encoding) in a oneof, which derive Proto does not write"})
+      }
+      o.push("  ${g_camel(fl.name)} as \"${fl.num}\"(v: ${ty.0})")
+    }
+    o.push("} derive Proto")
+    o.push("")
+  }
+  o.push("pub struct ${g} {")
+  var done: List[Str] = []
+  for fl in m.fields {
+    if fl.oneof != "" {
+      if done.contains(fl.oneof) { continue }
+      done.push(fl.oneof)
+      let (on, oopt) = g_field_name(fl.oneof, m)
+      o.push("  pub ${on} proto \"oneof${oopt}\": ${g}${g_camel(fl.oneof)}?")
+      continue
+    }
+    let ty = g_type(fl.typ, d, names)?
+    var tx = ty.0
+    var key_opt = ""
+    if fl.key != "" {
+      let kt = g_type(fl.key, d, names)?
+      tx = "Map[${kt.0}, ${ty.0}]"
+      // the key's encoding (sint: keyzigzag; fixed and sfixed: keyfixed); the value's is ty.1
+      key_opt = if kt.1 == "" { "" } else { ",key${kt.1[1..]}" }
+    } else if fl.repeated {
+      tx = "List[${tx}]"
+    } else if fl.optional {
+      tx = "${tx}?"
+    } else if pk.editions && (g_feature(fl.options, "field_presence") ?? pk.presence) == "EXPLICIT" {
+      // edition 2023: a singular field has presence unless IMPLICIT (or LEGACY_REQUIRED, a plain field
+      // as proto2's required)
+      tx = "${tx}?"
+    } else if !pk.proto2 && !pk.editions && g_is_msg(fl, ty.0, pk) {
+      // proto3: a singular message field has presence (unset is not an empty message; task #869,
+      // b72). proto2's `optional` and editions' EXPLICIT are the branches above, `required` and
+      // LEGACY_REQUIRED stay plain fields
+      tx = "${tx}?"
+    }
+    var opts = "${ty.1}${key_opt}"
+    if g_delimited(fl, g_is_msg(fl, ty.0, pk), pk) {
+      // a proto2 group or an editions DELIMITED message: start and end tags, no length (decision 0530)
+      opts = "${opts},group"
+    }
+    if fl.repeated && fl.key == "" && g_unpacked(fl, ty.0, pk) {
+      opts = "${opts},unpacked"
+    }
+    let (fname, nopt) = g_field_name(fl.name, m)
+    o.push("  pub ${fname} proto \"${fl.num}${opts}${nopt}\": ${tx}")
+  }
+  o.push("} derive Proto")
+  o.push("")
+  Ok(o)
+}
+
+fn g_type(typ: Str, scope: Str, names: List[(Str, Str)]) -> (Str, Str) ! ParseErr {
+  if let Some(s) = g_scalar(typ) { return Ok(s) }
+  match g_resolve(typ, scope, names) {
+    Some(g) => {
+      Ok((g, ""))
+    }
+    None => match g_wkt(typ) {
+      Some(w) => Ok((w, ""))
+      None => Err(ParseErr{line: 0, col: 0, msg: "unknown type `${typ}`"})
+    }
+  }
+}

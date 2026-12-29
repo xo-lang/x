@@ -9,6 +9,14 @@ Official first-party extended packages for [Xo](https://xolang.dev), maintained 
 | `sys/darwin` | `github.com/xo-lang/x/sys/darwin` | Typed Darwin `libSystem.B.dylib` process, `sysctl`, `ioctl`/`fcntl`, and Mach bindings (`extern "darwin"`, ADR 0840). Requires Xo 0.68.0+. |
 | `sys/linux` | `github.com/xo-lang/x/sys/linux` | Typed Linux `libc.so.6` process, `prctl`, `ioctl`/`fcntl`, and `epoll` bindings (`extern "linux"`, ADR 0840). Requires Xo 0.68.0+. |
 | `sys/windows` | `github.com/xo-lang/x/sys/windows` | Typed Windows `kernel32.dll` process, job object, and console bindings (`extern "windows"`, ADR 0840). Requires Xo 0.68.0+. |
+| `amqp` | `github.com/xo-lang/x/amqp` | AMQP 0-9-1 client and in-memory test broker (`amqp/amqptest`). |
+| `gguf` | `github.com/xo-lang/x/gguf` | GGUF v2/v3 model file reader and metadata inspector. |
+| `grpc` | `github.com/xo-lang/x/grpc` | gRPC over HTTP/2 client, server, interceptors, load balancing, health (`grpc/grpchealth`), and reflection (`grpc/grpcreflect`). |
+| `otlp` | `github.com/xo-lang/x/otlp` | OpenTelemetry OTLP/HTTP and OTLP/gRPC exporter for traces, metrics, and logs. |
+| `protobuf` | `github.com/xo-lang/x/protobuf` | Protocol Buffers wire format plus `protowire`, `protoparse`, `protodesc`, `protowkt`, `protojson`, and `prototext`. |
+| `safetensors` | `github.com/xo-lang/x/safetensors` | SafeTensors model file reader, writer, and tensor decoder. |
+| `ui` | `github.com/xo-lang/x/ui` | Server-authoritative reactive UI framework with optimistic client replicas and WebSocket sync. |
+| `yaml` | `github.com/xo-lang/x/yaml` | YAML 1.2 / `yaml.v3` scanner, parser, node composer, resolver, and emitter. |
 
 ## Using a Package
 
