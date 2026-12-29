@@ -1,25 +1,21 @@
-# xo/crosswalk/screen
+# vt
 
-The Xo port of `internal/screen` (decision 109), on `std/term/vt` (Xo ADR
-0827). A prototype: see
-[decision 116](../../../knowledgebase/decisions/116-the-screen-is-ported-to-xo-as-a-single-owner-value.md).
+Headless VT100/ANSI terminal screen buffer, repaint guard, and single-owner task wrapper built on `std/term/vt`.
 
-| File | Port of |
-|---|---|
-| `repaint.xo` | `internal/screen/repaint.go`, the repaint guard (decision 111) |
-| `screen.xo` | `internal/screen/screen.go`, without the queue and worker in front of the emulator |
-| `screen_test.xo` | every test in `internal/screen` except the flood, the query-blocking and the recorded-ring ones, which test the Go queue or need a private ring |
+## Module
+
+```text
+require github.com/xo-lang/x/vt v0.1.0
+```
+
+## Components
+
+- `screen.xo`: single-owner terminal screen buffer built on `std/term/vt` for tracking terminal state, dimensions, and rendered rows.
+- `repaint.xo`: repaint guard that coalesces and tracks full-screen row updates.
+- `task.xo`: bounded-queue single-owner task wrapper around the terminal screen.
 
 ## Running the tests
 
-`std/term/vt` is in every Xo release from 0.64.1, which is the version the
-repository pins (decision 118). With that compiler at `$XO`:
-
-```bash
-cd xo/crosswalk && $XO test --real ./screen
+```sh
+cd vt && xo test ./...
 ```
-
-`--real` is needed: the real-session test reads
-`internal/screen/testdata/session.json` from where it lives, because `embed`
-takes nothing outside the module and refuses a symlink, and that session is
-never copied anywhere. Without `--real` that one test is skipped.
