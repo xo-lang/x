@@ -1,0 +1,171 @@
+// github.com/xo-lang/x/ai: Unified streaming, tool-calling, and structured-output
+// LLM client across OpenAI, Anthropic, and local xollm endpoints.
+use std/json
+
+/// Supported LLM API wire dialects.
+pub enum Provider {
+  OpenAI
+  Anthropic
+  Xollm
+}
+
+/// Client configuration for an LLM provider endpoint.
+pub struct Config {
+  pub provider: Provider
+  pub base_url: Str
+  pub api_key: Str = ""
+  pub model: Str
+  pub anthropic_version: Str = "2023-06-01"
+  pub extra_headers: Map[Str, Str] = {}
+}
+
+/// Creates a `Config` targeting OpenAI's `/v1/chat/completions` API.
+pub fn openai(api_key: Str, model: Str, base_url: Str = "https://api.openai.com/v1") -> Config {
+  Config{provider: Provider.OpenAI, base_url: base_url, api_key: api_key, model: model}
+}
+
+/// Creates a `Config` targeting Anthropic's `/v1/messages` API.
+pub fn anthropic(api_key: Str, model: Str, base_url: Str = "https://api.anthropic.com/v1") -> Config {
+  Config{provider: Provider.Anthropic, base_url: base_url, api_key: api_key, model: model}
+}
+
+/// Creates a `Config` targeting a local `xollm` OpenAI-compatible server.
+pub fn xollm(model: Str, base_url: Str = "http://127.0.0.1:18799/v1", api_key: Str = "") -> Config {
+  Config{provider: Provider.Xollm, base_url: base_url, api_key: api_key, model: model}
+}
+
+/// An error returned by an LLM provider or response decoder.
+pub struct AiErr {
+  pub status: Int = 0
+  pub kind: Str = "error"
+  pub message: Str
+}
+
+pub fn (e: AiErr) display() -> Str {
+  if e.status > 0 {
+    "ai (${e.status} ${e.kind}): ${e.message}"
+  } else {
+    "ai (${e.kind}): ${e.message}"
+  }
+}
+
+/// A tool invocation requested by the model.
+pub struct ToolCall {
+  pub id: Str
+  pub name: Str
+  pub arguments: Str = "{}"
+}
+
+/// A tool definition offered to the model.
+pub struct ToolDef {
+  pub name: Str
+  pub description: Str = ""
+  pub input_schema: json.Value = json.Value.Object(fields: [("type", json.Value.Str(s: "object"))])
+}
+
+/// Structured JSON output schema constraint.
+pub struct JsonSchema {
+  pub name: Str
+  pub description: Str = ""
+  pub schema: json.Value
+  pub strict: Bool = true
+}
+
+/// One message in a conversation (`role`: `"system"`, `"user"`, `"assistant"`, `"tool"`).
+pub struct Message {
+  pub role: Str
+  pub content: Str = ""
+  pub tool_calls: List[ToolCall] = []
+  pub tool_call_id: Str = ""
+}
+
+pub fn system_msg(text: Str) -> Message { Message{role: "system", content: text} }
+pub fn user_msg(text: Str) -> Message { Message{role: "user", content: text} }
+pub fn assistant_msg(text: Str, tool_calls: List[ToolCall] = []) -> Message {
+  Message{role: "assistant", content: text, tool_calls: tool_calls}
+}
+pub fn tool_result_msg(tool_call_id: Str, content: Str) -> Message {
+  Message{role: "tool", content: content, tool_call_id: tool_call_id}
+}
+
+/// A unified chat completion request.
+pub struct Request {
+  pub model: Str = ""
+  pub system: Str = ""
+  pub messages: List[Message] = []
+  pub tools: List[ToolDef] = []
+  pub max_tokens: Int = 4096
+  pub temperature: Float? = None
+  pub response_schema: JsonSchema? = None
+  pub stream: Bool = false
+}
+
+/// Token usage counters reported by the provider.
+pub struct Usage {
+  pub input_tokens: Int = 0
+  pub output_tokens: Int = 0
+  pub cache_read_tokens: Int = 0
+  pub cache_write_tokens: Int = 0
+}
+
+/// A unified chat completion response.
+pub struct Response {
+  pub id: Str = ""
+  pub model: Str = ""
+  pub text: Str = ""
+  pub thinking: Str = ""
+  pub tool_calls: List[ToolCall] = []
+  pub stop_reason: Str = ""
+  pub usage: Usage = Usage{}
+}
+
+/// One incremental event emitted during streaming.
+pub enum StreamEvent {
+  TextDelta(text: Str)
+  ThinkingDelta(text: Str)
+  ToolCallStart(index: Int, id: Str, name: Str)
+  ToolCallDelta(index: Int, arguments_delta: Str)
+  UsageUpdate(usage: Usage)
+  Done(stop_reason: Str)
+}
+
+/// Parses structured JSON from `resp.text`, stripping optional Markdown code fences.
+pub fn parse_structured(resp: Response) -> json.Value ! AiErr {
+  var s = resp.text.trim()
+  if s.starts_with("```") {
+    if let Some(nl) = s.find("\n") {
+      s = s[nl + 1..]
+    }
+    if s.ends_with("```") {
+      s = s[0..s.len() - 3].trim()
+    }
+  }
+  match json.parse_value(s) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(AiErr{kind: "invalid_json", message: "${e}"})
+  }
+}
+
+// --- JSON helpers ---
+
+fn jstr(s: Str) -> json.Value { json.Value.Str(s: s) }
+fn jint(n: Int) -> json.Value { json.Value.Int(n: n) }
+fn jnum(f: Float) -> json.Value { json.Value.Num(n: f) }
+fn jbool(b: Bool) -> json.Value { json.Value.Bool(b: b) }
+fn jlist(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
+fn jobj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fields) }
+
+fn gstr(v: json.Value, key: Str, def: Str = "") -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn gint(v: json.Value, key: Str, def: Int = 0) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}

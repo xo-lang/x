@@ -1,0 +1,123 @@
+use std/json
+
+test "ai: OpenAI / xollm request encoding, tool calling, and structured output" {
+  let cfg = xollm("qwen3-8b")
+  let schema = json.parse_value("{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}")?
+  let req = Request{
+    system: "Be concise.",
+    messages: [user_msg("Where is Eiffel Tower?")],
+    tools: [ToolDef{name: "lookup", description: "Look up a landmark", input_schema: schema}],
+    response_schema: Some(JsonSchema{name: "CityAnswer", schema: schema}),
+    max_tokens: 256,
+  }
+  let (url, hdrs) = endpoint_and_headers(cfg)
+  expect(url) == "http://127.0.0.1:18799/v1/chat/completions"
+  expect(hdrs.get("content-type") ?? "") == "application/json"
+
+  let resp = complete_with(cfg, req, fn(_u: Str, _h: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str {
+    let s = body.to_str() ?? ""
+    expect(s.contains("\"model\":\"qwen3-8b\"")) == true
+    expect(s.contains("\"response_format\"")) == true
+    expect(s.contains("\"lookup\"")) == true
+    Ok((200, b"{\"id\":\"cmpl-1\",\"model\":\"qwen3-8b\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"```json\\n{\\\"city\\\":\\\"Paris\\\"}\\n```\",\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}"))
+  })?
+  expect(resp.id) == "cmpl-1"
+  expect(resp.usage.input_tokens) == 12
+  expect(resp.usage.output_tokens) == 8
+  expect(resp.tool_calls.len()) == 1
+  expect(resp.tool_calls[0].name) == "lookup"
+
+  let parsed = parse_structured(resp)?
+  expect(gstr(parsed, "city")) == "Paris"
+}
+
+test "ai: OpenAI SSE streaming assembles text, thinking, and tool call deltas" {
+  let sse_body = """
+data: {"id":"chat-1","model":"gpt-5","choices":[{"index":0,"delta":{"reasoning_content":"Think..."},"finish_reason":null}]}
+
+data: {"id":"chat-1","model":"gpt-5","choices":[{"index":0,"delta":{"content":"Hello "},"finish_reason":null}]}
+
+data: {"id":"chat-1","model":"gpt-5","choices":[{"index":0,"delta":{"content":"world!"},"finish_reason":null}]}
+
+data: {"id":"chat-1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"calc","arguments":"{\\"x\\":"}}]},"finish_reason":null}]}
+
+data: {"id":"chat-1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"42}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chat-1","model":"gpt-5","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}
+
+data: [DONE]
+
+"""
+  let (evs, resp) = decode_openai_sse(sse_body.bytes())?
+  expect(evs.len() >= 6) == true
+  expect(resp.thinking) == "Think..."
+  expect(resp.text) == "Hello world!"
+  expect(resp.stop_reason) == "tool_calls"
+  expect(resp.tool_calls.len()) == 1
+  expect(resp.tool_calls[0].id) == "call_9"
+  expect(resp.tool_calls[0].name) == "calc"
+  expect(resp.tool_calls[0].arguments) == "{\"x\":42}"
+  expect(resp.usage.input_tokens) == 20
+  expect(resp.usage.output_tokens) == 10
+}
+
+test "ai: Anthropic request encoding, headers, and non-streaming + SSE decoding" {
+  let cfg = anthropic("sk-ant-test", "claude-sonnet-4-6")
+  let (url, hdrs) = endpoint_and_headers(cfg)
+  expect(url) == "https://api.anthropic.com/v1/messages"
+  expect(hdrs.get("x-api-key") ?? "") == "sk-ant-test"
+  expect(hdrs.get("anthropic-version") ?? "") == "2023-06-01"
+
+  let req = Request{
+    system: "System prompt",
+    messages: [
+      user_msg("Hi"),
+      assistant_msg("", tool_calls: [ToolCall{id: "tu_1", name: "ping", arguments: "{\"n\":1}"}]),
+      tool_result_msg("tu_1", "pong"),
+    ],
+  }
+  let enc = encode_anthropic_request(cfg, req).to_str() ?? ""
+  expect(enc.contains("\"tool_use\"")) == true
+  expect(enc.contains("\"tool_result\"")) == true
+
+  let sse_body = """
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"cache_read_input_tokens":10,"cache_creation_input_tokens":5}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step 1"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done!"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_2","name":"echo"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"msg\\":\\"ok\\"}"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"""
+  let (_evs, resp) = decode_anthropic_sse(sse_body.bytes())?
+  expect(resp.id) == "msg_1"
+  expect(resp.thinking) == "Step 1"
+  expect(resp.text) == "Done!"
+  expect(resp.stop_reason) == "tool_use"
+  expect(resp.usage.input_tokens) == 50
+  expect(resp.usage.output_tokens) == 15
+  expect(resp.usage.cache_read_tokens) == 10
+  expect(resp.tool_calls.len()) == 1
+  expect(resp.tool_calls[0].id) == "tu_2"
+  expect(resp.tool_calls[0].arguments) == "{\"msg\":\"ok\"}"
+}

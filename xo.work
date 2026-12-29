@@ -1,6 +1,7 @@
 use ./sys/darwin
 use ./sys/linux
 use ./sys/windows
+use ./ai
 use ./amqp
 use ./gguf
 use ./grpc

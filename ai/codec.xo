@@ -1,0 +1,472 @@
+// Wire codecs for OpenAI (/chat/completions), xollm, and Anthropic (/messages)
+// including non-streaming JSON and SSE streaming decoders.
+use std/json
+use std/sse
+
+/// Returns the target endpoint URL and HTTP headers for `cfg`.
+pub fn endpoint_and_headers(cfg: Config) -> (Str, Map[Str, Str]) {
+  let base = if cfg.base_url.ends_with("/") { cfg.base_url[0..cfg.base_url.len() - 1] } else { cfg.base_url }
+  var hdrs = cfg.extra_headers
+  hdrs["content-type"] = "application/json"
+  match cfg.provider {
+    Anthropic => {
+      if cfg.api_key != "" { hdrs["x-api-key"] = cfg.api_key }
+      hdrs["anthropic-version"] = cfg.anthropic_version
+      ("${base}/messages", hdrs)
+    }
+    OpenAI | Xollm => {
+      if cfg.api_key != "" { hdrs["authorization"] = "Bearer ${cfg.api_key}" }
+      ("${base}/chat/completions", hdrs)
+    }
+  }
+}
+
+/// Encodes `req` into the wire JSON body for `cfg.provider`.
+pub fn encode_request(cfg: Config, req: Request) -> Bytes {
+  match cfg.provider {
+    Anthropic => encode_anthropic_request(cfg, req)
+    OpenAI | Xollm => encode_openai_request(cfg, req)
+  }
+}
+
+/// Encodes a Chat Completions request for OpenAI or local `xollm`.
+pub fn encode_openai_request(cfg: Config, req: Request) -> Bytes {
+  let model = if req.model != "" { req.model } else { cfg.model }
+  var msgs: List[json.Value] = []
+  if req.system != "" {
+    msgs.push(jobj([("role", jstr("system")), ("content", jstr(req.system))]))
+  }
+  for m in req.messages {
+    var mf: List[(Str, json.Value)] = [("role", jstr(m.role))]
+    if m.role == "tool" {
+      mf.push(("tool_call_id", jstr(m.tool_call_id)))
+      mf.push(("content", jstr(m.content)))
+    } else if !m.tool_calls.is_empty() {
+      if m.content != "" { mf.push(("content", jstr(m.content))) }
+      var tcs: List[json.Value] = []
+      for tc in m.tool_calls {
+        tcs.push(jobj([
+          ("id", jstr(tc.id)),
+          ("type", jstr("function")),
+          ("function", jobj([("name", jstr(tc.name)), ("arguments", jstr(tc.arguments))])),
+        ]))
+      }
+      mf.push(("tool_calls", jlist(tcs)))
+    } else {
+      mf.push(("content", jstr(m.content)))
+    }
+    msgs.push(jobj(mf))
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("model", jstr(model)),
+    ("messages", jlist(msgs)),
+  ]
+  if req.max_tokens > 0 { fields.push(("max_tokens", jint(req.max_tokens))) }
+  if let Some(t) = req.temperature { fields.push(("temperature", jnum(t))) }
+  if !req.tools.is_empty() {
+    var ts: List[json.Value] = []
+    for td in req.tools {
+      ts.push(jobj([
+        ("type", jstr("function")),
+        ("function", jobj([
+          ("name", jstr(td.name)),
+          ("description", jstr(td.description)),
+          ("parameters", td.input_schema),
+        ])),
+      ]))
+    }
+    fields.push(("tools", jlist(ts)))
+  }
+  if let Some(sc) = req.response_schema {
+    var sf: List[(Str, json.Value)] = [
+      ("name", jstr(sc.name)),
+      ("schema", sc.schema),
+      ("strict", jbool(sc.strict)),
+    ]
+    if sc.description != "" { sf.push(("description", jstr(sc.description))) }
+    fields.push(("response_format", jobj([("type", jstr("json_schema")), ("json_schema", jobj(sf))])))
+  }
+  if req.stream {
+    fields.push(("stream", jbool(true)))
+    fields.push(("stream_options", jobj([("include_usage", jbool(true))])))
+  }
+  jobj(fields).encode().bytes()
+}
+
+/// Encodes an Anthropic `/v1/messages` request.
+pub fn encode_anthropic_request(cfg: Config, req: Request) -> Bytes {
+  let model = if req.model != "" { req.model } else { cfg.model }
+  var sys = req.system
+  var msgs: List[json.Value] = []
+  for m in req.messages {
+    if m.role == "system" {
+      sys = if sys == "" { m.content } else { "${sys}\n\n${m.content}" }
+      continue
+    }
+    if m.role == "tool" {
+      msgs.push(jobj([
+        ("role", jstr("user")),
+        ("content", jlist([
+          jobj([
+            ("type", jstr("tool_result")),
+            ("tool_use_id", jstr(m.tool_call_id)),
+            ("content", jstr(m.content)),
+          ]),
+        ])),
+      ]))
+    } else if !m.tool_calls.is_empty() {
+      var blocks: List[json.Value] = []
+      if m.content != "" {
+        blocks.push(jobj([("type", jstr("text")), ("text", jstr(m.content))]))
+      }
+      for tc in m.tool_calls {
+        let inp = json.parse_value(tc.arguments) ?? _ => jobj([])
+        blocks.push(jobj([
+          ("type", jstr("tool_use")),
+          ("id", jstr(tc.id)),
+          ("name", jstr(tc.name)),
+          ("input", inp),
+        ]))
+      }
+      msgs.push(jobj([("role", jstr("assistant")), ("content", jlist(blocks))]))
+    } else {
+      msgs.push(jobj([("role", jstr(m.role)), ("content", jstr(m.content))]))
+    }
+  }
+  var fields: List[(Str, json.Value)] = [
+    ("model", jstr(model)),
+    ("max_tokens", jint(if req.max_tokens > 0 { req.max_tokens } else { 4096 })),
+    ("messages", jlist(msgs)),
+  ]
+  if sys != "" { fields.push(("system", jstr(sys))) }
+  if let Some(t) = req.temperature { fields.push(("temperature", jnum(t))) }
+  if !req.tools.is_empty() {
+    var ts: List[json.Value] = []
+    for td in req.tools {
+      ts.push(jobj([
+        ("name", jstr(td.name)),
+        ("description", jstr(td.description)),
+        ("input_schema", td.input_schema),
+      ]))
+    }
+    fields.push(("tools", jlist(ts)))
+  }
+  if let Some(sc) = req.response_schema {
+    fields.push(("output_config", jobj([
+      ("format", jobj([("type", jstr("json_schema")), ("schema", sc.schema)])),
+    ])))
+  }
+  if req.stream {
+    fields.push(("stream", jbool(true)))
+  }
+  jobj(fields).encode().bytes()
+}
+
+fn decode_api_error(status: Int, body: Bytes) -> AiErr {
+  let raw = body.to_str() ?? ""
+  match json.parse_value(raw) {
+    Ok(v) => {
+      if let Some(err) = v.get("error") {
+        let kind = gstr(err, "type", def: gstr(err, "code", def: "api_error"))
+        let msg = gstr(err, "message", def: raw)
+        return AiErr{status: status, kind: kind, message: msg}
+      }
+      AiErr{status: status, kind: "http_error", message: raw}
+    }
+    Err(_) => AiErr{status: status, kind: "http_error", message: raw}
+  }
+}
+
+/// Decodes a non-streaming response for `provider`.
+pub fn decode_response(provider: Provider, status: Int, body: Bytes) -> Response ! AiErr {
+  match provider {
+    Anthropic => decode_anthropic_response(status, body)
+    OpenAI | Xollm => decode_openai_response(status, body)
+  }
+}
+
+/// Decodes a non-streaming OpenAI / `xollm` Chat Completions JSON response.
+pub fn decode_openai_response(status: Int, body: Bytes) -> Response ! AiErr {
+  if status < 200 || status >= 300 {
+    return Err(decode_api_error(status, body))
+  }
+  let v = match json.parse_value(body.to_str() ?? "") {
+    Ok(x) => x
+    Err(e) => return Err(AiErr{status: status, kind: "invalid_json", message: "${e}"})
+  }
+  var resp = Response{id: gstr(v, "id"), model: gstr(v, "model")}
+  if let Some(u) = v.get("usage") {
+    resp.usage = Usage{
+      input_tokens: gint(u, "prompt_tokens"),
+      output_tokens: gint(u, "completion_tokens"),
+    }
+  }
+  match v.get("choices") {
+    Some(json.Value.List(choices)) if !choices.is_empty() => {
+      let c0 = choices[0]
+      resp.stop_reason = gstr(c0, "finish_reason")
+      if let Some(m) = c0.get("message") {
+        resp.text = gstr(m, "content")
+        resp.thinking = gstr(m, "reasoning_content")
+        match m.get("tool_calls") {
+          Some(json.Value.List(tcs)) => {
+            for tc in tcs {
+              let f = tc.get("function") ?? jobj([])
+              resp.tool_calls.push(ToolCall{
+                id: gstr(tc, "id"),
+                name: gstr(f, "name"),
+                arguments: gstr(f, "arguments", def: "{}"),
+              })
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  Ok(resp)
+}
+
+/// Decodes a non-streaming Anthropic `/v1/messages` JSON response.
+pub fn decode_anthropic_response(status: Int, body: Bytes) -> Response ! AiErr {
+  if status < 200 || status >= 300 {
+    return Err(decode_api_error(status, body))
+  }
+  let v = match json.parse_value(body.to_str() ?? "") {
+    Ok(x) => x
+    Err(e) => return Err(AiErr{status: status, kind: "invalid_json", message: "${e}"})
+  }
+  var resp = Response{
+    id: gstr(v, "id"),
+    model: gstr(v, "model"),
+    stop_reason: gstr(v, "stop_reason"),
+  }
+  if let Some(u) = v.get("usage") {
+    resp.usage = Usage{
+      input_tokens: gint(u, "input_tokens"),
+      output_tokens: gint(u, "output_tokens"),
+      cache_read_tokens: gint(u, "cache_read_input_tokens"),
+      cache_write_tokens: gint(u, "cache_creation_input_tokens"),
+    }
+  }
+  var text_sb = StrBuilder.new()
+  var think_sb = StrBuilder.new()
+  match v.get("content") {
+    Some(json.Value.List(blocks)) => {
+      for b in blocks {
+        let bt = gstr(b, "type")
+        if bt == "text" {
+          text_sb.write(gstr(b, "text"))
+        } else if bt == "thinking" {
+          think_sb.write(gstr(b, "thinking"))
+        } else if bt == "tool_use" {
+          let inp = match b.get("input") {
+            Some(iv) => iv.encode()
+            None => "{}"
+          }
+          resp.tool_calls.push(ToolCall{id: gstr(b, "id"), name: gstr(b, "name"), arguments: inp})
+        }
+      }
+    }
+    _ => {}
+  }
+  resp.text = text_sb.freeze()
+  resp.thinking = think_sb.freeze()
+  Ok(resp)
+}
+
+/// Decodes an OpenAI / `xollm` SSE stream body into incremental `StreamEvent`s
+/// and the assembled final `Response`.
+pub fn decode_openai_sse(body: Bytes) -> (List[StreamEvent], Response) ! AiErr {
+  var p = sse.parser()
+  let evs = match p.feed(body) {
+    Ok(es) => es
+    Err(e) => return Err(AiErr{kind: "sse_error", message: "${e}"})
+  }
+  var out: List[StreamEvent] = []
+  var resp = Response{}
+  var text_sb = StrBuilder.new()
+  var think_sb = StrBuilder.new()
+  var tc_ids: Map[Int, Str] = {}
+  var tc_names: Map[Int, Str] = {}
+  var tc_args: Map[Int, Str] = {}
+  var tc_order: List[Int] = []
+
+  for ev in evs {
+    let data = ev.data.trim()
+    if data == "" || data == "[DONE]" {
+      continue
+    }
+    let v = match json.parse_value(data) {
+      Ok(x) => x
+      Err(_) => continue
+    }
+    if resp.id == "" { resp.id = gstr(v, "id") }
+    if resp.model == "" { resp.model = gstr(v, "model") }
+    if let Some(u) = v.get("usage") {
+      if u != json.Value.Null {
+        let usage = Usage{
+          input_tokens: gint(u, "prompt_tokens"),
+          output_tokens: gint(u, "completion_tokens"),
+        }
+        resp.usage = usage
+        out.push(StreamEvent.UsageUpdate(usage: usage))
+      }
+    }
+    match v.get("choices") {
+      Some(json.Value.List(choices)) if !choices.is_empty() => {
+        let c0 = choices[0]
+        if let Some(delta) = c0.get("delta") {
+          let td = gstr(delta, "content")
+          if td != "" {
+            text_sb.write(td)
+            out.push(StreamEvent.TextDelta(text: td))
+          }
+          let th = gstr(delta, "reasoning_content")
+          if th != "" {
+            think_sb.write(th)
+            out.push(StreamEvent.ThinkingDelta(text: th))
+          }
+          match delta.get("tool_calls") {
+            Some(json.Value.List(tcs)) => {
+              for tc in tcs {
+                let idx = gint(tc, "index")
+                let id = gstr(tc, "id")
+                let f = tc.get("function") ?? jobj([])
+                let name = gstr(f, "name")
+                let arg_d = gstr(f, "arguments")
+                if tc_ids.get(idx).is_none() {
+                  tc_order.push(idx)
+                  tc_ids[idx] = id
+                  tc_names[idx] = name
+                  tc_args[idx] = ""
+                  out.push(StreamEvent.ToolCallStart(index: idx, id: id, name: name))
+                } else {
+                  if id != "" { tc_ids[idx] = id }
+                  if name != "" { tc_names[idx] = name }
+                }
+                if arg_d != "" {
+                  tc_args[idx] = (tc_args.get(idx) ?? "") + arg_d
+                  out.push(StreamEvent.ToolCallDelta(index: idx, arguments_delta: arg_d))
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+        let fr = gstr(c0, "finish_reason")
+        if fr != "" {
+          resp.stop_reason = fr
+          out.push(StreamEvent.Done(stop_reason: fr))
+        }
+      }
+      _ => {}
+    }
+  }
+  resp.text = text_sb.freeze()
+  resp.thinking = think_sb.freeze()
+  for idx in tc_order {
+    resp.tool_calls.push(ToolCall{
+      id: tc_ids.get(idx) ?? "",
+      name: tc_names.get(idx) ?? "",
+      arguments: tc_args.get(idx) ?? "{}",
+    })
+  }
+  Ok((out, resp))
+}
+
+/// Decodes an Anthropic `/v1/messages` SSE stream body into incremental `StreamEvent`s
+/// and the assembled final `Response`.
+pub fn decode_anthropic_sse(body: Bytes) -> (List[StreamEvent], Response) ! AiErr {
+  var p = sse.parser()
+  let evs = match p.feed(body) {
+    Ok(es) => es
+    Err(e) => return Err(AiErr{kind: "sse_error", message: "${e}"})
+  }
+  var out: List[StreamEvent] = []
+  var resp = Response{}
+  var text_sb = StrBuilder.new()
+  var think_sb = StrBuilder.new()
+  var tc_ids: Map[Int, Str] = {}
+  var tc_names: Map[Int, Str] = {}
+  var tc_args: Map[Int, Str] = {}
+  var tc_order: List[Int] = []
+
+  for ev in evs {
+    let data = ev.data.trim()
+    if data == "" {
+      continue
+    }
+    let v = match json.parse_value(data) {
+      Ok(x) => x
+      Err(_) => continue
+    }
+    let kind = gstr(v, "type", def: ev.event)
+    if kind == "message_start" {
+      if let Some(m) = v.get("message") {
+        resp.id = gstr(m, "id")
+        resp.model = gstr(m, "model")
+        if let Some(u) = m.get("usage") {
+          resp.usage.input_tokens = gint(u, "input_tokens")
+          resp.usage.cache_read_tokens = gint(u, "cache_read_input_tokens")
+          resp.usage.cache_write_tokens = gint(u, "cache_creation_input_tokens")
+        }
+      }
+    } else if kind == "content_block_start" {
+      let idx = gint(v, "index")
+      if let Some(cb) = v.get("content_block") {
+        if gstr(cb, "type") == "tool_use" {
+          let id = gstr(cb, "id")
+          let name = gstr(cb, "name")
+          tc_order.push(idx)
+          tc_ids[idx] = id
+          tc_names[idx] = name
+          tc_args[idx] = ""
+          out.push(StreamEvent.ToolCallStart(index: idx, id: id, name: name))
+        }
+      }
+    } else if kind == "content_block_delta" {
+      let idx = gint(v, "index")
+      if let Some(delta) = v.get("delta") {
+        let dt = gstr(delta, "type")
+        if dt == "text_delta" {
+          let t = gstr(delta, "text")
+          text_sb.write(t)
+          out.push(StreamEvent.TextDelta(text: t))
+        } else if dt == "thinking_delta" {
+          let th = gstr(delta, "thinking")
+          think_sb.write(th)
+          out.push(StreamEvent.ThinkingDelta(text: th))
+        } else if dt == "input_json_delta" {
+          let pj = gstr(delta, "partial_json")
+          tc_args[idx] = (tc_args.get(idx) ?? "") + pj
+          out.push(StreamEvent.ToolCallDelta(index: idx, arguments_delta: pj))
+        }
+      }
+    } else if kind == "message_delta" {
+      if let Some(delta) = v.get("delta") {
+        let sr = gstr(delta, "stop_reason")
+        if sr != "" {
+          resp.stop_reason = sr
+        }
+      }
+      if let Some(u) = v.get("usage") {
+        resp.usage.output_tokens = gint(u, "output_tokens")
+        out.push(StreamEvent.UsageUpdate(usage: resp.usage))
+      }
+    } else if kind == "message_stop" {
+      out.push(StreamEvent.Done(stop_reason: resp.stop_reason))
+    }
+  }
+  resp.text = text_sb.freeze()
+  resp.thinking = think_sb.freeze()
+  for idx in tc_order {
+    resp.tool_calls.push(ToolCall{
+      id: tc_ids.get(idx) ?? "",
+      name: tc_names.get(idx) ?? "",
+      arguments: tc_args.get(idx) ?? "{}",
+    })
+  }
+  Ok((out, resp))
+}

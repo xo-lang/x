@@ -1,0 +1,89 @@
+// Transport-neutral and std/http.Client entry points for `github.com/xo-lang/x/ai`.
+use std/http
+
+/// Adapter turning an `std/http.Client` into a POST callback for `complete_with` / `stream_with`.
+pub fn http_post(c: http.Client) -> fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses net.dial {
+  fn(endpoint: Str, headers: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str uses net.dial {
+    let req = http.new_request("POST", endpoint, headers, body)
+    match c.send(req) {
+      Ok(resp) => Ok((resp.status, resp.body))
+      Err(e) => Err("${e}")
+    }
+  }
+}
+
+/// Executes a non-streaming completion using a custom POST transport.
+pub fn complete_with[fx: Effects](
+  cfg: Config,
+  req: Request,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> Response ! AiErr uses fx {
+  let r = req with {stream: false}
+  let (url, hdrs) = endpoint_and_headers(cfg)
+  let body = encode_request(cfg, r)
+  let (st, resp_body) = match post(url, hdrs, body) {
+    Ok(x) => x
+    Err(e) => return Err(AiErr{kind: "transport_error", message: e})
+  }
+  decode_response(cfg.provider, st, resp_body)
+}
+
+/// Executes a non-streaming completion over `std/http.Client`.
+pub fn complete(c: http.Client, cfg: Config, req: Request) -> Response ! AiErr uses net.dial {
+  complete_with(cfg, req, http_post(c))
+}
+
+/// Executes a streaming completion using a custom POST transport, invoking
+/// `on_event` for each `StreamEvent` and returning the assembled `Response`.
+pub fn stream_with[fx: Effects](
+  cfg: Config,
+  req: Request,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+  on_event: fn(StreamEvent) uses fx,
+) -> Response ! AiErr uses fx {
+  let r = req with {stream: true}
+  let (url, hdrs) = endpoint_and_headers(cfg)
+  let body = encode_request(cfg, r)
+  let (st, resp_body) = match post(url, hdrs, body) {
+    Ok(x) => x
+    Err(e) => return Err(AiErr{kind: "transport_error", message: e})
+  }
+  if st < 200 || st >= 300 {
+    return Err(decode_api_error(st, resp_body))
+  }
+  let (evs, resp) = match cfg.provider {
+    Anthropic => decode_anthropic_sse(resp_body)?
+    OpenAI | Xollm => decode_openai_sse(resp_body)?
+  }
+  for ev in evs {
+    on_event(ev)
+  }
+  Ok(resp)
+}
+
+/// Executes a streaming completion over `std/http.Client`.
+pub fn stream[fx: Effects](
+  c: http.Client,
+  cfg: Config,
+  req: Request,
+  on_event: fn(StreamEvent) uses fx,
+) -> Response ! AiErr uses (net.dial, fx) {
+  let r = req with {stream: true}
+  let (url, hdrs) = endpoint_and_headers(cfg)
+  let body = encode_request(cfg, r)
+  let (st, resp_body) = match http_post(c)(url, hdrs, body) {
+    Ok(x) => x
+    Err(e) => return Err(AiErr{kind: "transport_error", message: e})
+  }
+  if st < 200 || st >= 300 {
+    return Err(decode_api_error(st, resp_body))
+  }
+  let (evs, resp) = match cfg.provider {
+    Anthropic => decode_anthropic_sse(resp_body)?
+    OpenAI | Xollm => decode_openai_sse(resp_body)?
+  }
+  for ev in evs {
+    on_event(ev)
+  }
+  Ok(resp)
+}
