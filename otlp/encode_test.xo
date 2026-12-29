@@ -6,7 +6,7 @@ use github.com/xo-lang/x/grpc
 use std/http
 use std/log
 use std/metrics
-use std/protobuf
+use github.com/xo-lang/x/protobuf
 use std/trace
 
 test "trace ids: 32 hex digits are kept, other text is hashed" {

@@ -1,6 +1,4 @@
 // github.com/xo-lang/x/protobuf: Protocol Buffers wire format and derive Proto bridge (ADR 0842 Stage A).
-use std/protobuf as stdpb
-
 pub const VARINT: Int = 0
 pub const FIXED64: Int = 1
 pub const BYTES: Int = 2
@@ -14,12 +12,86 @@ pub const FIRST_RESERVED_NUMBER: Int = 19000
 pub const LAST_RESERVED_NUMBER: Int = 19999
 pub const MAX_GROUP_DEPTH: Int = 10000
 
-pub type ProtoErr = stdpb.ProtoErr
-pub type UnmarshalOptions = stdpb.UnmarshalOptions
-pub type FieldKind = stdpb.FieldKind
-pub type Cardinality = stdpb.Cardinality
-pub type FieldDesc = stdpb.FieldDesc
-pub type MessageDesc = stdpb.MessageDesc
+pub open enum ProtoErr {
+  Truncated
+  Overflow
+  BadTag
+  BadWire(wire: Int)
+  EndGroup
+  Recursion
+  BadLength
+  Utf8
+}
+
+pub fn (e: ProtoErr) display() -> Str {
+  match e {
+    Truncated => "proto: unexpected EOF"
+    Overflow => "proto: variable length integer overflow"
+    BadTag => "proto: invalid field number"
+    BadWire(w) => "proto: invalid wire type ${w}"
+    EndGroup => "proto: unexpected end group"
+    Recursion => "proto: exceeded maximum recursion depth"
+    BadLength => "proto: invalid length"
+    Utf8 => "proto: string field contains invalid UTF-8"
+  }
+}
+
+pub struct UnmarshalOptions {
+  pub discard_unknown: Bool = false
+  pub recursion_limit: Int = 10000
+  pub allow_partial: Bool = false
+}
+
+pub enum FieldKind {
+  Bool
+  Enum
+  Int32
+  Sint32
+  Uint32
+  Int64
+  Sint64
+  Uint64
+  Sfixed32
+  Fixed32
+  Float
+  Sfixed64
+  Fixed64
+  Double
+  String
+  Bytes
+  Message
+} derive Eq, Display
+
+pub enum Cardinality {
+  Optional
+  Repeated
+  Map
+} derive Eq, Display
+
+pub struct FieldDesc {
+  pub name: Str
+  pub json_name: Str
+  pub number: Int
+  pub kind: FieldKind
+  pub cardinality: Cardinality
+  pub oneof: Str?
+  pub message: (fn() -> MessageDesc)?
+}
+
+pub struct MessageDesc {
+  pub full_name: Str
+  pub fields: List[FieldDesc]
+}
+
+/// Compiler-rewritten `derive Proto` entry points (each call with a concrete `T: Proto`
+/// is rewritten by the compiler to the generated `proto_*__T` function).
+pub fn marshal[T: Proto](_v: T) -> Bytes { fault("protobuf.marshal requires a concrete derive Proto type") }
+pub fn unmarshal[T: Proto](_data: Bytes) -> T ! ProtoErr { fault("protobuf.unmarshal requires a concrete derive Proto type") }
+pub fn unmarshal_with[T: Proto](_data: Bytes, _opts: UnmarshalOptions) -> T ! ProtoErr { fault("protobuf.unmarshal_with requires a concrete derive Proto type") }
+pub fn size[T: Proto](_v: T) -> Int { fault("protobuf.size requires a concrete derive Proto type") }
+pub fn merge_from[T: Proto](_dst: T, _src: T) -> T { fault("protobuf.merge_from requires a concrete derive Proto type") }
+pub fn descriptor[T: Proto]() -> MessageDesc { fault("protobuf.descriptor requires a concrete derive Proto type") }
+pub fn message_name[T: Proto]() -> Str { fault("protobuf.message_name requires a concrete derive Proto type") }
 
 // std/protobuf on the native backends (decision 0530): the wire format of Go's
 // google.golang.org/protobuf/encoding/protowire (wire.go), with its error cases.

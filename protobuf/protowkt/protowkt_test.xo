@@ -2,7 +2,7 @@
 // internal/stdtest/testdata/corpus/protowkt.
 use std/json
 use std/testing
-use std/protobuf
+use github.com/xo-lang/x/protobuf
 use github.com/xo-lang/x/protobuf/protodesc
 use github.com/xo-lang/x/protobuf/protowire as pw
 

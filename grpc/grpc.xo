@@ -13,7 +13,7 @@ use std/task
 use std/url
 use std/json
 use std/x509
-use std/protobuf
+use github.com/xo-lang/x/protobuf
 use github.com/xo-lang/x/protobuf/protowkt
 
 /// The 17 canonical status codes (their numbers are the wire values of `grpc-status`).

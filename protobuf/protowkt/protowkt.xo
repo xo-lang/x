@@ -14,7 +14,7 @@
 // std/protowkt on the native backends (decision 0546): the well known types,
 // read and written by hand with std/native/protodesc's wire helpers.
 
-use std/protobuf
+use github.com/xo-lang/x/protobuf
 use github.com/xo-lang/x/protobuf/protodesc
 use github.com/xo-lang/x/protobuf/protowire as pw
 use std/json

@@ -6920,3 +6920,10 @@ pub fn put_civil(var w: Enc, c: time.Civil) {
 pub fn zero_civil() -> time.Civil {
   civil_of([1970, 1, 1, 0, 0, 0, 0, 0])
 }
+
+/// Compiler-rewritten `derive Yaml` entry points (each call with a concrete `T: Yaml`
+/// is rewritten by the compiler to the generated `yaml_*__T` function).
+pub fn decode[T: Yaml](_text: Str, _strict: Bool = false) -> T ! YamlErr { fault("yaml.decode requires a concrete derive Yaml type") }
+pub fn encode_value[T: Yaml](_v: T, _indent: Int = 4) -> Str ! YamlErr { fault("yaml.encode_value requires a concrete derive Yaml type") }
+pub fn decode_all[T: Yaml](_text: Str, _strict: Bool = false) -> List[T] ! YamlErr { fault("yaml.decode_all requires a concrete derive Yaml type") }
+pub fn encode_all[T: Yaml](_docs: List[T], _indent: Int = 4) -> Str ! YamlErr { fault("yaml.encode_all requires a concrete derive Yaml type") }

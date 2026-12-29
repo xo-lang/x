@@ -1,4 +1,3 @@
-use std/protobuf as stdpb
 // Vectors from google.golang.org/protobuf/encoding/protowire's wire_test.go and the protobuf encoding guide.
 use std/testing
 
@@ -337,21 +336,21 @@ fn run(op: Str, data: Bytes) -> Str {
   if op == "msg" {
     let f = data.to_str_lossy().split(" ")
     let m = M{id: Int.parse(f[0]) ?? 0, name: unhex(f[1]).to_str_lossy(), z: Int.parse(f[2]) ?? 0, ok: f[3] == "1", f: Float.from_bits(ubits_of(f[4].bytes())), raw: unhex(f[5])}
-    return "ok ${stdpb.marshal(m).to_hex()} 0"
+    return "ok ${marshal(m).to_hex()} 0"
   }
   if op == "smsg" {
     let f = data.to_str_lossy().split(" ")
     let s = S{i32: Int32.wrapping_from(Int.parse(f[0]) ?? 0), u32: UInt32.wrapping_from(Int.parse(f[1]) ?? 0), u64: UInt64.from_bits(ubits_of(f[2].bytes())), s32: Int32.wrapping_from(Int.parse(f[3]) ?? 0), f32: UInt32.wrapping_from(Int.parse(f[4]) ?? 0), sf32: Int32.wrapping_from(Int.parse(f[5]) ?? 0), f64: UInt64.from_bits(ubits_of(f[6].bytes())), fl: Float32.from_bits(UInt32.wrapping_from(Int.parse(f[7]) ?? 0)), rest: b""}
-    return "ok ${stdpb.marshal(s).to_hex()} 0"
+    return "ok ${marshal(s).to_hex()} 0"
   }
   if op == "sunmsg" {
-    return match stdpb.unmarshal[S](data) {
-      Ok(r) => "ok ${r.i32} ${r.u32} ${r.u64} ${r.s32} ${r.f32} ${r.sf32} ${r.f64} ${stdpb.marshal(r).to_hex()} 0"
+    return match unmarshal[S](data) {
+      Ok(r) => "ok ${r.i32} ${r.u32} ${r.u64} ${r.s32} ${r.f32} ${r.sf32} ${r.f64} ${marshal(r).to_hex()} 0"
       Err(_) => "err err"
     }
   }
   if op == "unmsg" {
-    return match stdpb.unmarshal[M](data) {
+    return match unmarshal[M](data) {
       Ok(r) => "ok ${r.id} ${r.name.bytes().to_hex()} ${r.z} ${r.ok} ${UInt64.from_bits(r.f.to_bits())} ${r.raw.to_hex()} 0"
       Err(_) => "err err"
     }
@@ -391,10 +390,10 @@ fn run(op: Str, data: Bytes) -> Str {
         r.mb[p[0] == "true"] = if p[1] == "~" { "" } else { unhex(p[1]).to_str_lossy() }
       }
     }
-    return "ok ${stdpb.marshal(r).to_hex()} 0"
+    return "ok ${marshal(r).to_hex()} 0"
   }
   if op == "runmsg" {
-    return match stdpb.unmarshal[R](data) {
+    return match unmarshal[R](data) {
       Ok(r) => "ok ${show_rep(r)} 0"
       Err(_) => "err err"
     }
@@ -407,10 +406,10 @@ fn run(op: Str, data: Bytes) -> Str {
     if f[1] == "l" { ch = Some(Choice.Lbl(if f[2] == "~" { "" } else { unhex(f[2]).to_str_lossy() })) }
     if f[1] == "i" { ch = Some(Choice.Inn(In{a: Int.parse(f[2]) ?? 0})) }
     let o = O{id: Int.parse(f[0]) ?? 0, ch: ch, tail: if f[3] == "~" { "" } else { unhex(f[3]).to_str_lossy() }}
-    return "ok ${stdpb.marshal(o).to_hex()} 0"
+    return "ok ${marshal(o).to_hex()} 0"
   }
   if op == "ounmsg" {
-    return match stdpb.unmarshal[O](data) {
+    return match unmarshal[O](data) {
       Ok(o) => "ok ${show_one(o)} 0"
       Err(_) => "err err"
     }
@@ -1011,7 +1010,7 @@ fn unknown_time(clock: Clock[clock], n: Int) -> Duration uses clock {
   }
   let data = b.freeze()
   let start = clock.now()
-  let s = stdpb.unmarshal[S](data).or_fault("unmarshal")
+  let s = unmarshal[S](data).or_fault("unmarshal")
   let took = clock.now() - start
   expect(s.rest.len()) == data.len()
   took
@@ -1036,10 +1035,10 @@ test "unknown fields keep their order and merge after the message's own" {
   w.write(a)
   w.write(one)
   w.write(c)
-  let s = stdpb.unmarshal[S](w.freeze()).or_fault("unmarshal")
+  let s = unmarshal[S](w.freeze()).or_fault("unmarshal")
   expect(s.i32) == 3
   expect(s.rest) == a + c
-  let t = stdpb.merge_from(s, stdpb.unmarshal[S](c).or_fault("second"))
+  let t = merge_from(s, unmarshal[S](c).or_fault("second"))
   expect(t.rest) == a + c + c
 }
 
@@ -1048,58 +1047,58 @@ test "unknown fields keep their order and merge after the message's own" {
 test "proto3 scalar kinds: every FieldKind's tag and bytes, from Go" {
   var k = k_zero()
   k.b = true
-  expect(stdpb.marshal(k)) == b"\x08\x01"
+  expect(marshal(k)) == b"\x08\x01"
   k.b = false
   k.e = KEnum.One
-  expect(stdpb.marshal(k)) == b"\x10\x01"
+  expect(marshal(k)) == b"\x10\x01"
   k.e = KEnum.Zero
   k.i32 = Int32.wrapping_from(-2)
-  expect(stdpb.marshal(k)) == b"\x18\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+  expect(marshal(k)) == b"\x18\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01"
   k.i32 = Int32.wrapping_from(0)
   k.s32 = Int32.wrapping_from(-3)
-  expect(stdpb.marshal(k)) == b"\x20\x05"
+  expect(marshal(k)) == b"\x20\x05"
   k.s32 = Int32.wrapping_from(0)
   k.u32 = UInt32.wrapping_from(4)
-  expect(stdpb.marshal(k)) == b"\x28\x04"
+  expect(marshal(k)) == b"\x28\x04"
   k.u32 = UInt32.wrapping_from(0)
   k.i64 = -5
-  expect(stdpb.marshal(k)) == b"\x30\xfb\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+  expect(marshal(k)) == b"\x30\xfb\xff\xff\xff\xff\xff\xff\xff\xff\x01"
   k.i64 = 0
   k.s64 = -6
-  expect(stdpb.marshal(k)) == b"\x38\x0b"
+  expect(marshal(k)) == b"\x38\x0b"
   k.s64 = 0
   k.u64 = UInt64.from_bits(7)
-  expect(stdpb.marshal(k)) == b"\x40\x07"
+  expect(marshal(k)) == b"\x40\x07"
   k.u64 = UInt64.from_bits(0)
   k.sf32 = Int32.wrapping_from(-8)
-  expect(stdpb.marshal(k)) == b"\x4d\xf8\xff\xff\xff"
+  expect(marshal(k)) == b"\x4d\xf8\xff\xff\xff"
   k.sf32 = Int32.wrapping_from(0)
   k.f32 = UInt32.wrapping_from(9)
-  expect(stdpb.marshal(k)) == b"\x55\x09\x00\x00\x00"
+  expect(marshal(k)) == b"\x55\x09\x00\x00\x00"
   k.f32 = UInt32.wrapping_from(0)
   k.fl = Float32(10.5)
-  expect(stdpb.marshal(k)) == b"\x5d\x00\x00\x28\x41"
+  expect(marshal(k)) == b"\x5d\x00\x00\x28\x41"
   k.fl = Float32(0)
   k.sf64 = -11
-  expect(stdpb.marshal(k)) == b"\x61\xf5\xff\xff\xff\xff\xff\xff\xff"
+  expect(marshal(k)) == b"\x61\xf5\xff\xff\xff\xff\xff\xff\xff"
   k.sf64 = 0
   k.f64 = UInt64.from_bits(12)
-  expect(stdpb.marshal(k)) == b"\x69\x0c\x00\x00\x00\x00\x00\x00\x00"
+  expect(marshal(k)) == b"\x69\x0c\x00\x00\x00\x00\x00\x00\x00"
   k.f64 = UInt64.from_bits(0)
   k.db = 13.5
-  expect(stdpb.marshal(k)) == b"\x71\x00\x00\x00\x00\x00\x00\x2b\x40"
+  expect(marshal(k)) == b"\x71\x00\x00\x00\x00\x00\x00\x2b\x40"
   k.db = 0.0
   k.s = "hi"
-  expect(stdpb.marshal(k)) == b"\x7a\x02\x68\x69"
+  expect(marshal(k)) == b"\x7a\x02\x68\x69"
   k.s = ""
   k.by = b"\x00\xff"
-  expect(stdpb.marshal(k)) == b"\x82\x01\x02\x00\xff"
+  expect(marshal(k)) == b"\x82\x01\x02\x00\xff"
   k.by = b""
-  expect(stdpb.marshal(KMsg{m: KIn{a: 14}})) == b"\x8a\x01\x02\x08\x0e"
-  expect(stdpb.marshal(k)) == b""
+  expect(marshal(KMsg{m: KIn{a: 14}})) == b"\x8a\x01\x02\x08\x0e"
+  expect(marshal(k)) == b""
   // every scalar read back from Go's bytes, and written again unchanged
   let all = b"\x08\x01\x10\x01\x18\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01\x20\x05\x28\x04\x30\xfb\xff\xff\xff\xff\xff\xff\xff\xff\x01\x38\x0b\x40\x07\x4d\xf8\xff\xff\xff\x55\x09\x00\x00\x00\x5d\x00\x00\x28\x41\x61\xf5\xff\xff\xff\xff\xff\xff\xff\x69\x0c\x00\x00\x00\x00\x00\x00\x00\x71\x00\x00\x00\x00\x00\x00\x2b\x40\x7a\x02\x68\x69\x82\x01\x02\x00\xff"
-  match stdpb.unmarshal[K](all) {
+  match unmarshal[K](all) {
     Ok(r) => {
       expect((r.b, r.e)) == (true, KEnum.One)
       expect((r.i32, r.s32, r.u32)) == (Int32.wrapping_from(-2), Int32.wrapping_from(-3), UInt32.wrapping_from(4))
@@ -1108,18 +1107,18 @@ test "proto3 scalar kinds: every FieldKind's tag and bytes, from Go" {
       expect(r.fl.to_bits()) == Float32(10.5).to_bits()
       expect((r.sf64, r.f64, r.db)) == (-11, UInt64.from_bits(12), 13.5)
       expect((r.s, r.by)) == ("hi", b"\x00\xff")
-      expect(stdpb.marshal(r)) == all
+      expect(marshal(r)) == all
     }
     Err(_) => expect("a message") == "decoded"
   }
 }
 
 test "a zero value writes nothing, and a plain message field is always written (spec section 65)" {
-  expect(stdpb.marshal(k_zero())) == b""
-  expect(stdpb.size(k_zero())) == 0
+  expect(marshal(k_zero())) == b""
+  expect(size(k_zero())) == 0
   // a plain nested struct is always written; an Option is the presence form
-  expect(stdpb.marshal(KMsg{m: KIn{}})) == b"\x8a\x01\x00"
-  match stdpb.unmarshal[KMsg](b"\x8a\x01\x00") {
+  expect(marshal(KMsg{m: KIn{}})) == b"\x8a\x01\x00"
+  match unmarshal[KMsg](b"\x8a\x01\x00") {
     Ok(m) => expect(m.m.a) == 0
     Err(_) => expect("a message") == "decoded"
   }
@@ -1128,46 +1127,46 @@ test "a zero value writes nothing, and a plain message field is always written (
 test "packed and unpacked repeated: Go's bytes in both directions" {
   var k = k_zero()
   k.ri = [1, 2, 3]
-  expect(stdpb.marshal(k)) == b"\x92\x01\x03\x01\x02\x03"
+  expect(marshal(k)) == b"\x92\x01\x03\x01\x02\x03"
   // the unpacked form of the same field reads the list and writes it packed
-  match stdpb.unmarshal[K](b"\x90\x01\x01\x90\x01\x02\x90\x01\x03") {
+  match unmarshal[K](b"\x90\x01\x01\x90\x01\x02\x90\x01\x03") {
     Ok(r) => {
       expect(r.ri) == [1, 2, 3]
-      expect(stdpb.marshal(r)) == b"\x92\x01\x03\x01\x02\x03"
+      expect(marshal(r)) == b"\x92\x01\x03\x01\x02\x03"
     }
     Err(_) => expect("a message") == "decoded"
   }
   k.ri = []
   k.ru = [1, 2, 3]
-  expect(stdpb.marshal(k)) == b"\xa0\x01\x01\xa0\x01\x02\xa0\x01\x03"
+  expect(marshal(k)) == b"\xa0\x01\x01\xa0\x01\x02\xa0\x01\x03"
   // proto "20,unpacked" writes one element a tag and reads the packed form
-  match stdpb.unmarshal[K](b"\xa2\x01\x03\x01\x02\x03") {
+  match unmarshal[K](b"\xa2\x01\x03\x01\x02\x03") {
     Ok(r) => {
       expect(r.ru) == [1, 2, 3]
-      expect(stdpb.marshal(r)) == b"\xa0\x01\x01\xa0\x01\x02\xa0\x01\x03"
+      expect(marshal(r)) == b"\xa0\x01\x01\xa0\x01\x02\xa0\x01\x03"
     }
     Err(_) => expect("a message") == "decoded"
   }
 }
 
 test "oneof: the last member on the wire wins, and only it is written" {
-  match stdpb.unmarshal[KOne](b"\x10\x05\x22\x02hi") {
+  match unmarshal[KOne](b"\x10\x05\x22\x02hi") {
     Ok(o) => {
       match o.ch {
         Some(KOW.Lbl(t)) => expect(t) == "hi"
         _ => expect("Lbl") == "the oneof"
       }
-      expect(stdpb.marshal(o)) == b"\x22\x02hi"
+      expect(marshal(o)) == b"\x22\x02hi"
     }
     Err(_) => expect("a message") == "decoded"
   }
-  match stdpb.unmarshal[KOne](b"\x22\x02hi\x10\x05") {
+  match unmarshal[KOne](b"\x22\x02hi\x10\x05") {
     Ok(o) => {
       match o.ch {
         Some(KOW.Circle(r)) => expect(r) == 5
         _ => expect("Circle") == "the oneof"
       }
-      expect(stdpb.marshal(o)) == b"\x10\x05"
+      expect(marshal(o)) == b"\x10\x05"
     }
     Err(_) => expect("a message") == "decoded"
   }
@@ -1176,10 +1175,10 @@ test "oneof: the last member on the wire wins, and only it is written" {
 test "maps: Go's deterministic order sorts the keys" {
   var k = k_zero()
   k.rm = {"b": 2, "a": 1, "c": 3}
-  expect(stdpb.marshal(k)) == b"\x9a\x01\x05\x0a\x01a\x10\x01\x9a\x01\x05\x0a\x01b\x10\x02\x9a\x01\x05\x0a\x01c\x10\x03"
+  expect(marshal(k)) == b"\x9a\x01\x05\x0a\x01a\x10\x01\x9a\x01\x05\x0a\x01b\x10\x02\x9a\x01\x05\x0a\x01c\x10\x03"
   let m = KMaps{ms: {"b": 2, "a": 1}, mn: {2: KIn{a: 20}, 1: KIn{a: 10}}, mb: {true: "t", false: "f"}}
-  expect(stdpb.marshal(m)) == b"\x0a\x05\x0a\x01a\x10\x01\x0a\x05\x0a\x01b\x10\x02\x12\x06\x08\x01\x12\x02\x08\x0a\x12\x06\x08\x02\x12\x02\x08\x14\x1a\x05\x08\x00\x12\x01f\x1a\x05\x08\x01\x12\x01t"
-  match stdpb.unmarshal[KMaps](stdpb.marshal(m)) {
+  expect(marshal(m)) == b"\x0a\x05\x0a\x01a\x10\x01\x0a\x05\x0a\x01b\x10\x02\x12\x06\x08\x01\x12\x02\x08\x0a\x12\x06\x08\x02\x12\x02\x08\x14\x1a\x05\x08\x00\x12\x01f\x1a\x05\x08\x01\x12\x01t"
+  match unmarshal[KMaps](marshal(m)) {
     Ok(back) => {
       expect(back.ms.get("a") ?? -1) == 1
       expect((back.mn.get(2) ?? KIn{}).a) == 20
@@ -1190,16 +1189,16 @@ test "maps: Go's deterministic order sorts the keys" {
 }
 
 test "merge_from: scalar replace, nested merge, list append, new map keys and unknown append, as Go" {
-  let dst = stdpb.unmarshal[KMerge](b"\x08\x01\x12\x02\x08\x02\x1a\x01\x01\x22\x05\x0a\x01x\x10\x01\x98\x06\x05").or_fault("dst")
-  let src = stdpb.unmarshal[KMerge](b"\x08\x03\x12\x02\x08\x04\x1a\x01\x02\x22\x05\x0a\x01y\x10\x03\x98\x06\x06").or_fault("src")
-  let m = stdpb.merge_from(dst, src)
+  let dst = unmarshal[KMerge](b"\x08\x01\x12\x02\x08\x02\x1a\x01\x01\x22\x05\x0a\x01x\x10\x01\x98\x06\x05").or_fault("dst")
+  let src = unmarshal[KMerge](b"\x08\x03\x12\x02\x08\x04\x1a\x01\x02\x22\x05\x0a\x01y\x10\x03\x98\x06\x06").or_fault("src")
+  let m = merge_from(dst, src)
   expect(m.a) == 3
   expect(m.inner.a) == 4
   expect(m.list) == [1, 2]
   expect(m.mp.get("x") ?? -1) == 1
   expect(m.mp.get("y") ?? -1) == 3
   expect(m.rest) == b"\x98\x06\x05\x98\x06\x06"
-  expect(stdpb.marshal(m)) == b"\x08\x03\x12\x02\x08\x04\x1a\x02\x01\x02\x22\x05\x0a\x01x\x10\x01\x22\x05\x0a\x01y\x10\x03\x98\x06\x05\x98\x06\x06"
+  expect(marshal(m)) == b"\x08\x03\x12\x02\x08\x04\x1a\x02\x01\x02\x22\x05\x0a\x01x\x10\x01\x22\x05\x0a\x01y\x10\x03\x98\x06\x05\x98\x06\x06"
   // a map key in both takes src's value: "merge_from replaces a map entry src
   // holds, as Go's proto.Merge" (ask #673, task #1334)
 }
@@ -1212,12 +1211,12 @@ test "malformed messages: a truncated varint, a bad wire type, a length past the
     (b"\x0b\x14", "EndGroup"),
   ]
   for (data, want) in cases {
-    match stdpb.unmarshal[K](data) {
+    match unmarshal[K](data) {
       Ok(_) => expect(data.to_hex()) == want
       Err(e) => expect(err_kind(e)) == want
     }
   }
-  match stdpb.unmarshal[K](b"\x0e") {
+  match unmarshal[K](b"\x0e") {
     Err(e) => expect(e) == ProtoErr.BadWire(wire: 6)
     Ok(_) => expect("BadWire") == "the error"
   }
@@ -1232,10 +1231,10 @@ test "malformed messages: a truncated varint, a bad wire type, a length past the
 test "merge_from replaces a map entry src holds, as Go's proto.Merge" {
   let dst = R{id: 0, nums: [], tags: [], maybe: None, inner: In{a: 0}, inners: [], mo: None, ds: [], ms: {"x": 1, "w": 9}, mn: {1: In{a: 1}, 2: In{a: 7}}, mb: {true: "a"}}
   let src = R{id: 0, nums: [], tags: [], maybe: None, inner: In{a: 0}, inners: [], mo: None, ds: [], ms: {"x": 2, "y": 3}, mn: {1: In{a: 5}}, mb: {true: "b", false: "c"}}
-  let m = stdpb.merge_from(dst, src)
+  let m = merge_from(dst, src)
   expect(m.ms) == {"x": 2, "y": 3, "w": 9}
   expect(m.mn) == {1: In{a: 5}, 2: In{a: 7}}
   expect(m.mb) == {true: "b", false: "c"}
-  let cat = stdpb.unmarshal[R](stdpb.marshal(dst) + stdpb.marshal(src)).or_fault("unmarshal")
+  let cat = unmarshal[R](marshal(dst) + marshal(src)).or_fault("unmarshal")
   expect(cat.ms) == {"x": 2, "y": 3, "w": 9}
 }

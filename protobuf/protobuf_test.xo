@@ -1,4 +1,3 @@
-use std/protobuf as stdpb
 // google.golang.org/protobuf/proto's size and merge tests (task #1774).
 // The Any shape google.protobuf.Any uses (type_url 1, value 2), local so
 // this module's own test needs no protowkt (which imports std/protobuf).
@@ -9,7 +8,7 @@ struct TestAny {
 
 test "size of an Any with a type_url and empty value is 5, as Go's TestSizeAnyNonNilButEmpty" {
   // protowire.SizeTag(1) + protowire.SizeBytes(3)
-  expect(stdpb.size(TestAny{type_url: "abc", value: b""})) == 5
+  expect(size(TestAny{type_url: "abc", value: b""})) == 5
 }
 
 // The 10 google.golang.org/protobuf/proto parity tests with no row, one

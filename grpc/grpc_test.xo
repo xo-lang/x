@@ -4,7 +4,7 @@ use std/compress
 use std/crypto
 use std/http
 use std/json
-use std/protobuf
+use github.com/xo-lang/x/protobuf
 use github.com/xo-lang/x/protobuf/protowkt
 use std/netip
 use std/testing
