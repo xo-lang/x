@@ -1,0 +1,32 @@
+test "tokenizer: chat template formatting across ChatML, Llama3, Gemma, DeepSeek" {
+  let msgs = [
+    ChatMessage{role: "system", content: "You are helpful."},
+    ChatMessage{role: "user", content: "Hi!"},
+  ]
+
+  let cm = format_chat(ChatTemplate.ChatML, msgs)
+  expect(cm) == "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n<|im_start|>assistant\n"
+
+  let l3 = format_chat(ChatTemplate.Llama3, msgs)
+  expect(l3.starts_with("<|begin_of_text|><|start_header_id|>system<|end_header_id|>")) == true
+  expect(l3.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n")) == true
+
+  let gm = format_chat(ChatTemplate.Gemma, [ChatMessage{role: "user", content: "Hello"}, ChatMessage{role: "assistant", content: "Hi"}])
+  expect(gm) == "<bos><start_of_turn>user\nHello<end_of_turn>\n<start_of_turn>model\nHi<end_of_turn>\n<start_of_turn>model\n"
+
+  let ds = format_chat(ChatTemplate.DeepSeek, msgs, add_generation_prompt: true)
+  expect(ds) == "<｜begin▁of▁sentence｜>You are helpful.<｜User｜>Hi!<｜Assistant｜>"
+}
+
+test "tokenizer: count and encode_chat with BPE tokenizer" {
+  let tokens = ["<|im_start|>", "<|im_end|>", "h", "i", "hi", "u", "s", "e", "r", "a", "t", "n", "\n"]
+  let types = [3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+  let merges = ["h i"]
+  let tok = build_tokenizer_gguf("gpt2", tokens, types, merges)?
+  expect(tok.count("hi")) == 1
+  expect(tok.decode(tok.encode("hi"))) == "hi"
+  expect(tok.special_id("<|im_start|>")) == 0
+  let ids = tok.encode_chat(ChatTemplate.ChatML, [ChatMessage{role: "user", content: "hi"}], add_generation_prompt: false)
+  expect(ids.len() > 0) == true
+  expect(ids[0]) == 0
+}

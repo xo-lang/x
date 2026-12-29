@@ -9,5 +9,6 @@ use ./oauth2
 use ./otlp
 use ./protobuf
 use ./safetensors
+use ./tokenizer
 use ./ui
 use ./yaml

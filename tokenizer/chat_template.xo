@@ -1,0 +1,80 @@
+// Chat template formatting and token counting helpers for `github.com/xo-lang/x/tokenizer`.
+
+/// One turn in a chat conversation.
+pub struct ChatMessage {
+  pub role: Str
+  pub content: Str
+}
+
+/// Built-in chat prompt templates used by popular open-weight model families.
+pub enum ChatTemplate {
+  /// ChatML (`<|im_start|>role\ncontent<|im_end|>\n`, used by Qwen, SmolLM, etc.)
+  ChatML
+  /// Llama 3 (`<|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>`)
+  Llama3
+  /// Gemma (`<bos><start_of_turn>role\ncontent<end_of_turn>\n`)
+  Gemma
+  /// DeepSeek (`<｜begin▁of▁sentence｜>...<｜User｜>...<｜Assistant｜>...`)
+  DeepSeek
+}
+
+/// Returns the number of tokens produced by `t.encode(text)`.
+pub fn (t: Tokenizer) count(text: Str) -> Int {
+  t.encode(text).len()
+}
+
+/// Formats `messages` according to `tmpl`, optionally appending the assistant
+/// generation prompt header.
+pub fn format_chat(tmpl: ChatTemplate, messages: List[ChatMessage], add_generation_prompt: Bool = true) -> Str {
+  var sb = StrBuilder.new()
+  match tmpl {
+    ChatML => {
+      for m in messages {
+        sb.write("<|im_start|>${m.role}\n${m.content}<|im_end|>\n")
+      }
+      if add_generation_prompt {
+        sb.write("<|im_start|>assistant\n")
+      }
+    }
+    Llama3 => {
+      sb.write("<|begin_of_text|>")
+      for m in messages {
+        sb.write("<|start_header_id|>${m.role}<|end_header_id|>\n\n${m.content}<|eot_id|>")
+      }
+      if add_generation_prompt {
+        sb.write("<|start_header_id|>assistant<|end_header_id|>\n\n")
+      }
+    }
+    Gemma => {
+      sb.write("<bos>")
+      for m in messages {
+        let role = if m.role == "assistant" { "model" } else { m.role }
+        sb.write("<start_of_turn>${role}\n${m.content}<end_of_turn>\n")
+      }
+      if add_generation_prompt {
+        sb.write("<start_of_turn>model\n")
+      }
+    }
+    DeepSeek => {
+      sb.write("<｜begin▁of▁sentence｜>")
+      for m in messages {
+        if m.role == "system" {
+          sb.write(m.content)
+        } else if m.role == "user" {
+          sb.write("<｜User｜>${m.content}")
+        } else {
+          sb.write("<｜Assistant｜>${m.content}<｜end▁of▁sentence｜>")
+        }
+      }
+      if add_generation_prompt {
+        sb.write("<｜Assistant｜>")
+      }
+    }
+  }
+  sb.freeze()
+}
+
+/// Encodes a formatted chat conversation directly into token IDs.
+pub fn (t: Tokenizer) encode_chat(tmpl: ChatTemplate, messages: List[ChatMessage], add_generation_prompt: Bool = true) -> List[Int] {
+  t.encode(format_chat(tmpl, messages, add_generation_prompt: add_generation_prompt))
+}
