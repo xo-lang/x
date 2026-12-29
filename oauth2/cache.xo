@@ -1,0 +1,58 @@
+// Thread-safe in-memory token cache and auto-refreshing TokenSource.
+
+/// Thread-safe in-memory OAuth 2.0 token cache keyed by string.
+pub struct MemoryCache {
+  entries: Mutex[Map[Str, Token]] = Mutex[Map[Str, Token]].new({})
+}
+
+/// Creates an empty in-memory token cache.
+pub fn memory_cache() -> MemoryCache {
+  MemoryCache{}
+}
+
+/// Returns the cached token for `key`, if present.
+pub fn (c: MemoryCache) get(key: Str) -> Token? uses sync {
+  c.entries.with(fn(var m: Map[Str, Token]) -> Token? { m.get(key) })
+}
+
+/// Stores `tok` under `key`.
+pub fn (c: MemoryCache) put(key: Str, tok: Token) uses sync {
+  c.entries.with(fn(var m: Map[Str, Token]) { m[key] = tok })
+}
+
+/// Removes `key` from the cache.
+pub fn (c: MemoryCache) delete(key: Str) uses sync {
+  c.entries.with(fn(var m: Map[Str, Token]) {
+    let _ = m.remove(key)
+  })
+}
+
+/// Auto-refreshing token source backed by a `MemoryCache` and a refresh callback.
+pub struct TokenSource[fx: Effects] {
+  pub key: Str
+  pub cache: MemoryCache
+  pub skew_ms: Int = DEFAULT_SKEW_MS
+  refresh: fn(Token) -> Token ! OAuthErr uses fx
+}
+
+/// Creates a `TokenSource` that caches tokens under `key` in `cache` and calls
+/// `refresh` whenever the cached token is missing or within `skew_ms` of expiry.
+pub fn token_source[fx: Effects](
+  key: Str,
+  cache: MemoryCache,
+  refresh: fn(Token) -> Token ! OAuthErr uses fx,
+  skew_ms: Int = DEFAULT_SKEW_MS,
+) -> TokenSource[fx] {
+  TokenSource{key: key, cache: cache, skew_ms: skew_ms, refresh: refresh}
+}
+
+/// Returns a valid token at `now_ms`, refreshing and caching a new one if needed.
+pub fn (ts: TokenSource[fx]) token(now_ms: Int) -> Token ! OAuthErr uses (fx, sync) {
+  let cur = ts.cache.get(ts.key) ?? Token{}
+  if cur.valid(now_ms, skew_ms: ts.skew_ms) {
+    return Ok(cur)
+  }
+  let fresh = (ts.refresh)(cur)?
+  ts.cache.put(ts.key, fresh)
+  Ok(fresh)
+}

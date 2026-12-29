@@ -5,6 +5,7 @@ use ./amqp
 use ./gguf
 use ./grpc
 use ./mcp
+use ./oauth2
 use ./otlp
 use ./protobuf
 use ./safetensors

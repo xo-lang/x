@@ -1,0 +1,205 @@
+// github.com/xo-lang/x/oauth2: OAuth 2.0 (RFC 6749), PKCE (RFC 7636),
+// Device Authorization Grant (RFC 8628), token refresh, and token cache.
+use std/base64
+use std/crypto
+use std/json
+use std/url
+
+/// Default early-refresh skew before token expiry (60 seconds).
+pub const DEFAULT_SKEW_MS: Int = 60000
+
+/// OAuth 2.0 provider endpoints.
+pub struct Endpoint {
+  pub auth_url: Str = ""
+  pub token_url: Str = ""
+  pub device_auth_url: Str = ""
+  pub revoke_url: Str = ""
+}
+
+/// OAuth 2.0 client configuration.
+pub struct Config {
+  pub client_id: Str
+  pub client_secret: Str = ""
+  pub endpoint: Endpoint
+  pub redirect_url: Str = ""
+  pub scopes: List[Str] = []
+}
+
+/// An OAuth 2.0 error returned by a provider or validation check.
+pub struct OAuthErr {
+  pub code: Str
+  pub description: Str = ""
+  pub status: Int = 0
+}
+
+pub fn (e: OAuthErr) display() -> Str {
+  if e.description != "" {
+    "oauth2: ${e.code}: ${e.description}"
+  } else {
+    "oauth2: ${e.code}"
+  }
+}
+
+/// An OAuth 2.0 token set.
+pub struct Token {
+  pub access_token: Str = ""
+  pub token_type: Str = "Bearer"
+  pub refresh_token: Str = ""
+  /// Unix timestamp in milliseconds when `access_token` expires (0 = no expiry).
+  pub expiry_ms: Int = 0
+  pub scope: Str = ""
+  pub id_token: Str = ""
+}
+
+/// Reports whether the token has a non-empty access token and is not expired at `now_ms`.
+pub fn (t: Token) valid(now_ms: Int, skew_ms: Int = DEFAULT_SKEW_MS) -> Bool {
+  if t.access_token == "" {
+    return false
+  }
+  if t.expiry_ms <= 0 {
+    return true
+  }
+  now_ms + skew_ms < t.expiry_ms
+}
+
+/// Reports whether the token is expired (or within `skew_ms` of expiry) at `now_ms`.
+pub fn (t: Token) expired(now_ms: Int, skew_ms: Int = DEFAULT_SKEW_MS) -> Bool {
+  !t.valid(now_ms, skew_ms: skew_ms)
+}
+
+/// Returns the HTTP `Authorization` header value (e.g. `"Bearer <token>"`).
+pub fn (t: Token) auth_header() -> Str {
+  let kind = if t.token_type == "" { "Bearer" } else { t.token_type }
+  "${kind} ${t.access_token}"
+}
+
+/// Serializes `Token` to JSON for persistence in a token cache.
+pub fn (t: Token) encode_json() -> Str {
+  var fields: List[(Str, json.Value)] = [
+    ("access_token", json.Value.Str(s: t.access_token)),
+    ("token_type", json.Value.Str(s: t.token_type)),
+  ]
+  if t.refresh_token != "" { fields.push(("refresh_token", json.Value.Str(s: t.refresh_token))) }
+  if t.expiry_ms > 0 { fields.push(("expiry_ms", json.Value.Int(n: t.expiry_ms))) }
+  if t.scope != "" { fields.push(("scope", json.Value.Str(s: t.scope))) }
+  if t.id_token != "" { fields.push(("id_token", json.Value.Str(s: t.id_token))) }
+  json.Value.Object(fields: fields).encode()
+}
+
+/// Decodes a `Token` serialized by `Token.encode_json()`.
+pub fn decode_token_json(raw: Str) -> Token ! OAuthErr {
+  let v = match json.parse_value(raw) {
+    Ok(x) => x
+    Err(e) => return Err(OAuthErr{code: "invalid_json", description: "${e}"})
+  }
+  Ok(Token{
+    access_token: j_str(v, "access_token"),
+    token_type: j_str(v, "token_type", def: "Bearer"),
+    refresh_token: j_str(v, "refresh_token"),
+    expiry_ms: j_int(v, "expiry_ms", def: 0),
+    scope: j_str(v, "scope"),
+    id_token: j_str(v, "id_token"),
+  })
+}
+
+/// PKCE (RFC 7636) verifier and S256 challenge pair.
+pub struct Pkce {
+  pub verifier: Str
+  pub challenge: Str
+  pub method: Str = "S256"
+}
+
+/// Computes the RFC 7636 S256 challenge: `BASE64URL-NO-PAD(SHA256(verifier))`.
+pub fn pkce_challenge(verifier: Str) -> Str {
+  base64.encode(crypto.sha256(verifier.bytes()), enc: base64.Base64.RawUrl)
+}
+
+/// Builds a `Pkce` pair from caller-supplied random bytes (recommended >= 32 bytes).
+pub fn pkce_from_bytes(random_bytes: Bytes) -> Pkce {
+  let verifier = base64.encode(random_bytes, enc: base64.Base64.RawUrl)
+  Pkce{verifier: verifier, challenge: pkce_challenge(verifier), method: "S256"}
+}
+
+/// Generates a cryptographically random RFC 7636 S256 PKCE verifier/challenge pair.
+pub fn generate_pkce(r: Rand[rand]) -> Pkce uses rand {
+  pkce_from_bytes(r.bytes(32))
+}
+
+/// Builds the OAuth 2.0 Authorization Code URL with optional PKCE and extra parameters.
+pub fn auth_code_url(cfg: Config, state: Str, pkce: Pkce? = None, extra: Map[Str, Str] = {}) -> Str {
+  var params: List[(Str, Str)] = [
+    ("response_type", "code"),
+    ("client_id", cfg.client_id),
+  ]
+  if cfg.redirect_url != "" {
+    params.push(("redirect_uri", cfg.redirect_url))
+  }
+  if !cfg.scopes.is_empty() {
+    params.push(("scope", cfg.scopes.join(" ")))
+  }
+  if state != "" {
+    params.push(("state", state))
+  }
+  if let Some(p) = pkce {
+    params.push(("code_challenge", p.challenge))
+    params.push(("code_challenge_method", p.method))
+  }
+  var extra_keys: List[Str] = []
+  for (k, _) in extra {
+    extra_keys.push(k)
+  }
+  for k in extra_keys.sort() {
+    params.push((k, extra.get(k) ?? ""))
+  }
+  let q = encode_form(params)
+  if cfg.endpoint.auth_url.contains("?") {
+    "${cfg.endpoint.auth_url}&${q}"
+  } else {
+    "${cfg.endpoint.auth_url}?${q}"
+  }
+}
+
+/// Parses an OAuth 2.0 redirect callback URL, verifies `expected_state`, and returns `code`.
+pub fn parse_callback(callback_url: Str, expected_state: Str) -> Str ! OAuthErr {
+  let u = match url.parse(callback_url) {
+    Ok(x) => x
+    Err(e) => return Err(OAuthErr{code: "invalid_callback", description: "${e}"})
+  }
+  let q = u.query()
+  if let Some(err_code) = q.get("error") {
+    return Err(OAuthErr{code: err_code, description: q.get("error_description") ?? ""})
+  }
+  let got_state = q.get("state") ?? ""
+  if expected_state != "" && got_state != expected_state {
+    return Err(OAuthErr{code: "state_mismatch", description: "callback state does not match expected state"})
+  }
+  let code = q.get("code") ?? ""
+  if code == "" {
+    return Err(OAuthErr{code: "missing_code", description: "callback URL did not contain an authorization code"})
+  }
+  Ok(code)
+}
+
+/// Encodes key/value pairs as `application/x-www-form-urlencoded`.
+pub fn encode_form(pairs: List[(Str, Str)]) -> Str {
+  var parts: List[Str] = []
+  for (k, v) in pairs {
+    parts.push("${url.query_escape(k)}=${url.query_escape(v)}")
+  }
+  parts.join("&")
+}
+
+fn j_str(v: json.Value, key: Str, def: Str = "") -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn j_int(v: json.Value, key: Str, def: Int = 0) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}

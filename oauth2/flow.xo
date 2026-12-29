@@ -1,0 +1,225 @@
+// OAuth 2.0 token exchange, refresh, client credentials, and RFC 8628 device-code flows.
+use std/http
+use std/json
+
+/// Response from the RFC 8628 Device Authorization Endpoint.
+pub struct DeviceAuthResponse {
+  pub device_code: Str
+  pub user_code: Str
+  pub verification_uri: Str
+  pub verification_uri_complete: Str = ""
+  pub expires_in: Int = 600
+  pub interval: Int = 5
+}
+
+/// Outcome of one RFC 8628 device-token poll attempt.
+pub enum DevicePoll {
+  Ready(token: Token)
+  Pending
+  SlowDown(new_interval_sec: Int)
+}
+
+/// Adapter turning an `std/http.Client` into a form-POST callback for the `*_with` helpers.
+pub fn http_post(c: http.Client) -> fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses net.dial {
+  fn(endpoint: Str, headers: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str uses net.dial {
+    let req = http.new_request("POST", endpoint, headers, body)
+    match c.send(req) {
+      Ok(resp) => Ok((resp.status, resp.body))
+      Err(e) => Err("${e}")
+    }
+  }
+}
+
+/// Decodes a standard RFC 6749 token endpoint response (or error JSON).
+pub fn decode_token_response(status: Int, body: Bytes, now_ms: Int, prev_refresh: Str = "") -> Token ! OAuthErr {
+  let raw = body.to_str() ?? ""
+  let v = match json.parse_value(raw) {
+    Ok(x) => x
+    Err(_) => return Err(OAuthErr{code: "invalid_response", description: raw, status: status})
+  }
+  let err_code = j_str(v, "error")
+  if err_code != "" || status < 200 || status >= 300 {
+    let code = if err_code != "" { err_code } else { "http_${status}" }
+    let desc = j_str(v, "error_description", def: raw)
+    return Err(OAuthErr{code: code, description: desc, status: status})
+  }
+  let access = j_str(v, "access_token")
+  if access == "" {
+    return Err(OAuthErr{code: "missing_access_token", description: "token response omitted access_token", status: status})
+  }
+  let expires_in = j_int(v, "expires_in", def: 0)
+  let expiry_ms = if expires_in > 0 && now_ms > 0 { now_ms + expires_in * 1000 } else { 0 }
+  let refresh = j_str(v, "refresh_token", def: prev_refresh)
+  Ok(Token{
+    access_token: access,
+    token_type: j_str(v, "token_type", def: "Bearer"),
+    refresh_token: refresh,
+    expiry_ms: expiry_ms,
+    scope: j_str(v, "scope"),
+    id_token: j_str(v, "id_token"),
+  })
+}
+
+fn form_headers() -> Map[Str, Str] {
+  {"content-type": "application/x-www-form-urlencoded", "accept": "application/json"}
+}
+
+/// Exchanges an authorization code (with optional PKCE verifier) using a custom POST transport.
+pub fn exchange_code_with[fx: Effects](
+  cfg: Config,
+  code: Str,
+  pkce: Pkce?,
+  now_ms: Int,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> Token ! OAuthErr uses fx {
+  var pairs: List[(Str, Str)] = [
+    ("grant_type", "authorization_code"),
+    ("code", code),
+    ("client_id", cfg.client_id),
+  ]
+  if cfg.client_secret != "" { pairs.push(("client_secret", cfg.client_secret)) }
+  if cfg.redirect_url != "" { pairs.push(("redirect_uri", cfg.redirect_url)) }
+  if let Some(p) = pkce { pairs.push(("code_verifier", p.verifier)) }
+  let (st, body) = match post(cfg.endpoint.token_url, form_headers(), encode_form(pairs).bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(OAuthErr{code: "transport_error", description: e})
+  }
+  decode_token_response(st, body, now_ms)
+}
+
+/// Exchanges an authorization code over `http.Client`.
+pub fn exchange_code(c: http.Client, cfg: Config, code: Str, pkce: Pkce?, clock: Clock[clock]) -> Token ! OAuthErr uses (net.dial, clock) {
+  exchange_code_with(cfg, code, pkce, clock.now().unix_millis(), http_post(c))
+}
+
+/// Refreshes an access token using `refresh_tok` and a custom POST transport.
+pub fn refresh_token_with[fx: Effects](
+  cfg: Config,
+  refresh_tok: Str,
+  now_ms: Int,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> Token ! OAuthErr uses fx {
+  if refresh_tok == "" {
+    return Err(OAuthErr{code: "missing_refresh_token", description: "cannot refresh without a refresh_token"})
+  }
+  var pairs: List[(Str, Str)] = [
+    ("grant_type", "refresh_token"),
+    ("refresh_token", refresh_tok),
+    ("client_id", cfg.client_id),
+  ]
+  if cfg.client_secret != "" { pairs.push(("client_secret", cfg.client_secret)) }
+  if !cfg.scopes.is_empty() { pairs.push(("scope", cfg.scopes.join(" "))) }
+  let (st, body) = match post(cfg.endpoint.token_url, form_headers(), encode_form(pairs).bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(OAuthErr{code: "transport_error", description: e})
+  }
+  decode_token_response(st, body, now_ms, prev_refresh: refresh_tok)
+}
+
+/// Refreshes an access token over `http.Client`.
+pub fn refresh_token(c: http.Client, cfg: Config, refresh_tok: Str, clock: Clock[clock]) -> Token ! OAuthErr uses (net.dial, clock) {
+  refresh_token_with(cfg, refresh_tok, clock.now().unix_millis(), http_post(c))
+}
+
+/// Requests a token using the OAuth 2.0 `client_credentials` grant with a custom POST transport.
+pub fn client_credentials_with[fx: Effects](
+  cfg: Config,
+  now_ms: Int,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> Token ! OAuthErr uses fx {
+  var pairs: List[(Str, Str)] = [
+    ("grant_type", "client_credentials"),
+    ("client_id", cfg.client_id),
+  ]
+  if cfg.client_secret != "" { pairs.push(("client_secret", cfg.client_secret)) }
+  if !cfg.scopes.is_empty() { pairs.push(("scope", cfg.scopes.join(" "))) }
+  let (st, body) = match post(cfg.endpoint.token_url, form_headers(), encode_form(pairs).bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(OAuthErr{code: "transport_error", description: e})
+  }
+  decode_token_response(st, body, now_ms)
+}
+
+/// Requests a token using the `client_credentials` grant over `http.Client`.
+pub fn client_credentials(c: http.Client, cfg: Config, clock: Clock[clock]) -> Token ! OAuthErr uses (net.dial, clock) {
+  client_credentials_with(cfg, clock.now().unix_millis(), http_post(c))
+}
+
+/// Starts an RFC 8628 Device Authorization flow using a custom POST transport.
+pub fn start_device_auth_with[fx: Effects](
+  cfg: Config,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> DeviceAuthResponse ! OAuthErr uses fx {
+  var pairs: List[(Str, Str)] = [("client_id", cfg.client_id)]
+  if !cfg.scopes.is_empty() { pairs.push(("scope", cfg.scopes.join(" "))) }
+  let (st, body) = match post(cfg.endpoint.device_auth_url, form_headers(), encode_form(pairs).bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(OAuthErr{code: "transport_error", description: e})
+  }
+  let raw = body.to_str() ?? ""
+  let v = match json.parse_value(raw) {
+    Ok(x) => x
+    Err(_) => return Err(OAuthErr{code: "invalid_response", description: raw, status: st})
+  }
+  if st < 200 || st >= 300 || j_str(v, "error") != "" {
+    let code = j_str(v, "error", def: "http_${st}")
+    return Err(OAuthErr{code: code, description: j_str(v, "error_description", def: raw), status: st})
+  }
+  let dc = j_str(v, "device_code")
+  let uc = j_str(v, "user_code")
+  let uri = j_str(v, "verification_uri", def: j_str(v, "verification_url"))
+  if dc == "" || uc == "" || uri == "" {
+    return Err(OAuthErr{code: "invalid_device_response", description: "missing device_code, user_code, or verification_uri", status: st})
+  }
+  Ok(DeviceAuthResponse{
+    device_code: dc,
+    user_code: uc,
+    verification_uri: uri,
+    verification_uri_complete: j_str(v, "verification_uri_complete"),
+    expires_in: j_int(v, "expires_in", def: 600),
+    interval: j_int(v, "interval", def: 5),
+  })
+}
+
+/// Starts an RFC 8628 Device Authorization flow over `http.Client`.
+pub fn start_device_auth(c: http.Client, cfg: Config) -> DeviceAuthResponse ! OAuthErr uses net.dial {
+  start_device_auth_with(cfg, http_post(c))
+}
+
+/// Polls the token endpoint once for an RFC 8628 device code.
+pub fn poll_device_token_with[fx: Effects](
+  cfg: Config,
+  device_code: Str,
+  interval_sec: Int,
+  now_ms: Int,
+  post: fn(Str, Map[Str, Str], Bytes) -> (Int, Bytes) ! Str uses fx,
+) -> DevicePoll ! OAuthErr uses fx {
+  var pairs: List[(Str, Str)] = [
+    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+    ("device_code", device_code),
+    ("client_id", cfg.client_id),
+  ]
+  if cfg.client_secret != "" { pairs.push(("client_secret", cfg.client_secret)) }
+  let (st, body) = match post(cfg.endpoint.token_url, form_headers(), encode_form(pairs).bytes()) {
+    Ok(r) => r
+    Err(e) => return Err(OAuthErr{code: "transport_error", description: e})
+  }
+  match decode_token_response(st, body, now_ms) {
+    Ok(tok) => Ok(DevicePoll.Ready(token: tok))
+    Err(e) => {
+      if e.code == "authorization_pending" {
+        Ok(DevicePoll.Pending)
+      } else if e.code == "slow_down" {
+        let next = if interval_sec <= 0 { 10 } else { interval_sec + 5 }
+        Ok(DevicePoll.SlowDown(new_interval_sec: next))
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+/// Polls the token endpoint once for an RFC 8628 device code over `http.Client`.
+pub fn poll_device_token(c: http.Client, cfg: Config, device_code: Str, interval_sec: Int, clock: Clock[clock]) -> DevicePoll ! OAuthErr uses (net.dial, clock) {
+  poll_device_token_with(cfg, device_code, interval_sec, clock.now().unix_millis(), http_post(c))
+}

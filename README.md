@@ -13,6 +13,7 @@ Official first-party extended packages for [Xo](https://xolang.dev), maintained 
 | `gguf` | `github.com/xo-lang/x/gguf` | GGUF v2/v3 model file reader and metadata inspector. |
 | `grpc` | `github.com/xo-lang/x/grpc` | gRPC over HTTP/2 client, server, interceptors, load balancing, health (`grpc/grpchealth`), and reflection (`grpc/grpcreflect`). |
 | `mcp` | `github.com/xo-lang/x/mcp` | Model Context Protocol (MCP) server and client over `std/jsonrpc` and `std/sse` for tools, resources, and prompts. |
+| `oauth2` | `github.com/xo-lang/x/oauth2` | OAuth 2.0 authorization code + PKCE (RFC 7636), device-code flow (RFC 8628), client credentials, token refresh, and token cache. |
 | `otlp` | `github.com/xo-lang/x/otlp` | OpenTelemetry OTLP/HTTP and OTLP/gRPC exporter for traces, metrics, and logs. |
 | `protobuf` | `github.com/xo-lang/x/protobuf` | Protocol Buffers wire format plus `protowire`, `protoparse`, `protodesc`, `protowkt`, `protojson`, and `prototext`. |
 | `safetensors` | `github.com/xo-lang/x/safetensors` | SafeTensors model file reader, writer, and tensor decoder. |

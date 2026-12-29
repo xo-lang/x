@@ -1,0 +1,153 @@
+fn demo_config() -> Config {
+  Config{
+    client_id: "client-123",
+    client_secret: "secret-456",
+    endpoint: Endpoint{
+      auth_url: "https://auth.example.com/authorize",
+      token_url: "https://auth.example.com/oauth/token",
+      device_auth_url: "https://auth.example.com/oauth/device/code",
+    },
+    redirect_url: "http://127.0.0.1:8080/callback",
+    scopes: ["openid", "profile", "offline_access"],
+  }
+}
+
+test "oauth2: RFC 7636 Appendix B PKCE S256 vector" {
+  // RFC 7636 Appendix B exact verifier and expected S256 challenge.
+  let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  let want = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  expect(pkce_challenge(verifier)) == want
+
+  let p = pkce_from_bytes(b"0123456789abcdef0123456789abcdef")
+  expect(p.method) == "S256"
+  expect(p.challenge) == pkce_challenge(p.verifier)
+}
+
+test "oauth2: auth_code_url and parse_callback" {
+  let cfg = demo_config()
+  let pkce = pkce_from_bytes(b"0123456789abcdef0123456789abcdef")
+  let auth_url = auth_code_url(cfg, "st-99", pkce: Some(pkce), extra: {"prompt": "consent"})
+  expect(auth_url.starts_with("https://auth.example.com/authorize?")) == true
+  expect(auth_url.contains("client_id=client-123")) == true
+  expect(auth_url.contains("state=st-99")) == true
+  expect(auth_url.contains("code_challenge_method=S256")) == true
+  expect(auth_url.contains("prompt=consent")) == true
+
+  let code = parse_callback("http://127.0.0.1:8080/callback?code=abc123&state=st-99", "st-99")?
+  expect(code) == "abc123"
+
+  let bad_state = parse_callback("http://127.0.0.1:8080/callback?code=abc123&state=wrong", "st-99")
+  expect(bad_state.is_err()) == true
+
+  let denied = parse_callback("http://127.0.0.1:8080/callback?error=access_denied&error_description=nope", "st-99")
+  match denied {
+    Ok(_) => expect(false) == true
+    Err(e) => expect(e.code) == "access_denied"
+  }
+}
+
+test "oauth2: code exchange, refresh preserving refresh_token, and client_credentials" {
+  let cfg = demo_config()
+  let pkce = pkce_from_bytes(b"0123456789abcdef0123456789abcdef")
+  let now = 1700000000000
+
+  let tok = exchange_code_with(cfg, "auth-code-1", Some(pkce), now, fn(u: Str, _h: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str {
+    expect(u) == "https://auth.example.com/oauth/token"
+    let s = body.to_str() ?? ""
+    expect(s.contains("grant_type=authorization_code")) == true
+    expect(s.contains("code=auth-code-1")) == true
+    expect(s.contains("code_verifier=")) == true
+    Ok((200, b"{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"rt-1\",\"scope\":\"openid\"}"))
+  })?
+  expect(tok.access_token) == "at-1"
+  expect(tok.refresh_token) == "rt-1"
+  expect(tok.expiry_ms) == now + 3600000
+  expect(tok.valid(now + 1000)) == true
+  expect(tok.expired(now + 3550000)) == true
+  expect(tok.auth_header()) == "Bearer at-1"
+
+  // Refresh response omitting refresh_token preserves previous refresh_token.
+  let refreshed = refresh_token_with(cfg, tok.refresh_token, now + 3600000, fn(_u: Str, _h: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str {
+    let s = body.to_str() ?? ""
+    expect(s.contains("grant_type=refresh_token")) == true
+    expect(s.contains("refresh_token=rt-1")) == true
+    Ok((200, b"{\"access_token\":\"at-2\",\"expires_in\":1800}"))
+  })?
+  expect(refreshed.access_token) == "at-2"
+  expect(refreshed.refresh_token) == "rt-1"
+
+  // Client credentials grant.
+  let cc = client_credentials_with(cfg, now, fn(_u: Str, _h: Map[Str, Str], body: Bytes) -> (Int, Bytes) ! Str {
+    expect((body.to_str() ?? "").contains("grant_type=client_credentials")) == true
+    Ok((200, b"{\"access_token\":\"cc-tok\",\"expires_in\":600}"))
+  })?
+  expect(cc.access_token) == "cc-tok"
+}
+
+test "oauth2: RFC 8628 device authorization and polling state machine" {
+  let cfg = demo_config()
+  let now = 1700000000000
+
+  let da = start_device_auth_with(cfg, fn(u: Str, _h: Map[Str, Str], _b: Bytes) -> (Int, Bytes) ! Str {
+    expect(u) == "https://auth.example.com/oauth/device/code"
+    Ok((200, b"{\"device_code\":\"dev-1\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://auth.example.com/device\",\"expires_in\":900,\"interval\":5}"))
+  })?
+  expect(da.device_code) == "dev-1"
+  expect(da.user_code) == "ABCD-EFGH"
+  expect(da.interval) == 5
+
+  let p1 = poll_device_token_with(cfg, da.device_code, da.interval, now, fn(_u: Str, _h: Map[Str, Str], _b: Bytes) -> (Int, Bytes) ! Str {
+    Ok((400, b"{\"error\":\"authorization_pending\"}"))
+  })?
+  match p1 {
+    Pending => {}
+    Ready(_) | SlowDown(_) => expect(false) == true
+  }
+
+  let p2 = poll_device_token_with(cfg, da.device_code, da.interval, now, fn(_u: Str, _h: Map[Str, Str], _b: Bytes) -> (Int, Bytes) ! Str {
+    Ok((400, b"{\"error\":\"slow_down\"}"))
+  })?
+  match p2 {
+    SlowDown(iv) => expect(iv) == 10
+    Ready(_) | Pending => expect(false) == true
+  }
+
+  let p3 = poll_device_token_with(cfg, da.device_code, 10, now, fn(_u: Str, _h: Map[Str, Str], _b: Bytes) -> (Int, Bytes) ! Str {
+    Ok((200, b"{\"access_token\":\"dev-at\",\"refresh_token\":\"dev-rt\",\"expires_in\":3600}"))
+  })?
+  match p3 {
+    Ready(t) => expect(t.access_token) == "dev-at"
+    Pending | SlowDown(_) => expect(false) == true
+  }
+}
+
+test "oauth2: token JSON round-trip and TokenSource auto-refresh cache" {
+  let t = Token{access_token: "a1", token_type: "Bearer", refresh_token: "r1", expiry_ms: 100000, scope: "read"}
+  let back = decode_token_json(t.encode_json())?
+  expect(back.access_token) == "a1"
+  expect(back.refresh_token) == "r1"
+  expect(back.expiry_ms) == 100000
+
+  let cache = memory_cache()
+  cache.put("acct", t)
+  let calls = Mutex[Int].new(0)
+  let ts = token_source("acct", cache, fn(old: Token) -> Token ! OAuthErr uses sync {
+    calls.with(fn(var n: Int) { n += 1 })
+    Ok(Token{access_token: "a2", token_type: "Bearer", refresh_token: old.refresh_token, expiry_ms: 500000})
+  }, skew_ms: 10000)
+
+  // Still valid at t=50000: no refresh.
+  let got1 = ts.token(50000)?
+  expect(got1.access_token) == "a1"
+  expect(calls.with(fn(var n: Int) -> Int { n })) == 0
+
+  // Within skew at t=95000: refreshes once and updates cache.
+  let got2 = ts.token(95000)?
+  expect(got2.access_token) == "a2"
+  expect(calls.with(fn(var n: Int) -> Int { n })) == 1
+
+  // Subsequent call at t=120000 hits updated cache.
+  let got3 = ts.token(120000)?
+  expect(got3.access_token) == "a2"
+  expect(calls.with(fn(var n: Int) -> Int { n })) == 1
+}
