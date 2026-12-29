@@ -1,0 +1,58 @@
+// Cross-platform tests for `github.com/xo-lang/x/sys/darwin` (ADR 0840 Phase 3 / ADR 0842).
+// On Darwin (macOS): exercises live `libSystem.B.dylib` calls (`getpid`, `getppid`,
+// `sysconf`, `access`, `mach_absolute_time`, `task_self_trap`, `mach_error_string`, `fcntl`).
+// On non-Darwin (Linux, Windows, FreeBSD, WebAssembly): verifies constants,
+// negative-fd guards, and clean `Err(CErr{ENOSYS})` behavior.
+
+test "sys/darwin: POSIX, sysctl, ioctl, and Mach constants" {
+  expect(F_OK) == UInt32(0)
+  expect(SIGTERM) == UInt32(15)
+  expect(SIGKILL) == UInt32(9)
+  expect(SC_PAGESIZE) == UInt32(29)
+  expect(SC_NPROCESSORS_ONLN) == UInt32(58)
+  expect(CTL_KERN) == UInt32(1)
+  expect(CTL_HW) == UInt32(6)
+  expect(HW_MEMSIZE) == UInt32(24)
+  expect(FD_CLOEXEC) == UInt32(1)
+  expect(TIOCGWINSZ) == UInt32(0x40087468)
+  expect(KERN_SUCCESS) == UInt32(0)
+}
+
+test "sys/darwin: negative fd guards require no FFI call" {
+  expect(is_tty(-1)) == Ok(false)
+  expect(close_fd(-1).is_ok()) == true
+  expect(get_fd_flags(-1).is_err()) == true
+}
+
+test "sys/darwin: libSystem process, sysconf, and Mach calls succeed on Darwin or return ENOSYS off Darwin" {
+  match current_pid() {
+    Ok(pid) => {
+      // Running on Darwin: verify live libSystem.B.dylib calls.
+      expect(Int(pid) > 0) == true
+      let ppid = parent_pid()?
+      expect(Int(ppid) > 0) == true
+      let ps = page_size()?
+      expect(ps >= 4096) == true
+      let cpus = cpu_count()?
+      expect(cpus >= 1) == true
+      let t1 = mach_time_ticks()?
+      let t2 = mach_time_ticks()?
+      expect(t1 > UInt64(0)) == true
+      expect(t2 >= t1) == true
+      let task_port = mach_self_task()?
+      expect(task_port != UInt32(0)) == true
+      let ok_msg = mach_error_string(Int32(KERN_SUCCESS))?
+      expect(ok_msg.len() > 0) == true
+      expect(path_exists("/tmp")) == Ok(true)
+      expect(path_exists("/nonexistent_xo_darwin_test_path_987654")) == Ok(false)
+      let flags = get_fd_flags(0)?
+      expect(flags >= 0) == true
+    }
+    Err(e) => {
+      // Non-Darwin target: ENOSYS (38 linux, 52 wasi, 78 freebsd, 120 windows).
+      expect(e.code == 38 || e.code == 52 || e.code == 78 || e.code == 120) == true
+      expect(e.message.contains("libSystem.B.dylib!getpid")) == true
+      expect(mach_time_ticks().is_err()) == true
+    }
+  }
+}

@@ -1,0 +1,60 @@
+// Cross-platform tests for `github.com/xo-lang/x/sys/linux` (ADR 0840 Phase 3 / ADR 0842).
+// On Linux: exercises live `libc.so.6` calls (`getpid`, `getppid`, `gettid`,
+// `sysconf`, `access`, `prctl`, `epoll_create1`, `fcntl`, `close`).
+// On non-Linux (macOS, Windows, FreeBSD, WebAssembly): verifies constants,
+// negative-fd guards, and clean `Err(CErr{ENOSYS})` behavior.
+
+test "sys/linux: POSIX, prctl, ioctl, and epoll constants" {
+  expect(F_OK) == UInt32(0)
+  expect(SIGTERM) == UInt32(15)
+  expect(SIGKILL) == UInt32(9)
+  expect(SC_PAGESIZE) == UInt32(30)
+  expect(SC_NPROCESSORS_ONLN) == UInt32(84)
+  expect(PR_SET_PDEATHSIG) == UInt32(1)
+  expect(PR_GET_DUMPABLE) == UInt32(3)
+  expect(PR_SET_NO_NEW_PRIVS) == UInt32(38)
+  expect(FD_CLOEXEC) == UInt32(1)
+  expect(TIOCGWINSZ) == UInt32(0x5413)
+  expect(EPOLL_CLOEXEC) == UInt32(0x80000)
+  expect(EPOLL_CTL_ADD) == UInt32(1)
+  expect(EPOLLIN) == UInt32(0x001)
+}
+
+test "sys/linux: negative fd guards require no FFI call" {
+  expect(is_tty(-1)) == Ok(false)
+  expect(close_fd(-1).is_ok()) == true
+  expect(get_fd_flags(-1).is_err()) == true
+}
+
+test "sys/linux: libc process, prctl, and epoll calls succeed on Linux or return ENOSYS off Linux" {
+  match current_pid() {
+    Ok(pid) => {
+      // Running on Linux: verify live libc.so.6 calls.
+      expect(Int(pid) > 0) == true
+      let ppid = parent_pid()?
+      expect(Int(ppid) > 0) == true
+      let tid = current_tid()?
+      expect(Int(tid) > 0) == true
+      let ps = page_size()?
+      expect(ps >= 4096) == true
+      let cpus = cpu_count()?
+      expect(cpus >= 1) == true
+      let dump = get_dumpable()?
+      expect(dump >= 0) == true
+      let _nnp = get_no_new_privs()?
+      expect(path_exists("/tmp")) == Ok(true)
+      expect(path_exists("/nonexistent_xo_linux_test_path_987654")) == Ok(false)
+      let epfd = epoll_create(EPOLL_CLOEXEC)?
+      expect(epfd >= 0) == true
+      let flags = get_fd_flags(epfd)?
+      expect((flags & Int32(FD_CLOEXEC)) != 0) == true
+      close_fd(epfd)?
+    }
+    Err(e) => {
+      // Non-Linux target: ENOSYS (78 darwin/freebsd, 52 wasi, 120 windows).
+      expect(e.code == 78 || e.code == 52 || e.code == 120) == true
+      expect(e.message.contains("libc.so.6!getpid")) == true
+      expect(epoll_create(EPOLL_CLOEXEC).is_err()) == true
+    }
+  }
+}

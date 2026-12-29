@@ -6,6 +6,8 @@ Official first-party extended packages for [Xo](https://xolang.dev), maintained 
 
 | Module | Import Path | Description |
 | --- | --- | --- |
+| `sys/darwin` | `github.com/xo-lang/x/sys/darwin` | Typed Darwin `libSystem.B.dylib` process, `sysctl`, `ioctl`/`fcntl`, and Mach bindings (`extern "darwin"`, ADR 0840). Requires Xo 0.68.0+. |
+| `sys/linux` | `github.com/xo-lang/x/sys/linux` | Typed Linux `libc.so.6` process, `prctl`, `ioctl`/`fcntl`, and `epoll` bindings (`extern "linux"`, ADR 0840). Requires Xo 0.68.0+. |
 | `sys/windows` | `github.com/xo-lang/x/sys/windows` | Typed Windows `kernel32.dll` process, job object, and console bindings (`extern "windows"`, ADR 0840). Requires Xo 0.68.0+. |
 
 ## Using a Package

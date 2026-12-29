@@ -1,0 +1,125 @@
+// Ergonomic wrappers over the generated `libSystem.B.dylib` bindings in
+// `libsystem_gen.xo` (ADR 0840 Phase 3 / ADR 0842).
+//
+// On non-Darwin targets (Linux, Windows, FreeBSD, WebAssembly), every call into
+// `libSystem.B.dylib` returns `Err(CErr{code: ENOSYS, ...})` cleanly at runtime
+// with zero Apple SDK required at build time.
+
+/// Returns the current Darwin process ID.
+pub fn current_pid() -> Int32 ! CErr uses ffi {
+  getpid()
+}
+
+/// Returns the parent process ID.
+pub fn parent_pid() -> Int32 ! CErr uses ffi {
+  getppid()
+}
+
+/// Returns the real user ID of the calling process.
+pub fn uid() -> UInt32 ! CErr uses ffi {
+  getuid()
+}
+
+/// Returns the effective user ID of the calling process.
+pub fn euid() -> UInt32 ! CErr uses ffi {
+  geteuid()
+}
+
+/// Returns the real group ID of the calling process.
+pub fn gid() -> UInt32 ! CErr uses ffi {
+  getgid()
+}
+
+/// Returns the effective group ID of the calling process.
+pub fn egid() -> UInt32 ! CErr uses ffi {
+  getegid()
+}
+
+/// Returns the system memory page size in bytes via `sysconf(SC_PAGESIZE)`.
+pub fn page_size() -> Int64 ! CErr uses ffi {
+  sysconf(Int32(SC_PAGESIZE))
+}
+
+/// Returns the number of online processors via `sysconf(SC_NPROCESSORS_ONLN)`.
+pub fn cpu_count() -> Int64 ! CErr uses ffi {
+  sysconf(Int32(SC_NPROCESSORS_ONLN))
+}
+
+/// Reports whether `fd` refers to a terminal (`isatty(fd) != 0`).
+pub fn is_tty(fd: Int32) -> Bool ! CErr uses ffi {
+  if fd < 0 {
+    return Ok(false)
+  }
+  let r = isatty(fd)?
+  Ok(r != 0)
+}
+
+/// Reports whether `path` exists according to `access(path, F_OK)`.
+pub fn path_exists(path: Str) -> Bool ! CErr uses ffi {
+  match access(path, Int32(F_OK)) {
+    Ok(_) => Ok(true)
+    Err(e) => {
+      // ENOENT (2) means the path does not exist.
+      if e.code == 2 {
+        Ok(false)
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+/// Sends signal `sig` to process `pid` via `kill(2)`.
+pub fn signal_process(pid: Int32, sig: UInt32) -> () ! CErr uses ffi {
+  kill(pid, Int32(sig))
+}
+
+/// Returns the current Mach task port (`task_self_trap()`).
+pub fn mach_self_task() -> UInt32 ! CErr uses ffi {
+  task_self_trap()
+}
+
+/// Returns the current Mach thread port (`mach_thread_self()`).
+pub fn mach_self_thread() -> UInt32 ! CErr uses ffi {
+  mach_thread_self()
+}
+
+/// Returns the current Mach host port (`mach_host_self()`).
+pub fn mach_self_host() -> UInt32 ! CErr uses ffi {
+  mach_host_self()
+}
+
+/// Returns the monotonic Mach absolute time tick counter.
+pub fn mach_time_ticks() -> UInt64 ! CErr uses ffi {
+  mach_absolute_time()
+}
+
+/// Returns the `FD_*` descriptor flags for `fd` via `fcntl(fd, F_GETFD, 0)`.
+pub fn get_fd_flags(fd: Int32) -> Int32 ! CErr uses ffi {
+  if fd < 0 {
+    return Err(CErr{code: 9, message: "bad file descriptor"})
+  }
+  let r = fcntl(fd, Int32(F_GETFD), 0)?
+  if r < 0 {
+    return Err(CErr{code: Int(-r), message: "fcntl(F_GETFD) failed"})
+  }
+  Ok(r)
+}
+
+/// Sets `FD_CLOEXEC` on `fd` via `fcntl(2)`.
+pub fn set_cloexec(fd: Int32) -> () ! CErr uses ffi {
+  let flags = get_fd_flags(fd)?
+  let r = fcntl(fd, Int32(F_SETFD), flags | Int32(FD_CLOEXEC))?
+  if r < 0 {
+    return Err(CErr{code: Int(-r), message: "fcntl(F_SETFD) failed"})
+  }
+  Ok(())
+}
+
+/// Closes a POSIX file descriptor if `fd >= 0` (no-op on negative fds).
+pub fn close_fd(fd: Int32) -> () ! CErr uses ffi {
+  if fd < 0 {
+    return Ok(())
+  }
+  close(fd)
+}
