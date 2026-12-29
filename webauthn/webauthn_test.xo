@@ -1,0 +1,106 @@
+use std/base64
+use std/crypto
+use std/json
+
+fn u64(b: Bytes) -> Str { base64.encode(b, enc: base64.Base64.RawUrl) }
+
+fn cat(xs: List[Bytes]) -> Bytes {
+  var bb = BytesBuilder.new()
+  for x in xs { bb.write(x) }
+  bb.freeze()
+}
+
+fn auth_data(rp_id: Str, flags: Int) -> Bytes {
+  var f = BytesBuilder.new()
+  f.write_byte(UInt8(flags))
+  cat([crypto.sha256(rp_id.bytes()), f.freeze(), b"\x00\x00\x00\x01"])
+}
+
+fn client_data(typ: Str, challenge: Str, origin: Str, cross: Bool = false) -> Bytes {
+  let cs = if cross { "true" } else { "false" }
+  "{\"type\":\"${typ}\",\"challenge\":\"${challenge}\",\"origin\":\"${origin}\",\"crossOrigin\":${cs}}".bytes()
+}
+
+test "webauthn: registration verification enforces challenge, origin, RP ID, UV/UP, and ES256" {
+  let st = new_state()
+  let rp = "hub.example"
+  let origin = "https://hub.example"
+  let secret = "server-secret-key"
+  let now = 1000000
+
+  let priv = crypto.ecdsa_private_key(crypto.KeyAlg.EcdsaP256, crypto.sha256("phone".bytes()))?
+  let spki = crypto.marshal_public_key(priv.public_key())
+
+  let mk_reg = fn(c: Str, o: Str, r: Str, flags: Int, alg: Int, cross: Bool) -> json.Value {
+    json.parse_value(
+      "{\"id\":\"Y3JlZC0x\",\"name\":\"iPhone\",\"publicKeyAlgorithm\":${alg}," +
+        "\"clientDataJSON\":\"${u64(client_data("webauthn.create", c, o, cross: cross))}\"," +
+        "\"authenticatorData\":\"${u64(auth_data(r, flags))}\"," +
+        "\"publicKey\":\"${u64(spki)}\"}",
+    ) ?? _ => json.Value.Null
+  }
+
+  let c1 = st.new_challenge(secret, "create", now)
+  let k = verify_registration(st, mk_reg(c1, origin, rp, 5, COSE_ES256, false), origin, rp, now)?
+  expect(k.id) == "Y3JlZC0x"
+  expect(k.name) == "iPhone"
+
+  // Replay refused.
+  expect(verify_registration(st, mk_reg(c1, origin, rp, 5, COSE_ES256, false), origin, rp, now).is_err()) == true
+
+  // Missing UV flag (flags=1), wrong RP, wrong origin, crossOrigin=true, non-ES256, expired challenge.
+  let c2 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c2, origin, rp, 1, COSE_ES256, false), origin, rp, now).is_err()) == true
+  let c3 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c3, origin, "evil.example", 5, COSE_ES256, false), origin, rp, now).is_err()) == true
+  let c4 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c4, "https://evil.example", rp, 5, COSE_ES256, false), origin, rp, now).is_err()) == true
+  let c5 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c5, origin, rp, 5, COSE_ES256, true), origin, rp, now).is_err()) == true
+  let c6 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c6, origin, rp, 5, -257, false), origin, rp, now).is_err()) == true
+  let c7 = st.new_challenge(secret, "create", now)
+  expect(verify_registration(st, mk_reg(c7, origin, rp, 5, COSE_ES256, false), origin, rp, now + CHALLENGE_TTL_MS + 1).is_err()) == true
+
+  // JSON codec round-trip.
+  let back = decode_passkeys_json(encode_passkeys_json([k]))
+  expect(back.len()) == 1
+  expect(back[0].id) == "Y3JlZC0x"
+  expect(back[0].key) == k.key
+}
+
+test "webauthn: ES256 assertion verification succeeds and rejects tamper/wrong purpose" uses rand, sync {
+  let st = new_state()
+  let rp = "hub.example"
+  let origin = "https://hub.example"
+  let secret = "server-secret-key"
+  let now = 2000000
+
+  let priv = crypto.ecdsa_private_key(crypto.KeyAlg.EcdsaP256, crypto.sha256("device".bytes()))?
+  let spki = crypto.marshal_public_key(priv.public_key())
+  let keys = [Passkey{id: "Y3JlZC0x", key: spki.to_base64(), name: "MacBook", created_ms: now}]
+
+  let mk_assert = fn(c: Str, r: Str, tamper: Bool) -> json.Value uses rand {
+    let cd = client_data("webauthn.get", c, origin)
+    let ad = auth_data(r, 5)
+    let sig = crypto.sign(os.rand, priv, crypto.Hash.Sha256, cat([ad, crypto.sha256(cd)])) ?? _ => b""
+    let ad2 = if tamper { auth_data(r, 7) } else { ad }
+    json.parse_value("{\"id\":\"Y3JlZC0x\",\"clientDataJSON\":\"${u64(cd)}\",\"authenticatorData\":\"${u64(ad2)}\",\"signature\":\"${u64(sig)}\"}") ?? _ => json.Value.Null
+  }
+
+  let g1 = st.new_challenge(secret, "get", now)
+  let idx = verify_assertion(st, keys, mk_assert(g1, rp, false), origin, rp, now)?
+  expect(idx) == 0
+
+  // Registration challenge cannot sign in.
+  let g2 = st.new_challenge(secret, "create", now)
+  expect(verify_assertion(st, keys, mk_assert(g2, rp, false), origin, rp, now).is_err()) == true
+
+  // Tampered authenticatorData fails signature check.
+  let g3 = st.new_challenge(secret, "get", now)
+  expect(verify_assertion(st, keys, mk_assert(g3, rp, true), origin, rp, now).is_err()) == true
+
+  // Unregistered key refused.
+  let g4 = st.new_challenge(secret, "get", now)
+  expect(verify_assertion(st, [], mk_assert(g4, rp, false), origin, rp, now).is_err()) == true
+}

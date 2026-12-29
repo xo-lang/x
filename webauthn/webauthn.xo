@@ -1,0 +1,358 @@
+// github.com/xo-lang/x/webauthn: Pure-Xo WebAuthn / passkey registration and
+// ES256 (ECDSA P-256) assertion verification (extracted and adapted from hxo/passkey.xo).
+use std/base64
+use std/crypto
+use std/http
+use std/json
+use std/path
+
+/// Default challenge lifetime (5 minutes, in milliseconds).
+pub const CHALLENGE_TTL_MS: Int = 5 * 60 * 1000
+
+/// COSE algorithm identifier for ES256 (ECDSA w/ SHA-256 on P-256).
+pub const COSE_ES256: Int = -7
+
+/// One registered WebAuthn passkey.
+pub struct Passkey {
+  /// Credential ID, base64url without padding.
+  pub id: Str
+  /// Public key: SubjectPublicKeyInfo DER, standard base64.
+  pub key: Str
+  /// User-facing label (e.g. `"iPhone"`).
+  pub name: Str = "Passkey"
+  pub created_ms: Int = 0
+  pub last_used_ms: Int = 0
+}
+
+/// Server-side WebAuthn challenge and passkey persistence state.
+pub struct State {
+  pub file: Str = ""
+  /// challenge (base64url) -> (purpose, expiry_ms).
+  challenges: Mutex[Map[Str, (Str, Int)]] = Mutex[Map[Str, (Str, Int)]].new({})
+  seq: Atomic[Int] = Atomic[Int].new(0)
+  store: Mutex[Int] = Mutex[Int].new(0)
+}
+
+/// Creates a new WebAuthn `State` (optionally backed by `file` on disk).
+pub fn new_state(file: Str = "") -> State {
+  State{file: file}
+}
+
+/// Encodes a list of passkeys as JSON (`{"passkeys":[...]}`).
+pub fn encode_passkeys_json(keys: List[Passkey]) -> Str {
+  var items: List[json.Value] = []
+  for k in keys {
+    items.push(jobj([
+      ("id", jstr(k.id)),
+      ("key", jstr(k.key)),
+      ("name", jstr(k.name)),
+      ("created_ms", jint(k.created_ms)),
+      ("last_used_ms", jint(k.last_used_ms)),
+    ]))
+  }
+  jobj([("passkeys", jlist(items))]).encode()
+}
+
+/// Decodes passkeys from JSON produced by `encode_passkeys_json`.
+pub fn decode_passkeys_json(raw: Str) -> List[Passkey] {
+  let v = json.parse_value(raw) ?? _ => return []
+  var out: List[Passkey] = []
+  match v.get("passkeys") {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        let id = gstr(it, "id")
+        let key = gstr(it, "key")
+        if id == "" || key == "" { continue }
+        out.push(Passkey{
+          id: id,
+          key: key,
+          name: gstr(it, "name", def: "Passkey"),
+          created_ms: gint(it, "created_ms", def: 0),
+          last_used_ms: gint(it, "last_used_ms", def: 0),
+        })
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+/// Loads registered passkeys from `file` (returns `[]` if missing or unreadable).
+pub fn load_passkeys(fs: Fs, file: Str) -> List[Passkey] uses fs.read {
+  if file == "" { return [] }
+  let raw = fs.read_text(file) ?? _ => return []
+  decode_passkeys_json(raw)
+}
+
+/// Atomically writes `keys` to `file` with mode `0600`.
+pub fn save_passkeys(fs: Fs, file: Str, keys: List[Passkey]) -> Bool uses fs {
+  if file == "" { return false }
+  let body = encode_passkeys_json(keys)
+  let _ = fs.create_dir_all(path.dir(file)).ignore_err("ensure parent dir")
+  let tmp = file + ".tmp"
+  let _ = fs.write(tmp, b"").ignore_err("create tmp passkeys file")
+  let _ = fs.set_mode(tmp, 384).ignore_err("chmod 0600 tmp passkeys file")
+  match fs.write(tmp, body.bytes()) {
+    Ok(_) => {}
+    Err(_) => return false
+  }
+  match fs.rename(tmp, file) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+/// Issues a one-time base64url challenge bound to `purpose` and valid until `now_ms + ttl_ms`.
+pub fn (s: State) new_challenge(secret: Str, purpose: Str, now_ms: Int, ttl_ms: Int = CHALLENGE_TTL_MS) -> Str uses sync {
+  let n = s.seq.add(1)
+  let c = base64.encode(
+    crypto.hmac_sha256(secret.bytes(), "webauthn|${purpose}|${n}|${now_ms}".bytes()),
+    enc: base64.Base64.RawUrl,
+  )
+  s.challenges.with(fn(var m: Map[Str, (Str, Int)]) {
+    var keep: Map[Str, (Str, Int)] = {}
+    for (k, (p, exp)) in m {
+      if exp > now_ms { keep[k] = (p, exp) }
+    }
+    if keep.len() >= 1000 { keep = {} }
+    keep[c] = (purpose, now_ms + ttl_ms)
+    m = keep
+  })
+  c
+}
+
+/// Consumes challenge `c` and returns `true` iff it was issued for `purpose` and has not expired.
+pub fn (s: State) take_challenge(c: Str, purpose: Str, now_ms: Int) -> Bool uses sync {
+  s.challenges.with(fn(var m: Map[Str, (Str, Int)]) -> Bool {
+    match m.get(c) {
+      Some((p, exp)) => {
+        let _ = m.remove(c)
+        p == purpose && exp > now_ms
+      }
+      None => false
+    }
+  })
+}
+
+/// Checks shared WebAuthn ceremony invariants:
+/// - `clientDataJSON` type, fresh one-time challenge, exact origin, and `crossOrigin != true`
+/// - `authenticatorData` length >= 37, RP ID SHA-256 hash, User Present (UP) and User Verified (UV) flags.
+/// Returns `""` on success, or an error description.
+pub fn check_ceremony(
+  s: State,
+  client_data: Bytes,
+  auth_data: Bytes,
+  want_type: Str,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+  purpose: Str = "",
+) -> Str uses sync {
+  let cd = json.parse_value(client_data.to_str_lossy()) ?? _ => return "clientDataJSON is not valid JSON"
+  if gstr(cd, "type") != want_type { return "wrong ceremony type" }
+  let want = if purpose != "" { purpose } else if want_type == "webauthn.create" { "create" } else { "get" }
+  if !s.take_challenge(gstr(cd, "challenge"), want, now_ms) { return "challenge is unknown or expired" }
+  if gstr(cd, "origin") != origin { return "origin mismatch" }
+  if gbool(cd, "crossOrigin", def: false) { return "cross-origin ceremony refused" }
+  if auth_data.len() < 37 { return "authenticatorData is too short" }
+  if auth_data[0..32] != crypto.sha256(rp_id.bytes()) { return "RP ID hash mismatch" }
+  let flags = Int(auth_data[32])
+  if (flags & 1) == 0 { return "user presence (UP) flag not set" }
+  if (flags & 4) == 0 { return "user verification (UV) flag not set" }
+  ""
+}
+
+/// Verifies a WebAuthn registration (`webauthn.create`) JSON payload and returns the new `Passkey`.
+pub fn verify_registration(
+  s: State,
+  body: json.Value,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+  purpose: Str = "create",
+) -> Passkey ! Str uses sync {
+  let id = gstr(body, "id")
+  let cd = b64url(gstr(body, "clientDataJSON")) ?? return Err("clientDataJSON is not base64url")
+  let ad = b64url(gstr(body, "authenticatorData")) ?? return Err("authenticatorData is not base64url")
+  let pk = b64url(gstr(body, "publicKey")) ?? return Err("publicKey is not base64url")
+  if id == "" || b64url(id).is_none() { return Err("credential id is missing or invalid") }
+  if gint(body, "publicKeyAlgorithm", def: 0) != COSE_ES256 { return Err("only ES256 (-7) passkeys are supported") }
+  let bad = check_ceremony(s, cd, ad, "webauthn.create", origin, rp_id, now_ms, purpose: purpose)
+  if bad != "" { return Err(bad) }
+  let key = crypto.parse_public_key(pk) ?? _ => return Err("publicKey cannot be parsed")
+  if key.alg() != crypto.KeyAlg.EcdsaP256 { return Err("only ECDSA P-256 keys are supported") }
+  var name = gstr(body, "name").trim()
+  if name == "" { name = "Passkey" }
+  name = clip_str(name, 60)
+  Ok(Passkey{id: id, key: pk.to_base64(), name: name, created_ms: now_ms})
+}
+
+/// Verifies a WebAuthn assertion (`webauthn.get`) JSON payload against `keys` and returns
+/// the matching index in `keys`.
+pub fn verify_assertion(
+  s: State,
+  keys: List[Passkey],
+  body: json.Value,
+  origin: Str,
+  rp_id: Str,
+  now_ms: Int,
+  purpose: Str = "get",
+) -> Int ! Str uses sync {
+  let id = gstr(body, "id")
+  var at = -1
+  for (i, k) in keys.indexed() {
+    if k.id == id { at = i }
+  }
+  if at < 0 { return Err("passkey is not registered") }
+  let cd = b64url(gstr(body, "clientDataJSON")) ?? return Err("clientDataJSON is not base64url")
+  let ad = b64url(gstr(body, "authenticatorData")) ?? return Err("authenticatorData is not base64url")
+  let sig = b64url(gstr(body, "signature")) ?? return Err("signature is not base64url")
+  let bad = check_ceremony(s, cd, ad, "webauthn.get", origin, rp_id, now_ms, purpose: purpose)
+  if bad != "" { return Err(bad) }
+  let der = Bytes.from_base64(keys[at].key) ?? return Err("stored public key is damaged")
+  let key = crypto.parse_public_key(der) ?? _ => return Err("stored public key is damaged")
+  if !crypto.verify(key, crypto.Hash.Sha256, join_bytes(ad, crypto.sha256(cd)), sig) {
+    return Err("assertion signature mismatch")
+  }
+  Ok(at)
+}
+
+/// Computes `(origin, rp_id)` for an HTTP request and `Host` header (respecting `X-Forwarded-Proto`).
+pub fn site_from_request(req: http.Request, host: Str) -> (Str, Str) {
+  let secure = req.tls() || (req.header("X-Forwarded-Proto") ?? "") == "https"
+  let scheme = if secure { "https" } else { "http" }
+  ("${scheme}://${host}", host_without_port(host).to_lower())
+}
+
+/// Builds a JSON payload for `navigator.credentials.create` registration options.
+pub fn registration_options_json(
+  challenge: Str,
+  rp_id: Str,
+  rp_name: Str,
+  user_id_b64url: Str,
+  user_name: Str,
+  user_display_name: Str,
+  exclude_ids: List[Str] = [],
+) -> json.Value {
+  var excl: List[json.Value] = []
+  for id in exclude_ids { excl.push(jstr(id)) }
+  jobj([
+    ("challenge", jstr(challenge)),
+    ("rpId", jstr(rp_id)),
+    ("rpName", jstr(rp_name)),
+    ("userId", jstr(user_id_b64url)),
+    ("userName", jstr(user_name)),
+    ("userDisplayName", jstr(user_display_name)),
+    ("exclude", jlist(excl)),
+  ])
+}
+
+/// Adds or replaces `k` in `s.file`.
+pub fn add_passkey(fs: Fs, s: State, k: Passkey) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Passkey] = []
+    for x in load_passkeys(fs, s.file) {
+      if x.id != k.id { cur.push(x) }
+    }
+    cur.push(k)
+    save_passkeys(fs, s.file, cur)
+  })
+}
+
+/// Removes passkey `id` from `s.file`.
+pub fn remove_passkey(fs: Fs, s: State, id: Str) -> Bool uses (fs, sync) {
+  s.store.with(fn(var _n: Int) -> Bool {
+    var cur: List[Passkey] = []
+    var hit = false
+    for x in load_passkeys(fs, s.file) {
+      if x.id == id { hit = true } else { cur.push(x) }
+    }
+    if hit { let _ = save_passkeys(fs, s.file, cur) }
+    hit
+  })
+}
+
+/// Updates `last_used_ms` for passkey `id` in `s.file`.
+pub fn touch_passkey(fs: Fs, s: State, id: Str, now_ms: Int) uses (fs, sync) {
+  s.store.with(fn(var _n: Int) {
+    var cur = load_passkeys(fs, s.file)
+    for (i, k) in cur.indexed() {
+      if k.id == id {
+        var u = k
+        u.last_used_ms = now_ms
+        cur[i] = u
+      }
+    }
+    let _ = save_passkeys(fs, s.file, cur)
+  })
+}
+
+// --- Helpers ---
+
+fn b64url(s: Str) -> Bytes? {
+  var t = s.trim()
+  while t.ends_with("=") { t = t.trim_suffix("=") }
+  match base64.decode(t, enc: base64.Base64.RawUrl) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+fn join_bytes(a: Bytes, b: Bytes) -> Bytes {
+  var bb = BytesBuilder.with_capacity(a.len() + b.len())
+  bb.write(a)
+  bb.write(b)
+  bb.freeze()
+}
+
+fn host_without_port(host: Str) -> Str {
+  if host.starts_with("[") {
+    if let Some(rb) = host.find("]") {
+      return host[1..rb]
+    }
+    return host
+  }
+  match host.rfind(":") {
+    Some(i) => host[0..i]
+    None => host
+  }
+}
+
+fn clip_str(s: Str, max_runes: Int) -> Str {
+  if s.rune_count() <= max_runes { return s }
+  var out = BytesBuilder.new()
+  var n = 0
+  for r in s.runes() {
+    if n >= max_runes { break }
+    out.write_rune(r)
+    n += 1
+  }
+  out.freeze().to_str() ?? s
+}
+
+fn jstr(s: Str) -> json.Value { json.Value.Str(s: s) }
+fn jint(n: Int) -> json.Value { json.Value.Int(n: n) }
+fn jlist(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
+fn jobj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fields) }
+
+fn gstr(v: json.Value, key: Str, def: Str = "") -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn gint(v: json.Value, key: Str, def: Int = 0) -> Int {
+  match v.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn gbool(v: json.Value, key: Str, def: Bool = false) -> Bool {
+  match v.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => def
+  }
+}
