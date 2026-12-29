@@ -1,0 +1,197 @@
+// MCP Server over std/jsonrpc and std/sse (stdio + Streamable HTTP).
+use std/json
+use std/jsonrpc
+use std/sse
+
+struct ToolEntry[fx: Effects] {
+  tool: Tool
+  handle: fn(json.Value) -> CallToolResult ! Str uses fx
+}
+
+struct ResourceEntry[fx: Effects] {
+  res: Resource
+  read: fn(Str) -> ResourceContents ! Str uses fx
+}
+
+struct PromptEntry[fx: Effects] {
+  prompt: Prompt
+  get: fn(Map[Str, Str]) -> GetPromptResult ! Str uses fx
+}
+
+/// An MCP server hosting tools, resources, and prompts.
+pub struct Server[fx: Effects] {
+  pub info: Implementation
+  pub instructions: Str = ""
+  tools: List[ToolEntry[fx]] = []
+  resources: List[ResourceEntry[fx]] = []
+  prompts: List[PromptEntry[fx]] = []
+}
+
+/// Creates a new MCP server.
+pub fn server[fx: Effects](name: Str, version: Str, instructions: Str = "") -> Server[fx] {
+  Server{info: Implementation{name: name, version: version}, instructions: instructions}
+}
+
+/// Registers a tool and its handler.
+pub fn (var s: Server[fx]) add_tool(tool: Tool, handle: fn(json.Value) -> CallToolResult ! Str uses fx) {
+  s.tools.push(ToolEntry{tool: tool, handle: handle})
+}
+
+/// Registers a resource and its reader.
+pub fn (var s: Server[fx]) add_resource(res: Resource, read: fn(Str) -> ResourceContents ! Str uses fx) {
+  s.resources.push(ResourceEntry{res: res, read: read})
+}
+
+/// Registers a prompt template and its generator.
+pub fn (var s: Server[fx]) add_prompt(prompt: Prompt, get: fn(Map[Str, Str]) -> GetPromptResult ! Str uses fx) {
+  s.prompts.push(PromptEntry{prompt: prompt, get: get})
+}
+
+/// Dispatches one decoded JSON-RPC 2.0 request against the server.
+pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! jsonrpc.RpcError uses fx {
+  let params = req.params ?? jobj([])
+  if req.method == "initialize" {
+    var caps: List[(Str, json.Value)] = []
+    if !s.tools.is_empty() { caps.push(("tools", jobj([]))) }
+    if !s.resources.is_empty() { caps.push(("resources", jobj([]))) }
+    if !s.prompts.is_empty() { caps.push(("prompts", jobj([]))) }
+    var res: List[(Str, json.Value)] = [
+      ("protocolVersion", jstr(PROTOCOL_VERSION)),
+      ("capabilities", jobj(caps)),
+      ("serverInfo", jobj([("name", jstr(s.info.name)), ("version", jstr(s.info.version))])),
+    ]
+    if s.instructions != "" {
+      res.push(("instructions", jstr(s.instructions)))
+    }
+    return Ok(jobj(res))
+  }
+  if req.method == "ping" || req.method == "notifications/initialized" || req.method == "notifications/cancelled" {
+    return Ok(jobj([]))
+  }
+  if req.method == "tools/list" {
+    var items: List[json.Value] = []
+    for t in s.tools {
+      items.push(encode_tool(t.tool))
+    }
+    return Ok(jobj([("tools", jlist(items))]))
+  }
+  if req.method == "tools/call" {
+    let name = get_str(params, "name")
+    let args = params.get("arguments") ?? jobj([])
+    for t in s.tools {
+      if t.tool.name == name {
+        let r = match (t.handle)(args) {
+          Ok(res) => res
+          Err(msg) => error_result(msg)
+        }
+        return Ok(encode_call_result(r))
+      }
+    }
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown tool: ${name}"})
+  }
+  if req.method == "resources/list" {
+    var items: List[json.Value] = []
+    for r in s.resources {
+      items.push(encode_resource(r.res))
+    }
+    return Ok(jobj([("resources", jlist(items))]))
+  }
+  if req.method == "resources/read" {
+    let uri = get_str(params, "uri")
+    for r in s.resources {
+      if r.res.uri == uri {
+        let rc = match (r.read)(uri) {
+          Ok(c) => c
+          Err(msg) => return Err(jsonrpc.RpcError{code: jsonrpc.INTERNAL_ERROR, message: msg})
+        }
+        return Ok(jobj([("contents", jlist([encode_resource_contents(rc)]))]))
+      }
+    }
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "resource not found: ${uri}"})
+  }
+  if req.method == "prompts/list" {
+    var items: List[json.Value] = []
+    for p in s.prompts {
+      items.push(encode_prompt(p.prompt))
+    }
+    return Ok(jobj([("prompts", jlist(items))]))
+  }
+  if req.method == "prompts/get" {
+    let name = get_str(params, "name")
+    var arg_map: Map[Str, Str] = {}
+    match params.get("arguments") {
+      Some(json.Value.Object(fields)) => {
+        for (k, v) in fields {
+          match v {
+            json.Value.Str(sv) => { arg_map[k] = sv }
+            _ => { arg_map[k] = v.encode() }
+          }
+        }
+      }
+      _ => {}
+    }
+    for p in s.prompts {
+      if p.prompt.name == name {
+        let pr = match (p.get)(arg_map) {
+          Ok(r) => r
+          Err(msg) => return Err(jsonrpc.RpcError{code: jsonrpc.INTERNAL_ERROR, message: msg})
+        }
+        return Ok(encode_get_prompt_result(pr))
+      }
+    }
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown prompt: ${name}"})
+  }
+  Err(jsonrpc.RpcError{code: jsonrpc.METHOD_NOT_FOUND, message: "method not found: ${req.method}"})
+}
+
+/// Processes one raw JSON-RPC 2.0 text frame and returns the response JSON, or
+/// `None` for notifications.
+pub fn (s: Server[fx]) handle_message(raw: Str) -> Str? uses fx {
+  jsonrpc.answer(raw, fn(req: jsonrpc.Request) -> json.Value ! jsonrpc.RpcError uses fx {
+    s.handle_request(req)
+  })
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 frames (MCP stdio transport) until
+/// `read` returns `Ok(None)`.
+pub fn (s: Server[fx]) serve_lines[io_fx: Effects](read: fn() -> Bytes? ! Str uses io_fx, write: fn(Bytes) -> () ! Str uses io_fx) -> () ! Str uses (fx, io_fx) {
+  var lr = jsonrpc.line_reader()
+  while true {
+    let chunk = match read()? {
+      Some(b) => b
+      None => break
+    }
+    let lines = match lr.feed(chunk) {
+      Ok(ls) => ls
+      Err(e) => return Err("mcp frame error: ${e}")
+    }
+    for line in lines {
+      if let Some(reply) = s.handle_message(line) {
+        write(jsonrpc.line_frame(reply))?
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Handles one Streamable HTTP MCP request (`POST /mcp`).
+/// Returns `(status, headers, body)`:
+/// - `202` with empty body for notifications
+/// - `200` with `text/event-stream` SSE frame when `accept` asks for `text/event-stream`
+/// - `200` with `application/json` otherwise
+/// - `405` for non-POST methods
+pub fn (s: Server[fx]) handle_http(method: Str, accept: Str, body: Str) -> (Int, Map[Str, Str], Str) uses fx {
+  if method != "POST" {
+    return (405, {"allow": "POST"}, "")
+  }
+  match s.handle_message(body) {
+    None => (202, {}, "")
+    Some(reply) => {
+      if accept.to_lower().contains("text/event-stream") {
+        (200, sse.headers(), sse.encode(reply, event: "message"))
+      } else {
+        (200, {"content-type": "application/json"}, reply)
+      }
+    }
+  }
+}

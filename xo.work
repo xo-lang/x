@@ -4,6 +4,7 @@ use ./sys/windows
 use ./amqp
 use ./gguf
 use ./grpc
+use ./mcp
 use ./otlp
 use ./protobuf
 use ./safetensors

@@ -1,0 +1,158 @@
+use std/json
+use std/jsonrpc
+
+fn make_demo_server() -> Server[()] {
+  var srv = server("demo-mcp", "1.0.0", instructions: "Use echo or fail tools.")
+  srv.add_tool(
+    Tool{
+      name: "echo",
+      description: "Echoes the input text",
+      input_schema: obj_schema([("text", str_prop("Text to echo"))], required: ["text"]),
+      annotations: Some(ToolAnnotations{read_only_hint: true, idempotent_hint: true}),
+    },
+    fn(args: json.Value) -> CallToolResult ! Str {
+      let txt = get_str(args, "text")
+      if txt == "boom" {
+        return Err("simulated tool error")
+      }
+      Ok(text_result("echo: ${txt}"))
+    },
+  )
+  srv.add_resource(
+    Resource{uri: "memo://greeting", name: "Greeting", description: "Static hello", mime_type: "text/plain"},
+    fn(uri: Str) -> ResourceContents ! Str {
+      Ok(ResourceContents{uri: uri, mime_type: "text/plain", text: "Hello from MCP resource!"})
+    },
+  )
+  srv.add_prompt(
+    Prompt{
+      name: "review",
+      description: "Code review prompt",
+      arguments: [PromptArg{name: "lang", description: "Language", required: true}],
+    },
+    fn(args: Map[Str, Str]) -> GetPromptResult ! Str {
+      let lang = args.get("lang") ?? "Xo"
+      Ok(GetPromptResult{
+        description: "Review ${lang} code",
+        messages: [PromptMessage{role: "user", content: Content.Text(text: "Please review this ${lang} snippet.")}],
+      })
+    },
+  )
+  srv
+}
+
+test "mcp: end-to-end initialize, ping, tools, resources, prompts" {
+  let srv = make_demo_server()
+  var cli = client("test-cli", "0.1.0", fn(msg: Str) -> Str? ! Str {
+    Ok(srv.handle_message(msg))
+  })
+
+  let init = cli.initialize()?
+  expect(init.protocol_version) == PROTOCOL_VERSION
+  expect(init.server_info.name) == "demo-mcp"
+  expect(init.instructions) == "Use echo or fail tools."
+  expect(init.has_tools) == true
+  expect(init.has_resources) == true
+  expect(init.has_prompts) == true
+
+  cli.ping()?
+
+  let tools = cli.list_tools()?
+  expect(tools.len()) == 1
+  expect(tools[0].name) == "echo"
+  expect(tools[0].annotations.is_some()) == true
+
+  let ok_res = cli.call_tool("echo", arguments: jobj([("text", jstr("hello"))]))?
+  expect(ok_res.is_error) == false
+  expect(ok_res.content.len()) == 1
+  match ok_res.content[0] {
+    Text(t) => expect(t) == "echo: hello"
+    Image(..) | Resource(..) => expect(false) == true
+  }
+
+  let err_res = cli.call_tool("echo", arguments: jobj([("text", jstr("boom"))]))?
+  expect(err_res.is_error) == true
+  match err_res.content[0] {
+    Text(t) => expect(t) == "simulated tool error"
+    Image(..) | Resource(..) => expect(false) == true
+  }
+
+  let missing = cli.call_tool("nonexistent")
+  expect(missing.is_err()) == true
+
+  let resources = cli.list_resources()?
+  expect(resources.len()) == 1
+  expect(resources[0].uri) == "memo://greeting"
+
+  let contents = cli.read_resource("memo://greeting")?
+  expect(contents.len()) == 1
+  expect(contents[0].text) == "Hello from MCP resource!"
+
+  let prompts = cli.list_prompts()?
+  expect(prompts.len()) == 1
+  expect(prompts[0].name) == "review"
+
+  let pr = cli.get_prompt("review", arguments: {"lang": "Xo"})?
+  expect(pr.messages.len()) == 1
+  match pr.messages[0].content {
+    Text(t) => expect(t) == "Please review this Xo snippet."
+    Image(..) | Resource(..) => expect(false) == true
+  }
+}
+
+test "mcp: stdio line framing handles split chunks and notifications" {
+  let srv = make_demo_server()
+  let req1 = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{id: Some(jsonrpc.Id.Int(n: 1)), method: "ping"}))
+  let notif = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{id: None, method: "notifications/initialized"}))
+  let wire = jsonrpc.line_frame(req1) + jsonrpc.line_frame(notif)
+  let split_at = wire.len() / 2
+  let chunks: List[Bytes] = [wire[0..split_at], wire[split_at..]]
+  let idx = Mutex[Int].new(0)
+  let replies = Mutex[List[Str]].new([])
+
+  srv.serve_lines(
+    fn() -> Bytes? ! Str {
+      let i = idx.with(fn(var n: Int) -> Int {
+        let cur = n
+        n += 1
+        cur
+      })
+      if i < chunks.len() { Ok(Some(chunks[i])) } else { Ok(None) }
+    },
+    fn(out: Bytes) -> () ! Str {
+      replies.with(fn(var rs: List[Str]) { rs.push(out.to_str() ?? "") })
+      Ok(())
+    },
+  )?
+
+  let got = replies.with(fn(var rs: List[Str]) -> List[Str] { rs })
+  // Only the ping call gets a response; the notification produces no frame.
+  expect(got.len()) == 1
+  expect(got[0].contains("\"id\":1")) == true
+}
+
+test "mcp: Streamable HTTP JSON and SSE responses" {
+  let srv = make_demo_server()
+  let ping_req = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{id: Some(jsonrpc.Id.Int(n: 7)), method: "ping"}))
+  let notif_req = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{id: None, method: "notifications/initialized"}))
+
+  let (st_get, _, _) = srv.handle_http("GET", "application/json", "")
+  expect(st_get) == 405
+
+  let (st_notif, _, body_notif) = srv.handle_http("POST", "application/json", notif_req)
+  expect(st_notif) == 202
+  expect(body_notif) == ""
+
+  let (st_json, hdrs_json, body_json) = srv.handle_http("POST", "application/json", ping_req)
+  expect(st_json) == 200
+  expect(hdrs_json.get("content-type") ?? "") == "application/json"
+  expect(body_json.contains("\"id\":7")) == true
+
+  let (st_sse, hdrs_sse, body_sse) = srv.handle_http("POST", "text/event-stream", ping_req)
+  expect(st_sse) == 200
+  let sse_ct = hdrs_sse.get("Content-Type") ?? hdrs_sse.get("content-type") ?? ""
+  expect(sse_ct.contains("text/event-stream")) == true
+  let parsed = parse_sse_response(body_sse.bytes())?
+  expect(parsed.is_some()) == true
+  expect((parsed ?? "").contains("\"id\":7")) == true
+}

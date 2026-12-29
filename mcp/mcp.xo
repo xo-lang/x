@@ -1,0 +1,364 @@
+// github.com/xo-lang/x/mcp: Model Context Protocol (MCP) types, JSON codecs,
+// server, and client over std/jsonrpc + std/sse (tools, resources, prompts).
+use std/json
+
+/// Default MCP protocol version advertised by this package.
+pub const PROTOCOL_VERSION: Str = "2025-03-26"
+
+/// Client or server implementation metadata.
+pub struct Implementation {
+  pub name: Str
+  pub version: Str
+}
+
+/// Optional behavioral hints for an MCP tool.
+pub struct ToolAnnotations {
+  pub title: Str = ""
+  pub read_only_hint: Bool = false
+  pub destructive_hint: Bool = false
+  pub idempotent_hint: Bool = false
+  pub open_world_hint: Bool = false
+}
+
+/// An MCP tool definition.
+pub struct Tool {
+  pub name: Str
+  pub description: Str = ""
+  pub input_schema: json.Value = json.Value.Object(fields: [("type", json.Value.Str(s: "object"))])
+  pub annotations: ToolAnnotations? = None
+}
+
+/// One content item returned by a tool call or prompt message.
+pub enum Content {
+  Text(text: Str)
+  Image(data: Str, mime_type: Str)
+  Resource(uri: Str, mime_type: Str, text: Str)
+}
+
+/// Result returned by `tools/call`.
+pub struct CallToolResult {
+  pub content: List[Content] = []
+  pub is_error: Bool = false
+}
+
+/// Convenience constructor for a successful single-text tool result.
+pub fn text_result(text: Str) -> CallToolResult {
+  CallToolResult{content: [Content.Text(text: text)], is_error: false}
+}
+
+/// Convenience constructor for an error single-text tool result (`isError: true`).
+pub fn error_result(text: Str) -> CallToolResult {
+  CallToolResult{content: [Content.Text(text: text)], is_error: true}
+}
+
+/// Convenience constructor for a base64-encoded image tool result.
+pub fn image_result(base64_data: Str, mime_type: Str) -> CallToolResult {
+  CallToolResult{content: [Content.Image(data: base64_data, mime_type: mime_type)], is_error: false}
+}
+
+/// An MCP resource descriptor returned by `resources/list`.
+pub struct Resource {
+  pub uri: Str
+  pub name: Str
+  pub description: Str = ""
+  pub mime_type: Str = ""
+}
+
+/// Resource contents returned by `resources/read`.
+pub struct ResourceContents {
+  pub uri: Str
+  pub mime_type: Str = "text/plain"
+  pub text: Str = ""
+  pub blob: Str = ""
+}
+
+/// One argument of an MCP prompt template.
+pub struct PromptArg {
+  pub name: Str
+  pub description: Str = ""
+  pub required: Bool = false
+}
+
+/// An MCP prompt descriptor returned by `prompts/list`.
+pub struct Prompt {
+  pub name: Str
+  pub description: Str = ""
+  pub arguments: List[PromptArg] = []
+}
+
+/// One role/content message in a `prompts/get` response.
+pub struct PromptMessage {
+  pub role: Str
+  pub content: Content
+}
+
+/// Result returned by `prompts/get`.
+pub struct GetPromptResult {
+  pub description: Str = ""
+  pub messages: List[PromptMessage] = []
+}
+
+/// Result returned by `initialize`.
+pub struct InitializeResult {
+  pub protocol_version: Str
+  pub server_info: Implementation
+  pub instructions: Str = ""
+  pub has_tools: Bool = false
+  pub has_resources: Bool = false
+  pub has_prompts: Bool = false
+}
+
+// --- JSON Value helpers ---
+
+pub fn jstr(s: Str) -> json.Value { json.Value.Str(s: s) }
+pub fn jint(n: Int) -> json.Value { json.Value.Int(n: n) }
+pub fn jbool(b: Bool) -> json.Value { json.Value.Bool(b: b) }
+pub fn jlist(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
+pub fn jobj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fields) }
+
+/// Builds a JSON Schema `{"type": "object", "properties": ..., "required": ...}`.
+pub fn obj_schema(props: List[(Str, json.Value)], required: List[Str] = []) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("type", jstr("object")),
+    ("properties", jobj(props)),
+  ]
+  if !required.is_empty() {
+    var req: List[json.Value] = []
+    for r in required {
+      req.push(jstr(r))
+    }
+    fields.push(("required", jlist(req)))
+  }
+  jobj(fields)
+}
+
+/// Builds a JSON Schema string property.
+pub fn str_prop(description: Str = "") -> json.Value {
+  if description == "" {
+    jobj([("type", jstr("string"))])
+  } else {
+    jobj([("type", jstr("string")), ("description", jstr(description))])
+  }
+}
+
+/// Builds a JSON Schema integer property.
+pub fn int_prop(description: Str = "") -> json.Value {
+  if description == "" {
+    jobj([("type", jstr("integer"))])
+  } else {
+    jobj([("type", jstr("integer")), ("description", jstr(description))])
+  }
+}
+
+/// Builds a JSON Schema boolean property.
+pub fn bool_prop(description: Str = "") -> json.Value {
+  if description == "" {
+    jobj([("type", jstr("boolean"))])
+  } else {
+    jobj([("type", jstr("boolean")), ("description", jstr(description))])
+  }
+}
+
+pub fn get_str(v: json.Value, key: Str, def: Str = "") -> Str {
+  match v.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+pub fn get_bool(v: json.Value, key: Str, def: Bool = false) -> Bool {
+  match v.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => def
+  }
+}
+
+// --- Wire codecs ---
+
+pub fn encode_tool(t: Tool) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("name", jstr(t.name)),
+    ("description", jstr(t.description)),
+    ("inputSchema", t.input_schema),
+  ]
+  if let Some(a) = t.annotations {
+    var af: List[(Str, json.Value)] = []
+    if a.title != "" { af.push(("title", jstr(a.title))) }
+    af.push(("readOnlyHint", jbool(a.read_only_hint)))
+    af.push(("destructiveHint", jbool(a.destructive_hint)))
+    af.push(("idempotentHint", jbool(a.idempotent_hint)))
+    af.push(("openWorldHint", jbool(a.open_world_hint)))
+    fields.push(("annotations", jobj(af)))
+  }
+  jobj(fields)
+}
+
+pub fn decode_tool(v: json.Value) -> Tool {
+  let schema = v.get("inputSchema") ?? jobj([("type", jstr("object"))])
+  let ann = match v.get("annotations") {
+    Some(a) => Some(ToolAnnotations{
+      title: get_str(a, "title"),
+      read_only_hint: get_bool(a, "readOnlyHint"),
+      destructive_hint: get_bool(a, "destructiveHint"),
+      idempotent_hint: get_bool(a, "idempotentHint"),
+      open_world_hint: get_bool(a, "openWorldHint"),
+    })
+    None => None
+  }
+  Tool{
+    name: get_str(v, "name"),
+    description: get_str(v, "description"),
+    input_schema: schema,
+    annotations: ann,
+  }
+}
+
+pub fn encode_content(c: Content) -> json.Value {
+  match c {
+    Text(text) => jobj([("type", jstr("text")), ("text", jstr(text))])
+    Image(data, mime_type) => jobj([("type", jstr("image")), ("data", jstr(data)), ("mimeType", jstr(mime_type))])
+    Resource(uri, mime_type, text) => jobj([
+      ("type", jstr("resource")),
+      ("resource", jobj([("uri", jstr(uri)), ("mimeType", jstr(mime_type)), ("text", jstr(text))])),
+    ])
+  }
+}
+
+pub fn decode_content(v: json.Value) -> Content {
+  let kind = get_str(v, "type")
+  if kind == "image" {
+    Content.Image(data: get_str(v, "data"), mime_type: get_str(v, "mimeType"))
+  } else if kind == "resource" {
+    let r = v.get("resource") ?? jobj([])
+    Content.Resource(uri: get_str(r, "uri"), mime_type: get_str(r, "mimeType"), text: get_str(r, "text"))
+  } else {
+    Content.Text(text: get_str(v, "text"))
+  }
+}
+
+pub fn encode_call_result(r: CallToolResult) -> json.Value {
+  var items: List[json.Value] = []
+  for c in r.content {
+    items.push(encode_content(c))
+  }
+  var fields: List[(Str, json.Value)] = [("content", jlist(items))]
+  if r.is_error {
+    fields.push(("isError", jbool(true)))
+  }
+  jobj(fields)
+}
+
+pub fn decode_call_result(v: json.Value) -> CallToolResult {
+  var items: List[Content] = []
+  match v.get("content") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        items.push(decode_content(x))
+      }
+    }
+    _ => {}
+  }
+  CallToolResult{content: items, is_error: get_bool(v, "isError")}
+}
+
+pub fn encode_resource(r: Resource) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("uri", jstr(r.uri)),
+    ("name", jstr(r.name)),
+  ]
+  if r.description != "" { fields.push(("description", jstr(r.description))) }
+  if r.mime_type != "" { fields.push(("mimeType", jstr(r.mime_type))) }
+  jobj(fields)
+}
+
+pub fn decode_resource(v: json.Value) -> Resource {
+  Resource{
+    uri: get_str(v, "uri"),
+    name: get_str(v, "name"),
+    description: get_str(v, "description"),
+    mime_type: get_str(v, "mimeType"),
+  }
+}
+
+pub fn encode_resource_contents(rc: ResourceContents) -> json.Value {
+  var fields: List[(Str, json.Value)] = [
+    ("uri", jstr(rc.uri)),
+  ]
+  if rc.mime_type != "" { fields.push(("mimeType", jstr(rc.mime_type))) }
+  if rc.blob != "" {
+    fields.push(("blob", jstr(rc.blob)))
+  } else {
+    fields.push(("text", jstr(rc.text)))
+  }
+  jobj(fields)
+}
+
+pub fn decode_resource_contents(v: json.Value) -> ResourceContents {
+  ResourceContents{
+    uri: get_str(v, "uri"),
+    mime_type: get_str(v, "mimeType"),
+    text: get_str(v, "text"),
+    blob: get_str(v, "blob"),
+  }
+}
+
+pub fn encode_prompt(p: Prompt) -> json.Value {
+  var fields: List[(Str, json.Value)] = [("name", jstr(p.name))]
+  if p.description != "" { fields.push(("description", jstr(p.description))) }
+  if !p.arguments.is_empty() {
+    var args: List[json.Value] = []
+    for a in p.arguments {
+      var af: List[(Str, json.Value)] = [("name", jstr(a.name))]
+      if a.description != "" { af.push(("description", jstr(a.description))) }
+      if a.required { af.push(("required", jbool(true))) }
+      args.push(jobj(af))
+    }
+    fields.push(("arguments", jlist(args)))
+  }
+  jobj(fields)
+}
+
+pub fn decode_prompt(v: json.Value) -> Prompt {
+  var args: List[PromptArg] = []
+  match v.get("arguments") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        args.push(PromptArg{
+          name: get_str(x, "name"),
+          description: get_str(x, "description"),
+          required: get_bool(x, "required"),
+        })
+      }
+    }
+    _ => {}
+  }
+  Prompt{name: get_str(v, "name"), description: get_str(v, "description"), arguments: args}
+}
+
+pub fn encode_get_prompt_result(r: GetPromptResult) -> json.Value {
+  var msgs: List[json.Value] = []
+  for m in r.messages {
+    msgs.push(jobj([("role", jstr(m.role)), ("content", encode_content(m.content))]))
+  }
+  var fields: List[(Str, json.Value)] = []
+  if r.description != "" { fields.push(("description", jstr(r.description))) }
+  fields.push(("messages", jlist(msgs)))
+  jobj(fields)
+}
+
+pub fn decode_get_prompt_result(v: json.Value) -> GetPromptResult {
+  var msgs: List[PromptMessage] = []
+  match v.get("messages") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        let c = match x.get("content") {
+          Some(cv) => decode_content(cv)
+          None => Content.Text(text: "")
+        }
+        msgs.push(PromptMessage{role: get_str(x, "role"), content: c})
+      }
+    }
+    _ => {}
+  }
+  GetPromptResult{description: get_str(v, "description"), messages: msgs}
+}

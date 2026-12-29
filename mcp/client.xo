@@ -1,0 +1,195 @@
+// MCP Client over std/jsonrpc, std/http, and std/sse.
+use std/http
+use std/json
+use std/jsonrpc
+use std/sse
+
+/// Transport-neutral MCP client.
+pub struct Client[fx: Effects] {
+  pub info: Implementation
+  next_id: Int = 1
+  roundtrip: fn(Str) -> Str? ! Str uses fx
+}
+
+/// Creates an MCP client over a custom JSON-RPC round-trip transport.
+/// `roundtrip` sends a JSON-RPC message and returns the server's JSON response
+/// (or `None` for notifications).
+pub fn client[fx: Effects](name: Str, version: Str, roundtrip: fn(Str) -> Str? ! Str uses fx) -> Client[fx] {
+  Client{info: Implementation{name: name, version: version}, roundtrip: roundtrip}
+}
+
+/// Creates an MCP client over Streamable HTTP (supporting both `application/json`
+/// and `text/event-stream` SSE responses).
+pub fn http_client(c: http.Client, url: Str, name: Str = "xo-mcp-client", version: Str = "0.1.0", headers: Map[Str, Str] = {}) -> Client[net.dial] {
+  client(name, version, fn(msg: Str) -> Str? ! Str uses net.dial {
+    var hdrs = headers
+    hdrs["content-type"] = "application/json"
+    hdrs["accept"] = "application/json, text/event-stream"
+    let req = http.new_request("POST", url, hdrs, msg.bytes())
+    let resp = match c.send(req) {
+      Ok(r) => r
+      Err(e) => return Err("mcp http post: ${e}")
+    }
+    if resp.status == 202 {
+      return Ok(None)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+      let body_txt = resp.body.to_str() ?? ""
+      return Err("mcp http ${resp.status}: ${body_txt}")
+    }
+    let ct = (resp.header("content-type") ?? "").to_lower()
+    if ct.contains("text/event-stream") {
+      return parse_sse_response(resp.body)
+    }
+    Ok(Some(resp.body.to_str() ?? ""))
+  })
+}
+
+/// Extracts the first JSON-RPC payload from a Streamable HTTP SSE body.
+pub fn parse_sse_response(body: Bytes) -> Str? ! Str {
+  var p = sse.parser()
+  let evs = match p.feed(body) {
+    Ok(es) => es
+    Err(e) => return Err("mcp sse decode: ${e}")
+  }
+  for ev in evs {
+    if ev.data != "" {
+      return Ok(Some(ev.data))
+    }
+  }
+  Ok(None)
+}
+
+fn (var c: Client[fx]) call(method: Str, params: json.Value? = None) -> json.Value ! Str uses fx {
+  let id = jsonrpc.Id.Int(n: c.next_id)
+  c.next_id += 1
+  let req = jsonrpc.Message.Req(r: jsonrpc.Request{id: Some(id), method: method, params: params})
+  let raw = match (c.roundtrip)(jsonrpc.encode(req))? {
+    Some(s) => s
+    None => return Err("mcp ${method}: empty response")
+  }
+  let decoded = match jsonrpc.decode(raw) {
+    Ok(m) => m
+    Err(e) => return Err("mcp ${method} decode: ${e}")
+  }
+  match decoded {
+    Resp(resp) => {
+      if let Some(err) = resp.error {
+        return Err("mcp ${method} error (${err.code}): ${err.message}")
+      }
+      Ok(resp.result)
+    }
+    _ => Err("mcp ${method}: expected JSON-RPC response")
+  }
+}
+
+fn (c: Client[fx]) notify(method: Str, params: json.Value? = None) -> () ! Str uses fx {
+  let req = jsonrpc.Message.Req(r: jsonrpc.Request{id: None, method: method, params: params})
+  let _ = (c.roundtrip)(jsonrpc.encode(req))?
+  Ok(())
+}
+
+/// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
+pub fn (var c: Client[fx]) initialize() -> InitializeResult ! Str uses fx {
+  let params = jobj([
+    ("protocolVersion", jstr(PROTOCOL_VERSION)),
+    ("capabilities", jobj([])),
+    ("clientInfo", jobj([("name", jstr(c.info.name)), ("version", jstr(c.info.version))])),
+  ])
+  let res = c.call("initialize", params: Some(params))?
+  c.notify("notifications/initialized")?
+  let info = res.get("serverInfo") ?? jobj([])
+  let caps = res.get("capabilities") ?? jobj([])
+  Ok(InitializeResult{
+    protocol_version: get_str(res, "protocolVersion"),
+    server_info: Implementation{name: get_str(info, "name"), version: get_str(info, "version")},
+    instructions: get_str(res, "instructions"),
+    has_tools: caps.get("tools").is_some(),
+    has_resources: caps.get("resources").is_some(),
+    has_prompts: caps.get("prompts").is_some(),
+  })
+}
+
+/// Sends an MCP `ping` request.
+pub fn (var c: Client[fx]) ping() -> () ! Str uses fx {
+  let _ = c.call("ping")?
+  Ok(())
+}
+
+/// Lists tools exposed by the server (`tools/list`).
+pub fn (var c: Client[fx]) list_tools() -> List[Tool] ! Str uses fx {
+  let res = c.call("tools/list")?
+  var out: List[Tool] = []
+  match res.get("tools") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        out.push(decode_tool(x))
+      }
+    }
+    _ => {}
+  }
+  Ok(out)
+}
+
+/// Invokes a tool on the server (`tools/call`).
+pub fn (var c: Client[fx]) call_tool(name: Str, arguments: json.Value = jobj([])) -> CallToolResult ! Str uses fx {
+  let params = jobj([("name", jstr(name)), ("arguments", arguments)])
+  let res = c.call("tools/call", params: Some(params))?
+  Ok(decode_call_result(res))
+}
+
+/// Lists resources exposed by the server (`resources/list`).
+pub fn (var c: Client[fx]) list_resources() -> List[Resource] ! Str uses fx {
+  let res = c.call("resources/list")?
+  var out: List[Resource] = []
+  match res.get("resources") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        out.push(decode_resource(x))
+      }
+    }
+    _ => {}
+  }
+  Ok(out)
+}
+
+/// Reads a resource by URI (`resources/read`).
+pub fn (var c: Client[fx]) read_resource(uri: Str) -> List[ResourceContents] ! Str uses fx {
+  let res = c.call("resources/read", params: Some(jobj([("uri", jstr(uri))])))?
+  var out: List[ResourceContents] = []
+  match res.get("contents") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        out.push(decode_resource_contents(x))
+      }
+    }
+    _ => {}
+  }
+  Ok(out)
+}
+
+/// Lists prompt templates exposed by the server (`prompts/list`).
+pub fn (var c: Client[fx]) list_prompts() -> List[Prompt] ! Str uses fx {
+  let res = c.call("prompts/list")?
+  var out: List[Prompt] = []
+  match res.get("prompts") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        out.push(decode_prompt(x))
+      }
+    }
+    _ => {}
+  }
+  Ok(out)
+}
+
+/// Renders a prompt template (`prompts/get`).
+pub fn (var c: Client[fx]) get_prompt(name: Str, arguments: Map[Str, Str] = {}) -> GetPromptResult ! Str uses fx {
+  var af: List[(Str, json.Value)] = []
+  for (k, v) in arguments {
+    af.push((k, jstr(v)))
+  }
+  let params = jobj([("name", jstr(name)), ("arguments", jobj(af))])
+  let res = c.call("prompts/get", params: Some(params))?
+  Ok(decode_get_prompt_result(res))
+}
