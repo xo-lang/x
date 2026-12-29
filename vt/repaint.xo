@@ -1,0 +1,300 @@
+// The Xo port of internal/screen/repaint.go: keeps the rows a full-screen
+// repaint would destroy. The service's half of
+// frontend/src/lib/repaintGuard.ts, and must stay in step with both.
+//
+// Claude Code redraws its whole visible screen when something it is still
+// managing grows while it is taller than the window: it jumps home, erases
+// every row (ESC[2K ESC[1B per row) and draws the last screenful. When that
+// grew by k rows, the k rows that were at the top are erased without reaching
+// the scrollback. The guard holds a repaint until it is complete, finds k by
+// lining its rows up against the screen, and scrolls those k rows away first.
+// See knowledgebase/decisions/111-a-repaint-does-not-erase-what-it-pushed-off.md.
+
+use std/term/vt
+
+const SEQ_HOME: Bytes = b"\x1b[H"
+const SEQ_ERASE: Bytes = b"\x1b[2K"
+const SEQ_ERASE_DOWN: Bytes = b"\x1b[2K\x1b[1B"
+const SEQ_SHOW: Bytes = b"\x1b[?25h"
+const SEQ_START: Bytes = b"\x1b[H\x1b[2K"
+
+/// The most a repaint is held for before it is let through.
+const REPAINT_MAX_HELD: Int = 262144
+
+/// How many non-blank rows must line up before a shift is trusted.
+const REPAINT_MIN_MATCH: Int = 3
+
+fn imax(a: Int, b: Int) -> Int { if a > b { a } else { b } }
+fn imin(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+/// Collapses whitespace, so a row drawn with column moves compares equal to
+/// the screen's text of it.
+fn normalize_row(s: Str) -> Str {
+  s.replace("\u{a0}", " ").fields().join(" ")
+}
+
+fn is_param(c: UInt8) -> Bool {
+  (c >= 0x30 && c <= 0x39) || c == 0x3b || c == 0x3f || c == 0x3c || c == 0x3d || c == 0x3e
+}
+
+fn param(params: List[Str], k: Int) -> Int {
+  if k < params.len() {
+    return Int.parse(params[k]) ?? 0
+  }
+  0
+}
+
+/// The text of the rows a repaint draws, read from its bytes without an
+/// emulator. Columns are approximate, which normalize_row makes harmless.
+fn rows_of_repaint(p: Bytes, rows: Int) -> List[Str] {
+  var grid: List[List[Rune]] = []
+  for _r in 0..rows { grid.push([]) }
+  var row = 0
+  var col = 0
+  var i = 0
+  let n = p.len()
+  while i < n {
+    let c = p[i]
+    if c == 0x1b && i + 1 < n {
+      let k = p[i + 1]
+      if k == 0x5b {
+        var j = i + 2
+        while j < n && is_param(p[j]) { j += 1 }
+        if j >= n {
+          i = j
+          continue
+        }
+        let raw = p[i + 2..j].to_str_lossy().trim_start_chars("?<=>")
+        let params = raw.split(";")
+        let p1 = imax(param(params, 0), 1)
+        let fin = p[j]
+        if fin == 0x47 {
+          col = p1 - 1
+        } else if fin == 0x43 {
+          col += p1
+        } else if fin == 0x44 {
+          col = imax(0, col - p1)
+        } else if fin == 0x41 {
+          row = imax(0, row - p1)
+        } else if fin == 0x42 {
+          row = imin(rows - 1, row + p1)
+        } else if fin == 0x48 || fin == 0x66 {
+          row = imax(param(params, 0), 1) - 1
+          col = imax(param(params, 1), 1) - 1
+        } else if fin == 0x4b {
+          if row >= 0 && row < rows && grid[row].len() > col {
+            grid[row] = grid[row][0..col]
+          }
+        }
+        i = j + 1
+        continue
+      }
+      if k == 0x5d {
+        var j = i + 2
+        while j < n && p[j] != 0x07 && !(p[j] == 0x1b && j + 1 < n && p[j + 1] == 0x5c) { j += 1 }
+        if j < n && p[j] == 0x07 { i = j + 1 } else { i = j + 2 }
+        continue
+      }
+      i += 2
+      continue
+    }
+    if c == 0x0d {
+      col = 0
+      i += 1
+    } else if c == 0x0a {
+      row = imin(rows - 1, row + 1)
+      i += 1
+    } else if c < 0x20 {
+      i += 1
+    } else {
+      let (r, size) = p.decode_rune(i)
+      if row >= 0 && row < rows && col >= 0 {
+        while grid[row].len() <= col { grid[row].push(' ') }
+        grid[row][col] = r
+        col += 1
+      }
+      i += size
+    }
+  }
+  var out: List[Str] = []
+  for line in grid {
+    var b = BytesBuilder.new()
+    for r in line { b.write_rune(r) }
+    out.push(b.freeze().to_str_lossy())
+  }
+  out
+}
+
+/// How many of the screen's top rows the repaint pushes off, or 0 when it
+/// cannot tell: the shift where the repaint's rows, from the top, line up with
+/// the screen's for longest, ties going to the smaller shift.
+fn rows_pushed_off(screen: List[Str], repaint: List[Str]) -> Int {
+  var old: List[Str] = []
+  for s in screen { old.push(normalize_row(s)) }
+  var nw: List[Str] = []
+  for s in repaint { nw.push(normalize_row(s)) }
+  var best = 0
+  var best_run = -1
+  for s in 0..old.len() {
+    var run = 0
+    var solid = 0
+    var r = 0
+    while r + s < old.len() && r < nw.len() {
+      if old[s + r] != nw[r] { break }
+      run += 1
+      if nw[r] != "" { solid += 1 }
+      r += 1
+    }
+    if solid < REPAINT_MIN_MATCH && !(s + run == old.len() && solid >= 1 && run >= 2) {
+      continue
+    }
+    if run > best_run {
+      best = s
+      best_run = run
+    }
+  }
+  if best_run < 0 { 0 } else { best }
+}
+
+struct Erase {
+  start: Int
+  end: Int // -1: one may be in progress, cut off by the end of p
+}
+
+/// Where a full-screen erase starts and ends in p.
+fn find_full_erase(p: Bytes, rows: Int) -> Erase? {
+  var from = 0
+  while true {
+    let at = match p[from..p.len()].find(SEQ_START) {
+      Some(a) => a + from
+      None => return None
+    }
+    var j = at + SEQ_HOME.len()
+    var n = 0
+    while p[j..p.len()].starts_with(SEQ_ERASE_DOWN) {
+      j += SEQ_ERASE_DOWN.len()
+      n += 1
+    }
+    // The data may stop at, or part way through, the next row's erase.
+    let rest = p[j..p.len()]
+    if rest.len() < SEQ_ERASE_DOWN.len() && SEQ_ERASE_DOWN.starts_with(rest) {
+      return Some(Erase{start: at, end: -1})
+    }
+    if rest.starts_with(SEQ_ERASE) && !rest.starts_with(SEQ_ERASE_DOWN) {
+      j += SEQ_ERASE.len()
+      n += 1
+    }
+    if n >= rows - 1 && n >= 4 {
+      return Some(Erase{start: at, end: j})
+    }
+    from = at + 1
+  }
+  None
+}
+
+/// The length of the longest tail of p that could begin a full erase.
+fn partial_tail(p: Bytes) -> Int {
+  var n = imin(SEQ_START.len() - 1, p.len())
+  while n > 0 {
+    if SEQ_START.starts_with(p[p.len() - n..p.len()]) { return n }
+    n -= 1
+  }
+  0
+}
+
+/// The rows on screen, or None where the guard must not act (the alternate
+/// screen, which a repaint never pushes into the scrollback).
+fn screen_rows(em: vt.Emulator) -> List[Str]? {
+  if em.alt_screen() { None } else { Some(em.text().split("\n")) }
+}
+
+/// A stream filter. take returns what may be written now, and must only be
+/// called again once that has been written to the emulator, since the screen
+/// is read when a repaint is decided. Bytes come out in order, never dropped,
+/// never repeated.
+pub struct RepaintGuard {
+  held: Bytes = b""
+  at_repaint: Bool = false
+}
+
+pub fn (g: RepaintGuard) holding() -> Bool { g.held.len() > 0 }
+
+/// Adds p (which may be empty) and returns what can be written.
+pub fn (var g: RepaintGuard) take(p: Bytes, rows: Int, em: vt.Emulator, force: Bool) -> Bytes {
+  g.held = Bytes.join([g.held, p], b"")
+  var out = BytesBuilder.new()
+  var wrote = false
+  while g.held.len() > 0 {
+    if g.at_repaint {
+      match g.decide(rows, em, force) {
+        Some(d) => {
+          out.write(d)
+          g.at_repaint = false
+        }
+        None => {}
+      }
+      break
+    }
+    match find_full_erase(g.held, rows) {
+      None => {
+        let keep = if force { 0 } else { partial_tail(g.held) }
+        out.write(g.held[0..g.held.len() - keep])
+        g.held = g.held[g.held.len() - keep..g.held.len()]
+        break
+      }
+      Some(e) => {
+        if e.end < 0 {
+          if force {
+            out.write(g.held)
+            g.held = b""
+            break
+          }
+          out.write(g.held[0..e.start])
+          g.held = g.held[e.start..g.held.len()]
+          break
+        }
+        out.write(g.held[0..e.start])
+        wrote = wrote || e.start > 0
+        g.held = g.held[e.start..g.held.len()]
+        g.at_repaint = true
+        if wrote { break }
+      }
+    }
+  }
+  out.freeze()
+}
+
+fn (var g: RepaintGuard) decide(rows: Int, em: vt.Emulator, force: Bool) -> Bytes? {
+  let found = find_full_erase(g.held, rows)
+  match found {
+    Some(e) if e.end < 0 && !force => return None
+    _ => {}
+  }
+  let end = match found {
+    Some(e) if e.end >= 0 => e.end
+    _ => {
+      let all = g.held
+      g.held = b""
+      return Some(all)
+    }
+  }
+  let show = g.held[end..g.held.len()].find(SEQ_SHOW)
+  if show == None && !force && g.held.len() < REPAINT_MAX_HELD {
+    return None
+  }
+  let frame_end = match show {
+    Some(s) => end + s + SEQ_SHOW.len()
+    None => g.held.len()
+  }
+  let frame = g.held[0..frame_end]
+  g.held = g.held[frame_end..g.held.len()]
+  let current = match screen_rows(em) {
+    Some(c) => c
+    None => return Some(frame)
+  }
+  if current.len() != rows { return Some(frame) }
+  let k = rows_pushed_off(current, rows_of_repaint(frame[end..frame.len()], rows))
+  if k <= 0 || k >= rows { return Some(frame) }
+  let pre = "\u{1b}[${rows};1H" + "\n".repeat(k)
+  Some(Bytes.join([pre.bytes(), frame], b""))
+}

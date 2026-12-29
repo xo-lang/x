@@ -1,0 +1,129 @@
+// The screen behind a bounded queue, owned by one task (decision 117, point
+// 1). The PTY read loop must never wait on the emulator, since an unread PTY
+// blocks its child (decision 079), and even at three times the Go emulator's
+// speed a large `cat` outruns it. So when the queue is full, everything
+// already in it is thrown away and the screen starts again from blank, which
+// is what the Go Screen did past 256 KB behind. The write that found it full
+// is kept, as Go kept it: the last output before a pause must reach the
+// screen, or an agent that has just finished would read as a blank one.
+//
+// Each write carries the generation it was queued in. A full queue moves the
+// generation on and queues the write in the new one; the task resets when it
+// sees the generation move, and skips writes from before it. Skipping costs
+// nothing, so the one send that waits waits only for the task to skip.
+
+use std/task
+
+/// How many writes may wait. PTY reads are at most 4 KB, so this is the Go
+/// Screen's 256 KB bound.
+pub const QUEUE: Int = 64
+
+enum Msg {
+  Write(data: Bytes, gen: Int)
+  Resize(cols: Int, rows: Int)
+  Visible(reply: Chan[Str])
+  Text(n: Int, reply: Chan[Str])
+  Close
+}
+
+/// A handle; copies share it.
+pub struct Live {
+  ch: Chan[Msg]
+  /// Moved on by a write that found the queue full; the task resets.
+  gen: Atomic[Int]
+  closed: Atomic[Bool]
+  /// The screen as it stood when the task ended, for reads after close.
+  last: Mutex[Screen?]
+  /// Closed when the task has ended and last is set.
+  done: Chan[()]
+  /// How many times the queue overflowed. Diagnostic.
+  reset_count: Atomic[Int]
+}
+
+/// Starts the task that owns a cols by rows screen.
+pub fn spawn(tasks: task.Group, cols: Int, rows: Int) -> Live uses sync {
+  let l = Live{ch: Chan[Msg].new(cap: QUEUE), gen: Atomic.new(0), closed: Atomic.new(false), last: Mutex[Screen?].new(None), done: Chan[()].new(), reset_count: Atomic.new(0)}
+  tasks.spawn_background(fn() uses sync {
+    l.run(new(cols, rows))
+  })
+  l
+}
+
+fn (l: Live) run(first: Screen) uses sync {
+  var s = first
+  var applied = 0
+  for m in l.ch {
+    let current = l.gen.get()
+    if current > applied {
+      s = new(s.cols(), s.rows())
+      applied = current
+      l.reset_count.add(1)
+    }
+    match m {
+      Msg.Write(d, g) => if g >= applied { s.write(d) }
+      Msg.Resize(c, r) => s.resize(c, r)
+      Msg.Visible(reply) => reply.send(s.visible())
+      Msg.Text(n, reply) => reply.send(s.text(n))
+      Msg.Close => {
+        s.close()
+        l.last.with(fn(var x) { x = Some(s) })
+        l.done.close()
+        return
+      }
+    }
+  }
+}
+
+/// Queues output. A full queue is thrown away and the screen reset; this
+/// write is kept, in the new generation.
+pub fn (l: Live) write(data: Bytes) uses sync {
+  if l.closed.get() || data.len() == 0 { return }
+  if l.ch.try_send(Msg.Write(data: data, gen: l.gen.get())) { return }
+  let g = l.gen.add(1)
+  l.ch.send(Msg.Write(data: data, gen: g))
+}
+
+/// Queues a resize, in order with the writes around it. Waits for room: a
+/// resize must not be lost, and one arrives far less often than output.
+pub fn (l: Live) resize(cols: Int, rows: Int) uses sync {
+  if l.closed.get() { return }
+  l.ch.send(Msg.Resize(cols: cols, rows: rows))
+}
+
+fn (l: Live) ask(make: fn(Chan[Str]) -> Msg, n: Int) -> Str uses sync {
+  if !l.closed.get() {
+    let reply = Chan[Str].new(cap: 1)
+    l.ch.send(make(reply))
+    match reply.recv() {
+      Some(s) => return s
+      None => {}
+    }
+  }
+  let _ended = l.done.recv()
+  l.last.with(fn(var x) {
+    match x {
+      Some(sc) => {
+        var s = sc
+        let out = if n < -1 { s.visible() } else { s.text(n) }
+        x = Some(s)
+        out
+      }
+      None => ""
+    }
+  })
+}
+
+/// The rows on screen now.
+pub fn (l: Live) visible() -> Str uses sync { l.ask(fn(r) { Msg.Visible(r) }, -2) }
+
+/// The last n lines of history and screen, or all of it for n <= 0.
+pub fn (l: Live) text(n: Int) -> Str uses sync { l.ask(fn(r) { Msg.Text(n: n, reply: r) }, n) }
+
+/// Stops taking output; what the screen held can still be read.
+pub fn (l: Live) close() uses sync {
+  if l.closed.swap(true) { return }
+  l.ch.send(Msg.Close)
+  l.ch.close()
+}
+
+pub fn (l: Live) resets() -> Int uses sync { l.reset_count.get() }

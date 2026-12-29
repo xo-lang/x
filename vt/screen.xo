@@ -1,0 +1,97 @@
+// The Xo port of internal/screen (decision 109): keeps what a terminal is
+// showing, as text, so something that is not a person can read it. A
+// session's bytes are cursor movements and overwrites, not what is on screen;
+// a Screen feeds them to std/term/vt and reads the result back.
+//
+// A prototype, built only with an Xo main build until std/term/vt ships in a
+// release. It is the single-owner core of the Go Screen: the Go one puts a
+// queue and a worker goroutine in front of the emulator so the PTY read loop
+// never waits on it, which is a question for the service port, not this one.
+// See xo/screen/README.md.
+
+use std/term/vt
+
+/// How much history above the visible screen is kept.
+pub const SCROLLBACK_LINES: Int = 2000
+
+pub struct Screen {
+  em: vt.Emulator
+  guard: RepaintGuard
+  closed: Bool
+}
+
+/// A screen of the given size. Columns first, as the Go Screen and the
+/// service's API take them; std/term/vt itself is rows first.
+pub fn new(cols: Int, rows: Int) -> Screen {
+  var em = vt.new(rows, cols)
+  em.set_scrollback(SCROLLBACK_LINES)
+  Screen{em: em, guard: RepaintGuard{}, closed: false}
+}
+
+/// Writes to the emulator through the repaint guard, which is asked again
+/// after each write, since it reads the screen to decide a repaint and the
+/// screen must include everything before it. force lets through whatever it
+/// is holding.
+fn (var s: Screen) feed(p: Bytes, force: Bool) {
+  let rows = s.em.rows()
+  var out = s.guard.take(p, rows, s.em, force)
+  while out.len() > 0 {
+    s.em.write(out)
+    out = s.guard.take(b"", rows, s.em, force)
+  }
+  // Nothing here wants the replies: the real terminal in the window gives
+  // them. Read so they do not pile up.
+  let _r = s.em.replies()
+}
+
+/// Feeds terminal output to the screen.
+pub fn (var s: Screen) write(p: Bytes) {
+  if s.closed || p.len() == 0 { return }
+  s.feed(p, false)
+}
+
+/// Changes the screen's size. What the guard holds goes through first, at the
+/// old size, as it would have reached the terminal before the resize did.
+/// A size of zero or less is ignored, as Go's emulator ignored it: a
+/// session started without a size asks for one, and a 0x0 screen would
+/// hold nothing at all.
+pub fn (var s: Screen) resize(cols: Int, rows: Int) {
+  if cols <= 0 || rows <= 0 { return }
+  if s.closed || (cols == s.em.cols() && rows == s.em.rows()) { return }
+  s.feed(b"", true)
+  s.em.resize(rows, cols)
+}
+
+/// Stops taking output. What the screen held can still be read.
+pub fn (var s: Screen) close() { s.closed = true }
+
+/// The rows on screen now.
+pub fn (var s: Screen) visible() -> Str {
+  s.feed(b"", true)
+  join(s.em.text().split("\n"))
+}
+
+/// The last n lines of history and screen together, or all of it when n is
+/// zero or less.
+pub fn (var s: Screen) text(n: Int) -> Str {
+  s.feed(b"", true)
+  var all = s.em.scrollback_texts(0, s.em.scrollback_len())
+  for l in s.em.text().split("\n") { all.push(l) }
+  let text = join(all)
+  if n <= 0 { return text }
+  let lines = text.split("\n")
+  if lines.len() <= n { return text }
+  lines[lines.len() - n..lines.len()].join("\n")
+}
+
+/// Drops trailing spaces and trailing blank lines, and turns the
+/// non-breaking space Claude Code puts after its prompt into a plain one.
+fn join(lines: List[Str]) -> Str {
+  var out: List[Str] = []
+  for l in lines { out.push(l.replace("\u{a0}", " ").trim_end_chars(" ")) }
+  out.join("\n").trim_end_chars("\n")
+}
+
+/// The screen's width and height.
+pub fn (s: Screen) cols() -> Int { s.em.cols() }
+pub fn (s: Screen) rows() -> Int { s.em.rows() }

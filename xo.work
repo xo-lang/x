@@ -13,6 +13,7 @@ use ./safetensors
 use ./tokenizer
 use ./tui
 use ./ui
+use ./vt
 use ./webauthn
 use ./webrtc
 use ./yaml

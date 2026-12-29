@@ -1,0 +1,216 @@
+// The Go tests of internal/screen, ported, plus the check the choice of
+// emulator rests on: a real Claude Code session must read as xterm.js reads
+// it. The session is read from internal/screen/testdata, where it lives; it is
+// never copied anywhere else.
+use std/base64
+use std/json
+
+// Read at run time from where it lives (embed takes nothing outside the
+// module, and no symlink), so the real session is never copied. Needs
+// `xo test --real`; without it the test is skipped.
+const TESTDATA: Str = "../../../internal/screen/testdata"
+
+struct Ev {
+  k: Str
+  b: Str = ""
+  c: Int = 0
+  r: Int = 0
+} derive Json
+
+struct Snap {
+  screen: Str
+  all: Str
+} derive Json
+
+test "a real Claude Code session reads as xterm.js reads it, at every size" uses fs.read {
+  let events = json.decode[List[Ev]](os.fs.read("${TESTDATA}/session.json").or_fault("session.json")).or_fault("session.json")
+  let want = json.decode[List[Snap]](os.fs.read("${TESTDATA}/session.xterm.json").or_fault("session.xterm.json")).or_fault("session.xterm.json")
+  var s = new(1, 1)
+  var started = false
+  var got: List[Snap] = []
+  for e in events {
+    if e.k == "size" {
+      if !started {
+        s = new(e.c, e.r)
+        started = true
+      } else {
+        got.push(Snap{screen: s.visible(), all: s.text(0)})
+        s.resize(e.c, e.r)
+      }
+    } else if e.k == "data" {
+      s.write(base64.decode(e.b).or_fault("base64"))
+    }
+  }
+  got.push(Snap{screen: s.visible(), all: s.text(0)})
+  expect(got.len()) == want.len()
+  for i in 0..want.len() {
+    if got[i].screen != want[i].screen {
+      fault("size ${i}: the visible screen differs from xterm")
+    }
+    if got[i].all != want[i].all {
+      fault("size ${i}: the text with scrollback differs from xterm")
+    }
+  }
+}
+
+// vt once ended an OSC string at 0x9c, the middle byte of the star in
+// Claude Code's title, and leaked the rest of the title onto the first row.
+// A stripper in front of it hid that until Xo task #2333 fixed vt; this
+// checks the fix, wherever the stream is cut.
+test "a title with a star does not reach the screen" {
+  let input = b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07HELLO\x1b]8;;http://x\x1b\\ link\x1b]8;;\x1b\\"
+  for cut in 0..input.len() + 1 {
+    var c = new(20, 2)
+    c.write(input[0..cut])
+    c.write(input[cut..input.len()])
+    if c.visible() != "HELLO link" { fault("cut at ${cut}: got ${c.visible().quote()}") }
+  }
+  var s = new(20, 2)
+  s.write(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07HELLO")
+  expect(s.visible()) == "HELLO"
+}
+
+test "queries are answered into nothing and do not pile up" {
+  var s = new(80, 24)
+  for _i in 0..200 { s.write(b"\x1b[c\x1b[6nline\r\n") }
+  expect(s.visible().ends_with("line")) == true
+}
+
+test "text keeps the last lines" {
+  var s = new(20, 3)
+  for l in ["one", "two", "three", "four", "five"] { s.write("${l}\r\n".bytes()) }
+  expect(s.text(2)) == "four\nfive"
+  expect(s.text(0).starts_with("one\ntwo\nthree")) == true
+}
+
+test "a closed screen can still be read" {
+  var s = new(20, 2)
+  s.write(b"kept")
+  s.close()
+  s.write(b"ignored")
+  expect(s.visible()) == "kept"
+}
+
+// What Claude Code writes when it redraws its visible screen: home, every row
+// erased one at a time, home again, the rows separated by \r\r\n, words
+// placed by column, and the cursor shown at the end.
+fn repaint(rows: Int, lines: List[Str]) -> Bytes {
+  var b = StrBuilder.new()
+  b.write("\u{1b}[H")
+  for _r in 0..rows { b.write("\u{1b}[2K\u{1b}[1B") }
+  b.write("\u{1b}[H")
+  for i in 0..lines.len() {
+    if i > 0 { b.write("\r\r\n") }
+    var col = 1
+    for w in lines[i].fields() {
+      b.write("\u{1b}[${col}G${w}")
+      col += w.len() + 1
+    }
+  }
+  b.write("\u{1b}[?25h")
+  b.freeze().bytes()
+}
+
+fn numbered(from: Int, to: Int) -> List[Str] {
+  var out: List[Str] = []
+  for i in from..to {
+    let n = if i < 10 { "0${i}" } else { "${i}" }
+    out.push("row ${n} of the transcript")
+  }
+  out
+}
+
+fn feed_all(cols: Int, rows: Int, chunk: Int, parts: List[Bytes]) -> List[Str] {
+  var s = new(cols, rows)
+  for p in parts {
+    var at = 0
+    while at < p.len() {
+      let end = if at + chunk < p.len() { at + chunk } else { p.len() }
+      s.write(p[at..end])
+      at = end
+    }
+  }
+  s.text(0).split("\n")
+}
+
+fn count(lines: List[Str], want: Str) -> Int {
+  var n = 0
+  for l in lines { if l.trim() == want { n += 1 } }
+  n
+}
+
+test "a repaint keeps the rows it pushes off, whatever the pieces" {
+  let rows = 10
+  let first = numbered(0, rows).join("\r\n").bytes()
+  let again = repaint(rows, numbered(3, 3 + rows))
+  for chunk in [1, 2, 7, 64, 4096] {
+    let lines = feed_all(60, rows, chunk, [first, again])
+    for want in numbered(0, 3 + rows) {
+      let got = count(lines, want)
+      if got != 1 { fault("chunk ${chunk}: ${want.quote()} appears ${got} times") }
+    }
+  }
+}
+
+test "a repaint of the same screen adds nothing" {
+  let rows = 8
+  let first = numbered(0, rows).join("\r\n").bytes()
+  let lines = feed_all(60, rows, 4096, [first, repaint(rows, numbered(0, rows))])
+  expect(lines.len()) == rows
+}
+
+test "a repaint that matches nothing is left alone" {
+  let rows = 8
+  let first = numbered(0, rows).join("\r\n").bytes()
+  var other: List[Str] = []
+  for i in 0..rows { other.push("something else ${i}") }
+  let lines = feed_all(60, rows, 4096, [first, repaint(rows, other)])
+  expect(lines.len()) == rows
+  expect(lines[0].trim()) == "something else 0"
+}
+
+test "an unfinished repaint is still read" {
+  let rows = 6
+  let first = numbered(0, rows).join("\r\n").bytes()
+  let full = repaint(rows, numbered(2, 2 + rows))
+  let half = full[0..full.len() - 6]
+  var s = new(60, rows)
+  s.write(first)
+  s.write(half)
+  expect(s.visible().contains(numbered(2 + rows - 1, 2 + rows)[0])) == true
+}
+
+// A flood far faster than the emulator must leave a screen that still
+// works afterwards, usually through a reset. (How long the writer waits
+// is measured in decision 117, not asserted here: under --explore every task
+// shares one thread, so the writer waits for the emulator by construction.)
+test "a flood resets the screen and it recovers" uses sync {
+  let l = spawn(os.tasks, 100, 30)
+  let chunk = "flood line of text\r\n".repeat(2000).bytes()
+  for _i in 0..400 { l.write(chunk) }
+  l.write(b"\x1b[2J\x1b[Hafter the flood")
+  expect(l.visible()) == "after the flood"
+  l.close()
+  expect(l.visible()) == "after the flood"
+}
+
+test "queries pile up nowhere, and a closed screen still reads" uses sync {
+  let l = spawn(os.tasks, 80, 24)
+  for _i in 0..200 { l.write(b"\x1b[c\x1b[6nline\r\n") }
+  l.write(b"last")
+  let before = l.visible()
+  expect(before.ends_with("line\nlast")) == true
+  l.close()
+  l.write(b"ignored")
+  expect(l.visible()) == before
+  expect(l.text(1)) == "last"
+}
+
+test "a size of zero is ignored, as Go's emulator ignored it" {
+  var s = new(20, 5)
+  s.resize(0, 0)
+  s.resize(-1, 10)
+  s.write(b"still here")
+  expect((s.cols(), s.rows())) == (20, 5)
+  expect(s.visible()) == "still here"
+}
