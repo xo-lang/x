@@ -1,0 +1,43 @@
+// Cross-platform tests for `github.com/xo-lang/x/sys/windows` (ADR 0840 Phase 2).
+// On Windows: exercises live `kernel32.dll` calls (`GetCurrentProcessId`,
+// `GetCurrentProcess`, `IsProcessInJob`, `GetStdHandle`).
+// On non-Windows (macOS, Linux, FreeBSD, WebAssembly): verifies constants,
+// invalid-handle guards, and clean `Err(CErr{ENOSYS})` behavior.
+
+test "sys/windows: Win32 process, job, and console constants" {
+  expect(PROCESS_TERMINATE) == UInt32(0x0001)
+  expect(PROCESS_QUERY_LIMITED_INFORMATION) == UInt32(0x1000)
+  expect(SYNCHRONIZE) == UInt32(0x00100000)
+  expect(STILL_ACTIVE) == UInt32(259)
+  expect(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == UInt32(0x2000)
+  expect(JOB_OBJECT_LIMIT_BREAKAWAY_OK) == UInt32(0x0800)
+  expect(JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == UInt32(0x1000)
+  expect(ENABLE_VIRTUAL_TERMINAL_PROCESSING) == UInt32(0x0004)
+  expect(CP_UTF8) == UInt32(65001)
+}
+
+test "sys/windows: invalid Handle guards require no FFI call" {
+  let inv = Handle.invalid()
+  expect(inv.is_invalid()) == true
+  expect(close(inv).is_ok()) == true
+  expect(is_console_handle(inv)) == Ok(false)
+}
+
+test "sys/windows: kernel32 process and job calls succeed on Windows or return ENOSYS off Windows" {
+  match current_pid() {
+    Ok(pid) => {
+      // Running on Windows: verify live kernel32 calls.
+      expect(Int(pid) > 0) == true
+      let cur = current_process()?
+      expect(cur.raw) == -1
+      let _in_job = is_current_process_in_job()?
+    }
+    Err(e) => {
+      // Non-Windows target: ENOSYS (78 darwin/freebsd, 38 linux, 52 wasi).
+      expect(e.code == 78 || e.code == 38 || e.code == 52) == true
+      expect(e.message.contains("kernel32.dll!GetCurrentProcessId")) == true
+      let jres = is_current_process_in_job()
+      expect(jres.is_err()) == true
+    }
+  }
+}

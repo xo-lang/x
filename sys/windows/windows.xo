@@ -1,0 +1,60 @@
+// Ergonomic wrappers over the generated `kernel32.dll` bindings in
+// `kernel32_gen.xo` (ADR 0840 Phase 2).
+//
+// On non-Windows targets (macOS, Linux, FreeBSD, WebAssembly), every call into
+// `kernel32.dll` returns `Err(CErr{code: ENOSYS, ...})` cleanly at runtime with
+// zero Windows SDK required at build time.
+
+/// Returns the current Windows process ID.
+pub fn current_pid() -> UInt32 ! CErr uses ffi {
+  get_current_process_id()
+}
+
+/// Returns the pseudo-handle for the current Windows process (`(HANDLE)-1`).
+pub fn current_process() -> Handle ! CErr uses ffi {
+  get_current_process()
+}
+
+/// Reports whether the current process is assigned to any Windows job object.
+pub fn is_current_process_in_job() -> Bool ! CErr uses ffi {
+  let proc = get_current_process()?
+  is_process_in_job(Some(proc), None)
+}
+
+/// Creates an unnamed Windows job object with default security attributes.
+pub fn create_anonymous_job() -> Handle ! CErr uses ffi {
+  create_job_object_w(b"", "")
+}
+
+/// Closes a Windows kernel `Handle` if it is valid (no-op on invalid handles).
+pub fn close(h: Handle) -> () ! CErr uses ffi {
+  if h.is_invalid() {
+    return Ok(())
+  }
+  close_handle(Some(h))
+}
+
+/// Reports whether `h` refers to an interactive Windows console handle.
+pub fn is_console_handle(h: Handle) -> Bool ! CErr uses ffi {
+  if h.is_invalid() {
+    return Ok(false)
+  }
+  match get_console_mode(Some(h)) {
+    Ok(_) => Ok(true)
+    Err(e) => {
+      // ERROR_INVALID_HANDLE (6) indicates a non-console pipe/file handle.
+      if e.code == 6 {
+        Ok(false)
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+/// Enables ANSI/VT100 escape sequence processing on `STD_OUTPUT_HANDLE`.
+pub fn enable_vt_output() -> () ! CErr uses ffi {
+  let h = get_std_handle(STD_OUTPUT_HANDLE)?
+  let mode = get_console_mode(Some(h))?
+  set_console_mode(Some(h), mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+}
