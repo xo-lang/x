@@ -2,8 +2,11 @@
 // server, and client over std/jsonrpc + std/sse (tools, resources, prompts).
 use std/json
 
-/// Default MCP protocol version advertised by this package.
-pub const PROTOCOL_VERSION: Str = "2025-03-26"
+/// Default (latest) MCP protocol version advertised by this package.
+pub const PROTOCOL_VERSION: Str = "2025-11-25"
+
+/// MCP protocol versions supported by default, newest first.
+pub const SUPPORTED_PROTOCOL_VERSIONS: List[Str] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 /// Client or server implementation metadata.
 pub struct Implementation {

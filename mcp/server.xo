@@ -22,6 +22,8 @@ struct PromptEntry[fx: Effects] {
 pub struct Server[fx: Effects] {
   pub info: Implementation
   pub instructions: Str = ""
+  /// Supported MCP protocol versions for `initialize` negotiation, newest first.
+  pub supported_versions: List[Str] = SUPPORTED_PROTOCOL_VERSIONS
   tools: List[ToolEntry[fx]] = []
   resources: List[ResourceEntry[fx]] = []
   prompts: List[PromptEntry[fx]] = []
@@ -30,6 +32,22 @@ pub struct Server[fx: Effects] {
 /// Creates a new MCP server.
 pub fn server[fx: Effects](name: Str, version: Str, instructions: Str = "") -> Server[fx] {
   Server{info: Implementation{name: name, version: version}, instructions: instructions}
+}
+
+/// Configures the list of MCP protocol versions supported during `initialize`
+/// negotiation (newest/preferred version first).
+pub fn (var s: Server[fx]) set_supported_versions(versions: List[Str]) {
+  s.supported_versions = versions
+}
+
+/// Negotiates the MCP `protocolVersion` for an `initialize` request: echoes
+/// `requested` if it is in `s.supported_versions`, otherwise returns the first
+/// (latest) supported version.
+pub fn (s: Server[fx]) negotiate_version(requested: Str) -> Str {
+  if !requested.is_empty() && s.supported_versions.contains(requested) {
+    return requested
+  }
+  s.supported_versions.first() ?? PROTOCOL_VERSION
 }
 
 /// Registers a tool and its handler.
@@ -49,14 +67,32 @@ pub fn (var s: Server[fx]) add_prompt(prompt: Prompt, get: fn(Map[Str, Str]) -> 
 
 /// Dispatches one decoded JSON-RPC 2.0 request against the server.
 pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! jsonrpc.RpcError uses fx {
+  if req.method.starts_with("notifications/") {
+    if req.id.is_some() {
+      return Err(jsonrpc.RpcError{
+        code: jsonrpc.INVALID_REQUEST,
+        message: "invalid request: unexpected id for ${req.method.quote()}",
+      })
+    }
+    return Ok(jobj([]))
+  }
+  let needs_params = ["initialize", "tools/call", "logging/setLevel", "resources/read", "completion/complete"]
+  if needs_params.contains(req.method) && (req.params == None || req.params == Some(json.Value.Null)) {
+    return Err(jsonrpc.RpcError{
+      code: jsonrpc.INVALID_REQUEST,
+      message: "invalid request: missing required \"params\"",
+    })
+  }
   let params = req.params ?? jobj([])
   if req.method == "initialize" {
+    let asked = get_str(params, "protocolVersion")
+    let negotiated = s.negotiate_version(asked)
     var caps: List[(Str, json.Value)] = []
     if !s.tools.is_empty() { caps.push(("tools", jobj([]))) }
     if !s.resources.is_empty() { caps.push(("resources", jobj([]))) }
     if !s.prompts.is_empty() { caps.push(("prompts", jobj([]))) }
     var res: List[(Str, json.Value)] = [
-      ("protocolVersion", jstr(PROTOCOL_VERSION)),
+      ("protocolVersion", jstr(negotiated)),
       ("capabilities", jobj(caps)),
       ("serverInfo", jobj([("name", jstr(s.info.name)), ("version", jstr(s.info.version))])),
     ]
@@ -65,10 +101,13 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
     }
     return Ok(jobj(res))
   }
-  if req.method == "ping" || req.method == "notifications/initialized" || req.method == "notifications/cancelled" {
+  if req.method == "ping" || req.method == "logging/setLevel" {
     return Ok(jobj([]))
   }
   if req.method == "tools/list" {
+    if params.get("cursor") != None && params.get("cursor") != Some(json.Value.Null) {
+      return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "invalid params"})
+    }
     var items: List[json.Value] = []
     for t in s.tools {
       items.push(encode_tool(t.tool))
@@ -76,8 +115,19 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
     return Ok(jobj([("tools", jlist(items))]))
   }
   if req.method == "tools/call" {
-    let name = get_str(params, "name")
-    let args = params.get("arguments") ?? jobj([])
+    let name = match params {
+      json.Value.Object(_) => match params.get("name") {
+        None | Some(json.Value.Null) => ""
+        Some(json.Value.Str(x)) => x
+        Some(_) => return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "invalid params: tool name must be a string"})
+      }
+      _ => return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "invalid params: expected object"})
+    }
+    let args = match params.get("arguments") {
+      None | Some(json.Value.Null) => jobj([])
+      Some(json.Value.Object(fs)) => json.Value.Object(fields: fs)
+      Some(_) => return Ok(encode_call_result(error_result("validating \"arguments\": expected JSON object")))
+    }
     for t in s.tools {
       if t.tool.name == name {
         let r = match (t.handle)(args) {
@@ -87,7 +137,7 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
         return Ok(encode_call_result(r))
       }
     }
-    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown tool: ${name}"})
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown tool ${name.quote()}"})
   }
   if req.method == "resources/list" {
     var items: List[json.Value] = []
@@ -95,6 +145,9 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
       items.push(encode_resource(r.res))
     }
     return Ok(jobj([("resources", jlist(items))]))
+  }
+  if req.method == "resources/templates/list" {
+    return Ok(jobj([("resourceTemplates", jlist([]))]))
   }
   if req.method == "resources/read" {
     let uri = get_str(params, "uri")
@@ -107,7 +160,12 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
         return Ok(jobj([("contents", jlist([encode_resource_contents(rc)]))]))
       }
     }
-    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "resource not found: ${uri}"})
+    let uri_val = params.get("uri") ?? json.Value.Null
+    return Err(jsonrpc.RpcError{
+      code: jsonrpc.INVALID_PARAMS,
+      message: "Resource not found",
+      data: Some(jobj([("uri", uri_val)])),
+    })
   }
   if req.method == "prompts/list" {
     var items: List[json.Value] = []
@@ -139,9 +197,19 @@ pub fn (s: Server[fx]) handle_request(req: jsonrpc.Request) -> json.Value ! json
         return Ok(encode_get_prompt_result(pr))
       }
     }
-    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown prompt: ${name}"})
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "unknown prompt ${name.quote()}"})
   }
-  Err(jsonrpc.RpcError{code: jsonrpc.METHOD_NOT_FOUND, message: "method not found: ${req.method}"})
+  if req.method == "completion/complete" {
+    return Err(jsonrpc.RpcError{code: jsonrpc.INVALID_PARAMS, message: "invalid params: missing required 'ref' field"})
+  }
+  Err(jsonrpc.RpcError{code: jsonrpc.METHOD_NOT_FOUND, message: "method not found: ${req.method.quote()}"})
+}
+
+fn is_concurrent_tool_call(raw: Str) -> Bool {
+  match jsonrpc.decode(raw) {
+    Ok(jsonrpc.Message.Req(r)) => r.method == "tools/call" && r.id.is_some()
+    _ => false
+  }
 }
 
 /// Processes one raw JSON-RPC 2.0 text frame and returns the response JSON, or
@@ -153,23 +221,62 @@ pub fn (s: Server[fx]) handle_message(raw: Str) -> Str? uses fx {
 }
 
 /// Serves newline-delimited JSON-RPC 2.0 frames (MCP stdio transport) until
-/// `read` returns `Ok(None)`.
-pub fn (s: Server[fx]) serve_lines[io_fx: Effects](read: fn() -> Bytes? ! Str uses io_fx, write: fn(Bytes) -> () ! Str uses io_fx) -> () ! Str uses (fx, io_fx) {
+/// `read` returns `Ok(None)`. `tools/call` requests are dispatched concurrently
+/// inside a structured `scope` with synchronized output writes so slow tool
+/// calls do not head-of-line block `ping`, `tools/list`, or other tool calls.
+pub fn (s: Server[fx]) serve_lines[io_fx: Effects](read: fn() -> Bytes? ! Str uses io_fx, write: fn(Bytes) -> () ! Str uses io_fx) -> () ! Str uses (fx, io_fx, sync) {
   var lr = jsonrpc.line_reader()
-  while true {
-    let chunk = match read()? {
-      Some(b) => b
-      None => break
-    }
-    let lines = match lr.feed(chunk) {
-      Ok(ls) => ls
-      Err(e) => return Err("mcp frame error: ${e}")
-    }
-    for line in lines {
-      if let Some(reply) = s.handle_message(line) {
-        write(jsonrpc.line_frame(reply))?
+  let out_mu = Mutex[Str?].new(None)
+  var read_err: Str? = None
+  scope sc {
+    while true {
+      let chunk = match read() {
+        Ok(Some(b)) => b
+        Ok(None) => break
+        Err(e) => {
+          read_err = Some(e)
+          break
+        }
+      }
+      let lines = match lr.feed(chunk) {
+        Ok(ls) => ls
+        Err(e) => {
+          read_err = Some("mcp frame error: ${e}")
+          break
+        }
+      }
+      for line in lines {
+        if is_concurrent_tool_call(line) {
+          sc.spawn(fn() uses fx, io_fx, sync {
+            if let Some(reply) = s.handle_message(line) {
+              let frame = jsonrpc.line_frame(reply)
+              out_mu.with(fn(var werr: Str?) uses io_fx {
+                if werr.is_none() {
+                  if let Err(e) = write(frame) {
+                    werr = Some(e)
+                  }
+                }
+              })
+            }
+          })
+        } else if let Some(reply) = s.handle_message(line) {
+          let frame = jsonrpc.line_frame(reply)
+          out_mu.with(fn(var werr: Str?) uses io_fx {
+            if werr.is_none() {
+              if let Err(e) = write(frame) {
+                werr = Some(e)
+              }
+            }
+          })
+        }
       }
     }
+  }
+  if let Some(e) = read_err {
+    return Err(e)
+  }
+  if let Some(e) = out_mu.with_read(fn(werr: Str?) -> Str? { werr }) {
+    return Err(e)
   }
   Ok(())
 }

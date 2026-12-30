@@ -89,10 +89,17 @@ fn (c: Client[fx]) notify(method: Str, params: json.Value? = None) -> () ! Str u
   Ok(())
 }
 
-/// Performs the MCP `initialize` handshake and sends `notifications/initialized`.
+/// Performs the MCP `initialize` handshake (advertising `PROTOCOL_VERSION`)
+/// and sends `notifications/initialized`.
 pub fn (var c: Client[fx]) initialize() -> InitializeResult ! Str uses fx {
+  c.initialize_with_version(PROTOCOL_VERSION)
+}
+
+/// Performs the MCP `initialize` handshake requesting a specific
+/// `protocol_version`, then sends `notifications/initialized`.
+pub fn (var c: Client[fx]) initialize_with_version(protocol_version: Str) -> InitializeResult ! Str uses fx {
   let params = jobj([
-    ("protocolVersion", jstr(PROTOCOL_VERSION)),
+    ("protocolVersion", jstr(protocol_version)),
     ("capabilities", jobj([])),
     ("clientInfo", jobj([("name", jstr(c.info.name)), ("version", jstr(c.info.version))])),
   ])

@@ -156,3 +156,132 @@ test "mcp: Streamable HTTP JSON and SSE responses" {
   expect(parsed.is_some()) == true
   expect((parsed ?? "").contains("\"id\":7")) == true
 }
+
+test "mcp: protocol version negotiation on initialize" {
+  let srv = make_demo_server()
+  var cli = client("ver-cli", "0.1.0", fn(msg: Str) -> Str? ! Str {
+    Ok(srv.handle_message(msg))
+  })
+  // Supported older versions are echoed back verbatim
+  expect(cli.initialize_with_version("2024-11-05")?.protocol_version) == "2024-11-05"
+  expect(cli.initialize_with_version("2025-03-26")?.protocol_version) == "2025-03-26"
+  expect(cli.initialize_with_version("2025-06-18")?.protocol_version) == "2025-06-18"
+  expect(cli.initialize_with_version("2025-11-25")?.protocol_version) == "2025-11-25"
+  // Unknown / future version falls back to latest supported
+  expect(cli.initialize_with_version("2099-01-01")?.protocol_version) == PROTOCOL_VERSION
+
+  // Custom supported_versions on Server
+  var custom = make_demo_server()
+  custom.set_supported_versions(["2025-03-26", "2024-11-05"])
+  var cli2 = client("ver-cli", "0.1.0", fn(msg: Str) -> Str? ! Str {
+    Ok(custom.handle_message(msg))
+  })
+  expect(cli2.initialize_with_version("2025-11-25")?.protocol_version) == "2025-03-26"
+  expect(cli2.initialize_with_version("2024-11-05")?.protocol_version) == "2024-11-05"
+}
+
+test "mcp: standard error codes and wording match MCP/crosswalk-mcp" {
+  let srv = make_demo_server()
+
+  // Notification with an id -> -32600 invalid request
+  let bad_notif = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 1)),
+    method: "notifications/initialized",
+  }))
+  let r_notif = srv.handle_message(bad_notif) ?? ""
+  expect(r_notif.contains("-32600")) == true
+  expect(r_notif.contains("unexpected id")) == true
+
+  // Missing required params on tools/call -> -32600
+  let no_params = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 2)),
+    method: "tools/call",
+  }))
+  let r_no_params = srv.handle_message(no_params) ?? ""
+  expect(r_no_params.contains("-32600")) == true
+  expect(r_no_params.contains("missing required")) == true
+
+  // Unknown tool -> -32602 with quoted name
+  let unk_tool = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 3)),
+    method: "tools/call",
+    params: Some(jobj([("name", jstr("nope"))])),
+  }))
+  let r_unk_tool = srv.handle_message(unk_tool) ?? ""
+  expect(r_unk_tool.contains("-32602")) == true
+  expect(r_unk_tool.contains("unknown tool \\\"nope\\\"")) == true
+
+  // Unknown resource -> -32602 "Resource not found" with data.uri
+  let unk_res = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 4)),
+    method: "resources/read",
+    params: Some(jobj([("uri", jstr("memo://missing"))])),
+  }))
+  let r_unk_res = srv.handle_message(unk_res) ?? ""
+  expect(r_unk_res.contains("-32602")) == true
+  expect(r_unk_res.contains("Resource not found")) == true
+  expect(r_unk_res.contains("memo://missing")) == true
+
+  // Unknown method -> -32601 with quoted method
+  let unk_meth = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 5)),
+    method: "foo/bar",
+  }))
+  let r_unk_meth = srv.handle_message(unk_meth) ?? ""
+  expect(r_unk_meth.contains("-32601")) == true
+  expect(r_unk_meth.contains("method not found: \\\"foo/bar\\\"")) == true
+}
+
+test "mcp: concurrent tools/call does not head-of-line block ping" {
+  // Channel gate: slow tool blocks until ping has already been answered!
+  let gate = Chan[Int].new(cap: 1)
+  var srv: Server[sync] = server("conc-mcp", "1.0.0")
+  srv.add_tool(
+    Tool{name: "slow", description: "Waits for gate"},
+    fn(_args: json.Value) -> CallToolResult ! Str uses sync {
+      let _ = gate.recv()
+      Ok(text_result("slow-done"))
+    },
+  )
+
+  let slow_req = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 10)),
+    method: "tools/call",
+    params: Some(jobj([("name", jstr("slow"))])),
+  }))
+  let ping_req = jsonrpc.encode(jsonrpc.Message.Req(r: jsonrpc.Request{
+    id: Some(jsonrpc.Id.Int(n: 11)),
+    method: "ping",
+  }))
+  let wire = jsonrpc.line_frame(slow_req) + jsonrpc.line_frame(ping_req)
+  let sent = Mutex[Bool].new(false)
+  let order = Mutex[List[Str]].new([])
+
+  srv.serve_lines(
+    fn() -> Bytes? ! Str {
+      let already = sent.with(fn(var s: Bool) -> Bool {
+        let prev = s
+        s = true
+        prev
+      })
+      if already { Ok(None) } else { Ok(Some(wire)) }
+    },
+    fn(out: Bytes) -> () ! Str {
+      let line = out.to_str() ?? ""
+      order.with(fn(var xs: List[Str]) { xs.push(line) })
+      // Once ping (id 11) is answered while slow (id 10) is still blocked,
+      // unblock slow so it can finish!
+      if line.contains("\"id\":11") {
+        let _ = gate.try_send(1)
+      }
+      Ok(())
+    },
+  )?
+
+  let got = order.with_read(fn(xs: List[Str]) -> List[Str] { xs })
+  expect(got.len()) == 2
+  // Ping (id 11) MUST finish before slow (id 10)
+  expect(got[0].contains("\"id\":11")) == true
+  expect(got[1].contains("\"id\":10")) == true
+  expect(got[1].contains("slow-done")) == true
+}
