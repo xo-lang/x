@@ -1,0 +1,206 @@
+use std/http
+
+fn echo_loop(c: WsConn) uses net.dial, net.listen {
+  while true {
+    match c.read() {
+      Ok(m) => {
+        if let Err(_) = c.write(m) {
+          break
+        }
+      }
+      Err(_) => break
+    }
+  }
+}
+
+test "is_upgrade checks Connection and Upgrade" {
+  expect(is_upgrade(http.new_request("GET", "/", {"Connection": "keep-alive, Upgrade", "Upgrade": "WebSocket"}))) == true
+  expect(is_upgrade(http.new_request("GET", "/", {"Connection": "keep-alive", "Upgrade": "websocket"}))) == false
+  expect(is_upgrade(http.new_request("GET", "/", {"Connection": "upgrade"}))) == false
+}
+
+test "dial refuses a URL that is not ws or wss" {
+  match dial(os.net, "http://127.0.0.1:9/") {
+    Err(WsErr.Handshake(status, _)) => expect(status) == 0
+    _ => fault("expected Handshake error for http://")
+  }
+  match dial(os.net, "127.0.0.1:9") {
+    Err(WsErr.Handshake(status, _)) => expect(status) == 0
+    _ => fault("expected Handshake error for missing scheme")
+  }
+}
+
+test "echo round-trip for text, binary, ping/pong, and subprotocol" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn, protocols: ["chat", "json"]) {
+          echo_loop(ws)
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/echo", protocols: ["json"]).or_fault("dial")
+    expect(c.subprotocol()) == "json"
+    c.write_text("hello world").or_fault("write_text")
+    let m1 = c.read().or_fault("read 1")
+    expect(m1.kind) == Kind.Text
+    expect(m1.data) == b"hello world"
+    c.write(Message{kind: Kind.Binary, data: b"\x00\x01\xfe\xff"}).or_fault("write binary")
+    let m2 = c.read().or_fault("read 2")
+    expect(m2.kind) == Kind.Binary
+    expect(m2.data) == b"\x00\x01\xfe\xff"
+    c.ping(b"hi").or_fault("ping")
+    c.write_text("after ping").or_fault("write_text 2")
+    let m3 = c.read().or_fault("read 3")
+    expect(m3.data) == b"after ping"
+    c.close(1000, "bye").or_fault("close")
+  }
+}
+
+test "Origin mismatch is refused with 403" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        let _ = accept(conn).ignore_err("expect 403")
+      }
+      ln.close()
+    })
+    match dial(os.net, "ws://${addr}/ws", headers: {"Origin": "http://evil.example"}) {
+      Err(WsErr.Handshake(status, _)) => expect(status) == 403
+      _ => fault("expected 403 Handshake error")
+    }
+  }
+}
+
+test "compressed messages round trip (permessage-deflate)" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn, compress: true) {
+          echo_loop(ws)
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/z", compress: true).or_fault("dial")
+    let big = "hello compressed websocket! ".repeat(200)
+    c.write_text(big).or_fault("write_text")
+    let m = c.read().or_fault("read")
+    expect(m.kind) == Kind.Text
+    expect(m.data) == big.bytes()
+    c.close().or_fault("close")
+  }
+}
+
+test "writer fragments large message and prepared message sends cleanly" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn) {
+          echo_loop(ws)
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/w").or_fault("dial")
+    let w = c.writer(Kind.Text)
+    let chunk = "abcdefgh".repeat(700)
+    w.write(chunk.bytes()).or_fault("w.write 1")
+    w.write(b"-end").or_fault("w.write 2")
+    w.close().or_fault("w.close")
+    let m = c.read().or_fault("read")
+    expect(m.data) == (chunk + "-end").bytes()
+    let prep = prepare(Message{kind: Kind.Binary, data: b"prepared-payload"})
+    c.write_prepared(prep).or_fault("write_prepared")
+    let m2 = c.read().or_fault("read 2")
+    expect(m2.kind) == Kind.Binary
+    expect(m2.data) == b"prepared-payload"
+    c.close().or_fault("close")
+  }
+}
+
+test "join reads multiple messages as a stream" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn) {
+          let _ = ws.write_text("one").ignore_err("write")
+          let _ = ws.write_text("two").ignore_err("write")
+          let _ = ws.close(1000, "done").ignore_err("close")
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/j").or_fault("dial")
+    let j = join(c, "\n")
+    var got = BytesBuilder.new()
+    while true {
+      match j.read(4) {
+        Ok(b) => got.write(b)
+        Err(WsErr.Closed(code, reason)) => {
+          expect(code) == 1000
+          expect(reason) == "done"
+          break
+        }
+        Err(e) => fault("unexpected error: ${e.display()}")
+      }
+    }
+    expect(got.freeze()) == b"one\ntwo\n"
+  }
+}
+
+test "max_message limit returns TooBig" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn, max_message: 32) {
+          match ws.read() {
+            Err(WsErr.TooBig(lim)) => expect(lim) == 32
+            _ => fault("expected TooBig")
+          }
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/lim").or_fault("dial")
+    c.write_text("x".repeat(64)).or_fault("write")
+    match c.read() {
+      Err(WsErr.Closed(code, _)) => expect(code) == 1009
+      Err(_) => {}
+      Ok(_) => fault("expected close 1009")
+    }
+  }
+}
+
+test "on_close hook receives peer close code and reason" {
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let addr = ln.addr()
+  let seen = Chan[Str].new(1)
+  scope s {
+    s.spawn(fn() {
+      if let Ok(conn) = ln.accept() {
+        if let Ok(ws) = accept(conn) {
+          ws.on_close(fn(code, reason) { seen.send("${code}:${reason}") })
+          let _ = ws.read().ignore_err("expect close")
+        }
+      }
+      ln.close()
+    })
+    let c = dial(os.net, "ws://${addr}/cl").or_fault("dial")
+    c.close(1001, "going away").or_fault("close")
+    expect(seen.recv()) == Some("1001:going away")
+  }
+}

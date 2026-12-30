@@ -1,0 +1,49 @@
+// std/crc64: The 64 bit cyclic redundancy check, ISO and ECMA, as Go's hash/crc64.
+//
+// std/crc64 (spec/std.md 51). Go's hash/crc64: the 64 bit
+// cyclic redundancy check (ISO 3309, used by Redis and HDLC; ECMA 182,
+// used by xz). Pure. update is the fast path (decision 0597 part 2),
+// declared bodyless: slicing-by-8 over tables read a word at a time in
+// std/native/crc64_native.xo, Go's hash/crc64 on the Go backend
+// (std/rt/crc64.go).
+
+/// The polynomial: Go's ISO (0xd800000000000000) and ECMA
+/// (0xc96c5795d7870f42) tables, both reversed as Go's are, and NVMe's
+/// (0x9a6c9329ac4bc9b5 reversed, CRC-64/NVME: Amazon S3's default
+/// flexible checksum; `checksum(b"123456789", Poly.Nvme)` is
+/// 0xae8b14860a799888 as a Go uint64).
+pub enum Poly {
+  Iso
+  Ecma
+  Nvme
+}
+
+/// The CRC-64 of data: the Int's bits are Go's uint64, so a checksum past
+/// 2^63 is negative (Go's Checksum with MakeTable(poly)).
+pub fn checksum(data: Bytes, poly: Poly = Poly.Iso) -> Int { update(0, data, poly) }
+/// The CRC-64 of what crc was the checksum of, followed by data (Go's
+/// Update): `update(checksum(a), b) == checksum(a + b)`, and
+/// `update(0, d) == checksum(d)`.
+fn poly_val(poly: Poly) -> Int {
+  match poly {
+    Poly.Iso => -2882303761517117440
+    Poly.Ecma => -3932672073523589310
+    Poly.Nvme => -7319313487190308427
+  }
+}
+
+pub fn update(crc: Int, data: Bytes, poly: Poly = Poly.Iso) -> Int {
+  let p = poly_val(poly)
+  var c = ~crc
+  for i in 0..data.len() {
+    c = c ^ Int(data[i])
+    for _ in 0..8 {
+      if (c & 1) != 0 {
+        c = c.shr_logical(1) ^ p
+      } else {
+        c = c.shr_logical(1)
+      }
+    }
+  }
+  ~c
+}

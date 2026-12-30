@@ -1,0 +1,287 @@
+// Streaming LSB LZW decoder for GIF sub-blocks.
+pub const LZW_OK: Int = 0
+pub const LZW_EOF: Int = 1
+pub const LZW_UNEXPECTED: Int = 2
+pub const LZW_INVALID: Int = 3
+
+/// The bytes an lzw Reader reads (Go's io.ByteReader): flat, or the data
+/// sub-blocks of a GIF image (a length byte, that many bytes, ending with
+/// a zero length), as image/gif's blockReader reads them. data[pos..] is
+/// not yet read; a block's unread bytes are data[bi..bj].
+pub struct LzwSrc {
+  pub data: Bytes
+  pub pos: Int
+  pub blocks: Bool
+  bi: Int
+  bj: Int
+  err: Int
+}
+
+pub fn new_lzw_src(data: Bytes, pos: Int, blocks: Bool) -> LzwSrc {
+  LzwSrc{data: data, pos: pos, blocks: blocks, bi: 0, bj: 0, err: 0}
+}
+
+/// Go's blockReader.fill.
+fn (var s: LzwSrc) fill() {
+  if s.err != 0 {
+    return
+  }
+  if s.pos >= s.data.len() {
+    s.err = LZW_UNEXPECTED
+    return
+  }
+  let j = Int(s.data[s.pos])
+  s.pos += 1
+  if j == 0 {
+    s.err = LZW_EOF
+    return
+  }
+  if s.pos + j > s.data.len() {
+    s.pos = s.data.len()
+    s.err = LZW_UNEXPECTED
+    return
+  }
+  s.bi = s.pos
+  s.bj = s.pos + j
+  s.pos += j
+}
+
+/// The next byte, or -1 at the end of the data or on an error.
+fn (var s: LzwSrc) next() -> Int {
+  if !s.blocks {
+    if s.pos >= s.data.len() {
+      return -1
+    }
+    let c = Int(s.data[s.pos])
+    s.pos += 1
+    return c
+  }
+  if s.bi == s.bj {
+    s.fill()
+    if s.err != 0 {
+      return -1
+    }
+  }
+  let c = Int(s.data[s.bi])
+  s.bi += 1
+  c
+}
+
+/// Go's blockReader.close: 0 when the image data ended cleanly, 1 for
+/// "too much image data", 2 for a read error (unexpected EOF).
+pub fn (var s: LzwSrc) close() -> Int {
+  if s.err == LZW_EOF {
+    return 0
+  }
+  if s.err != 0 {
+    return 2
+  }
+  if s.bi == s.bj {
+    s.fill()
+    if s.err == LZW_EOF {
+      return 0
+    }
+    if s.err != 0 {
+      return 2
+    }
+    if s.bj - s.bi > 1 {
+      return 1
+    }
+  }
+  s.fill()
+  if s.err == LZW_EOF {
+    return 0
+  }
+  if s.err != 0 {
+    return 2
+  }
+  1
+}
+
+/// Go's lzw.Reader (reader.go) without its io plumbing: batch decodes codes
+/// until 4096 bytes of output are ready or an error stops it.
+pub struct LzwDec {
+  lsb: Bool
+  lit: Int
+  clear: Int
+  eof: Int
+  width: Int
+  hi: Int
+  overflow: Int
+  last: Int
+  bits: Int
+  nbits: Int
+  suffix: List[Int]
+  prefix: List[Int]
+  ob: List[UInt8]
+  pub err: Int
+  pub pend: Bytes
+  pub rp: Int
+}
+
+pub fn new_lzw_dec(lsb: Bool, lit: Int) -> LzwDec {
+  var d = LzwDec{lsb: lsb, lit: lit, clear: 1 << lit, eof: (1 << lit) + 1, width: lit + 1, hi: (1 << lit) + 1, overflow: 1 << (lit + 1), last: 65535, bits: 0, nbits: 0, suffix: [], prefix: [], ob: [], err: 0, pend: b"", rp: 0}
+  for _ in 0..4096 {
+    d.suffix.push(0)
+    d.prefix.push(0)
+  }
+  for _ in 0..8192 {
+    d.ob.push(UInt8(0))
+  }
+  d
+}
+
+/// Go's Reader.decode: fills pend with the next batch (or the output before
+/// an error, which is then in err). Like Go's, each code's bytes are written
+/// from the end of their span backwards through the suffix and prefix tables
+/// (the length of a span is counted along the chain first), and the state sits in
+/// locals while the batch runs.
+pub fn (var d: LzwDec) batch(var s: LzwSrc) {
+  var o = 0
+  var bits = d.bits
+  var nbits = d.nbits
+  var width = d.width
+  var hi = d.hi
+  var last = d.last
+  var overflow = d.overflow
+  let lsb = d.lsb
+  let clear = d.clear
+  let eof = d.eof
+  var err = 0
+  while true {
+    while nbits < width {
+      let x = s.next()
+      if x < 0 {
+        err = LZW_UNEXPECTED
+        break
+      }
+      if lsb {
+        bits = bits | (x << nbits)
+      } else {
+        bits = bits | (x << (24 - nbits))
+      }
+      nbits += 8
+    }
+    if err != 0 {
+      break
+    }
+    var code = 0
+    if lsb {
+      code = bits & ((1 << width) - 1)
+      bits = bits >> width
+    } else {
+      code = (bits >> (32 - width)) & 65535
+      bits = (bits << width) & 4294967295
+    }
+    nbits -= width
+    if code < clear {
+      d.ob[o] = UInt8(code)
+      o += 1
+      if last != 65535 {
+        d.suffix[hi] = code
+        d.prefix[hi] = last
+      }
+    } else if code == clear {
+      width = 1 + d.lit
+      hi = eof
+      overflow = 1 << width
+      last = 65535
+      continue
+    } else if code == eof {
+      err = LZW_EOF
+      break
+    } else if code <= hi {
+      var c = code
+      var i = 0
+      var n = 1
+      if code == hi && last != 65535 {
+        c = last
+        n = 2
+        while c >= clear {
+          c = d.prefix[c]
+          n += 1
+        }
+        i = o + n - 1
+        d.ob[i] = UInt8(c)
+        i -= 1
+        c = last
+        o += n
+      } else {
+        while c >= clear {
+          c = d.prefix[c]
+          n += 1
+        }
+        i = o + n - 1
+        o += n
+        c = code
+      }
+      while c >= clear {
+        d.ob[i] = UInt8(d.suffix[c])
+        i -= 1
+        c = d.prefix[c]
+      }
+      d.ob[i] = UInt8(c)
+      if last != 65535 {
+        d.suffix[hi] = c
+        d.prefix[hi] = last
+      }
+    } else {
+      err = LZW_INVALID
+      break
+    }
+    last = code
+    hi += 1
+    if hi >= overflow {
+      if width == 12 {
+        last = 65535
+        hi -= 1
+      } else {
+        width += 1
+        overflow = 1 << width
+      }
+    }
+    if o >= 4096 {
+      break
+    }
+  }
+  d.bits = bits
+  d.nbits = nbits
+  d.width = width
+  d.hi = hi
+  d.last = last
+  d.overflow = overflow
+  if err != 0 {
+    d.err = err
+  }
+  d.pend = lzw_list_bytes(d.ob, o)
+  d.rp = 0
+}
+
+/// Go's lzw.Reader.Read into a buffer of up to n bytes: the bytes, and
+/// whether it stopped short on an error (d.err).
+pub fn (var d: LzwDec) read(var s: LzwSrc, n: Int) -> Bytes {
+  var out = BytesBuilder.with_capacity(n)
+  while out.len() < n {
+    if d.rp < d.pend.len() {
+      let take = imin(n - out.len(), d.pend.len() - d.rp)
+      out.write(d.pend[d.rp..d.rp + take])
+      d.rp += take
+      continue
+    }
+    if d.err != 0 {
+      break
+    }
+    d.batch(s)
+  }
+  out.freeze()
+}
+
+fn imin(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+fn lzw_list_bytes(xs: List[UInt8], n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for i in 0..n {
+    b.write_byte(xs[i])
+  }
+  b.freeze()
+}

@@ -25,6 +25,32 @@ Official first-party extended packages for [Xo](https://xolang.dev), maintained 
 | `webauthn` | `github.com/xo-lang/x/webauthn` | Pure-Xo WebAuthn / passkey registration and ES256 (ECDSA P-256) assertion verification. |
 | `webrtc` | `github.com/xo-lang/x/webrtc` | Pure-Xo WebRTC data-channel stack: STUN/ICE, DTLS, SCTP, relay, and agent/pipe framing. |
 | `yaml` | `github.com/xo-lang/x/yaml` | YAML 1.2 / `yaml.v3` scanner, parser, node composer, resolver, and emitter. |
+| `pprof` | `github.com/xo-lang/x/pprof` | HTTP profiling handlers (`index`, `cmdline`, `profile`, `heap`, `goroutine`, `trace`, `symbol`) for `std/http.Router`. |
+| `asn1` | `github.com/xo-lang/x/asn1` | ASN.1 DER/BER encoding and decoding plus `asn1/charset` character-set transcoding. |
+| `backoff` | `github.com/xo-lang/x/backoff` | Exponential backoff and retry policies with jitter. |
+| `brotli` | `github.com/xo-lang/x/brotli` | Pure-Xo Brotli (RFC 7932) decompressor. |
+| `cbor` | `github.com/xo-lang/x/cbor` | CBOR (RFC 8949) encoder, decoder, diagnostic notation, and JSON bridge. |
+| `collections` | `github.com/xo-lang/x/collections` | Generic `collections/deque` ring-buffer deque and `collections/heap` binary heap. |
+| `cron` | `github.com/xo-lang/x/cron` | Cron expression parser and next-run schedule calculator. |
+| `crypto` | `github.com/xo-lang/x/crypto` | Extended cryptography: `crypto/bcrypt`, `crypto/hpke` (RFC 9180), and `crypto/otp` (TOTP/HOTP). |
+| `csv` | `github.com/xo-lang/x/csv` | RFC 4180 CSV reader, writer, streaming `Reader`, and map parser. |
+| `hash` | `github.com/xo-lang/x/hash` | Non-cryptographic hashes and encodings: `base32`, `crc64`, `adler32`, `fnv`, and `maphash`. |
+| `html` | `github.com/xo-lang/x/html` | HTML escaping, `htmlent` entities, `htmltok` tokenizer, and `htmlparse` WHATWG tree builder. |
+| `httpext` | `github.com/xo-lang/x/httpext` | Extended HTTP helpers: `norm`, `idna`, `publicsuffix`, `cookiejar`, and `httpproxy`. |
+| `image` | `github.com/xo-lang/x/image` | Image types and pure-Xo `image/png`, `image/jpeg`, and `image/gif` codecs. |
+| `jwt` | `github.com/xo-lang/x/jwt` | JSON Web Token (RFC 7519) signing and verification. |
+| `mail` | `github.com/xo-lang/x/mail` | RFC 5322 mail message parser and `mail/smtp` client. |
+| `migrate` | `github.com/xo-lang/x/migrate` | SQL schema migration runner and version tracker. |
+| `ndarray` | `github.com/xo-lang/x/ndarray` | Multi-dimensional dense numeric arrays and views. |
+| `quant` | `github.com/xo-lang/x/quant` | Quantized tensor formats (FP8 E4M3/E5M2, INT8, NF4) over `x/ndarray`. |
+| `rate` | `github.com/xo-lang/x/rate` | Token-bucket rate limiter. |
+| `sse` | `github.com/xo-lang/x/sse` | Server-Sent Events (WHATWG) parser, writer, and client `Source`. |
+| `tabwriter` | `github.com/xo-lang/x/tabwriter` | Elastic tab-stop column aligner. |
+| `template` | `github.com/xo-lang/x/template` | Text and context-aware HTML templates over `std/json.Value`. |
+| `timego` | `github.com/xo-lang/x/timego` | Go-style reference-time (`Mon Jan 2 15:04:05 MST 2006`) formatter and parser. |
+| `toml` | `github.com/xo-lang/x/toml` | TOML v1.0 parser, encoder, and `std/json` decoder. |
+| `websocket` | `github.com/xo-lang/x/websocket` | RFC 6455 WebSocket client (`dial`) and server (`accept`/`accept_tls`) with permessage-deflate. |
+| `xml` | `github.com/xo-lang/x/xml` | XML 1.0 tokenizer, tree parser, encoder, and `xml/xmlcodec`. |
 
 ## Using a Package
 
