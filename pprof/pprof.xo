@@ -1,0 +1,199 @@
+// github.com/xo-lang/x/pprof: Opt-in `/debug/pprof/` HTTP handler package for
+// `std/http` servers (Go `net/http/pprof` ergonomics over Xo's `std/debug`
+// and `std/trace`).
+use std/debug
+use std/http
+use std/trace
+
+/// Configuration for the `/debug/pprof/` handler.
+pub struct Options {
+  /// Access gate checked on every request; denied requests receive `403`.
+  pub auth: fn(http.Request) -> Bool = allow_all
+  /// Process arguments served by `/debug/pprof/cmdline` (NUL-separated, e.g. `os.args`).
+  pub args: List[Str] = []
+  /// Optional `std/trace.Ring` exposed at `/debug/pprof/trace`.
+  pub trace_ring: trace.Ring? = None
+}
+
+/// Auth predicate that permits every request (default for local/internal listeners).
+pub fn allow_all(_req: http.Request) -> Bool { true }
+
+/// Auth predicate that permits only loopback `Host` headers (`localhost`,
+/// `127.0.0.1`, `[::1]`, with or without a port).
+pub fn loopback_only(req: http.Request) -> Bool {
+  let h = req.host().to_lower()
+  h == "localhost" || h.starts_with("localhost:") || h == "127.0.0.1" || h.starts_with("127.0.0.1:") || h == "[::1]" || h.starts_with("[::1]:") || h == "::1"
+}
+
+fn plain(status: Int, body: Str) -> http.Response {
+  http.Response{
+    status: status,
+    headers: {"content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff"},
+    body: body.bytes(),
+  }
+}
+
+fn html_page(status: Int, body: Str) -> http.Response {
+  http.Response{
+    status: status,
+    headers: {"content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff"},
+    body: body.bytes(),
+  }
+}
+
+fn forbidden() -> http.Response {
+  http.error_page(403, "403 forbidden")
+}
+
+fn stat_or_zero(name: Str) -> Int {
+  debug.runtime_stat(name) ?? 0
+}
+
+fn heap_text() -> Str {
+  var lines: List[Str] = [
+    "heap profile summary (debug=1)",
+    "mem_mapped ${debug.mem_mapped()}",
+    "mem_peak ${debug.mem_peak()}",
+    "mem_total ${debug.mem_total()}",
+  ]
+  for name in ["heap_chunks", "heap_cache_bytes", "heap_allocs", "heap_frees", "heap_live"] {
+    if let Some(v) = debug.runtime_stat(name) {
+      lines.push("${name} ${v}")
+    }
+  }
+  lines.join("\n") + "\n"
+}
+
+fn tasks_text() -> Str {
+  var lines: List[Str] = [
+    "tasks profile summary",
+    "tasks_live ${stat_or_zero("tasks_live")}",
+    "workers ${stat_or_zero("workers")}",
+  ]
+  for name in ["timers_pending", "fds_open", "spawn", "steal", "wake", "fiber_park", "lock_slow", "net_read", "net_write", "net_again", "poll_return", "poll_event", "poll_wake"] {
+    if let Some(v) = debug.runtime_stat(name) {
+      lines.push("${name} ${v}")
+    }
+  }
+  lines.join("\n") + "\n"
+}
+
+fn index_html(opts: Options) -> Str {
+  let tasks = stat_or_zero("tasks_live")
+  let workers = stat_or_zero("workers")
+  let mapped = debug.mem_mapped()
+  let peak = debug.mem_peak()
+  let spans_n = match opts.trace_ring {
+    Some(r) => r.spans(0ms, 1000).len()
+    None => 0
+  }
+  var b: List[Str] = [
+    "<html>",
+    "<head><title>/debug/pprof/</title></head>",
+    "<body>",
+    "<h1>/debug/pprof/</h1>",
+    "<table>",
+    "<tr><td align=right>${tasks}</td><td><a href=\"tasks\">tasks</a> (alias: <a href=\"goroutine\">goroutine</a>)</td></tr>",
+    "<tr><td align=right>${workers}</td><td><a href=\"sched\">sched</a></td></tr>",
+    "<tr><td align=right>${mapped}</td><td><a href=\"heap?debug=1\">heap</a> (bytes mapped; peak ${peak}; <a href=\"heap\">binary</a>)</td></tr>",
+    "<tr><td align=right>${spans_n}</td><td><a href=\"trace\">trace</a></td></tr>",
+    "</table>",
+    "<p>Other endpoints:</p>",
+    "<ul>",
+    "<li><a href=\"cmdline\">cmdline</a></li>",
+    "<li><a href=\"profile?seconds=30\">profile</a> (CPU profile; accepts <code>?seconds=N&amp;hz=H</code>)</li>",
+    "</ul>",
+    "</body>",
+    "</html>\n",
+  ]
+  b.join("\n")
+}
+
+/// Builds a composable `http.Router` serving the pprof endpoints relative to
+/// its mount prefix (`/`, `/cmdline`, `/heap`, `/tasks`, `/goroutine`,
+/// `/sched`, `/profile`, `/trace`).
+pub fn router(clock: Clock, opts: Options = Options{}) -> http.Router uses clock {
+  let dbg = debug.router(clock, opts.auth)
+  let auth = opts.auth
+  var r = http.router()
+
+  r.handle("GET /", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    html_page(200, index_html(opts))
+  })
+
+  r.handle("GET /cmdline", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    plain(200, opts.args.join("\u{0000}"))
+  })
+
+  r.handle("GET /heap", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    if (req.query("debug") ?? "") != "" {
+      return plain(200, heap_text())
+    }
+    if (req.query("start") ?? "") == "1" {
+      let _ = debug.heap_start()
+    }
+    let q = req.raw_query()
+    let sub_url = if q == "" { "/heap" } else { "/heap?${q}" }
+    dbg.call(http.new_request("GET", sub_url, req.headers))
+  })
+
+  r.handle("GET /tasks", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    plain(200, tasks_text())
+  })
+
+  r.handle("GET /goroutine", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    plain(200, tasks_text())
+  })
+
+  r.handle("GET /sched", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    let q = req.raw_query()
+    let sub_url = if q == "" { "/sched" } else { "/sched?${q}" }
+    dbg.call(http.new_request("GET", sub_url, req.headers))
+  })
+
+  r.handle("GET /profile", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    let q = req.raw_query()
+    let sub_url = if q == "" { "/profile" } else { "/profile?${q}" }
+    dbg.call(http.new_request("GET", sub_url, req.headers))
+  })
+
+  r.handle("GET /trace", fn(req: http.Request) -> http.Response {
+    if !auth(req) { return forbidden() }
+    match opts.trace_ring {
+      Some(ring) => {
+        let spans = ring.spans(0ms, 1000)
+        if (req.query("debug") ?? "") != "" {
+          var lines: List[Str] = ["trace spans (${spans.len()})"]
+          for sp in spans {
+            lines.push("${sp.id} ${sp.name} ${sp.micros}us status=${sp.status}")
+          }
+          return plain(200, lines.join("\n") + "\n")
+        }
+        http.json(200, spans)
+      }
+      None => {
+        let empty: List[trace.Span] = []
+        http.json(200, empty)
+      }
+    }
+  })
+
+  r
+}
+
+/// Alias of `router(clock, opts)` returning a mountable/callable `http.Router`.
+pub fn handler(clock: Clock, opts: Options = Options{}) -> http.Router uses clock {
+  router(clock, opts)
+}
+
+/// Registers the pprof endpoints on `mux` under `prefix` (default `"/debug/pprof"`).
+pub fn register(var mux: http.Router, clock: Clock, opts: Options = Options{}, prefix: Str = "/debug/pprof") uses clock {
+  mux.mount(prefix, router(clock, opts))
+}

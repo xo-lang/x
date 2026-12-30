@@ -1,0 +1,97 @@
+use std/http
+use std/trace
+
+test "pprof: register mounts index, cmdline, heap, tasks, goroutine, sched, trace, and profile" uses clock {
+  let ring = trace.ring(cap: 16)
+  ring.record("req-1", "GET /health", os.clock.now(), 2ms)
+
+  var mux = http.router()
+  register(mux, os.clock, opts: Options{
+    args: ["/usr/local/bin/myserver", "--port", "8080"],
+    trace_ring: Some(ring),
+  })
+
+  // Index
+  let idx = mux.call(http.new_request("GET", "/debug/pprof/"))
+  expect(idx.status) == 200
+  let idx_body = idx.body.to_str() ?? ""
+  expect(idx_body.contains("/debug/pprof/")) == true
+  expect(idx_body.contains("cmdline")) == true
+  expect(idx_body.contains("heap")) == true
+  expect(idx_body.contains("tasks")) == true
+  expect(idx_body.contains("goroutine")) == true
+  expect(idx_body.contains("profile")) == true
+  expect(idx_body.contains("trace")) == true
+
+  // Cmdline (NUL-separated)
+  let cmd = mux.call(http.new_request("GET", "/debug/pprof/cmdline"))
+  expect(cmd.status) == 200
+  expect(cmd.body.to_str() ?? "") == "/usr/local/bin/myserver\u{0000}--port\u{0000}8080"
+
+  // Heap text summary (?debug=1)
+  let heap_txt = mux.call(http.new_request("GET", "/debug/pprof/heap?debug=1"))
+  expect(heap_txt.status) == 200
+  let hb = heap_txt.body.to_str() ?? ""
+  expect(hb.contains("mem_mapped")) == true
+  expect(hb.contains("mem_peak")) == true
+
+  // Heap binary endpoint delegates to std/debug (200 if sampler running, 409 otherwise)
+  let heap_bin = mux.call(http.new_request("GET", "/debug/pprof/heap"))
+  expect(heap_bin.status == 200 || heap_bin.status == 409 || heap_bin.status == 501) == true
+
+  // Tasks & goroutine alias
+  let tasks = mux.call(http.new_request("GET", "/debug/pprof/tasks"))
+  expect(tasks.status) == 200
+  expect((tasks.body.to_str() ?? "").contains("tasks_live")) == true
+  expect((tasks.body.to_str() ?? "").contains("workers")) == true
+
+  let goroutine = mux.call(http.new_request("GET", "/debug/pprof/goroutine"))
+  expect(goroutine.status) == 200
+  expect((goroutine.body.to_str() ?? "").contains("tasks_live")) == true
+
+  // Sched delegates to std/debug
+  let sched = mux.call(http.new_request("GET", "/debug/pprof/sched"))
+  expect(sched.status) == 200
+
+  // Trace JSON & debug text
+  let tr_json = mux.call(http.new_request("GET", "/debug/pprof/trace"))
+  expect(tr_json.status) == 200
+  expect((tr_json.body.to_str() ?? "").contains("GET /health")) == true
+
+  let tr_txt = mux.call(http.new_request("GET", "/debug/pprof/trace?debug=1"))
+  expect(tr_txt.status) == 200
+  expect((tr_txt.body.to_str() ?? "").contains("req-1 GET /health")) == true
+}
+
+test "pprof: auth gate enforces 403 on all endpoints and loopback_only filters hosts" uses clock {
+  let deny = fn(_req: http.Request) -> Bool { false }
+  let h = handler(os.clock, opts: Options{auth: deny})
+  for path in ["/", "/cmdline", "/heap", "/heap?debug=1", "/tasks", "/goroutine", "/sched", "/profile?seconds=1", "/trace"] {
+    let resp = h.call(http.new_request("GET", path))
+    expect(resp.status) == 403
+  }
+
+  expect(loopback_only(http.new_request("GET", "/").with_host("127.0.0.1:6060"))) == true
+  expect(loopback_only(http.new_request("GET", "/").with_host("localhost:8080"))) == true
+  expect(loopback_only(http.new_request("GET", "/").with_host("[::1]:6060"))) == true
+  expect(loopback_only(http.new_request("GET", "/").with_host("example.com"))) == false
+}
+
+test "pprof: trace without ring returns empty JSON array" uses clock {
+  let h = handler(os.clock)
+  let resp = h.call(http.new_request("GET", "/trace"))
+  expect(resp.status) == 200
+  expect((resp.body.to_str() ?? "").trim()) == "[]"
+}
+
+test "pprof: pure helpers (allow_all, loopback_only, heap_text, tasks_text)" {
+  let req_local = http.new_request("GET", "/").with_host("127.0.0.1:6060")
+  let req_ext = http.new_request("GET", "/").with_host("example.com:443")
+  expect(allow_all(req_ext)) == true
+  expect(loopback_only(req_local)) == true
+  expect(loopback_only(http.new_request("GET", "/").with_host("LOCALHOST"))) == true
+  expect(loopback_only(http.new_request("GET", "/").with_host("[::1]:6060"))) == true
+  expect(loopback_only(req_ext)) == false
+  expect(heap_text().contains("mem_mapped")) == true
+  expect(tasks_text().contains("tasks_live")) == true
+}
