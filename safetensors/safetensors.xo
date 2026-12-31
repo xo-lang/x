@@ -14,7 +14,7 @@
 
 use std/float16
 use std/json
-use std/quant
+use github.com/xo-lang/x/quant
 use std/region
 
 /// The largest header load accepts (the reference reader's limit).
