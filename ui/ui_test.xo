@@ -1,12 +1,12 @@
 use std/compress
 use std/crypto
-use std/html
+use github.com/xo-lang/x/html
 use std/http
 use std/json
 use std/sql
 use std/testing
 use std/url
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 // ---- a small app: a shared todo list with a limited resource ----
 

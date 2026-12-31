@@ -24,13 +24,13 @@
 use std/binary
 use std/compress
 use std/crypto
-use std/html
+use github.com/xo-lang/x/html
 use std/http
 use std/json
 use std/sql
 use std/task
 use std/url
-use std/websocket
+use github.com/xo-lang/x/websocket
 
 /// A UI program.
 pub struct App[M, E, sx: Effects] {
@@ -2779,7 +2779,7 @@ fn (h: Host[M, E]) scope_for(page: Str, p: Str) -> Str? {
 /// that shows the rendered view; `?model=1` adds the model the client
 /// predicts from, and `?model=1&view=0` leaves the rendered view out, for
 /// a wasm client that renders its own (task #451).
-pub fn (h: Host[M, E, fx, bx, lx, cx, sx]) mount(var r: http.Router, prefix: Str = "") uses (bx, cx, fx, lx, sx) {
+pub fn (h: Host[M, E, fx, bx, lx, cx, sx]) mount(var r: http.Router, prefix: Str = "") uses (bx, cx, fx, lx, sx, net.dial) {
   let app = h.app
   let title = h.title
   let css = h.css
@@ -4023,7 +4023,7 @@ pub fn room_view(last: Bytes, frame: Bytes) -> (Int, Int, Bytes)? {
 }
 
 // A connection of player to room key: inputs in, frames out.
-fn serve_room[S: Json, I: Json, fx: Effects](r: Rooms[S, I, fx], conn: websocket.WsConn, key: Str, player: Str) uses (sync, fx, clock) {
+fn serve_room[S: Json, I: Json, fx: Effects](r: Rooms[S, I, fx], conn: websocket.WsConn, key: Str, player: Str) uses (sync, fx, clock, net.dial) {
   let (room, id, c) = r.join(key, player)
   defer r.leave(room, id, player)
   scope s {
@@ -4065,11 +4065,11 @@ fn serve_room[S: Json, I: Json, fx: Effects](r: Rooms[S, I, fx], conn: websocket
 /// onframe) connects, calls onframe(view, tick, ack) with each view as a
 /// Uint8Array, and answers an object whose send(input) sends an input
 /// and answers its seq).
-pub fn (r: Rooms[S, I, fx]) mount(var router: http.Router, prefix: Str = "") uses (sync, fx, clock) {
+pub fn (r: Rooms[S, I, fx]) mount(var router: http.Router, prefix: Str = "") uses (sync, fx, clock, net.dial) {
   router.handle("GET ${prefix}/_xo/room.js", fn(req) -> http.Response ! Never {
     http.Response{status: 200, headers: {"Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache"}, body: ROOM_JS.bytes()}
   })
-  router.handle("GET ${prefix}/_xo/room", fn(req) -> http.Response ! Never uses sync, fx, clock {
+  router.handle("GET ${prefix}/_xo/room", fn(req) -> http.Response ! Never uses sync, fx, clock, net.dial {
     let name = req.query("room") ?? ""
     var p = ""
     if let Some(a) = r.auth {

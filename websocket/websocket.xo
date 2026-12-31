@@ -89,7 +89,7 @@ pub struct WsConn {
   mask_seq: Atomic[Int] = Atomic[Int].new(1)
 }
 
-fn (c: WsConn) wire_recv(max: Int) -> Chunk uses net.dial, net.listen {
+fn (c: WsConn) wire_recv(max: Int) -> Chunk uses net.dial {
   match c.link.read(max) {
     Ok(Some(b)) => Chunk{data: b, end: false, ne: None}
     Ok(None) => Chunk{data: b"", end: true, ne: None}
@@ -97,7 +97,7 @@ fn (c: WsConn) wire_recv(max: Int) -> Chunk uses net.dial, net.listen {
   }
 }
 
-fn (c: WsConn) wire_send(d: Bytes) -> NetErr? uses net.dial, net.listen {
+fn (c: WsConn) wire_send(d: Bytes) -> NetErr? uses net.dial {
   match c.link.write(d) {
     Ok(_) => None
     Err(e) => Some(e)
@@ -829,7 +829,7 @@ fn (c: WsConn) read_message(var st: ReadState) -> Message ! WsErr {
   Err(protocol_err("unreachable"))
 }
 
-pub fn (c: WsConn) read() -> Message ! WsErr uses net.dial, net.listen {
+pub fn (c: WsConn) read() -> Message ! WsErr uses net.dial {
   if task.is_canceled() {
     return Err(net_err("canceled"))
   }
@@ -854,7 +854,7 @@ pub fn (c: WsConn) read() -> Message ! WsErr uses net.dial, net.listen {
   outcome?
 }
 
-pub fn (c: WsConn) write(m: Message) -> () ! WsErr uses net.dial, net.listen {
+pub fn (c: WsConn) write(m: Message) -> () ! WsErr uses net.dial {
   let op = if m.kind is Kind.Text { OP_TEXT } else { OP_BINARY }
   let (z, level) = c.compressing()
   if z {
@@ -863,7 +863,7 @@ pub fn (c: WsConn) write(m: Message) -> () ! WsErr uses net.dial, net.listen {
   c.write_frame(op, m.data)
 }
 
-pub fn (c: WsConn) write_text(s: Str) -> () ! WsErr uses net.dial, net.listen { c.write(Message{kind: Kind.Text, data: s.bytes()}) }
+pub fn (c: WsConn) write_text(s: Str) -> () ! WsErr uses net.dial { c.write(Message{kind: Kind.Text, data: s.bytes()}) }
 
 pub fn (c: WsConn) set_write_compression(on: Bool) {
   c.comp.with(fn(var s: CompState) { s.on = on })
@@ -873,9 +873,9 @@ pub fn (c: WsConn) set_compression_level(level: compress.Level) {
   c.comp.with(fn(var s: CompState) { s.level = level })
 }
 
-pub fn (c: WsConn) ping(data: Bytes = b"") -> () ! WsErr uses net.dial, net.listen { c.write_control(OP_PING, data) }
+pub fn (c: WsConn) ping(data: Bytes = b"") -> () ! WsErr uses net.dial { c.write_control(OP_PING, data) }
 
-pub fn (c: WsConn) close(code: Int = 1000, reason: Str = "") -> () ! WsErr uses net.dial, net.listen {
+pub fn (c: WsConn) close(code: Int = 1000, reason: Str = "") -> () ! WsErr uses net.dial {
   var res: List[WsErr] = []
   if reason.len() > 123 {
     res.push(protocol_err("invalid control frame"))
@@ -917,7 +917,7 @@ pub fn (c: WsConn) on_pong(f: fn(Bytes) -> () uses sync) {
   c.hooks.with(fn(var h: Hooks) { h.pong = [f] })
 }
 
-pub fn (c: WsConn) pong(data: Bytes = b"") -> () ! WsErr uses net.dial, net.listen { c.write_control(OP_PONG, data) }
+pub fn (c: WsConn) pong(data: Bytes = b"") -> () ! WsErr uses net.dial { c.write_control(OP_PONG, data) }
 
 pub fn (c: WsConn) on_close(f: fn(Int, Str) -> () uses sync) {
   c.hooks.with(fn(var h: Hooks) { h.close = [f] })
@@ -927,7 +927,7 @@ pub fn (c: WsConn) local_addr() -> Str { c.local }
 
 pub fn (c: WsConn) remote_addr() -> Str { c.remote }
 
-pub fn (c: WsConn) writer(kind: Kind) -> MsgWriter uses net.dial, net.listen {
+pub fn (c: WsConn) writer(kind: Kind) -> MsgWriter uses net.dial {
   let op = if kind is Kind.Text { OP_TEXT } else { OP_BINARY }
   let (z, level) = c.compressing()
   let id = c.mw.with(fn(var s: MsgState) -> Int {
@@ -946,7 +946,7 @@ pub fn (c: WsConn) writer(kind: Kind) -> MsgWriter uses net.dial, net.listen {
   MsgWriter{c: c, id: id}
 }
 
-pub fn (c: WsConn) write_prepared(p: Prepared) -> () ! WsErr uses net.dial, net.listen { c.write(p.m) }
+pub fn (c: WsConn) write_prepared(p: Prepared) -> () ! WsErr uses net.dial { c.write(p.m) }
 
 pub fn prepare(m: Message) -> Prepared { Prepared{m: m} }
 
@@ -960,7 +960,7 @@ pub struct Joined {
 
 fn join(c: WsConn, term: Str = "") -> Joined { Joined{c: c, term: term.bytes(), st: Mutex[Bytes].new(b"")} }
 
-pub fn (j: Joined) read(max: Int = 32768) -> Bytes ! WsErr uses net.dial, net.listen {
+pub fn (j: Joined) read(max: Int = 32768) -> Bytes ! WsErr uses net.dial {
   // the outcome as the closure's value, as WsConn.read's
   let outcome = j.st.with(fn(var buf: Bytes) -> Result[Bytes, WsErr] {
     while buf.len() == 0 {
@@ -981,7 +981,7 @@ pub fn is_upgrade(req: http.Request) -> Bool {
   has_token(req.header_values("Connection"), "upgrade") && has_token(req.header_values("Upgrade"), "websocket")
 }
 
-pub fn (w: MsgWriter) write(data: Bytes) -> () ! WsErr uses net.dial, net.listen {
+pub fn (w: MsgWriter) write(data: Bytes) -> () ! WsErr uses net.dial {
   let outcome = w.c.mw.with(fn(var s: MsgState) -> Result[(), WsErr] {
     if s.closed || s.id != w.id {
       return Err(protocol_err("write closed"))
@@ -1007,7 +1007,7 @@ pub fn (w: MsgWriter) write(data: Bytes) -> () ! WsErr uses net.dial, net.listen
   outcome?
 }
 
-pub fn (w: MsgWriter) close() -> () ! WsErr uses net.dial, net.listen {
+pub fn (w: MsgWriter) close() -> () ! WsErr uses net.dial {
   let outcome = w.c.mw.with(fn(var s: MsgState) -> Result[(), WsErr] {
     if s.closed || s.id != w.id {
       return Err(protocol_err("write closed"))
@@ -1132,7 +1132,7 @@ fn offered(vs: List[Str]) -> List[Str] {
   out
 }
 
-fn refuse_http(link: Link, status: Int) uses net.dial, net.listen {
+fn refuse_http(link: Link, status: Int) uses net.dial {
   let msg = if status == 405 { "Method Not Allowed" } else if status == 403 { "Forbidden" } else { "Bad Request" }
   let body_s = "${msg}\n"
   let resp = "HTTP/1.1 ${status} ${msg}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body_s.len()}\r\nConnection: close\r\n\r\n${body_s}"
@@ -1140,7 +1140,7 @@ fn refuse_http(link: Link, status: Int) uses net.dial, net.listen {
   link.close()
 }
 
-fn accept_link(link: Link, protocols: List[Str], origins: List[Str], max_message: Int, compress: Bool) -> WsConn ! WsErr uses net.dial, net.listen {
+fn accept_link(link: Link, protocols: List[Str], origins: List[Str], max_message: Int, compress: Bool) -> WsConn ! WsErr uses net.dial {
   var buf = b""
   var head_end = -1
   while head_end < 0 {
@@ -1262,41 +1262,109 @@ fn accept_link(link: Link, protocols: List[Str], origins: List[Str], max_message
   })
 }
 
-/// Accepts an incoming HTTP/1.1 WebSocket upgrade on a server TCP connection.
-pub fn accept(conn: ServerConn, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> WsConn ! WsErr uses net.dial, net.listen {
-  accept_link(Link.Server(c: conn), protocols, origins, max_message, compress)
+/// Upgrades an HTTP/1.1 request to a WebSocket connection using `http.hijack`
+/// and runs `f` with the resulting `WsConn` (the connection closes when `f`
+/// returns). Refuses invalid requests with 400, 403, or 405.
+pub fn upgrade[fx: Effects](req: http.Request, f: fn(WsConn) -> () uses fx, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> http.Response uses fx {
+  let refuse = fn(status: Int) -> http.Response {
+    let msg = if status == 405 { "Method Not Allowed" } else if status == 403 { "Forbidden" } else { "Bad Request" }
+    http.text(status, "${msg}\n")
+  }
+  if req.method != "GET" {
+    return refuse(405)
+  }
+  if !is_upgrade(req) {
+    return refuse(400)
+  }
+  if !has_token(req.header_values("Sec-Websocket-Version"), "13") {
+    return refuse(400)
+  }
+  if !origin_ok(req, origins) {
+    return refuse(403)
+  }
+  let ks = req.header_values("Sec-Websocket-Key")
+  let key = if ks.is_empty() { "" } else { ks[0] }
+  if !valid_key(key) {
+    return refuse(400)
+  }
+  var proto = ""
+  let client = offered(req.header_values("Sec-Websocket-Protocol"))
+  for sp in protocols {
+    for cp in client {
+      if cp == sp && proto.is_empty() {
+        proto = cp
+      }
+    }
+  }
+  var pmd = false
+  if compress {
+    for e in extensions(req.header_values("Sec-Websocket-Extensions")) {
+      if e[0] == "permessage-deflate" {
+        pmd = true
+      }
+    }
+  }
+  var head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n"
+  if !proto.is_empty() {
+    head = head + "Sec-WebSocket-Protocol: ${proto}\r\n"
+  }
+  if pmd {
+    head = head + "Sec-WebSocket-Extensions: ${PMD_RESPONSE}\r\n"
+  }
+  head = head + "\r\n"
+  http.hijack(fn(hc) {
+    if let Err(_) = hc.write(head.bytes()) {
+      hc.close()
+      return
+    }
+    let rest = hc.buffered()
+    let wc = WsConn{
+      link: Link.Hijacked(c: hc),
+      local: hc.local_addr(),
+      remote: hc.remote_addr(),
+      server: true,
+      max: max_message,
+      proto: proto,
+      deflate: pmd,
+      rd: Mutex[ReadState].new(ReadState{buf: rest, pos: 0, err: []}),
+      wr: Mutex[WriteState].new(WriteState{close_sent: false, err: []}),
+      hooks: Mutex[Hooks].new(Hooks{ping: [], pong: []}),
+    }
+    f(wc)
+    wc.drop_hooks()
+  })
 }
 
 /// Accepts an incoming HTTP/1.1 WebSocket upgrade on a plain TCP connection.
-pub fn accept_conn(conn: Conn, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> WsConn ! WsErr uses net.dial, net.listen {
+pub fn accept_conn(conn: Conn, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> WsConn ! WsErr uses net.dial {
   accept_link(Link.Plain(c: conn), protocols, origins, max_message, compress)
 }
 
 /// Accepts an incoming HTTP/1.1 WebSocket upgrade on a TLS connection.
-pub fn accept_tls(conn: tls.TlsConn, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> WsConn ! WsErr uses net.dial, net.listen {
+pub fn accept_tls(conn: tls.TlsConn, protocols: List[Str] = [], origins: List[Str] = [], max_message: Int = 1048576, compress: Bool = false) -> WsConn ! WsErr uses net.dial {
   accept_link(Link.Tls(t: conn), protocols, origins, max_message, compress)
 }
 
-/// A connection, plain client/server or TLS.
+/// A connection, plain TCP, TLS, or hijacked HTTP/1.1 server connection.
 enum Link {
   Plain(c: Conn)
-  Server(c: ServerConn)
   Tls(t: tls.TlsConn)
+  Hijacked(c: http.HijackConn)
 }
 
-fn (l: Link) read(max: Int) -> Bytes? ! NetErr uses net.dial, net.listen {
+fn (l: Link) read(max: Int) -> Bytes? ! NetErr uses net.dial {
   match l {
     Plain(c) => c.read(max)
-    Server(c) => c.read(max)
     Tls(t) => t.read(max)
+    Hijacked(c) => c.read(max)
   }
 }
 
-fn (l: Link) write(data: Bytes) -> () ! NetErr uses net.dial, net.listen {
+fn (l: Link) write(data: Bytes) -> () ! NetErr uses net.dial {
   match l {
     Plain(c) => c.write(data)
-    Server(c) => c.write(data)
     Tls(t) => t.write(data)
+    Hijacked(c) => c.write(data)
   }
 }
 
@@ -1309,15 +1377,15 @@ fn (l: Link) set_deadline(which: Int, clock: Clock, at: Time?) uses clock {
       2 => c.set_write_deadline(clock, at)
       _ => c.set_deadline(clock, at)
     }
-    Server(c) => match which {
-      1 => c.set_read_deadline(clock, at)
-      2 => c.set_write_deadline(clock, at)
-      _ => c.set_deadline(clock, at)
-    }
     Tls(t) => match which {
       1 => t.set_read_deadline(clock, at)
       2 => t.set_write_deadline(clock, at)
       _ => t.set_deadline(clock, at)
+    }
+    Hijacked(c) => match which {
+      1 => c.set_read_deadline(clock, at)
+      2 => c.set_write_deadline(clock, at)
+      _ => c.set_deadline(clock, at)
     }
   }
 }
@@ -1325,20 +1393,20 @@ fn (l: Link) set_deadline(which: Int, clock: Clock, at: Time?) uses clock {
 fn (l: Link) addrs() -> (Str, Str) {
   match l {
     Plain(c) => (c.local_addr(), c.remote_addr())
-    Server(c) => (c.local_addr(), c.remote_addr())
     Tls(t) => (t.local_addr(), t.remote_addr())
+    Hijacked(c) => (c.local_addr(), c.remote_addr())
   }
 }
 
 fn (l: Link) close() {
   match l {
     Plain(c) => c.close()
-    Server(c) => c.close()
     Tls(t) => t.close()
+    Hijacked(c) => c.close()
   }
 }
 
-pub fn dial(net: Net, url: Str, headers: Map[Str, Str] = {}, protocols: List[Str] = [], max_message: Int = 1048576, roots: Bytes = b"", compress: Bool = false, proxy: http.Url? = None) -> WsConn ! WsErr uses net.dial, net.listen {
+pub fn dial(net: Net, url: Str, headers: Map[Str, Str] = {}, protocols: List[Str] = [], max_message: Int = 1048576, roots: Bytes = b"", compress: Bool = false, proxy: http.Url? = None) -> WsConn ! WsErr uses net.dial {
   let malformed = WsErr.Handshake(status: 0, msg: "websocket: malformed ws or wss URL")
   let secure = url.starts_with("wss://")
   if !url.starts_with("ws://") && !secure {
