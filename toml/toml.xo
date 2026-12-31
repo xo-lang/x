@@ -1206,7 +1206,7 @@ fn (p: TomlParser) json() -> Bytes {
 
 pub fn to_json(text: Str) -> Str ! TomlErr { json_bytes(text)?.to_str() ?? "" }
 
-fn decode[T: Json](text: Str, strict: Bool = false) -> T ! DecodeErr {
+pub fn decode[T: Json](text: Str, strict: Bool = false) -> T ! DecodeErr {
   if strict {
     return decode_strict[T](text)
   }
@@ -1880,9 +1880,9 @@ fn (var e: TomlEnc) string(s: Str) {
   e.out.write_byte(34)
 }
 
-fn encode[T: Json](v: T) -> Str ! TomlErr { encode_with(v, EncodeOptions{}) }
+pub fn encode[T: Json](v: T) -> Str ! TomlErr { encode_with(v, EncodeOptions{}) }
 
-fn encode_with[T: Json](v: T, opts: EncodeOptions) -> Str ! TomlErr {
+pub fn encode_with[T: Json](v: T, opts: EncodeOptions) -> Str ! TomlErr {
   let x = js.to_value(v)
   match x {
     js.Value.Object(fs) => {
