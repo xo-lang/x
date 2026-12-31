@@ -67,9 +67,9 @@ struct WriteState {
 }
 
 struct Hooks {
-  ping: List[fn(Bytes) -> () uses sync]
-  pong: List[fn(Bytes) -> () uses sync]
-  close: List[fn(Int, Str) -> () uses sync] = []
+  ping: List[fn(Bytes) -> () uses (clock, net.dial, sync)]
+  pong: List[fn(Bytes) -> () uses (clock, net.dial, sync)]
+  close: List[fn(Int, Str) -> () uses (clock, net.dial, sync)] = []
 }
 
 /// A WebSocket connection, either side.
@@ -737,13 +737,13 @@ fn (c: WsConn) read_message(var st: ReadState) -> Message ! WsErr {
       }
     }
     if op == OP_PONG {
-      for f in c.hooks.with(fn(var h: Hooks) -> List[fn(Bytes) -> () uses sync] { h.pong }) {
+      for f in c.hooks.with(fn(var h: Hooks) -> List[fn(Bytes) -> () uses (clock, net.dial, sync)] { h.pong }) {
         f(payload)
       }
       continue
     }
     if op == OP_PING {
-      let hs = c.hooks.with(fn(var h: Hooks) -> List[fn(Bytes) -> () uses sync] { h.ping })
+      let hs = c.hooks.with(fn(var h: Hooks) -> List[fn(Bytes) -> () uses (clock, net.dial, sync)] { h.ping })
       if !hs.is_empty() {
         for f in hs {
           f(payload)
@@ -829,7 +829,7 @@ fn (c: WsConn) read_message(var st: ReadState) -> Message ! WsErr {
   Err(protocol_err("unreachable"))
 }
 
-pub fn (c: WsConn) read() -> Message ! WsErr uses net.dial {
+pub fn (c: WsConn) read() -> Message ! WsErr uses net.dial, clock {
   if task.is_canceled() {
     return Err(net_err("canceled"))
   }
@@ -909,17 +909,17 @@ pub fn (c: WsConn) subprotocol() -> Str { c.proto }
 /// set while a read or write waits does not move that wait, unlike Go). A read or write past its deadline fails with
 /// Net(Timeout), and the WsConn stays failed (gorilla: its state is
 /// corrupt after a timeout).
-pub fn (c: WsConn) on_ping(f: fn(Bytes) -> () uses sync) {
+pub fn (c: WsConn) on_ping(f: fn(Bytes) -> () uses (clock, net.dial, sync)) {
   c.hooks.with(fn(var h: Hooks) { h.ping = [f] })
 }
 
-pub fn (c: WsConn) on_pong(f: fn(Bytes) -> () uses sync) {
+pub fn (c: WsConn) on_pong(f: fn(Bytes) -> () uses (clock, net.dial, sync)) {
   c.hooks.with(fn(var h: Hooks) { h.pong = [f] })
 }
 
 pub fn (c: WsConn) pong(data: Bytes = b"") -> () ! WsErr uses net.dial { c.write_control(OP_PONG, data) }
 
-pub fn (c: WsConn) on_close(f: fn(Int, Str) -> () uses sync) {
+pub fn (c: WsConn) on_close(f: fn(Int, Str) -> () uses (clock, net.dial, sync)) {
   c.hooks.with(fn(var h: Hooks) { h.close = [f] })
 }
 
@@ -960,7 +960,7 @@ pub struct Joined {
 
 fn join(c: WsConn, term: Str = "") -> Joined { Joined{c: c, term: term.bytes(), st: Mutex[Bytes].new(b"")} }
 
-pub fn (j: Joined) read(max: Int = 32768) -> Bytes ! WsErr uses net.dial {
+pub fn (j: Joined) read(max: Int = 32768) -> Bytes ! WsErr uses net.dial, clock {
   // the outcome as the closure's value, as WsConn.read's
   let outcome = j.st.with(fn(var buf: Bytes) -> Result[Bytes, WsErr] {
     while buf.len() == 0 {

@@ -1,6 +1,6 @@
 use std/http
 
-fn echo_loop(c: WsConn) uses net.dial {
+fn echo_loop(c: WsConn) uses net.dial, clock {
   while true {
     match c.read() {
       Ok(m) => {

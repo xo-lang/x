@@ -2779,7 +2779,7 @@ fn (h: Host[M, E]) scope_for(page: Str, p: Str) -> Str? {
 /// that shows the rendered view; `?model=1` adds the model the client
 /// predicts from, and `?model=1&view=0` leaves the rendered view out, for
 /// a wasm client that renders its own (task #451).
-pub fn (h: Host[M, E, fx, bx, lx, cx, sx]) mount(var r: http.Router, prefix: Str = "") uses (bx, cx, fx, lx, sx, net.dial) {
+pub fn (h: Host[M, E, fx, bx, lx, cx, sx]) mount(var r: http.Router, prefix: Str = "") uses (bx, cx, fx, lx, sx, net.dial, clock) {
   let app = h.app
   let title = h.title
   let css = h.css
