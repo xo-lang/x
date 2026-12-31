@@ -1,6 +1,6 @@
 // github.com/xo-lang/x/otlp: OTLP/HTTP and OTLP/gRPC exporter for traces, metrics, and logs (ADR 0842 Stage A).
 use github.com/xo-lang/x/grpc
-use std/backoff
+use github.com/xo-lang/x/backoff
 use std/compress
 use std/crypto
 use std/http

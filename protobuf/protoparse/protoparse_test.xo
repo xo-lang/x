@@ -304,7 +304,7 @@ test "gen_set: an enum of an imported file resolves, the well-known types are st
   let oc = gen_set([("x/a.proto", a), ("x/c.proto", c)]).or_fault("gen_set c")
   expect(oc[1].contains("pub e proto \"1\": AE")) == true
   let s = gen(must("syntax = \"proto3\";\nimport \"google/protobuf/timestamp.proto\";\nimport \"google/protobuf/struct.proto\";\nmessage S { google.protobuf.Timestamp t = 1; repeated .google.protobuf.Value vs = 2; }")).or_fault("gen s")
-  expect(s.starts_with("use std/protowkt\n\n")) == true
+  expect(s.starts_with("use github.com/xo-lang/x/protobuf/protowkt\n\n")) == true
   expect(s.contains("pub t proto \"1\": protowkt.Timestamp")) == true
   expect(s.contains("pub vs proto \"2\": List[protowkt.Value]")) == true
   expect(gen(must("syntax = \"proto3\";\nmessage S { google.protobuf.Nope n = 1; }")).is_err()) == true
@@ -550,7 +550,7 @@ test "service stub names" {
   expect(g_snake("ListV2Items")) == "list_v2_items"
   let f = parse("syntax = \"proto3\";\npackage p;\nmessage A { int32 v = 1; }\nservice Greeter { rpc SayHello(A) returns (A); rpc Watch(A) returns (stream A); }\n").or_fault("parse")
   let src = gen_set([("a.proto", f)]).or_fault("gen")[0]
-  expect(src.starts_with("use std/grpc\nuse std/protobuf\n")) == true
+  expect(src.starts_with("use github.com/xo-lang/x/grpc\nuse github.com/xo-lang/x/protobuf\n")) == true
   expect(src.contains("pub const GREETER_SAY_HELLO: Str = \"/p.Greeter/SayHello\"")) == true
   expect(src.contains("pub fn (c: GreeterClient) say_hello(req: A,")) == true
   expect(src.contains("pub fn handle_greeter_watch[fx: Effects](var s: grpc.Server, f: fn(grpc.Call, A, GreeterWatchSend)")) == true

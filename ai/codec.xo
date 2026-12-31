@@ -1,7 +1,7 @@
 // Wire codecs for OpenAI (/chat/completions), xollm, and Anthropic (/messages)
 // including non-streaming JSON and SSE streaming decoders.
 use std/json
-use std/sse
+use github.com/xo-lang/x/sse
 
 /// Returns the target endpoint URL and HTTP headers for `cfg`.
 pub fn endpoint_and_headers(cfg: Config) -> (Str, Map[Str, Str]) {

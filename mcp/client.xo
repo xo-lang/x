@@ -2,7 +2,7 @@
 use std/http
 use std/json
 use std/jsonrpc
-use std/sse
+use github.com/xo-lang/x/sse
 
 /// Transport-neutral MCP client.
 pub struct Client[fx: Effects] {

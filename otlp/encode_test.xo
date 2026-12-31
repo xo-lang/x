@@ -1,6 +1,6 @@
 // Vectors by hand from opentelemetry-proto (trace.proto, common.proto, resource.proto); the generated corpus
 // (internal/stdtest/testdata/corpus/otlp) compares against protobuf-go.
-use std/backoff
+use github.com/xo-lang/x/backoff
 use std/compress
 use github.com/xo-lang/x/grpc
 use std/http

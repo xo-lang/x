@@ -658,11 +658,11 @@ pub fn gen_set(files: List[(Str, File)]) -> List[Str] ! ParseErr {
     var src = o.join("\n")
     // a well-known type is std/protowkt's (decision 0683 item 4): the only use line gen writes
     if src.contains(": protowkt.") || src.contains("[protowkt.") || src.contains("(v: protowkt.") {
-      src = "use std/protowkt\n\n${src}"
+      src = "use github.com/xo-lang/x/protobuf/protowkt\n\n${src}"
     }
     // a service's stubs call std/grpc with protobuf's wire form (decision 0706)
     if !f.services.is_empty() {
-      src = "use std/grpc\nuse std/protobuf\n\n${src}"
+      src = "use github.com/xo-lang/x/grpc\nuse github.com/xo-lang/x/protobuf\n\n${src}"
     }
     res.push(src)
   }
